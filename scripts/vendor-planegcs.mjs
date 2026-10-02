@@ -49,6 +49,23 @@ if (!existsSync(dest)) {
   process.exit(0);
 }
 
+// The vendored pair was built from the 1.1.7 commit. Copying it into any other
+// version would pair 1.1.7's wasm with that version's TypeScript wrapper, and the
+// checksums above cannot catch that: they vouch for the vendored files, not for
+// the package they land in. A bump must rebuild the pair, or drop the vendoring
+// if upstream has fixed the CSP problem itself (Salusoft89/planegcs#12).
+const VENDORED_FOR = "1.1.7";
+const installed = JSON.parse(readFileSync(join(dest, "..", "..", "package.json"), "utf8")).version;
+if (installed !== VENDORED_FOR) {
+  console.error(
+    `[planegcs] REFUSING to install the vendored glue: it was built for ${VENDORED_FOR}, ` +
+      `but ${installed} is installed.\n` +
+      `  Rebuild it for ${installed} with the planegcs-glue workflow, or remove the vendoring ` +
+      `if the upstream package already works without 'unsafe-eval'.`,
+  );
+  process.exit(1);
+}
+
 for (const name of ["planegcs.js", "planegcs.wasm"]) {
   const from = join(src, name);
   const want = expected.get(name);
