@@ -1366,6 +1366,16 @@ jobs:
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/agent_writes_setting_e2e.cjs
 
+      # The AI-control regression suite: scripted agent tool calls (no model)
+      # from evals/ai-control/calls, through the real bridge against the real
+      # sidecar, answering approvals on the real chip. Every refusal must leave
+      # the document byte-identical; every edit is checked by kernel volume.
+      - name: Agent edits regression end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/agent_writes_e2e.cjs
+
       # The funding pill only exists under Tauri, so the same kind of fake IPC
       # floor answers the goal; what it checks is layout and focus a unit test
       # cannot: the pill appearing moves nothing else in the title bar, the panel

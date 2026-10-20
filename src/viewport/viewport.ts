@@ -1275,6 +1275,48 @@ export class Viewport {
     return best != null && bestDist <= tol ? best : null;
   }
 
+  /** The face whose MESH matches a kernel face fingerprint: the same area
+   *  within 5 %, a mean normal within ~8 degrees and the closest area centroid.
+   *  Unlike faceIdNear it finds a face whose centroid lies off its own surface
+   *  (a rim around a hole: its centroid is in the hole), because it compares
+   *  the face's own centroid rather than distance to its surface. Planar faces
+   *  tessellate exactly, so for them area and centroid agree to rounding. Null
+   *  when nothing fits. */
+  private faceIdByFingerprint(fp: { centroid: number[]; normal?: number[]; area?: number }): number | null {
+    if (!this.model || fp.area === undefined || !fp.normal) return null;
+    const want = new THREE.Vector3(fp.centroid[0], fp.centroid[1], fp.centroid[2]);
+    const wantN = new THREE.Vector3(fp.normal[0], fp.normal[1], fp.normal[2]).normalize();
+    const tri = new THREE.Triangle();
+    const c = new THREE.Vector3();
+    const n = new THREE.Vector3();
+    let best: number | null = null;
+    let bestDist = Infinity;
+    for (const body of this.model.bodies) {
+      const pos = body.mesh.geometry.getAttribute("position");
+      const index = body.mesh.geometry.getIndex()!;
+      for (const [faceId, tris] of body.faceTriangles) {
+        let area = 0;
+        const sum = new THREE.Vector3();
+        const nsum = new THREE.Vector3();
+        for (const t of tris) {
+          tri.a.fromBufferAttribute(pos, index.getX(t * 3)).applyMatrix4(body.mesh.matrixWorld);
+          tri.b.fromBufferAttribute(pos, index.getX(t * 3 + 1)).applyMatrix4(body.mesh.matrixWorld);
+          tri.c.fromBufferAttribute(pos, index.getX(t * 3 + 2)).applyMatrix4(body.mesh.matrixWorld);
+          const a = tri.getArea();
+          area += a;
+          sum.addScaledVector(tri.getMidpoint(c), a);
+          nsum.addScaledVector(tri.getNormal(n), a);
+        }
+        if (!area || Math.abs(area - fp.area) > 0.05 * fp.area) continue;
+        if (nsum.normalize().dot(wantN) < 0.99) continue;
+        const d = sum.divideScalar(area).distanceTo(want);
+        if (d < bestDist) { bestDist = d; best = faceId; }
+      }
+    }
+    const tol = midMatchTol(this.model.box.getSize(this.projScratch).length());
+    return best !== null && bestDist <= Math.max(tol, 0.01 * Math.sqrt(fp.area)) ? best : null;
+  }
+
   /** An agent's view_show: select the faces and edges its references resolved
    *  to (faces by their fingerprint centroid, edges by their midpoint, the same
    *  rebuild-stable lookups a re-opened feature uses), replacing the selection,
@@ -1282,13 +1324,13 @@ export class Viewport {
    *  centroid lies off its own surface (a face with a hole) is not found, and
    *  is reported as not shown rather than guessed at. */
   showAgentRefs(
-    faces: { centroid: number[]; area?: number }[],
+    faces: { centroid: number[]; normal?: number[]; area?: number }[],
     edges: { mid: number[]; length?: number }[],
     frame: boolean,
   ): { faces: number; edges: number } {
     this.clearSelection();
     const faceIds = faces
-      .map((f) => this.faceIdNear(f.centroid as [number, number, number]))
+      .map((f) => this.faceIdByFingerprint(f) ?? this.faceIdNear(f.centroid as [number, number, number]))
       .filter((id): id is number => id !== null);
     const lines = edges
       .map((e) => this.edgeLineByMid(e.mid as [number, number, number]))

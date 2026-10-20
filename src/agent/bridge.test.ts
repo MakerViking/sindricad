@@ -4,6 +4,7 @@ import { DocumentStore } from "../document/store";
 import type { GeometryBackend } from "../geometry/client";
 import type { CadDocument, Feature } from "../types";
 import { handleTool, writeRefusal } from "./bridge";
+import ipcSrc from "../../src-tauri/src/agent_ipc.rs?raw";
 
 /**
  * The dispatcher only. The `listen`/`invoke` wiring around it is NOT covered —
@@ -397,10 +398,8 @@ describe("the two walls agree on what a write is", () => {
   it("Rust's WRITE_TOOLS names exactly the tools schema.ts marks as writes", async () => {
     // agent_ipc.rs refuses these by name while edits are off. A write tool the
     // Rust list forgot would be guarded by the webview alone.
-    const { readFileSync } = await import("node:fs");
     const { TOOLS } = await import("./schema");
-    const rust = readFileSync(new URL("../../src-tauri/src/agent_ipc.rs", import.meta.url), "utf8");
-    const m = /const WRITE_TOOLS: &\[&str\] = &\[([^\]]*)\]/.exec(rust);
+    const m = /const WRITE_TOOLS: &\[&str\] = &\[([^\]]*)\]/.exec(ipcSrc);
     expect(m, "WRITE_TOOLS not found in agent_ipc.rs").not.toBeNull();
     const listed = [...m![1]!.matchAll(/"([^"]+)"/g)].map((x) => x[1]).sort();
     expect(listed).toEqual(TOOLS.filter((t) => t.write).map((t) => t.name).sort());
