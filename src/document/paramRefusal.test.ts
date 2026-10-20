@@ -250,3 +250,34 @@ describe("a parameter value a bound sketch cannot satisfy refuses the whole edit
     expect(applied).toBe(1);
   });
 });
+
+// AI-control W1: a refused AGENT transaction is the agent's to hear about, not
+// the user's. The cascade's refusal used to raise the same warning toast for an
+// agent's batch as for the user's own parameter edit, so the human was told
+// about an edit they never made and that never landed.
+describe("an agent's transaction a bound sketch cannot satisfy", () => {
+  it("is refused with the reason handed back, and nothing is said to the user", async () => {
+    const store = new DocumentStore(backend(), conflictDoc());
+    store.headlessSolve = solveSketchFeature;
+    const warnings: string[] = [];
+    store.onWarning = (m) => void warnings.push(m);
+    const before = store.toJSON();
+
+    const r = await store.transact("make it 36", "agent:test", (d) => {
+      d.paramDefs!.base!.expr = "36";
+    });
+
+    expect(r.committed).toBe(false);
+    if (r.committed) return;
+    expect(r.reason).toBe("blocked");
+    expect(r.notes?.length, "the reason travels with the refusal").toBe(1);
+    expect(r.notes![0]).toContain("diameter");
+    expect(warnings, "no toast for an edit the user did not make").toEqual([]);
+    expect(store.toJSON()).toBe(before);
+
+    // the user's own edit still says it out loud, as before
+    store.setParamExpr("base", "36", "mm");
+    await settle();
+    expect(warnings).toHaveLength(1);
+  });
+});

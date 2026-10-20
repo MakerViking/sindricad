@@ -213,8 +213,16 @@ export interface UndoStep {
  *  - `documentMoved`: an agent's draft was being worked out while the document
  *    changed under it, and landing it would undo that change. */
 export type TransactResult =
-  | { committed: true; generation: number; step: UndoStep }
-  | { committed: false; reason: "blocked" | "staleGeneration" | "documentMoved"; generation: number };
+  | { committed: true; generation: number; step: UndoStep; notes?: string[] }
+  | {
+      committed: false;
+      reason: "blocked" | "staleGeneration" | "documentMoved";
+      generation: number;
+      /** What the cascade had to say (why a sketch refused). For the user's
+       *  own edit it is said in a warning toast; an agent's is handed back
+       *  here instead, since the user did not make that edit. */
+      notes?: string[];
+    };
 
 /** One installment of a chunked reply on its way to the VIEWPORT.
  *
@@ -912,8 +920,12 @@ export class DocumentStore {
     this.scheduleRebuild(true);
   }
 
-  private emitDoc() {
-    this.gen++;
+  /** `derived`: the store's own follow-up to a build (a projection refresh),
+   *  not anyone's edit. It does not move the generation: the document is
+   *  still the one its reader read, only brought up to date with itself, and
+   *  counting it made an agent's `ifGeneration` stale with nobody editing. */
+  private emitDoc(derived = false) {
+    if (!derived) this.gen++;
     // No repaint of its own: every document change that moves a carried colour
     // schedules a rebuild, and that build's emit repaints.
     if (this.placeCarriedColors()) this.markDirty();
@@ -1122,6 +1134,8 @@ export class DocumentStore {
     // unchanged" wording and does not block the rest of the edit.
     let blocked = false;
     const issues: string[] = [];
+    const notes: string[] = [];
+    const warn = (m: string) => (meta.actor === "user" ? this.onWarning?.(m) : void notes.push(m));
     for (const sid of r.affectedSketches) {
       if (sid === open) continue;
       const f = draft.features.find((x): x is Extract<Feature, { type: "sketch" }> => isSketch(x) && x.id === sid);
@@ -1129,7 +1143,7 @@ export class DocumentStore {
       const pre = preOf.get(sid) ?? f;
       const refused = followParamEdit(pre, preParams, f, draft.parameters);
       if (refused) {
-        this.onWarning?.(t("status.sketchNote", { id: sid, note: followRefusal(refused, true) }));
+        warn(t("status.sketchNote", { id: sid, note: followRefusal(refused, true) }));
         continue;
       }
       const outcome = await this.solveParamEdit(pre, f, draft.parameters);
@@ -1137,11 +1151,11 @@ export class DocumentStore {
       else if (outcome.kind === "issue") issues.push(sid);
       else if (outcome.kind === "refused") {
         const note = this.paramRefusalNote(sid, pre, f, draft, outcome.blamed);
-        this.onWarning?.(t("status.sketchNote", { id: sid, note }));
+        warn(t("status.sketchNote", { id: sid, note }));
         blocked = true;
       }
     }
-    if (blocked) return { committed: false, reason: "blocked", generation: this.gen };
+    if (blocked) return { committed: false, reason: "blocked", generation: this.gen, ...(notes.length ? { notes } : {}) };
     // The draft is a copy of the document as it was when this started, and the
     // solves above awaited. A plain mutate is not serialized on this chain, so
     // the human may have edited since; landing the draft would quietly take
@@ -1166,7 +1180,7 @@ export class DocumentStore {
     const step = this.undoStack[this.undoStack.length - 1]!;
     for (const sid of issues) this.onParamSolveIssue?.(sid);
     this.onParamsApplied?.();
-    return { committed: true, generation: this.gen, step };
+    return { committed: true, generation: this.gen, step, ...(notes.length ? { notes } : {}) };
   }
 
   /** Who made feature `id`, when an agent did (the "made by" badge). */
@@ -1322,7 +1336,7 @@ export class DocumentStore {
         // replace the object: the delta wire protocol diffs features by reference
         if (i >= 0) this.doc.features[i] = { ...f, upToLevelSeen: true } as Feature;
       }
-      this.emitDoc();
+      this.emitDoc(true); // derived: a build follow-up, not an edit
     }
     const todo = feats.filter(
       (f, i) => i < firstRed && f.type === "press-pull" && (f.upTo || f.upToPlane) && !f.upToLevelOk,
@@ -1334,7 +1348,7 @@ export class DocumentStore {
         // replace the object: the delta wire protocol diffs features by reference
         if (i >= 0 && d.features[i] === f) d.features[i] = { ...f, upToLevelOk: true } as Feature;
       }
-    }, true, true);
+    }, true, true, undefined, true);
   }
 
   /** Identity references for documents that still hold point picks. A clean
@@ -1403,7 +1417,7 @@ export class DocumentStore {
         }
         if (changed) d.features[i] = nf as unknown as Feature;
       }
-    }, true, true);
+    }, true, true, undefined, true);
   }
 
   /** maybeApplySelectorUpgrades' half for region points: `to` replaces the
@@ -1537,7 +1551,7 @@ export class DocumentStore {
         // by reference, so an in-place patch would never ship to the sidecar.
         if (i >= 0) d.features[i] = nf;
       }
-    });
+    }, true, false, undefined, true);
   }
 
   /** The refreshed copy of closed sketch `f`: its projected curves moved to
@@ -2183,12 +2197,14 @@ export class DocumentStore {
    *  re-arm; a DERIVED commit (projection refresh) calls this directly because
    *  machine-derived state must never occupy an undo step, and its immediate
    *  rebuild is what closes the refresh loop (steady state: a quiet rebuild). */
-  private applyDerived(fn: (doc: CadDocument) => void, immediate = true, keepClean = false, before?: CadDocument) {
+  private applyDerived(fn: (doc: CadDocument) => void, immediate = true, keepClean = false, before?: CadDocument, derived = false) {
     // `keepClean`: a write that only re-expresses what the user already has (a
     // selector hardened from a point to a fingerprint, a fingerprint refreshed,
     // the up-to stamp) leaves a clean document clean. Opening an old document
     // used to mark it unsaved before the user touched anything. Unsaved, it is
     // simply offered again on the next open.
+    // `derived`: the store's own follow-up to a build (a projection refresh, a
+    // hardened selector, the up-to stamp), not anyone's edit: see emitDoc.
     const wasClean = !this.isDirty;
     fn(this.doc);
     pruneProvenance(this.doc);
@@ -2198,7 +2214,7 @@ export class DocumentStore {
     // offset driven by a parameter you changed counts as a changed target
     if (before) rearmUpToLevelNote(before, this.doc);
     if (!(keepClean && wasClean)) this.markDirty();
-    this.emitDoc();
+    this.emitDoc(derived);
     this.scheduleRebuild(immediate);
   }
 

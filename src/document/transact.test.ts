@@ -293,3 +293,51 @@ describe("agent provenance", () => {
     expect(store.featureProvenance("f1")).toBeUndefined();
   });
 });
+
+// AI-control W1 (W0's noted risk): a projection refresh is a DERIVED commit,
+// the store's own follow-up to a rebuild, not anyone's edit. It used to bump
+// the generation, so an agent that read the generation, waited for its build
+// and then sent `ifGeneration` was refused as stale with nobody editing.
+describe("a derived projection refresh", () => {
+  const projected = (): CadDocument => ({
+    parameters: {},
+    features: [{
+      id: "s1", type: "sketch", plane: "XY",
+      entities: [{
+        id: "p1", type: "projected",
+        source: { kind: "edge", body: "body1", sel: { kind: "edge", by: "match", fp: { mid: [0, 0, 0], dir: [1, 0, 0] } } },
+        curve: { kind: "line", x1: 0, y1: 0, x2: 10, y2: 0 },
+      }],
+    }] as Feature[],
+  });
+
+  it("does not move the generation, so an ifGeneration read before it still lands", async () => {
+    const sent: CadDocument[] = [];
+    // the FIRST rebuild reports the projected edge moved; every later one is quiet
+    const backend = {
+      async rebuild(doc: CadDocument): Promise<RebuildReply> {
+        sent.push(doc);
+        const r = reply(sent.length);
+        if (sent.length === 1 && r.ok) {
+          r.result.projectionUpdates = [{ sketch: "s1", entity: "p1", curve: { kind: "line", x1: 5, y1: 0, x2: 15, y2: 0 }, stale: false }];
+        }
+        return r;
+      },
+      async init() {},
+      onStatus() { return () => {}; },
+      connected: true,
+    } as unknown as GeometryBackend;
+    const store = new DocumentStore(backend, projected());
+    const seen = store.generation;
+    void store.rebuildNow();
+    await pastDebounce();
+    await pastDebounce();
+    const sketch = store.document.features[0] as Extract<Feature, { type: "sketch" }>;
+    expect((sketch.entities[0] as { curve: { x1: number } }).curve.x1, "the refresh landed").toBe(5);
+    expect(sent.length, "and was built").toBe(2);
+    expect(store.generation, "nobody edited").toBe(seen);
+
+    const r = await store.transact("add", "agent:test", (d) => void d.features.push(box("b1")), { ifGeneration: seen });
+    expect(r.committed).toBe(true);
+  });
+});
