@@ -1,0 +1,86 @@
+// i18n-ignore-file the refusal messages here are read by an agent over MCP; what the user reads goes through t()
+/**
+ * The parameter ops of doc_apply, on a DRAFT of the document. Each one goes
+ * through the parameters engine exactly as the Parameters dialog does
+ * (validate first, then the engine's commit), so an agent cannot store an
+ * expression the dialog would refuse. The engine's recompute runs once, in
+ * DocumentStore.transact, after the whole batch.
+ */
+
+import type { CadDocument, ParamDef } from "../types";
+import * as params from "../params/engine";
+import type { FieldKind } from "../document/numFields";
+import type { OpContext } from "./context";
+import { refuse } from "./result";
+import { t } from "../i18n";
+
+export type ParamOp =
+  | { op: "param.set"; name: string; expr: number | string; unit?: ParamDef["unit"]; comment?: string }
+  | { op: "param.delete"; name: string }
+  | { op: "param.rename"; from: string; to: string };
+
+const kindOf = (unit: ParamDef["unit"] | undefined): FieldKind =>
+  unit === "deg" ? "angle" : unit === "count" ? "count" : "length";
+
+/** A parameter this client may change without asking: one it made this run. */
+const owns = (ctx: OpContext, name: string) => ctx.session.params.has(name) || ctx.paramsCreated.includes(name);
+
+export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpContext): void {
+  const defs = params.defsOf(draft);
+  switch (o.op) {
+    case "param.set": {
+      const expr = String(o.expr).trim();
+      const def = defs[o.name];
+      if (def) {
+        if (o.unit && o.unit !== def.unit) {
+          refuse("badRequest", `parameter ${o.name} is in ${def.unit}; its unit cannot change`, { at: { op: i, path: `ops[${i}].unit` } });
+        }
+        const sameComment = o.comment === undefined || o.comment === (def.comment ?? "");
+        if (def.expr === expr && sameComment) {
+          ctx.noops.push(i);
+          return;
+        }
+        const v = params.validateExpr(draft, o.name, expr, kindOf(def.unit));
+        if (!v.ok) refuse("badExpression", `ops[${i}].expr: ${v.error}`, { at: { op: i, path: `ops[${i}].expr` } });
+        if (!owns(ctx, o.name)) ctx.asks.push(t("agent.ask.paramSet", { name: o.name, from: def.expr, to: expr }));
+        params.commitParamExpr(draft, o.name, expr);
+      } else {
+        const bad = params.validateName(defs, o.name);
+        if (bad) refuse("badName", `ops[${i}].name: ${bad}`, { at: { op: i, path: `ops[${i}].name` } });
+        const v = params.validateExpr(draft, o.name, expr, kindOf(o.unit));
+        if (!v.ok) refuse("badExpression", `ops[${i}].expr: ${v.error}`, { at: { op: i, path: `ops[${i}].expr` } });
+        params.commitParamExpr(draft, o.name, expr, o.unit ?? "mm");
+        ctx.paramsCreated.push(o.name);
+      }
+      if (o.comment !== undefined) {
+        const d = params.defsOf(draft)[o.name]!;
+        if (o.comment) d.comment = o.comment;
+        else delete d.comment;
+      }
+      return;
+    }
+    case "param.delete": {
+      if (!defs[o.name]) refuse("unknownParameter", `there is no parameter ${o.name}`, { at: { op: i, path: `ops[${i}].name` } });
+      const blocked = params.deleteBlockers(draft, o.name);
+      if (blocked) refuse("parameterInUse", blocked, { at: { op: i, path: `ops[${i}].name` } });
+      if (!owns(ctx, o.name)) ctx.asks.push(t("agent.ask.paramDelete", { name: o.name }));
+      params.commitDeleteParam(draft, o.name);
+      return;
+    }
+    case "param.rename": {
+      if (!defs[o.from]) refuse("unknownParameter", `there is no parameter ${o.from}`, { at: { op: i, path: `ops[${i}].from` } });
+      if (o.from === o.to) {
+        ctx.noops.push(i);
+        return;
+      }
+      const bad = params.validateName(defs, o.to);
+      if (bad) refuse("badName", `ops[${i}].to: ${bad}`, { at: { op: i, path: `ops[${i}].to` } });
+      if (!owns(ctx, o.from)) ctx.asks.push(t("agent.ask.paramRename", { from: o.from, to: o.to }));
+      params.commitRenameParam(draft, o.from, o.to);
+      const made = ctx.paramsCreated.indexOf(o.from);
+      if (made >= 0) ctx.paramsCreated[made] = o.to;
+      ctx.paramsRenamed.push([o.from, o.to]);
+      return;
+    }
+  }
+}

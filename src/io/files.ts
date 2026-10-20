@@ -6,7 +6,7 @@
 
 import type { DocumentStore } from "../document/store";
 import type { GeometryBackend } from "../geometry/client";
-import type { CadDocument, ExportFormat, Feature, ImportFormat, ImportReply, InsertReply } from "../types";
+import type { CadDocument, ExportFormat, Feature, FeatureError, ImportFormat, ImportReply, InsertReply } from "../types";
 import { displayBodyName, savedBuildDocument, savedPalette } from "../document/store";
 import { featureErrorText } from "../geometry/featureErrorText";
 import { clearRecovery } from "./recovery";
@@ -135,20 +135,30 @@ async function writeContainer(store: DocumentStore, path: string): Promise<strin
 /** Save: write to the current path if known, else behave like Save As. */
 export async function saveDocument(store: DocumentStore) {
   if (isTauri() && store.filePath) {
-    const err = await writeContainer(store, store.filePath);
-    if (err) {
-      await reportError(t("file.error.save", { path: store.filePath, reason: err }));
-      return;
-    }
-    store.markSaved(store.filePath);
-    noteRecent(store.filePath);
-    // the on-disk file is now the truth. Awaited: a Save at the window's close
-    // is followed by the window going away, and the slot must be gone first or
-    // the next launch offers to recover what was just saved.
-    await clearRecovery(store.filePath);
+    const err = await saveToCurrentPath(store);
+    if (err) await reportError(t("file.error.save", { path: store.filePath, reason: err }));
   } else {
     await saveDocumentAs(store);
   }
+}
+
+/** Ctrl+S's write, without its dialogs: the container at the document's
+ *  current path, marked saved, noted in the recent list, its recovery slot
+ *  cleared. An error message, or null once it is on disk. Shared with an
+ *  agent's doc_save, which must save exactly as Ctrl+S does and must never put
+ *  up a native dialog (no one is there to dismiss it). */
+export async function saveToCurrentPath(store: DocumentStore): Promise<string | null> {
+  const path = store.filePath;
+  if (!isTauri() || !path) return t("file.error.noPath");
+  const err = await writeContainer(store, path);
+  if (err) return err;
+  store.markSaved(path);
+  noteRecent(path);
+  // the on-disk file is now the truth. Awaited: a Save at the window's close
+  // is followed by the window going away, and the slot must be gone first or
+  // the next launch offers to recover what was just saved.
+  await clearRecovery(path);
+  return null;
 }
 
 /** Save As: always prompt for a path (or download in a plain browser). */
@@ -556,6 +566,34 @@ async function runExport(
       : t("file.export.doneTitle", { count: written.length });
     await listModal(title, lines);
   }
+}
+
+/** File > Export's write, without its dialogs: the VISIBLE model (or one body)
+ *  to `path` as `fmt`, through the same busy wrapper and the same sidecar op,
+ *  with the same refusals (visibleModel). For an agent's doc_export, which must
+ *  never put up a native dialog. */
+export async function exportVisibleTo(
+  store: DocumentStore,
+  geometry: GeometryBackend,
+  path: string,
+  fmt: ExportFormat,
+  opts: { body?: string } = {},
+): Promise<{ ok: true; paths: string[]; warnings: FeatureError[] } | { ok: false; code: string; message: string }> {
+  const { refusal } = visibleModel(store);
+  // a named body may be hidden (as with right-click Export); only a live preview stops it
+  if (refusal && (refusal === "toolOpen" || !opts.body)) {
+    return { ok: false, code: refusal, message: exportRefusalText(refusal) };
+  }
+  const res = await store.runBusy(
+    t("file.export.busy", { name: baseName(path) }),
+    (onStarted) => geometry.export(visibleModel(store).document, fmt, path, {
+      ...opts,
+      palette: store.colorPalette,
+      bodyColors: store.bodyColorsMap(),
+    }, onStarted),
+  );
+  if (!res.ok) return { ok: false, code: res.cancelled ? "cancelled" : "exportFailed", message: res.message ?? t("common.unknownError") };
+  return { ok: true, paths: res.paths?.length ? res.paths : res.path ? [res.path] : [], warnings: res.warnings ?? [] };
 }
 
 export function extToFormat(path: string): ExportFormat {

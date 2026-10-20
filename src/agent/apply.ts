@@ -1,0 +1,417 @@
+// i18n-ignore-file the messages here are read by an agent over MCP; what the user reads goes through t()
+/**
+ * The write tools: doc_apply (the transaction executor), doc_undo, doc_redo,
+ * doc_save and doc_export, and the approvals they wait on.
+ *
+ * Every one of them answers with what HAPPENED, or with a refusal that says
+ * nothing happened. There is no third answer: the August run's lesson was that
+ * every defect was `ok: true` with nothing done, so a batch of no-ops, a batch
+ * that broke a feature and was taken back, and a save that found nothing to
+ * save all come back as refusals with their reason.
+ *
+ * The order a doc_apply runs in, and why:
+ *   1. gates: edits on, the user not mid-tool, the timeline not rolled back,
+ *      the rate limit. Refused, never queued (decision 5).
+ *   2. a dry run of every op on a COPY: unknown ids, bad expressions, bound
+ *      fields, references the app never issued, all refused by path before
+ *      anything else happens.
+ *   3. the pre-flight: every reference resolved strictly on the model as built.
+ *   4. consent: an op on the user's work parks the batch for their approval.
+ *   5. the commit: the same ops on DocumentStore.transact's draft, ONE undo
+ *      step labelled for the agent, then the build that includes it.
+ *   6. the diff: errors on features that built before are the batch's doing;
+ *      unless keepOnError, it is taken back (undoAndForget, no redo left).
+ */
+
+import type { DocumentStore, RebuildState } from "../document/store";
+import type { GeometryBackend } from "../geometry/client";
+import type { CadDocument, ExportFormat, FeatureError, ResolveDiag } from "../types";
+import { envelope } from "./untrusted";
+import { newContext, type OpContext } from "./context";
+import { applyParamOp, type ParamOp } from "./params";
+import { applyFeatureOp, type FeatureOp } from "./features";
+import { preflight, type IssuedRefs, type Resolved } from "./refs";
+import type { AgentSession, Sessions } from "./session";
+import type { Approvals, ApprovalKind } from "./policy";
+import { fail, OpRefusal, refused, type ToolResult } from "./result";
+import { t } from "../i18n";
+
+/** Plan 2.3: a write answers after the build that includes it, waiting at
+ *  most this long (inside Codex's per-tool timeout, far inside the broker's
+ *  180 s); then `build.state: "pending"` and build_status waitFor. */
+export const BUILD_WAIT_MS = 45_000;
+
+/** How the app saves and exports for an agent: io/files.ts in the app,
+ *  fakes in tests. Neither ever opens a native dialog. */
+export interface AgentFiles {
+  save(): Promise<string | null>;
+  export(path: string, fmt: ExportFormat, body?: string): Promise<{ ok: true; paths: string[]; warnings: FeatureError[] } | { ok: false; code: string; message: string }>;
+}
+
+export interface WriteDeps {
+  store: DocumentStore;
+  geometry: GeometryBackend;
+  toolBusy: () => boolean;
+  issued: IssuedRefs;
+  sessions: Sessions;
+  approvals: Approvals;
+  files?: AgentFiles;
+  /** Bumped by Stop. A batch that sees it move stops before it lands, or is
+   *  taken back if it already had. */
+  stopEpoch: () => number;
+}
+
+type Op = ParamOp | FeatureOp;
+
+export interface ApplyArgs {
+  ops: Op[];
+  label: string;
+  ifGeneration?: number;
+  keepOnError?: boolean;
+  wait?: "build" | "none";
+}
+
+/** What a write did, for the audit (bridge.ts writes the record). */
+export interface WriteTrace {
+  ops?: string[];
+  ids?: string[];
+  approval?: "required";
+}
+
+// --- shared ------------------------------------------------------------------
+
+/** A digest of the built document (build_status `revision`): equal values,
+ *  the same model. A content hash, so an undo back reads as that model again. */
+export async function revisionOf(doc: unknown): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify(doc));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(digest.subarray(0, 8), (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+/** Why a write must not run now, or null. Reads ignore all of this. */
+export function gate(deps: Pick<WriteDeps, "store" | "toolBusy">, writes: boolean): ToolResult | null {
+  if (!writes) {
+    return fail("writesDisabled", "agents may not edit documents on this machine: the user can turn on \"Let AI agents edit documents\" in Settings");
+  }
+  if (deps.toolBusy()) {
+    return fail("userBusy", "the user is in the middle of a tool or a sketch; try again once they have finished");
+  }
+  if (deps.store.rollbackIndex < deps.store.document.features.length) {
+    return fail("timelineRolledBack", "the user has rolled the timeline back to look at an earlier state; edits wait until it is rolled forward again");
+  }
+  return null;
+}
+
+function rateLimited(sessions: Sessions, s: AgentSession): ToolResult | null {
+  const wait = sessions.retryAfter(s);
+  return wait > 0 ? fail("limitExceeded", "more than 10 edits in a second; slow down", { details: { retryAfterMs: wait } }) : null;
+}
+
+const errKey = (e: FeatureError) => `${e.feature_id ?? ""}`;
+const diagKey = (d: ResolveDiag) => `${d.feature_id ?? ""}|${d.kind}|${d.code ?? ""}|${d.body_id ?? ""}`;
+/** A diagnostic worth reporting: a lossy or skipped resolution, or a warning
+ *  with a reason (the same rule that lights the timeline's amber chip). */
+const notable = (d: ResolveDiag) => d.lossy || !!d.reason;
+
+function agentError(e: FeatureError) {
+  return {
+    feature_id: e.feature_id ?? null,
+    code: e.code ?? null,
+    message: e.message,
+    ...(e.body_id ? { body_id: e.body_id } : {}),
+    ...(e.subject ? { subject: envelope(e.subject, "name") } : {}),
+  };
+}
+
+function agentDiag(d: ResolveDiag) {
+  return {
+    feature_id: d.feature_id ?? null,
+    kind: d.kind,
+    code: d.code ?? null,
+    lossy: d.lossy,
+    resolved: d.resolved,
+    ...(d.reason ? { reason: d.reason } : {}),
+    ...(d.subject ? { subject: envelope(d.subject, "name") } : {}),
+  };
+}
+
+/** The settled build in the agent's terms: what is new since `before`. */
+function buildReport(s: RebuildState | "timeout", before: RebuildState) {
+  if (s === "timeout") return { state: "pending" as const, newFeatureErrors: [], newDiagnostics: [], bodies: before.result?.bodies?.length ?? 0 };
+  const preErr = new Set((before.result?.featureErrors ?? []).map(errKey));
+  const preDiag = new Set((before.result?.diagnostics ?? []).filter(notable).map(diagKey));
+  const errs = s.result?.featureErrors ?? [];
+  const newErrs = errs.filter((e) => !preErr.has(errKey(e)));
+  const newDiags = (s.result?.diagnostics ?? []).filter((d) => notable(d) && !preDiag.has(diagKey(d)));
+  const outright = s.errorMessage && !errs.length;
+  return {
+    state: outright ? ("failed" as const) : errs.length ? ("partial" as const) : ("ok" as const),
+    newFeatureErrors: [
+      ...newErrs.map(agentError),
+      // the whole build failing (no partial result) is an error of its own
+      ...(outright && !before.errorMessage ? [{ feature_id: s.errorFeatureId, code: null, message: s.errorMessage }] : []),
+    ],
+    newDiagnostics: newDiags.map(agentDiag),
+    bodies: s.result?.bodies?.length ?? 0,
+  };
+}
+
+/** The build the document has now, settled: a baseline to diff a write against.
+ *  A document that was never built has no baseline, and diffing against
+ *  nothing would blame the batch for every error the document already had. */
+async function settledBaseline(store: DocumentStore): Promise<RebuildState> {
+  if (!store.buildState.result && !store.buildState.building && store.document.features.length) await store.rebuildNow();
+  const s = await store.awaitSettled(store.generation, BUILD_WAIT_MS);
+  return s === "timeout" ? store.buildState : s;
+}
+
+/** Park `run` for the user's approval, or run it now when nothing needs asking. */
+function maybeAsk(deps: WriteDeps, s: AgentSession, kind: ApprovalKind, lines: string[], grantable: boolean, run: () => Promise<ToolResult>, trace: WriteTrace): Promise<ToolResult> | ToolResult {
+  if (!lines.length || (grantable && s.grant)) return run();
+  const p = deps.approvals.park({ client: s.client, kind, lines, run });
+  trace.approval = "required";
+  return fail("approvalRequired", "this needs the user's approval; they have been asked on screen", {
+    fix: JSON.stringify({ tool: "approval_wait", arguments: { id: p.id } }),
+    details: { approvalId: p.id, asking: lines },
+  });
+}
+
+// --- doc_apply -----------------------------------------------------------------
+
+/** Run every op of a batch on `draft`. Throws OpRefusal on the first refusal. */
+function runOps(deps: WriteDeps, draft: CadDocument, args: ApplyArgs, ctx: OpContext): void {
+  const isSuppressed = (id: string) => deps.store.isSuppressed(id);
+  args.ops.forEach((o, i) => {
+    if (o.op.startsWith("param.")) applyParamOp(draft, o as ParamOp, i, ctx);
+    else applyFeatureOp(draft, o as FeatureOp, i, ctx, isSuppressed);
+  });
+}
+
+function contextFor(deps: WriteDeps, s: AgentSession): OpContext {
+  return newContext({
+    client: s.client,
+    session: s,
+    issued: deps.issued,
+    bodies: new Set((deps.store.buildState.result?.bodies ?? []).map((b) => b.id)),
+    madeBy: (id) => deps.store.featureProvenance(id)?.client,
+  });
+}
+
+/** `by:"nearest"` anywhere in a batch: refused by name, before the schema
+ *  check would call it merely "not allowed". */
+function findNearest(v: unknown, path: string): string | null {
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) {
+      const hit = findNearest(v[i], `${path}[${i}]`);
+      if (hit) return hit;
+    }
+  } else if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    if (o.by === "nearest") return path;
+    for (const [k, x] of Object.entries(o)) {
+      const hit = findNearest(x, path ? `${path}.${k}` : k);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+export function nearestRefusal(params: unknown): ToolResult | null {
+  const path = findNearest(params, "");
+  if (!path) return null;
+  return fail("nearestRefused", `${path} is a by:"nearest" selector, which edits refuse: it is not judged, and on the labelled corpus it bound the wrong edge in 26 of 187 picks with nothing said`, {
+    fix: "call geom_query and pass the by:\"match\" reference it returns verbatim",
+  });
+}
+
+export async function docApply(deps: WriteDeps, s: AgentSession, args: ApplyArgs, writes: boolean, trace: WriteTrace): Promise<ToolResult> {
+  trace.ops = args.ops.map((o) => (o.op === "feature.add" ? `${o.op}:${(o as Extract<FeatureOp, { op: "feature.add" }>).feature.type}` : o.op));
+  const blocked = gate(deps, writes) ?? rateLimited(deps.sessions, s);
+  if (blocked) return blocked;
+  if (args.ifGeneration !== undefined && args.ifGeneration !== deps.store.generation) {
+    return fail("staleGeneration", `the document is at generation ${deps.store.generation}, not ${args.ifGeneration}: someone edited it since you read it`, {
+      fix: "call doc_read again, then retry with the new generation",
+      details: { generation: deps.store.generation },
+    });
+  }
+  // the dry run: every refusal a batch can earn from the document alone, on a copy
+  const ctx = contextFor(deps, s);
+  try {
+    runOps(deps, structuredClone(deps.store.document), args, ctx);
+  } catch (e) {
+    if (e instanceof OpRefusal) return refused(e.refusal);
+    throw e;
+  }
+  if (ctx.noops.length === args.ops.length) {
+    return fail("nothingToDo", "every op in this batch would leave the document exactly as it is, so nothing was done", { details: { noops: ctx.noops } });
+  }
+  let resolved: Resolved[];
+  try {
+    resolved = await preflight(deps.geometry, deps.store.buildDocument(), ctx.used, deps.issued);
+  } catch (e) {
+    if (e instanceof OpRefusal) return refused(e.refusal);
+    throw e;
+  }
+  trace.ids = [...ctx.touched];
+  return maybeAsk(deps, s, "edit", ctx.asks, true, () => commitBatch(deps, s, args, resolved), trace);
+}
+
+/** Steps 5 and 6. Runs again from the top on the document as it is NOW (an
+ *  approval may have waited minutes), so nothing checked earlier is trusted. */
+async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, resolved: Resolved[]): Promise<ToolResult> {
+  const { store } = deps;
+  const again = gate(deps, s.writes);
+  if (again) return again;
+  const epoch = deps.stopEpoch();
+  const before = await settledBaseline(store);
+  let ctx: OpContext | null = null;
+  let r;
+  try {
+    r = await store.transact(args.label, `agent:${s.client}`, (draft) => {
+      const c = contextFor(deps, s);
+      runOps(deps, draft, args, c);
+      if (deps.stopEpoch() !== epoch) throw new OpRefusal({ code: "stopped", message: "the user stopped agent access before this landed; nothing was changed" });
+      ctx = c;
+    }, args.ifGeneration !== undefined ? { ifGeneration: args.ifGeneration } : {});
+  } catch (e) {
+    if (e instanceof OpRefusal) return refused(e.refusal);
+    throw e;
+  }
+  if (!r.committed) {
+    if (r.reason === "blocked") {
+      return fail("sketchConflict", "a sketch this batch drives cannot satisfy it, so nothing was changed", { details: { notes: r.notes ?? [] } });
+    }
+    if (r.reason === "staleGeneration") {
+      return fail("staleGeneration", `the document moved to generation ${r.generation}`, { details: { generation: r.generation } });
+    }
+    return fail("userEdited", "the user edited the document while this batch was being worked out, so it was not applied; read it again", { details: { generation: r.generation } });
+  }
+  const c = ctx as OpContext | null;
+  for (const name of c?.paramsCreated ?? []) s.params.add(name);
+  for (const [from, to] of c?.paramsRenamed ?? []) if (s.params.delete(from)) s.params.add(to);
+
+  const settled = args.wait === "none" ? "timeout" : await store.awaitSettled(r.generation, BUILD_WAIT_MS);
+  if (deps.stopEpoch() !== epoch) {
+    const undone = store.undoAndForget(r.step);
+    return fail("stopped", undone
+      ? "the user stopped agent access while this batch was building, so it was taken back; the document is as it was"
+      : "the user stopped agent access while this batch was building; it could not be taken back because the user edited on top of it");
+  }
+  const build = args.wait === "none"
+    ? { state: "pending" as const, newFeatureErrors: [], newDiagnostics: [], bodies: store.buildState.result?.bodies?.length ?? 0 }
+    : buildReport(settled, before);
+  if (build.newFeatureErrors.length && !args.keepOnError) {
+    if (store.undoAndForget(r.step)) {
+      return fail("reverted", "this batch broke features that built before it, so it was taken back and the document is as it was. Fix the cause, or pass keepOnError to keep it and let the user see the errors", {
+        details: { newFeatureErrors: build.newFeatureErrors, newDiagnostics: build.newDiagnostics },
+      });
+    }
+  }
+  return {
+    ok: true,
+    result: {
+      generation: store.generation,
+      revision: await revisionOf(store.buildDocument()),
+      undo: { label: args.label },
+      created: c?.created ?? [],
+      ...(c?.noops.length ? { noops: c.noops } : {}),
+      resolved,
+      build,
+      ...(r.notes?.length ? { notes: r.notes } : {}),
+      ...(build.newFeatureErrors.length ? { keptWithErrors: true } : {}),
+    },
+  };
+}
+
+// --- doc_undo / doc_redo ---------------------------------------------------------
+
+export async function docUndoRedo(deps: WriteDeps, s: AgentSession, which: "undo" | "redo", steps: number, writes: boolean, trace: WriteTrace): Promise<ToolResult> {
+  const blocked = gate(deps, writes) ?? rateLimited(deps.sessions, s);
+  if (blocked) return blocked;
+  const history = which === "undo" ? deps.store.undoHistory(steps) : deps.store.redoHistory(steps);
+  if (history.length < steps) {
+    return fail(which === "undo" ? "nothingToUndo" : "nothingToRedo", `there ${history.length === 1 ? "is" : "are"} only ${history.length} step${history.length === 1 ? "" : "s"} to ${which}`);
+  }
+  const mine = `agent:${s.client}`;
+  const theirs = history.filter((m) => m.actor !== mine);
+  const lines = theirs.length
+    ? [t(which === "undo" ? "agent.ask.undo" : "agent.ask.redo", { count: steps, theirs: theirs.length })]
+    : [];
+  const run = async (): Promise<ToolResult> => {
+    const again = gate(deps, s.writes);
+    if (again) return again;
+    // the user may have edited since this was asked: the steps are re-read
+    const now = which === "undo" ? deps.store.undoHistory(steps) : deps.store.redoHistory(steps);
+    if (now.length < steps || now.some((m, k) => m !== history[k])) {
+      return fail("userEdited", `the ${which} history changed while this waited; read the document again`);
+    }
+    for (let k = 0; k < steps; k++) {
+      if (which === "undo") deps.store.undo();
+      else deps.store.redo();
+    }
+    const settled = await deps.store.awaitSettled(deps.store.generation, BUILD_WAIT_MS);
+    return {
+      ok: true,
+      result: {
+        [which === "undo" ? "undone" : "redone"]: history.map((m) => ({ label: m.label === null ? null : envelope(m.label, "label"), by: m.actor === "user" ? "user" : "agent" })),
+        generation: deps.store.generation,
+        revision: await revisionOf(deps.store.buildDocument()),
+        build: settled === "timeout" ? { state: "pending" } : { state: settled.errorMessage ? "failed" : "ok", bodies: settled.result?.bodies?.length ?? 0 },
+      },
+    };
+  };
+  return maybeAsk(deps, s, "undo", lines, true, run, trace);
+}
+
+// --- doc_save / doc_export -------------------------------------------------------
+
+export async function docSave(deps: WriteDeps, s: AgentSession, writes: boolean, trace: WriteTrace): Promise<ToolResult> {
+  const blocked = gate(deps, writes) ?? rateLimited(deps.sessions, s);
+  if (blocked) return blocked;
+  const path = deps.store.filePath;
+  if (!deps.files || !path) {
+    return fail("noFilePath", "this document has never been saved, so there is no file to save it to; the user has to Save As first (agents never pick a file)");
+  }
+  if (!deps.store.dirty) return fail("nothingToDo", "the document has no unsaved changes");
+  const run = async (): Promise<ToolResult> => {
+    const again = gate(deps, s.writes);
+    if (again) return again;
+    if (deps.store.filePath !== path) return fail("userEdited", "the document was saved somewhere else or replaced while this waited");
+    const err = await deps.files!.save();
+    return err ? fail("saveFailed", err) : { ok: true, result: { saved: true, generation: deps.store.generation } };
+  };
+  return maybeAsk(deps, s, "save", [t("agent.ask.save", { path })], false, run, trace);
+}
+
+const EXT: Record<ExportFormat, string[]> = { stl: [".stl"], "3mf": [".3mf"], step: [".step", ".stp"], glb: [".glb"] };
+
+export async function docExport(deps: WriteDeps, s: AgentSession, args: { format: ExportFormat; path: string; body?: string }, writes: boolean, trace: WriteTrace): Promise<ToolResult> {
+  const blocked = gate(deps, writes) ?? rateLimited(deps.sessions, s);
+  if (blocked) return blocked;
+  if (!deps.files) return fail("unsupported", "exporting needs the desktop app");
+  const { path, format } = args;
+  const absolute = path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path);
+  if (!absolute || path.includes("\0")) return fail("badRequest", "path must be an absolute file path", { at: { op: 0, path: "path" } });
+  if (!EXT[format].some((e) => path.toLowerCase().endsWith(e))) {
+    return fail("badRequest", `path must end in ${EXT[format].join(" or ")} for ${format}`, { at: { op: 0, path: "path" } });
+  }
+  if (args.body !== undefined && !(deps.store.buildState.result?.bodies ?? []).some((b) => b.id === args.body)) {
+    return fail("unknownBody", `there is no body ${JSON.stringify(args.body)}`, { fix: "call doc_read for the body ids" });
+  }
+  const what = args.body ? t("agent.ask.exportBody", { body: deps.store.bodyName(args.body) ?? args.body }) : t("agent.ask.exportVisible");
+  const run = async (): Promise<ToolResult> => {
+    const again = gate(deps, s.writes);
+    if (again) return again;
+    const r = await deps.files!.export(path, format, args.body);
+    if (!r.ok) return fail(r.code === "toolOpen" || r.code === "allHidden" || r.code === "nothing" ? "exportRefused" : r.code, r.message);
+    return {
+      ok: true,
+      result: {
+        written: r.paths,
+        // features whose geometry is missing from the file, and notes about it
+        warnings: r.warnings.map(agentError),
+      },
+    };
+  };
+  return maybeAsk(deps, s, "export", [t("agent.ask.export", { what, format: format.toUpperCase(), path })], false, run, trace);
+}

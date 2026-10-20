@@ -2758,6 +2758,15 @@ export class DocumentStore {
   peekRedo(): UndoMeta | null {
     return this.redoStack[this.redoStack.length - 1]?.meta ?? null;
   }
+  /** The next `n` undo steps, the one an undo takes back first. Fewer when the
+   *  history is shorter. */
+  undoHistory(n: number): UndoMeta[] {
+    return this.undoStack.slice(-n).reverse().map((e) => e.meta);
+  }
+  /** The next `n` redo steps, the one a redo puts back first. */
+  redoHistory(n: number): UndoMeta[] {
+    return this.redoStack.slice(-n).reverse().map((e) => e.meta);
+  }
 
   /** Take back `step`, a transaction's own commit, as if it had never been
    *  offered: undone, and NOT left on the redo stack (an agent batch reverted

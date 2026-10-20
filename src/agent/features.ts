@@ -1,0 +1,375 @@
+// i18n-ignore-file the refusal messages here are read by an agent over MCP; what the user reads goes through t()
+/**
+ * The feature ops of doc_apply, on a DRAFT of the document.
+ *
+ * An agent never hands in raw Feature JSON (decision 6): the raw form carries
+ * traps a model cannot see (a field a parameter re-asserts, `onGrid`, the
+ * touching-only stamp a new Combine gets, a selector form that binds the wrong
+ * edge). This translates the curated agent shapes (schema.ts AGENT_FEATURE)
+ * into the Feature a human gets from the same tool, field for field, and
+ * edits existing features through the same seams the inspector uses.
+ */
+
+import type { CadDocument, Feature, ParamTarget, Selector } from "../types";
+import * as params from "../params/engine";
+import { isNumericLiteral } from "../params/parse";
+import { FEATURE_NUM_FIELDS, INT_FIELDS, releaseFromGrid, writeTarget, type FieldKind } from "../document/numFields";
+import { planeFromFace } from "../sketch/plane";
+import { featureAt, featureWords, nextIdIn, ownsFeature, type OpContext } from "./context";
+import { toSelector, type AgentRef } from "./refs";
+import { refuse } from "./result";
+import { t } from "../i18n";
+
+type AgentFeature = Record<string, unknown> & { type: string };
+
+export type FeatureOp =
+  | { op: "feature.add"; as?: string; at?: "end" | { before: string }; feature: AgentFeature }
+  | { op: "feature.set"; id: string; fields: Record<string, unknown> }
+  | { op: "feature.rename"; id: string; name: string }
+  | { op: "feature.move"; id: string; to: number }
+  | { op: "feature.delete"; id: string };
+
+/** What feature.set takes on each feature, by field. Numeric fields come from
+ *  numFields (the inspector's own inventory), so an agent can change exactly
+ *  what a human can type into the inspector, plus the references of the edge
+ *  and face features and a few enums. */
+type FieldSpec = FieldKind | "edges" | "faces" | { enum: readonly string[] } | "boolean";
+
+const EXTRA_FIELDS: Partial<Record<Feature["type"], Record<string, FieldSpec>>> = {
+  fillet: { edges: "edges" },
+  chamfer: { edges: "edges" },
+  shell: { openFaces: "faces" },
+  extrude: { operation: { enum: ["new", "join", "cut", "intersect"] } },
+  combine: { operation: { enum: ["join", "cut", "intersect"] }, keepTools: "boolean" },
+  patternCircular: { axis: { enum: ["X", "Y", "Z"] } },
+};
+
+/** The agent's name for a field the document stores under another one. */
+const STORED_AS: Record<string, string> = { openFaces: "faces" };
+
+export function settableFields(f: Feature): Record<string, FieldSpec> {
+  const out: Record<string, FieldSpec> = {};
+  for (const row of FEATURE_NUM_FIELDS[f.type] ?? []) {
+    const applies = row[3];
+    if (!applies || applies(f)) out[row[0]] = row[2];
+  }
+  return { ...out, ...EXTRA_FIELDS[f.type] };
+}
+
+const describeSpec = (s: FieldSpec): string =>
+  typeof s === "string" ? s : `one of ${s.enum.join(", ")}`;
+
+const at = (op: number, path: string) => ({ op, path });
+
+// --- dimensions -----------------------------------------------------------
+
+/** A numeric field's new value: written directly, or bound to an expression
+ *  the way the inspector binds one (a model parameter for the field). */
+function setDimension(draft: CadDocument, f: Feature, field: string, kind: FieldKind, value: unknown, op: number, path: string): boolean {
+  const target: ParamTarget = { kind: "feature", feature: f.id, field };
+  const bound = params.boundParam(draft, target);
+  const raw = typeof value === "string" ? value.trim() : value;
+  if (typeof raw === "number" || (typeof raw === "string" && isNumericLiteral(raw))) {
+    const n = Number(raw);
+    checkNumber(field, kind, n, op, path);
+    if (bound) {
+      const def = params.defsOf(draft)[bound]!;
+      if (!isNumericLiteral(def.expr)) {
+        refuse("fieldBound", `${path} is driven by parameter ${bound} (= ${def.expr}), so a number written here would not stick; change the parameter instead`, {
+          at: at(op, path),
+          fix: JSON.stringify({ op: "param.set", name: bound, expr: def.expr }),
+          details: { parameter: bound, expr: def.expr, value: def.value },
+        });
+      }
+      // a bound field keeps its parameter and the literal is replaced (the
+      // inspector's setTargetValue), so the binding survives
+      if (Number(def.expr) === n) return false;
+      def.expr = String(n);
+      return true;
+    }
+    const was = (f as unknown as Record<string, unknown>)[field];
+    if (was === n) return false;
+    releaseFromGrid(draft, target);
+    writeTarget(draft, target, n);
+    return true;
+  }
+  if (typeof raw !== "string" || !raw) refuse("badRequest", `${path} takes a number or an expression`, { at: at(op, path) });
+  const c = params.classifyExprInput(draft, raw as string, kind, bound);
+  if (!c.ok) refuse("badExpression", `${path}: ${c.error}`, { at: at(op, path) });
+  if (c.ok && !c.name && bound && params.defsOf(draft)[bound]!.expr === c.expr) return false;
+  releaseFromGrid(draft, target);
+  if (c.ok && c.name) params.commitNamedFieldExpr(draft, target, c.name, c.expr, kind);
+  else if (c.ok) params.commitFieldExpr(draft, target, c.expr, kind);
+  return true;
+}
+
+function checkNumber(field: string, kind: FieldKind, n: number, op: number, path: string) {
+  if (!Number.isFinite(n)) refuse("badRequest", `${path} must be a finite number`, { at: at(op, path) });
+  const min = INT_FIELDS[field];
+  if (kind === "count" && min !== undefined && (!Number.isInteger(n) || n < min)) {
+    refuse("badRequest", `${path} must be a whole number of at least ${min}`, { at: at(op, path) });
+  }
+}
+
+// --- references -----------------------------------------------------------
+
+function selectorsFor(refs: unknown, want: "face" | "edge", ctx: OpContext, op: number, path: string): Selector[] {
+  if (!Array.isArray(refs) || !refs.length) refuse("badRequest", `${path} needs at least one reference`, { at: at(op, path) });
+  return (refs as AgentRef[]).map((r, k) => {
+    const sel = toSelector(r, want, ctx.issued, op, `${path}[${k}]`);
+    ctx.used.push({ op, field: `${path}[${k}]`, sel });
+    return sel;
+  });
+}
+
+function needBodies(ids: unknown, ctx: OpContext, op: number, path: string): string[] {
+  const list = Array.isArray(ids) ? (ids as string[]) : [ids as string];
+  for (const id of list) {
+    if (!ctx.bodies.has(id)) {
+      refuse("unknownBody", `${path}: there is no body ${JSON.stringify(id)} in the model as built now (a body this batch makes gets its id from the build after it, so use it in a second doc_apply)`, {
+        at: at(op, path),
+        fix: "call doc_read for the body ids",
+      });
+    }
+  }
+  return list;
+}
+
+// --- feature.add ----------------------------------------------------------
+
+/** A fresh feature, as the UI tool makes it, with `pending` the fields an
+ *  expression drives (bound once the feature is in the draft). */
+function translate(draft: CadDocument, id: string, a: AgentFeature, ctx: OpContext, op: number, at0: number): { f: Feature; pending: [string, string][] } {
+  const pending: [string, string][] = [];
+  const base = `ops[${op}].feature`;
+  const kinds = new Map((FEATURE_NUM_FIELDS[a.type as Feature["type"]] ?? []).map((r) => [r[0], r[2]]));
+  /** A dimension: a number now, or an expression bound after insertion. */
+  const num = (field: string, fallback?: number): number | undefined => {
+    const v = a[field];
+    if (v === undefined) return fallback;
+    const kind = kinds.get(field) ?? "length";
+    if (typeof v === "number" || (typeof v === "string" && isNumericLiteral(v.trim()))) {
+      const n = Number(v);
+      checkNumber(field, kind, n, op, `${base}.${field}`);
+      return n;
+    }
+    const vr = params.validateExpr(draft, null, String(v), kind);
+    if (!vr.ok) refuse("badExpression", `${base}.${field}: ${vr.error}`, { at: { op, path: `${base}.${field}` } });
+    pending.push([field, String(v).trim()]);
+    return vr.ok ? vr.value : 0;
+  };
+  const place = (size: number | undefined) => {
+    const z = num("z");
+    return { x: num("x", 0)!, y: num("y", 0)!, ...(z === undefined ? { z: size ?? 0, onGrid: true as const } : { z }) };
+  };
+
+  switch (a.type) {
+    case "box": {
+      const height = num("height")!;
+      return { f: { id, type: "box", length: num("length")!, width: num("width")!, height, ...place(height / 2) }, pending };
+    }
+    case "cylinder": {
+      const height = num("height")!;
+      return { f: { id, type: "cylinder", radius: num("radius")!, height, ...place(height / 2) }, pending };
+    }
+    case "sphere": {
+      const radius = num("radius")!;
+      return { f: { id, type: "sphere", radius, ...place(radius) }, pending };
+    }
+    case "move":
+      return {
+        f: {
+          id, type: "move", bodies: needBodies(a.bodies, ctx, op, `${base}.bodies`),
+          dx: num("dx", 0)!, dy: num("dy", 0)!, dz: num("dz", 0)!, rx: num("rx", 0)!, ry: num("ry", 0)!, rz: num("rz", 0)!,
+        },
+        pending,
+      };
+    case "fillet":
+      return { f: { id, type: "fillet", edges: selectorsFor(a.edges, "edge", ctx, op, `${base}.edges`), radius: num("radius")! }, pending };
+    case "chamfer":
+      return { f: { id, type: "chamfer", edges: selectorsFor(a.edges, "edge", ctx, op, `${base}.edges`), distance: num("distance")! }, pending };
+    case "shell": {
+      const faces = a.openFaces === undefined ? undefined : selectorsFor(a.openFaces, "face", ctx, op, `${base}.openFaces`);
+      return { f: { id, type: "shell", thickness: num("thickness")!, ...(faces ? { faces } : {}) }, pending };
+    }
+    case "datumPlane": {
+      const from = a.from as string | { face: AgentRef };
+      const name = typeof a.name === "string" ? { name: a.name } : {};
+      const offset = typeof a.offset === "number" ? a.offset : 0;
+      if (typeof from === "string") return { f: { id, type: "datumPlane", plane: from as "XY", offset, ...name }, pending };
+      const ref = from.face;
+      if (ref.sel.by !== "match") {
+        refuse("badRequest", `${base}.from.face must name ONE face (a by:"match" reference from geom_query)`, { at: { op, path: `${base}.from.face` } });
+      }
+      const face = toSelector(ref, "face", ctx.issued, op, `${base}.from.face`);
+      const fp = ref.sel.fp as { surface?: string; normal?: [number, number, number]; centroid?: [number, number, number] };
+      if (fp.surface !== "plane" || !fp.normal || !fp.centroid) {
+        refuse("notPlanar", `${base}.from.face is a ${fp.surface ?? "non-planar"} face; a plane needs a planar one`, { at: { op, path: `${base}.from.face` } });
+      }
+      ctx.used.push({ op, field: `${base}.from.face`, sel: face });
+      return { f: { id, type: "datumPlane", plane: planeFromFace(fp.normal!, fp.centroid!), face, offset, ...name }, pending };
+    }
+    case "mirror": {
+      const plane = a.plane as string;
+      const before = draft.features.slice(0, at0);
+      if (!["XY", "XZ", "YZ"].includes(plane) && !before.some((f) => f.id === (ctx.aliases.get(plane) ?? plane) && f.type === "datumPlane")) {
+        refuse("unknownPlane", `${base}.plane: ${JSON.stringify(plane)} is not XY, XZ, YZ or a construction plane before this point in the timeline`, { at: { op, path: `${base}.plane` } });
+      }
+      return { f: { id, type: "mirror", plane: ctx.aliases.get(plane) ?? plane }, pending };
+    }
+    case "patternRect":
+      return { f: { id, type: "patternRect", countX: num("countX")!, countY: num("countY")!, spacingX: num("spacingX")!, spacingY: num("spacingY")! }, pending };
+    case "patternCircular":
+      return { f: { id, type: "patternCircular", count: num("count")!, angle: num("angle", 360)!, axis: a.axis as "X" | "Y" | "Z" }, pending };
+    case "combine": {
+      const target = needBodies(a.target, ctx, op, `${base}.target`)[0]!;
+      const tools = needBodies(a.tools, ctx, op, `${base}.tools`);
+      if (tools.includes(target)) refuse("badRequest", `${base}.tools must not include the target`, { at: { op, path: `${base}.tools` } });
+      // joinTouchingOnly, as every new Combine the tool makes (types.ts)
+      return {
+        f: { id, type: "combine", operation: a.operation as "join", target, tools, joinTouchingOnly: true, ...(a.keepTools === true ? { keepTools: true } : {}) },
+        pending,
+      };
+    }
+  }
+  return refuse("unsupportedFeature", `${base}.type ${JSON.stringify(a.type)} cannot be added by an agent yet`, { at: { op, path: `${base}.type` } });
+}
+
+function addFeature(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.add" }>, i: number, ctx: OpContext) {
+  let index = draft.features.length;
+  if (o.at && o.at !== "end") {
+    index = featureAt(draft, ctx, o.at.before, i, `ops[${i}].at.before`).index;
+    // mid-timeline: what follows is rebuilt on top of it
+    ctx.asks.push(t("agent.ask.insert", { type: o.feature.type, before: featureWords(draft.features[index]!, index) }));
+  }
+  if (o.as && ctx.aliases.has(o.as)) refuse("badRequest", `ops[${i}].as ${JSON.stringify(o.as)} is already used in this call`, { at: at(i, `ops[${i}].as`) });
+  const id = nextIdIn(draft);
+  const { f, pending } = translate(draft, id, o.feature, ctx, i, index);
+  draft.features.splice(index, 0, f);
+  for (const [field, expr] of pending) {
+    const kind = (FEATURE_NUM_FIELDS[f.type] ?? []).find((r) => r[0] === field)?.[2] ?? "length";
+    params.commitFieldExpr(draft, { kind: "feature", feature: id, field }, expr, kind);
+  }
+  if (o.as) ctx.aliases.set(o.as, id);
+  ctx.created.push({ ...(o.as ? { alias: o.as } : {}), id, type: f.type });
+  ctx.touched.add(id);
+}
+
+// --- feature.set ----------------------------------------------------------
+
+function setFields(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.set" }>, i: number, ctx: OpContext) {
+  const { f, index } = featureAt(draft, ctx, o.id, i, `ops[${i}].id`);
+  const spec = settableFields(f);
+  const keys = Object.keys(o.fields);
+  if (!keys.length) refuse("badRequest", `ops[${i}].fields is empty`, { at: at(i, `ops[${i}].fields`) });
+  const changes: string[] = [];
+  for (const key of keys) {
+    const path = `ops[${i}].fields.${key}`;
+    const s = spec[key];
+    if (!s) {
+      const list = Object.entries(spec).map(([k, v]) => `${k} (${describeSpec(v)})`).join(", ");
+      refuse("unknownField", `${path}: a ${f.type} has no settable field ${JSON.stringify(key)}; it has ${list || "none an agent can set"}`, { at: at(i, path) });
+    }
+    const value = o.fields[key];
+    const cur = draft.features[index]!;
+    const stored = STORED_AS[key] ?? key;
+    const was = (cur as unknown as Record<string, unknown>)[stored];
+    let changed = false;
+    if (s === "length" || s === "angle" || s === "count") {
+      changed = setDimension(draft, cur, key, s, value, i, path);
+    } else if (s === "edges" || s === "faces") {
+      const sels = selectorsFor(value, s === "edges" ? "edge" : "face", ctx, i, path);
+      changed = JSON.stringify(sels) !== JSON.stringify(Array.isArray(was) ? was : was === undefined ? [] : [was]);
+      if (changed) draft.features[index] = { ...cur, [stored]: sels } as Feature;
+    } else if (s === "boolean") {
+      if (typeof value !== "boolean") refuse("badRequest", `${path} must be true or false`, { at: at(i, path) });
+      changed = (was === true) !== value;
+      if (changed) {
+        const next = { ...cur } as Record<string, unknown>;
+        if (value) next[stored] = true;
+        else delete next[stored];
+        draft.features[index] = next as unknown as Feature;
+      }
+    } else {
+      if (!s.enum.includes(value as string)) refuse("badRequest", `${path} must be one of ${s.enum.join(", ")}`, { at: at(i, path) });
+      changed = was !== value;
+      if (changed) draft.features[index] = { ...cur, [stored]: value } as Feature;
+    }
+    if (changed) changes.push(t("agent.ask.fieldChange", { field: key, from: shown(was), to: shown(value) }));
+  }
+  if (!changes.length) {
+    ctx.noops.push(i);
+    return;
+  }
+  if (!ownsFeature(ctx, f.id)) ctx.asks.push(t("agent.ask.change", { feature: featureWords(f, index), changes: changes.join("; ") }));
+  ctx.touched.add(f.id);
+}
+
+/** A value as the approval chip shows it: numbers and words as they are,
+ *  references as how many. */
+function shown(v: unknown): string {
+  if (Array.isArray(v)) return t("agent.ask.refs", { count: v.length });
+  if (v === undefined) return "-";
+  if (v && typeof v === "object") return t("agent.ask.refs", { count: 1 });
+  return String(v);
+}
+
+// --- rename, move, delete ----------------------------------------------------
+
+function renameFeature(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.rename" }>, i: number, ctx: OpContext) {
+  const { f, index } = featureAt(draft, ctx, o.id, i, `ops[${i}].id`);
+  if (f.type !== "sketch" && f.type !== "datumPlane") {
+    refuse("unsupportedFeature", `ops[${i}].id: only sketches and construction planes carry a name; a ${f.type} is named by its type and place`, { at: at(i, `ops[${i}].id`) });
+  }
+  if ((f as { name?: string }).name === o.name) {
+    ctx.noops.push(i);
+    return;
+  }
+  if (!ownsFeature(ctx, f.id)) ctx.asks.push(t("agent.ask.rename", { feature: featureWords(f, index), name: o.name }));
+  draft.features[index] = { ...f, name: o.name } as Feature;
+  ctx.touched.add(f.id);
+}
+
+function moveFeature(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.move" }>, i: number, ctx: OpContext) {
+  const { f, index } = featureAt(draft, ctx, o.id, i, `ops[${i}].id`);
+  if (o.to >= draft.features.length) {
+    refuse("badRequest", `ops[${i}].to must be below ${draft.features.length} (the feature count)`, { at: at(i, `ops[${i}].to`) });
+  }
+  if (o.to === index) {
+    ctx.noops.push(i);
+    return;
+  }
+  // moving past features changes what they build on: free only when every
+  // feature it passes, and the feature itself, are this client's
+  const passed = index < o.to ? draft.features.slice(index + 1, o.to + 1) : draft.features.slice(o.to, index);
+  if (!ownsFeature(ctx, f.id) || passed.some((p) => !ownsFeature(ctx, p.id))) {
+    ctx.asks.push(t("agent.ask.move", { feature: featureWords(f, index), to: o.to + 1 }));
+  }
+  draft.features.splice(index, 1);
+  draft.features.splice(o.to, 0, f);
+  ctx.touched.add(f.id);
+}
+
+function deleteFeature(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.delete" }>, i: number, ctx: OpContext, isSuppressed: (id: string) => boolean) {
+  const { f, index } = featureAt(draft, ctx, o.id, i, `ops[${i}].id`);
+  if (isSuppressed(f.id)) {
+    // suppression lives outside the document (and outside undo), so a deleted
+    // suppressed feature would leave its id suppressed for the next feature to
+    // reuse it
+    refuse("featureSuppressed", `ops[${i}].id: ${f.id} is suppressed; the user can unsuppress or delete it in the timeline`, { at: at(i, `ops[${i}].id`) });
+  }
+  if (!ownsFeature(ctx, f.id)) ctx.asks.push(t("agent.ask.delete", { feature: featureWords(f, index) }));
+  draft.features.splice(index, 1);
+  for (const [alias, id] of ctx.aliases) if (id === f.id) ctx.aliases.delete(alias);
+  ctx.touched.add(f.id);
+}
+
+export function applyFeatureOp(draft: CadDocument, o: FeatureOp, i: number, ctx: OpContext, isSuppressed: (id: string) => boolean): void {
+  switch (o.op) {
+    case "feature.add": return addFeature(draft, o, i, ctx);
+    case "feature.set": return setFields(draft, o, i, ctx);
+    case "feature.rename": return renameFeature(draft, o, i, ctx);
+    case "feature.move": return moveFeature(draft, o, i, ctx);
+    case "feature.delete": return deleteFeature(draft, o, i, ctx, isSuppressed);
+  }
+}

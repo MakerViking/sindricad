@@ -15,6 +15,12 @@ import { handleTool, writeRefusal } from "./bridge";
 const RAW = { version: 1, parameters: {}, features: [{ id: "raw", type: "box" }] };
 const BUILT = { version: 1, parameters: { t: 5 }, features: [{ id: "built", type: "box" }] };
 
+/** Every read tool, with arguments it accepts. */
+const READS: [string, Record<string, unknown>][] = [
+  ["sindri.schema", {}], ["build.status", {}], ["doc.read", {}], ["doc.read", { detail: "full" }],
+  ["geom.measure", {}], ["geom.query", { items: [] }],
+];
+
 /** The user is not in any tool. */
 const idle = () => false;
 
@@ -25,6 +31,11 @@ function fakeStore(over: Partial<Record<string, unknown>> = {}) {
     rollbackIndex: 99,
     isBodyVisible: () => true,
     bodyName: () => undefined,
+    isSuppressed: () => false,
+    featureProvenance: () => undefined,
+    generation: 3,
+    filePath: null,
+    dirty: false,
     buildState: {
       building: false,
       errorMessage: null,
@@ -55,22 +66,32 @@ describe("handleTool", () => {
     });
   });
 
-  it("refuses an unknown tool by saying the surface is read-only", async () => {
+  it("refuses an unknown tool by pointing at the list", async () => {
     // A model that guessed `doc.patch` should learn the shape of this bridge,
     // not that it mistyped.
     const r = await handleTool("doc.patch", {}, { store: fakeStore(), toolBusy: idle, geometry: {} as GeometryBackend });
     expect(r.ok).toBe(false);
     if (r.ok) return;
     expect(r.error.code).toBe("unknownTool");
-    expect(r.error.message).toContain("READ-ONLY");
+    expect(r.error.message).toContain("sindri.schema");
+  });
+
+  it("refuses a key a tool does not take, rather than ignoring it", async () => {
+    // The August run's worst defects were keys swallowed in silence.
+    const r = await handleTool("doc.read", { detail: "full", verbose: true }, { store: fakeStore(), toolBusy: idle, geometry: {} as GeometryBackend });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error.code).toBe("badRequest");
+      expect(r.error.message).toContain("verbose");
+    }
   });
 
   it("names the missing capability instead of throwing a TypeError at the agent", async () => {
     // massProperties/queryForAgent are OPTIONAL on the backend interface; the in-process
     // Rust spike implements neither.
     const deps = { store: fakeStore(), toolBusy: idle, geometry: {} as GeometryBackend };
-    for (const tool of ["geom.measure", "geom.query"]) {
-      const r = await handleTool(tool, { items: [] }, deps);
+    for (const [tool, params] of [["geom.measure", {}], ["geom.query", { items: [] }]] as const) {
+      const r = await handleTool(tool, params, deps);
       expect(r.ok).toBe(false);
       if (!r.ok) expect(r.error.code).toBe("unsupported");
     }
@@ -197,10 +218,13 @@ describe("handleTool", () => {
     const r = await handleTool("sindri.schema", {}, { store: fakeStore(), toolBusy: idle, geometry: {} as GeometryBackend });
     expect(r.ok).toBe(true);
     if (!r.ok) return;
-    const s = r.result as { readOnly: boolean; traps: string[]; tools: Record<string, unknown> };
-    expect(s.readOnly).toBe(true);
+    const s = r.result as { traps: string[]; tools: Record<string, { write: boolean }>; selectors: { query: { item: string } } };
     expect(Object.keys(s.tools).sort()).toEqual([
-      "build.status", "doc.read", "geom.measure", "geom.query", "sindri.schema",
+      "approval_wait", "build_status", "doc_apply", "doc_export", "doc_read", "doc_redo", "doc_save", "doc_undo",
+      "geom_measure", "geom_query", "sindri_schema", "sketch_read", "view_show",
+    ]);
+    expect(Object.entries(s.tools).filter(([, v]) => v.write).map(([k]) => k).sort()).toEqual([
+      "approval_wait", "doc_apply", "doc_export", "doc_redo", "doc_save", "doc_undo",
     ]);
     // The two that make an agent fail SILENTLY rather than loudly.
     expect(s.traps.join(" ")).toContain("fingerprint you INVENTED");
@@ -209,7 +233,7 @@ describe("handleTool", () => {
     // The ENVELOPE, not just the selector vocabulary. Publishing the vocabulary
     // alone is what made a flat selector the natural first call, and a flat
     // selector used to match every entity on the body with ok:true.
-    expect(JSON.stringify(s.tools["geom.query"])).toContain("sel");
+    expect(s.selectors.query.item).toContain("INSIDE `sel`");
   });
 });
 
@@ -326,8 +350,8 @@ describe("an agent request against a real store", () => {
       expect(store.dirty).toBe(dirtyBefore);
       const docAt = JSON.stringify(store.document);
       const undoAt = store.canUndo;
-      for (const tool of ["sindri.schema", "build.status", "doc.read", "geom.measure", "geom.query"]) {
-        const r = await handleTool(tool, { items: [] }, { store, geometry, toolBusy: idle });
+      for (const [tool, params] of READS) {
+        const r = await handleTool(tool, params, { store, geometry, toolBusy: idle });
         expect(r.ok, tool).toBe(true);
       }
       expect(store.dirty).toBe(dirtyBefore);
@@ -337,7 +361,7 @@ describe("an agent request against a real store", () => {
   });
 });
 
-describe("the write gate (no write tool uses it yet; W1's first check)", () => {
+describe("the write gate", () => {
   // Decisions 1 and 5 of the AI-control plan: writes are off until the user
   // turns them on in Settings, and refused, never queued, while the user is in
   // a tool or a sketch (an edit to an open sketch is overwritten at Finish).
@@ -362,9 +386,23 @@ describe("the write gate (no write tool uses it yet; W1's first check)", () => {
     const massProperties = vi.fn().mockResolvedValue({ ok: true, result: { bodies: [] } });
     const queryForAgent = vi.fn().mockResolvedValue({ ok: true, result: {} });
     const busy = { store: fakeStore(), geometry: { massProperties, queryForAgent } as unknown as GeometryBackend, toolBusy: () => true };
-    for (const tool of ["sindri.schema", "build.status", "doc.read", "geom.measure", "geom.query"]) {
-      const r = await handleTool(tool, { items: [] }, busy);
+    for (const [tool, params] of READS) {
+      const r = await handleTool(tool, params, busy);
       expect(r.ok, tool).toBe(true);
     }
+  });
+});
+
+describe("the two walls agree on what a write is", () => {
+  it("Rust's WRITE_TOOLS names exactly the tools schema.ts marks as writes", async () => {
+    // agent_ipc.rs refuses these by name while edits are off. A write tool the
+    // Rust list forgot would be guarded by the webview alone.
+    const { readFileSync } = await import("node:fs");
+    const { TOOLS } = await import("./schema");
+    const rust = readFileSync(new URL("../../src-tauri/src/agent_ipc.rs", import.meta.url), "utf8");
+    const m = /const WRITE_TOOLS: &\[&str\] = &\[([^\]]*)\]/.exec(rust);
+    expect(m, "WRITE_TOOLS not found in agent_ipc.rs").not.toBeNull();
+    const listed = [...m![1]!.matchAll(/"([^"]+)"/g)].map((x) => x[1]).sort();
+    expect(listed).toEqual(TOOLS.filter((t) => t.write).map((t) => t.name).sort());
   });
 });
