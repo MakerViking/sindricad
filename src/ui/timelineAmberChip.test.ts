@@ -38,6 +38,7 @@ function renderChips(
     busyState: { active: false, label: "", pct: null },
     rollbackIndex: features.length,
     isSuppressed: () => false,
+    featureProvenance: () => undefined,
     onDocChange: () => () => {},
     onBuild: () => () => {},
     onBusy: () => () => {},

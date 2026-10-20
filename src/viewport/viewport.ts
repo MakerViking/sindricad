@@ -1275,6 +1275,38 @@ export class Viewport {
     return best != null && bestDist <= tol ? best : null;
   }
 
+  /** An agent's view_show: select the faces and edges its references resolved
+   *  to (faces by their fingerprint centroid, edges by their midpoint, the same
+   *  rebuild-stable lookups a re-opened feature uses), replacing the selection,
+   *  and frame them when asked. Counts what it found on screen: a face whose
+   *  centroid lies off its own surface (a face with a hole) is not found, and
+   *  is reported as not shown rather than guessed at. */
+  showAgentRefs(
+    faces: { centroid: number[]; area?: number }[],
+    edges: { mid: number[]; length?: number }[],
+    frame: boolean,
+  ): { faces: number; edges: number } {
+    this.clearSelection();
+    const faceIds = faces
+      .map((f) => this.faceIdNear(f.centroid as [number, number, number]))
+      .filter((id): id is number => id !== null);
+    const lines = edges
+      .map((e) => this.edgeLineByMid(e.mid as [number, number, number]))
+      .filter((l): l is EdgeRef => l !== null);
+    this.selectFaces([...new Set(faceIds)]);
+    this.selectEdgeLines(lines);
+    this.onSelectionChange?.();
+    if (frame && (faceIds.length || lines.length)) {
+      const box = new THREE.Box3();
+      const grow = (p: number[], r: number) => box.union(new THREE.Box3().setFromCenterAndSize(new THREE.Vector3(p[0], p[1], p[2]), new THREE.Vector3(r, r, r)));
+      for (const f of faces) grow(f.centroid, Math.sqrt(f.area ?? 1));
+      for (const e of edges) grow(e.mid, e.length ?? 1);
+      this.rig.fit(box, true);
+    }
+    this.requestRender();
+    return { faces: faceIds.length, edges: lines.length };
+  }
+
 
   /** Paint the edges nearest these midpoints red (fillet/chamfer failures).
    *  Replaces the previous error set; pass [] to clear. Re-apply after each

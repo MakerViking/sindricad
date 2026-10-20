@@ -5,7 +5,11 @@ import { Viewport } from "./viewport/viewport";
 import type { StandardView } from "./viewport/cameras";
 import { Geometry } from "./geometry/client";
 import { ENGINE_DOWN, sidecarDeathMessage, type SidecarDeathPayload } from "./geometry/sidecarDeath";
-import { AGENT_WRITES_AVAILABLE, installAgentBridge } from "./agent/bridge";
+import { AGENT_WRITES_AVAILABLE, agentState, answer, installAgentBridge, type BridgeDeps } from "./agent/bridge";
+import { tauriAuditSink } from "./agent/audit";
+import { AgentChips } from "./ui/agentChips";
+import { compileAndSolve } from "./sketch/sketchSolve";
+import { resolveRealEntities } from "./sketch/resolve";
 import { buildErrorStatus, featureErrorText } from "./geometry/featureErrorText";
 import { TauriGeometry } from "./geometry/tauriClient";
 import { listen } from "@tauri-apps/api/event";
@@ -30,7 +34,7 @@ import { initSpaceMouse, setSpaceMouseConfig, getSpaceMouseMode, setSpaceMouseMo
 import { SpaceMouseSettings } from "./ui/spaceMouseSettings";
 import { openShortcutSettings } from "./ui/shortcutSettings";
 import { CanvasTool } from "./features/canvasTool";
-import { saveDocument, saveDocumentAs, openDocument, openDocumentAtPath, exportModel, exportBody, exportPrintProject, importModel, insertPartFromFile, confirmDiscardChanges } from "./io/files";
+import { saveDocument, saveDocumentAs, openDocument, openDocumentAtPath, exportModel, exportBody, exportPrintProject, importModel, insertPartFromFile, confirmDiscardChanges, saveToCurrentPath, exportVisibleTo } from "./io/files";
 import { openInOrca, sendToPrinter } from "./print/printFlow";
 import { activePrinterId } from "./print/printerClient";
 import { setPrinterPillClick } from "./print/printStatusLine";
@@ -321,6 +325,35 @@ void initSolver().then((ok) => {
 
 // --- 3D mouse (SpaceMouse): navigate the camera + map buttons (desktop app) ---
 (window as any).spaceMouseConfig = setSpaceMouseConfig; // live-tune from devtools
+// What an AI agent reaches the document through (src/agent/bridge.ts): the
+// same object for the Tauri broker and the DEV test handle below, so the two
+// run the same code. toolBusy by reference only: it reads tool state declared
+// further down, so calling it here, during boot, would hit that state's
+// temporal dead zone.
+const agentDeps: BridgeDeps = {
+  store,
+  geometry,
+  toolBusy,
+  view: { show: (faces, edges, frame) => viewport.showAgentRefs(faces, edges, frame) },
+  // never a native dialog: no one is guaranteed to be there to dismiss it
+  files: {
+    save: () => saveToCurrentPath(store),
+    export: (path, fmt, body) => exportVisibleTo(store, geometry, path, fmt, body ? { body } : {}),
+  },
+  solveSketch: async (f, parameters) => {
+    const r = await compileAndSolve(resolveRealEntities(f, parameters), f.constraints ?? []);
+    return { dof: r.dof, ok: r.ok, conflicts: r.conflicts };
+  },
+  ...("__TAURI_INTERNALS__" in window ? { audit: tauriAuditSink(), stopBroker: () => invoke<void>("agent_stop") } : {}),
+};
+const agent = agentState(agentDeps);
+new AgentChips(document.getElementById("viewport")!, {
+  sessions: agent.sessions,
+  approvals: agent.approvals,
+  stop: () => agent.stop(),
+  notify: (message, kind) => void toast(message, { kind }),
+});
+
 // DEV-only handle for driving the app from outside (demo capture, e2e). Never
 // present in a production bundle — Vite drops the branch at build time.
 if (import.meta.env.DEV) {
@@ -334,7 +367,13 @@ if (import.meta.env.DEV) {
       pressPull: pressPull.active, faceOffset: faceOffset.active, loft: loftTool.active,
       planeOffset: planeOffset.active, move: moveTool.active, measure: measure.active,
       section: section.active, texture: textureTool.active, split: splitTool.active, planePick, choice: isChoiceOpen(),
-      canvas: canvasTool?.active ?? false }) };
+      canvas: canvasTool?.active ?? false }),
+    // the agent bridge, entered exactly where the broker's event enters it
+    agent: {
+      call: (tool: string, params: Record<string, unknown> = {}, opts: { writes?: boolean; client?: string } = {}) =>
+        answer(tool, params, agentDeps, { writes: opts.writes === true, client: opts.client ?? "e2e" }),
+      state: agent,
+    } };
 }
 void initSpaceMouse(viewport, (pressed) => {
   if (pressed & 1) viewport.fitView(); // button 1 → Fit
@@ -350,9 +389,7 @@ if ("__TAURI_INTERNALS__" in window) {
   // block below: plain `vite` has no broker to emit its event, and `listen()`
   // would just reject. Failure here must not take the app down — an app whose
   // agent bridge is missing is still the app.
-  // toolBusy by reference only: it reads tool state declared further down, so
-  // calling it here, during boot, would hit that state's temporal dead zone
-  void installAgentBridge({ store, geometry, toolBusy }).catch((e) => {
+  void installAgentBridge(agentDeps).catch((e) => {
     console.warn("agent bridge unavailable:", e);
   });
 
@@ -655,7 +692,7 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
         onClick: () => selectedFeature && store.toggleSuppress(selectedFeature),
       },
       { separator: true, label: "" },
-      { label: t("settings.menuItem"), onClick: () => openLanguageSettings({ isDirty: () => store.dirty, agentWrites: AGENT_WRITES_AVAILABLE }) },
+      { label: t("settings.menuItem"), onClick: () => openLanguageSettings({ isDirty: () => store.dirty, agentWrites: AGENT_WRITES_AVAILABLE, onAgentWrites: (on) => { if (!on) agent.writesTurnedOff(); } }) },
     ],
   },
   {
@@ -778,9 +815,18 @@ redoBtn.addEventListener("click", () => doRedo());
 function refreshUndoButtons() {
   undoBtn.disabled = !(sketch.active ? sketch.canUndoSketch : store.canUndo);
   redoBtn.disabled = !(sketch.active ? sketch.canRedoSketch : store.canRedo);
+  // An agent's step says whose it is and what it was ("Undo Claude Code: add
+  // lid"), so the user knows what Ctrl+Z will take back.
+  const next = sketch.active ? null : store.peekUndo();
+  undoBtn.title = next?.actor.startsWith("agent:") && next.label !== null
+    ? t("chrome.undoAgentTitle", { client: next.actor.slice("agent:".length), label: next.label })
+    : t("chrome.undoTitle");
 }
 store.onDocChange(() => {
   refreshUndoButtons();
+  // an agent's request is about the document as it was asked: once that
+  // moves, its approval chip goes
+  agent.approvals.sweep();
 });
 store.onMeta(() => {
   docnameEl.textContent = (store.dirty ? "● " : "") + store.fileName;
@@ -1298,6 +1344,8 @@ store.onReplace((how) => {
   // or up-to preview into the new one. Cancelled here, after the user agreed
   // to the replacement, rather than before the question.
   cancelModelingTool();
+  // an agent's grants, approvals and references were about the old document
+  agent.documentReplaced();
 });
 
 // resolve each body's assigned palette slot to a hex color for the viewport.

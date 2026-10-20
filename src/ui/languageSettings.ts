@@ -21,6 +21,9 @@ export interface LanguageSettingsDeps {
    *  writes (bridge.AGENT_WRITES_AVAILABLE). A switch that changes nothing is
    *  not shown, and Rust is not asked about it. */
   agentWrites: boolean;
+  /** The user switched agent edits on or off (after Rust stored it): when
+   *  off, what agents are waiting on lapses. */
+  onAgentWrites?: (on: boolean) => void;
 }
 
 export function openLanguageSettings(deps: LanguageSettingsDeps): void {
@@ -67,7 +70,7 @@ export function openLanguageSettings(deps: LanguageSettingsDeps): void {
   setText(closeBtn.firstElementChild!, "common.close");
   keepSketchVisible.addEventListener("change", () => setKeepSketchVisibleAfterExtrude(keepSketchVisible.checked));
   const agentWrites = card.querySelector(".settings-agent-writes") as HTMLInputElement | null;
-  if (agentWrites) wireAgentWrites(agentWrites, card.querySelector(".settings-agent-note") as HTMLElement);
+  if (agentWrites) wireAgentWrites(agentWrites, card.querySelector(".settings-agent-note") as HTMLElement, deps.onAgentWrites);
 
   const refresh = () => {
     const changed = getLocale() !== startedOn;
@@ -129,7 +132,7 @@ export function openLanguageSettings(deps: LanguageSettingsDeps): void {
  *  holds, and a save that fails puts it back and says so: a box reading "on"
  *  over a setting still off would tell the user something untrue. If Rust
  *  cannot be asked, the box stays disabled and off. */
-function wireAgentWrites(box: HTMLInputElement, note: HTMLElement): void {
+function wireAgentWrites(box: HTMLInputElement, note: HTMLElement, changed?: (on: boolean) => void): void {
   setText(note, "settings.agent.note");
   void (async () => {
     box.checked = (await invoke<boolean>("agent_writes_get")) === true;
@@ -140,6 +143,7 @@ function wireAgentWrites(box: HTMLInputElement, note: HTMLElement): void {
     try {
       await invoke("agent_writes_set", { on });
       setText(note, "settings.agent.note");
+      changed?.(on);
     } catch (e) {
       console.warn("agent setting not saved:", e);
       box.checked = !on;
