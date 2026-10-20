@@ -1339,10 +1339,11 @@ export class Viewport {
     this.selectEdgeLines(lines);
     this.onSelectionChange?.();
     if (frame && (faceIds.length || lines.length)) {
+      // the faces' and edges' own extent: a rim around a cavity is as wide as
+      // the part, whatever its area says
       const box = new THREE.Box3();
-      const grow = (p: number[], r: number) => box.union(new THREE.Box3().setFromCenterAndSize(new THREE.Vector3(p[0], p[1], p[2]), new THREE.Vector3(r, r, r)));
-      for (const f of faces) grow(f.centroid, Math.sqrt(f.area ?? 1));
-      for (const e of edges) grow(e.mid, e.length ?? 1);
+      for (const id of faceIds) for (const t of this.faceTriangles(id)) box.expandByPoint(t.a).expandByPoint(t.b).expandByPoint(t.c);
+      for (const l of lines) for (const p of l.points) box.expandByPoint(new THREE.Vector3(p[0], p[1], p[2]));
       this.rig.fit(box, true);
     }
     this.requestRender();

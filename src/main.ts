@@ -334,6 +334,7 @@ const agentDeps: BridgeDeps = {
   store,
   geometry,
   toolBusy,
+  busyTool,
   view: { show: (faces, edges, frame) => viewport.showAgentRefs(faces, edges, frame) },
   // never a native dialog: no one is guaranteed to be there to dismiss it
   files: {
@@ -425,6 +426,9 @@ if ("__TAURI_INTERNALS__" in window) {
           ? await invoke<string>("container_open", { path })
           : await (await import("@tauri-apps/plugin-fs")).readTextFile(path);
         store.load(text);
+        // The document now IS that file, as File > Open makes it, so Save (an
+        // agent's doc_save included) writes back to it.
+        if (isContainer) store.markSaved(path);
         // Cleared on success, NOT left behind. `recovery_list` is slot-agnostic
         // and `checkRecovery` offers the newest slot unconditionally, so a
         // leftover file here would greet the next launch with "Recover unsaved
@@ -934,6 +938,19 @@ function featureToolActive(): boolean {
 // they can't fire mid-sketch / mid-drag.
 function toolBusy(): boolean {
   return sketch.active || featureToolActive() || measure.active || section.active || isChoiceOpen();
+}
+/** What toolBusy() is true about, in a word an agent can act on ("sketch",
+ *  "dialog"), or null. Only for saying so: toolBusy decides. */
+function busyTool(): string | null {
+  const open: [boolean, string][] = [
+    [sketch.active, "sketch"], [extrude.active, "extrude"], [edgeFeature.active, "fillet or chamfer"],
+    [pressPull.active, "press/pull"], [faceOffset.active, "offset face"], [loftTool.active, "loft"],
+    [planeOffset.active, "offset plane"], [moveTool.active, "move"], [textureTool.active, "texture"],
+    [textOnFaceTool.active, "text"], [threadTool.active, "thread"], [splitTool.active, "split"],
+    [planePick, "picking a plane"], [measure.active, "measure"], [section.active, "section view"],
+    [isChoiceOpen(), "a dialog"],
+  ];
+  return open.find(([on]) => on)?.[1] ?? null;
 }
 // True when the current rebuild produced a solid body (something to modify).
 function hasBody(): boolean {

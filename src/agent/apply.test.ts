@@ -200,6 +200,18 @@ describe("doc.apply lands a batch as one labelled undo step", () => {
     }
   });
 
+  it("says what the user has open, so the agent can tell them why it waits", async () => {
+    const r = rig(humanDoc(), { busy: true });
+    r.deps.busyTool = () => "a dialog";
+    await settle();
+    const res = await r.call("doc.apply", { label: "x", ops: [{ op: "param.set", name: "w", expr: 2 }] });
+    expect(code(res)).toBe("userBusy");
+    if (!res.ok) {
+      expect(res.error.details).toEqual({ tool: "a dialog" });
+      expect(res.error.message).toContain("a dialog open");
+    }
+  });
+
   it("refuses while the timeline is rolled back", async () => {
     const r = rig(humanDoc());
     await settle();

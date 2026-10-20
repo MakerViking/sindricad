@@ -52,6 +52,7 @@ export interface WriteDeps {
   store: DocumentStore;
   geometry: GeometryBackend;
   toolBusy: () => boolean;
+  busyTool?: () => string | null;
   issued: IssuedRefs;
   sessions: Sessions;
   approvals: Approvals;
@@ -89,12 +90,15 @@ export async function revisionOf(doc: unknown): Promise<string> {
 }
 
 /** Why a write must not run now, or null. Reads ignore all of this. */
-export function gate(deps: Pick<WriteDeps, "store" | "toolBusy">, writes: boolean): ToolResult | null {
+export function gate(deps: Pick<WriteDeps, "store" | "toolBusy" | "busyTool">, writes: boolean): ToolResult | null {
   if (!writes) {
     return fail("writesDisabled", "agents may not edit documents on this machine: the user can turn on \"Let AI agents edit documents\" in Settings");
   }
   if (deps.toolBusy()) {
-    return fail("userBusy", "the user is in the middle of a tool or a sketch; try again once they have finished");
+    const tool = deps.busyTool?.() ?? null;
+    return fail("userBusy", `the user has ${tool ? `${tool} open` : "a tool or a sketch open"}; try again once they have finished (this is not queued)`, {
+      ...(tool ? { details: { tool } } : {}),
+    });
   }
   if (deps.store.rollbackIndex < deps.store.document.features.length) {
     return fail("timelineRolledBack", "the user has rolled the timeline back to look at an earlier state; edits wait until it is rolled forward again");

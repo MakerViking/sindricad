@@ -72,6 +72,9 @@ export interface BridgeDeps {
    *  overwritten when it finishes, and a queued one would land on a document
    *  the agent no longer understands. Reads always run. */
   toolBusy: () => boolean;
+  /** What the user has open, in a word ("sketch", "a dialog"), for userBusy's
+   *  details. Only said, never decided on: toolBusy decides. */
+  busyTool?: () => string | null;
   view?: ViewHost;
   files?: AgentFiles;
   /** Headless solve of a sketch for sketch_read's degrees of freedom. */
@@ -133,6 +136,7 @@ export class AgentState {
       store: this.deps.store,
       geometry: this.deps.geometry,
       toolBusy: this.deps.toolBusy,
+      ...(this.deps.busyTool ? { busyTool: this.deps.busyTool } : {}),
       issued: this.issued,
       sessions: this.sessions,
       approvals: this.approvals,
