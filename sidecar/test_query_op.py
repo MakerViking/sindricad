@@ -559,6 +559,19 @@ def test_an_axis_outside_xyz_is_refused_by_name():
     print(PASS, "an axis outside X/Y/Z is refused with the values that work")
 
 
+def test_a_range_predicate_in_the_wrong_shape_is_refused():
+    """`"where": {"radius": 3}` answered ok with count 0: the per-candidate
+    loop swallowed the AttributeError of `3.get("min")`, which reads as "no
+    such face". A range takes {"min": .., "max": ..}; say so."""
+    for bad in (3, 3.0, [2.9, 3.1], {"min": 2.9, "most": 3.1}):
+        r = _q(BOX, {"id": "q", "kind": "face", "where": {"area": bad}})[0]
+        assert not r["ok"] and r["code"] == "badRequest", (bad, r)
+        assert '{"min"' in r["error"], r["error"]
+    fine = _q(BOX, {"id": "q", "kind": "face", "where": {"area": {"min": 1}}})[0]
+    assert fine["ok"] and fine["count"] == 6, fine
+    print(PASS, "a range predicate that is not {min,max} is refused, not read as no match")
+
+
 def main():
     print("Query-op tests")
     test_a_returned_reference_survives_a_mutation()
@@ -586,6 +599,7 @@ def main():
     test_stray_selector_keys_are_refused_like_stray_predicates()
     test_limit_zero_is_refused_not_quietly_defaulted()
     test_an_axis_outside_xyz_is_refused_by_name()
+    test_a_range_predicate_in_the_wrong_shape_is_refused()
     print("ALL PASS")
 
 

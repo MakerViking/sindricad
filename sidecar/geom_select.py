@@ -1908,6 +1908,19 @@ def query_entities(part, kind, where, cands=None, owners=None, tick=None):
             f"unknown curve {where['curve']!r} — one of "
             f"{', '.join(sorted(_EDGE_CURVES))}", errors.BAD_REQUEST)
 
+    # Range predicates likewise: a bare number or a list failed per candidate
+    # (`3.get("min")`), the loop's `except Exception: continue` ate it, and the
+    # answer was ok with count 0, which reads as "no such entity".
+    for key in ("area", "radius", "length"):
+        spec = where.get(key)
+        if spec is None:
+            continue
+        if (not isinstance(spec, dict) or not spec or set(spec) - {"min", "max"}
+                or not all(isinstance(v, (int, float)) for v in spec.values())):
+            raise errors.GeomError(
+                f'{key} takes a range {{"min": number, "max": number}} (either may be left out), '
+                f"got {spec!r}", errors.BAD_REQUEST)
+
     # Direction predicates are resolved ONCE, outside the loop: the threshold is
     # the same for every candidate, and parsing it inside means a malformed one
     # is swallowed by the per-candidate `except Exception: continue` and reported

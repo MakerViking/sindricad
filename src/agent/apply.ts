@@ -27,6 +27,7 @@ import type { DocumentStore, RebuildState } from "../document/store";
 import type { GeometryBackend } from "../geometry/client";
 import type { CadDocument, ExportFormat, FeatureError, ResolveDiag } from "../types";
 import { envelope } from "./untrusted";
+import { featureErrorText } from "../geometry/featureErrorText";
 import { newContext, type OpContext } from "./context";
 import { applyParamOp, type ParamOp } from "./params";
 import { applyFeatureOp, type FeatureOp } from "./features";
@@ -117,11 +118,15 @@ const diagKey = (d: ResolveDiag) => `${d.feature_id ?? ""}|${d.kind}|${d.code ??
  *  with a reason (the same rule that lights the timeline's amber chip). */
 const notable = (d: ResolveDiag) => d.lossy || !!d.reason;
 
-function agentError(e: FeatureError) {
+/** An error in the agent's terms. The message is the sentence the user reads
+ *  (featureErrorText fills its `{body}` slot with the body's shown name),
+ *  enveloped: a body name is document content. */
+function agentError(e: FeatureError, store?: DocumentStore) {
+  const text = store ? featureErrorText(e, store.namedBodies(store.buildState.result?.bodies), store.document.features) : e.message;
   return {
     feature_id: e.feature_id ?? null,
     code: e.code ?? null,
-    message: e.message,
+    message: e.subject ? envelope(text, "message", 2000) : text,
     ...(e.body_id ? { body_id: e.body_id } : {}),
     ...(e.subject ? { subject: envelope(e.subject, "name") } : {}),
   };
@@ -139,24 +144,34 @@ function agentDiag(d: ResolveDiag) {
   };
 }
 
+/** A reference that now resolves to nothing (a Combine whose tool body is
+ *  gone, a fillet whose edges are gone): the feature built, as a no-op. The
+ *  sidecar files it as a lossy diagnostic, not an error, but for a batch it is
+ *  the same as breaking that feature. */
+const unresolved = (d: ResolveDiag) => d.lossy && d.resolved === 0;
+
 /** The settled build in the agent's terms: what is new since `before`. */
-function buildReport(s: RebuildState | "timeout", before: RebuildState) {
-  if (s === "timeout") return { state: "pending" as const, newFeatureErrors: [], newDiagnostics: [], bodies: before.result?.bodies?.length ?? 0 };
+function buildReport(s: RebuildState | "timeout", before: RebuildState, store: DocumentStore) {
+  const noBodies: string[] = [];
+  if (s === "timeout") return { state: "pending" as const, newFeatureErrors: [], newDiagnostics: [], brokenReferences: [], bodies: before.result?.bodies?.length ?? 0, newBodies: noBodies };
   const preErr = new Set((before.result?.featureErrors ?? []).map(errKey));
   const preDiag = new Set((before.result?.diagnostics ?? []).filter(notable).map(diagKey));
   const errs = s.result?.featureErrors ?? [];
   const newErrs = errs.filter((e) => !preErr.has(errKey(e)));
   const newDiags = (s.result?.diagnostics ?? []).filter((d) => notable(d) && !preDiag.has(diagKey(d)));
   const outright = s.errorMessage && !errs.length;
+  const had = new Set((before.result?.bodies ?? []).map((b) => b.id));
   return {
     state: outright ? ("failed" as const) : errs.length ? ("partial" as const) : ("ok" as const),
     newFeatureErrors: [
-      ...newErrs.map(agentError),
+      ...newErrs.map((e) => agentError(e, store)),
       // the whole build failing (no partial result) is an error of its own
       ...(outright && !before.errorMessage ? [{ feature_id: s.errorFeatureId, code: null, message: s.errorMessage }] : []),
     ],
     newDiagnostics: newDiags.map(agentDiag),
+    brokenReferences: newDiags.filter(unresolved).map(agentDiag),
     bodies: s.result?.bodies?.length ?? 0,
+    newBodies: (s.result?.bodies ?? []).map((b) => b.id).filter((id) => !had.has(id)),
   };
 }
 
@@ -220,6 +235,35 @@ function findNearest(v: unknown, path: string): string | null {
   return null;
 }
 
+/** A reference written flat ({body, by, fp}) rather than {body, sel:{...}}:
+ *  the schema would only say `sel` is missing. Same shape lesson as
+ *  geom_query's flat-selector refusal. */
+function findFlatRef(v: unknown, path: string): string | null {
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) {
+      const hit = findFlatRef(v[i], `${path}[${i}]`);
+      if (hit) return hit;
+    }
+  } else if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    if ("by" in o && "body" in o && !("sel" in o)) return path;
+    for (const [k, x] of Object.entries(o)) {
+      const hit = findFlatRef(x, path ? `${path}.${k}` : k);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+export function flatRefRefusal(params: unknown): ToolResult | null {
+  const path = findFlatRef(params, "");
+  if (!path) return null;
+  return fail("badRequest", `${path} has its selector written on the reference itself; the selector goes inside \`sel\`: {"body": ..., "sel": {"kind": ..., "by": ..., ...}}, exactly as geom_query returns it`, {
+    at: { op: Number(/^ops\[(\d+)\]/.exec(path)?.[1] ?? 0), path },
+    fix: "pass an entity from geom_query's result verbatim",
+  });
+}
+
 export function nearestRefusal(params: unknown): ToolResult | null {
   const path = findNearest(params, "");
   if (!path) return null;
@@ -268,6 +312,7 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
   if (again) return again;
   const epoch = deps.stopEpoch();
   const before = await settledBaseline(store);
+  const paramsBefore = { ...(store.document.paramDefs ?? {}) };
   let ctx: OpContext | null = null;
   let r;
   try {
@@ -291,6 +336,9 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
     return fail("userEdited", "the user edited the document while this batch was being worked out, so it was not applied; read it again", { details: { generation: r.generation } });
   }
   const c = ctx as OpContext | null;
+  // every parameter the batch added, the auto-named ones an expression field
+  // makes (d1, d2...) included: they are in the user's parameter table now
+  const parametersCreated = Object.keys(store.document.paramDefs ?? {}).filter((n) => !(n in paramsBefore));
   for (const name of c?.paramsCreated ?? []) s.params.add(name);
   for (const [from, to] of c?.paramsRenamed ?? []) if (s.params.delete(from)) s.params.add(to);
 
@@ -302,15 +350,17 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
       : "the user stopped agent access while this batch was building; it could not be taken back because the user edited on top of it");
   }
   const build = args.wait === "none"
-    ? { state: "pending" as const, newFeatureErrors: [], newDiagnostics: [], bodies: store.buildState.result?.bodies?.length ?? 0 }
-    : buildReport(settled, before);
-  if (build.newFeatureErrors.length && !args.keepOnError) {
+    ? { state: "pending" as const, newFeatureErrors: [], newDiagnostics: [], brokenReferences: [], bodies: store.buildState.result?.bodies?.length ?? 0, newBodies: [] as string[] }
+    : buildReport(settled, before, store);
+  const broke = build.newFeatureErrors.length + build.brokenReferences.length > 0;
+  if (broke && !args.keepOnError) {
     if (store.undoAndForget(r.step)) {
-      return fail("reverted", "this batch broke features that built before it, so it was taken back and the document is as it was. Fix the cause, or pass keepOnError to keep it and let the user see the errors", {
-        details: { newFeatureErrors: build.newFeatureErrors, newDiagnostics: build.newDiagnostics },
+      return fail("reverted", "after this batch, features failed to build or now act on nothing (listed), so it was taken back and the document is as it was. Fix the cause, or pass keepOnError to keep it and let the user see the errors", {
+        details: { newFeatureErrors: build.newFeatureErrors, brokenReferences: build.brokenReferences, newDiagnostics: build.newDiagnostics },
       });
     }
   }
+  const notes = [...(c?.notes ?? []), ...(r.notes ?? [])];
   return {
     ok: true,
     result: {
@@ -318,11 +368,12 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
       revision: await revisionOf(store.buildDocument()),
       undo: { label: args.label },
       created: c?.created ?? [],
+      ...(parametersCreated.length ? { parametersCreated } : {}),
       ...(c?.noops.length ? { noops: c.noops } : {}),
       resolved,
       build,
-      ...(r.notes?.length ? { notes: r.notes } : {}),
-      ...(build.newFeatureErrors.length ? { keptWithErrors: true } : {}),
+      ...(notes.length ? { notes } : {}),
+      ...(broke ? { keptWithErrors: true } : {}),
     },
   };
 }
@@ -413,7 +464,7 @@ export async function docExport(deps: WriteDeps, s: AgentSession, args: { format
       result: {
         written: r.paths,
         // features whose geometry is missing from the file, and notes about it
-        warnings: r.warnings.map(agentError),
+        warnings: r.warnings.map((w) => agentError(w, deps.store)),
       },
     };
   };

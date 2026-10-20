@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DocumentStore } from "../document/store";
 import type { GeometryBackend } from "../geometry/client";
-import type { CadDocument, Feature, FeatureError, RebuildReply } from "../types";
+import type { CadDocument, Feature, FeatureError, RebuildReply, ResolveDiag } from "../types";
 import { agentState, handleTool, type BridgeDeps, type ToolResult } from "./bridge";
 import type { AuditRecord } from "./audit";
 
@@ -21,7 +21,7 @@ const FP_TOP = { centroid: [0, 0, 20], normal: [0, 0, 1], area: 400, surface: "p
 const FP_EDGE = { mid: [10, 0, 20], dir: [0, 1, 0], length: 20, curve: "line" };
 
 /** A rebuild reply naming one body per primitive, and the script's errors. */
-function replyFor(doc: CadDocument, errors: (d: CadDocument) => FeatureError[]): RebuildReply {
+function replyFor(doc: CadDocument, errors: (d: CadDocument) => FeatureError[], diags: (d: CadDocument) => ResolveDiag[] = () => []): RebuildReply {
   const prims = doc.features.filter((f) => f.type === "box" || f.type === "cylinder" || f.type === "sphere");
   const featureErrors = errors(doc);
   return {
@@ -32,6 +32,7 @@ function replyFor(doc: CadDocument, errors: (d: CadDocument) => FeatureError[]):
       bbox: { min: [0, 0, 0], max: [1, 1, 1] },
       bodies: prims.map((_, i) => ({ id: `body${i + 1}`, name: `Body${i + 1}`, faceStart: 0, faceCount: 6 })),
       ...(featureErrors.length ? { featureErrors, featureError: featureErrors[featureErrors.length - 1] } : {}),
+      ...(diags(doc).length ? { diagnostics: diags(doc) } : {}),
     },
   } as RebuildReply;
 }
@@ -57,7 +58,7 @@ interface Rig {
   call(tool: string, params?: Record<string, unknown>, opts?: { writes?: boolean; client?: string }): Promise<ToolResult>;
 }
 
-function rig(doc: CadDocument, opts: { busy?: boolean; errors?: (d: CadDocument) => FeatureError[]; path?: string } = {}): Rig {
+function rig(doc: CadDocument, opts: { busy?: boolean; errors?: (d: CadDocument) => FeatureError[]; diags?: (d: CadDocument) => ResolveDiag[]; path?: string } = {}): Rig {
   const errors = opts.errors ?? defaultErrors;
   const held: (() => void)[] = [];
   const r = {} as Rig;
@@ -71,7 +72,7 @@ function rig(doc: CadDocument, opts: { busy?: boolean; errors?: (d: CadDocument)
   const geometry = {
     async rebuild(d: CadDocument): Promise<RebuildReply> {
       r.rebuilds.push(d);
-      const reply = replyFor(d, errors);
+      const reply = replyFor(d, errors, opts.diags);
       if (r.hold) await new Promise<void>((res) => held.push(res));
       return reply;
     },
@@ -590,5 +591,96 @@ describe("what an agent reads", () => {
     for (let i = 0; i < 11; i++) codes.push(code(await r.call("doc.undo", { steps: 10 })));
     expect(codes.slice(0, 10).every((c) => c === "nothingToUndo")).toBe(true);
     expect(codes[10]).toBe("limitExceeded");
+  });
+});
+
+// --- found by the cold agent (run 2) -------------------------------------------
+
+/** The enclosure as a human types it: `height=20` into the box's height field
+ *  makes a plain-number parameter that drives it. */
+const literalDoc = (): CadDocument => ({
+  parameters: {},
+  paramDefs: { height: { expr: "20", value: 20, unit: "mm", target: { kind: "feature", feature: "f1", field: "height" } } },
+  features: [{ id: "f1", type: "box", length: 40, width: 30, height: 20, x: 0, y: 0, z: 10, onGrid: true }] as Feature[],
+});
+
+describe("what the cold agent found", () => {
+  it("a number on a field a plain parameter drives says it changed the parameter, in the request and the answer", async () => {
+    const r = rig(literalDoc());
+    await settle();
+    const res = await r.call("doc.apply", { label: "taller", ops: [{ op: "feature.set", id: "f1", fields: { height: 28 } }] });
+    expect(code(res)).toBe("approvalRequired");
+    expect((res as { error: { details: { asking: string[] } } }).error.details.asking[0]).toBe("change Box #1: height 20 to 28, by changing parameter height");
+    const id = (res as { error: { details: { approvalId: string } } }).error.details.approvalId;
+    await agentState(r.deps).approvals.decide(id, "allow");
+    const done = await r.call("approval.wait", { id });
+    expect(code(done)).toBe("ok");
+    expect((done as { result: { notes: string[] } }).result.notes.join(" ")).toContain("driven by parameter height");
+    expect(r.store.document.paramDefs!.height!.expr).toBe("28");
+  });
+
+  it("an expression naming the parameter that drives the field is refused as fieldBound, not 'cannot reference itself'", async () => {
+    const r = rig(literalDoc());
+    await settle();
+    const before = snapshot(r.store);
+    const res = await r.call("doc.apply", { label: "x", ops: [{ op: "feature.set", id: "f1", fields: { height: "height + 8" } }] });
+    expect(code(res)).toBe("fieldBound");
+    if (!res.ok) {
+      expect(res.error.message).toContain("in terms of itself");
+      expect(JSON.parse(res.error.fix!)).toEqual({ op: "param.set", name: "height", expr: "height + 8" });
+    }
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
+  it("lists every parameter a batch added, the auto-named ones included, and the bodies it made", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const res = await r.call("doc.apply", { label: "a block", ops: [{ op: "param.set", name: "blk", expr: 3 }, { op: "feature.add", feature: { type: "box", length: 5, width: 5, height: "blk * 2" } }] });
+    expect(code(res)).toBe("ok");
+    const out = (res as { result: { parametersCreated: string[]; build: { newBodies: string[] } } }).result;
+    expect(out.parametersCreated.sort()).toEqual(["blk", "d2"]);
+    expect(out.build.newBodies).toEqual(["body2"]);
+  });
+
+  it("a feature that now resolves to nothing takes the batch back, though it built", async () => {
+    // the script: a sphere present makes the user's fillet act on nothing
+    const r = rig(humanDoc(), { diags: (d) => d.features.some((f) => f.type === "sphere")
+      ? [{ feature_id: "f2", kind: "combine", resolved: 0, confidence: 0, lossy: true, reason: "tool bodies already consumed or missing" } as ResolveDiag]
+      : [] });
+    await settle();
+    const before = snapshot(r.store);
+    const res = await r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "sphere", radius: 2 } }] });
+    expect(code(res)).toBe("reverted");
+    if (!res.ok) expect(JSON.stringify(res.error.details)).toContain("brokenReferences");
+    await settle();
+    expect(r.store.toJSON()).toBe(before.doc);
+  });
+
+  it("a reference written flat says the selector goes inside sel", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const res = await r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "fillet", radius: 1, edges: [{ body: "body1", kind: "edge", by: "match", fp: FP_EDGE }] } }] });
+    expect(code(res)).toBe("badRequest");
+    if (!res.ok) {
+      expect(res.error.message).toContain("goes inside `sel`");
+      expect(res.error.at?.path).toBe("ops[0].feature.edges[0]");
+    }
+  });
+
+  it("view_show refuses a fingerprint the app did not hand out, as edits do", async () => {
+    const r = rig(humanDoc());
+    r.deps.view = { show: () => ({ faces: 1, edges: 0 }) };
+    await settle();
+    const res = await r.call("view.show", { refs: [{ body: "body1", sel: { kind: "face", by: "match", fp: { centroid: [20, 10, 7.5], normal: [0, 0, 1], area: 28.27 } } }] });
+    expect(code(res)).toBe("unknownReference");
+    await issue(r);
+    expect(code(await r.call("view.show", { refs: [{ body: "body1", sel: { kind: "face", by: "match", fp: FP_TOP } }] }))).toBe("ok");
+  });
+
+  it("doc_export has no overwrite switch to promise something it does not do", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const res = await r.call("doc.export", { format: "stl", path: "/tmp/a.stl", overwrite: false });
+    expect(code(res)).toBe("badRequest");
   });
 });

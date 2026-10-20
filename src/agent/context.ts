@@ -33,6 +33,9 @@ export interface OpContext {
    *  the session once it lands. */
   paramsCreated: string[];
   paramsRenamed: [string, string][];
+  /** Things the agent should know about what an op did beyond what it asked
+   *  (a field change that went to the parameter driving it). */
+  notes: string[];
 }
 
 export function newContext(base: Pick<OpContext, "client" | "session" | "issued" | "bodies" | "madeBy">): OpContext {
@@ -46,6 +49,7 @@ export function newContext(base: Pick<OpContext, "client" | "session" | "issued"
     noops: [],
     paramsCreated: [],
     paramsRenamed: [],
+    notes: [],
   };
 }
 

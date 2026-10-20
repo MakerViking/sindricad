@@ -331,14 +331,14 @@ export const TOOLS: ToolDef[] = [
     description:
       "Export the VISIBLE model (what the user sees: hidden bodies are left out) as STL, 3MF, STEP or GLB to " +
       "`path` (absolute; its extension must match the format), or one body by id. Refuses while a tool is open " +
-      "or nothing is visible. Always asks the user. An existing file is replaced only with overwrite:true.",
+      "or nothing is visible. Always asks the user, and an existing file at `path` is replaced (the request the " +
+      "user approves says so).",
     inputSchema: {
       type: "object",
       properties: {
         format: { enum: ["stl", "3mf", "step", "glb"] },
         path: { type: "string", minLength: 2, maxLength: 1024 },
         body: ID,
-        overwrite: { type: "boolean" },
       },
       required: ["format", "path"],
       additionalProperties: false,
@@ -400,7 +400,15 @@ export function schemaDoc(): unknown {
         "face up), and skips curved faces. doc_apply's `resolved` says how many each reference matched.",
       "An edge fingerprint's `dir` is the tangent at its midpoint. On a circle that is NOT the circle's axis.",
       "geom_measure's volume/area/com are exact kernel values; its `bbox` is derived from the display MESH and only conservative.",
-      "A dimension bound to a parameter expression cannot be set to a number: change the parameter (the refusal names it).",
+      "A dimension a parameter drives is changed THROUGH that parameter: a number on a field bound to a plain-number " +
+        "parameter changes the parameter (the answer's notes say so, and everything else it drives follows); a field " +
+        "bound to an expression refuses a number (fieldBound names the parameter).",
+      "Writing an expression into a dimension field binds it the way the inspector does, which can add auto-named " +
+        "parameters (d1, d2...): doc_apply's parametersCreated lists every parameter a batch added.",
+      "A feature that now acts on nothing (a Combine whose tool body is gone) builds without an error; doc_apply " +
+        "reports it under build.brokenReferences and takes the batch back unless keepOnError.",
+      "Stored references in doc_read (a feature's edges/faces) are shown as the document keeps them, which may be " +
+        "a by:\"nearest\" form edits refuse: to reuse one, find that face or edge with geom_query.",
       "References are fingerprints of the model as it is now. After an edit that moves geometry, query again rather " +
         "than reuse an old reference; compare build_status `revision`.",
       "Mirror and the body patterns act on the ACTIVE body: the last one made.",

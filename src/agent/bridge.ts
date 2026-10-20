@@ -36,7 +36,7 @@ import { Approvals, WAIT_MS } from "./policy";
 import type { AuditRecord, AuditSink } from "./audit";
 import { agentField, settableFields } from "./features";
 import {
-  BUILD_WAIT_MS, docApply, docExport, docSave, docUndoRedo, gate, nearestRefusal, revisionOf,
+  BUILD_WAIT_MS, docApply, docExport, docSave, docUndoRedo, flatRefRefusal, gate, nearestRefusal, revisionOf,
   type AgentFiles, type ApplyArgs, type WriteDeps, type WriteTrace,
 } from "./apply";
 
@@ -366,7 +366,7 @@ async function geomQuery(deps: BridgeDeps, params: Record<string, unknown>, stat
   return { ok: true, result: r.result };
 }
 
-async function viewShow(deps: BridgeDeps, params: { refs: unknown[]; frame?: boolean }): Promise<ToolResult> {
+async function viewShow(deps: BridgeDeps, params: { refs: unknown[]; frame?: boolean }, state: AgentState): Promise<ToolResult> {
   if (!deps.view) return fail("unsupported", "there is no viewport to show this in");
   if (!deps.geometry.queryForAgent) return fail("unsupported", "this geometry backend cannot query (VITE_GEOM=rust)");
   const items = params.refs.map((ref, i) => {
@@ -376,6 +376,15 @@ async function viewShow(deps: BridgeDeps, params: { refs: unknown[]; frame?: boo
   });
   const bad = items.findIndex((x) => x === null);
   if (bad >= 0) return fail("badRequest", `refs[${bad}] is not a reference ({body, sel}) from geom_query`);
+  // as in edits: a fingerprint this app did not hand out would still resolve,
+  // and the user would be shown something the agent only imagined
+  const invented = params.refs.findIndex((ref) => {
+    const r = ref as { body?: string; sel: { kind?: string; by?: string; fp?: unknown } };
+    return r.sel.by === "match" && !state.issued.has(r.sel.kind as "face", r.body ?? "", r.sel.fp);
+  });
+  if (invented >= 0) {
+    return fail("unknownReference", `refs[${invented}] is not a reference this app handed out`, { fix: "call geom_query and pass a reference from its result verbatim" });
+  }
   const r = await deps.geometry.queryForAgent(liveDoc(deps.store), items as object[]);
   if (!r.ok) return fail(r.code ?? "queryFailed", r.message ?? "query failed");
   const results = (r.result as { results?: { ok?: boolean; code?: string; error?: string; entities?: { sel?: { kind?: string; fp?: Record<string, number[] | number> } }[] }[] }).results ?? [];
@@ -445,7 +454,7 @@ export async function handleTool(
     return fail("unknownTool", `no such tool: ${tool}. Call sindri.schema for the list.`);
   }
   // nearest first: the schema would only call it "not allowed"
-  const nearest = def.write ? nearestRefusal(params) : null;
+  const nearest = def.write ? (nearestRefusal(params) ?? flatRefRefusal(params)) : null;
   const invalid = nearest ? null : validate(def.inputSchema, params);
   if (nearest || invalid) {
     const r = nearest ?? fail("badRequest", `${invalid!.path} ${invalid!.message}`, {
@@ -506,7 +515,7 @@ async function read(tool: string, params: Record<string, unknown>, deps: BridgeD
     case "geom.query":
       return geomQuery(deps, params, state);
     case "view.show":
-      return viewShow(deps, params as { refs: unknown[]; frame?: boolean });
+      return viewShow(deps, params as { refs: unknown[]; frame?: boolean }, state);
   }
   return fail("unknownTool", `no such tool: ${tool}`);
 }

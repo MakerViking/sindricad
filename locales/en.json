@@ -22,6 +22,7 @@
       "exportVisible": "the visible model",
       "feature": "{type} #{index}",
       "fieldChange": "{field} {from} to {to}",
+      "fieldChangeParam": "{field} {from} to {to}, by changing parameter {param}",
       "insert": "insert a {type} before {before}",
       "move": "move {feature} to place {to} in the timeline",
       "paramDelete": "delete parameter {name}",

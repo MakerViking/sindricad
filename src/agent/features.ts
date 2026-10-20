@@ -12,7 +12,7 @@
 
 import type { CadDocument, Feature, ParamTarget, Selector } from "../types";
 import * as params from "../params/engine";
-import { isNumericLiteral } from "../params/parse";
+import { extractRefs, isNumericLiteral } from "../params/parse";
 import { FEATURE_NUM_FIELDS, INT_FIELDS, releaseFromGrid, writeTarget, type FieldKind } from "../document/numFields";
 import { planeFromFace } from "../sketch/plane";
 import { featureAt, featureWords, nextIdIn, ownsFeature, type OpContext } from "./context";
@@ -74,9 +74,14 @@ const at = (op: number, path: string) => ({ op, path });
 
 // --- dimensions -----------------------------------------------------------
 
+/** What setDimension did: nothing, a write to the field itself, or a change
+ *  to the parameter that drives it (named, because the user's parameter table
+ *  changed and both they and the agent are told). */
+type DimChange = false | { via: string | null };
+
 /** A numeric field's new value: written directly, or bound to an expression
  *  the way the inspector binds one (a model parameter for the field). */
-function setDimension(draft: CadDocument, f: Feature, field: string, kind: FieldKind, value: unknown, op: number, path: string): boolean {
+function setDimension(draft: CadDocument, f: Feature, field: string, kind: FieldKind, value: unknown, op: number, path: string): DimChange {
   const target: ParamTarget = { kind: "feature", feature: f.id, field };
   const bound = params.boundParam(draft, target);
   const raw = typeof value === "string" ? value.trim() : value;
@@ -96,22 +101,43 @@ function setDimension(draft: CadDocument, f: Feature, field: string, kind: Field
       // inspector's setTargetValue), so the binding survives
       if (Number(def.expr) === n) return false;
       def.expr = String(n);
-      return true;
+      return { via: bound };
     }
     const was = (f as unknown as Record<string, unknown>)[field];
     if (was === n) return false;
     releaseFromGrid(draft, target);
     writeTarget(draft, target, n);
-    return true;
+    return { via: null };
   }
   if (typeof raw !== "string" || !raw) refuse("badRequest", `${path} takes a number or an expression`, { at: at(op, path) });
+  // An expression on a field a parameter drives redefines THAT parameter: one
+  // naming the parameter itself would define it in terms of itself, which the
+  // engine words as "cannot reference itself" about a parameter the agent
+  // never wrote to. Say what is going on and what would work.
+  if (bound && params.splitNameValue(raw as string) === null && refsIn(raw as string).includes(bound)) {
+    refuse("fieldBound", `${path} is driven by parameter ${bound} (= ${params.defsOf(draft)[bound]!.expr}), so an expression using ${bound} here would define ${bound} in terms of itself. Change ${bound} with param.set, or give this field its own parameter with "name=expression"`, {
+      at: at(op, path),
+      fix: JSON.stringify({ op: "param.set", name: bound, expr: raw }),
+      details: { parameter: bound, expr: params.defsOf(draft)[bound]!.expr },
+    });
+  }
   const c = params.classifyExprInput(draft, raw as string, kind, bound);
   if (!c.ok) refuse("badExpression", `${path}: ${c.error}`, { at: at(op, path) });
   if (c.ok && !c.name && bound && params.defsOf(draft)[bound]!.expr === c.expr) return false;
   releaseFromGrid(draft, target);
   if (c.ok && c.name) params.commitNamedFieldExpr(draft, target, c.name, c.expr, kind);
   else if (c.ok) params.commitFieldExpr(draft, target, c.expr, kind);
-  return true;
+  return { via: c.ok && c.name ? c.name : bound };
+}
+
+/** The parameter names an expression uses; none when it does not parse (the
+ *  engine's validation then says why). */
+function refsIn(expr: string): string[] {
+  try {
+    return extractRefs(expr);
+  } catch {
+    return [];
+  }
 }
 
 function checkNumber(field: string, kind: FieldKind, n: number, op: number, path: string) {
@@ -286,8 +312,12 @@ function setFields(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.set"
     const stored = storedField(f.type, key);
     const was = (cur as unknown as Record<string, unknown>)[stored];
     let changed = false;
+    let via: string | null = null;
     if (s === "length" || s === "angle" || s === "count") {
-      changed = setDimension(draft, cur, key, s, value, i, path);
+      const d = setDimension(draft, cur, key, s, value, i, path);
+      changed = d !== false;
+      via = d ? d.via : null;
+      if (via) ctx.notes.push(`${o.id}.${key} is driven by parameter ${via}; the change went to ${via}, so everything else ${via} drives follows`);
     } else if (s === "edges" || s === "faces") {
       const sels = selectorsFor(value, s === "edges" ? "edge" : "face", ctx, i, path);
       changed = JSON.stringify(sels) !== JSON.stringify(Array.isArray(was) ? was : was === undefined ? [] : [was]);
@@ -306,7 +336,11 @@ function setFields(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.set"
       changed = was !== value;
       if (changed) draft.features[index] = { ...cur, [stored]: value } as Feature;
     }
-    if (changed) changes.push(t("agent.ask.fieldChange", { field: key, from: shown(was), to: shown(value) }));
+    if (changed) {
+      changes.push(via
+        ? t("agent.ask.fieldChangeParam", { field: key, from: shown(was), to: shown(value), param: via })
+        : t("agent.ask.fieldChange", { field: key, from: shown(was), to: shown(value) }));
+    }
   }
   if (!changes.length) {
     ctx.noops.push(i);
