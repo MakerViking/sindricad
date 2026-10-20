@@ -49,11 +49,13 @@ interface Rig {
   rebuilds: CadDocument[];
   audit: AuditRecord[];
   saves: number;
-  exports: { path: string; fmt: string; body?: string }[];
+  exports: { path: string; fmt: string; body?: string; separate?: boolean }[];
   /** Hold every rebuild until release() (for Stop mid-build). */
   hold: boolean;
   /** Every match reference resolves implausibly from now on. */
   implausible: boolean;
+  /** Every match reference resolves only to its nearest candidate (lossy). */
+  lossy: boolean;
   release(): void;
   call(tool: string, params?: Record<string, unknown>, opts?: { writes?: boolean; client?: string }): Promise<ToolResult>;
 }
@@ -68,6 +70,7 @@ function rig(doc: CadDocument, opts: { busy?: boolean; errors?: (d: CadDocument)
   r.exports = [];
   r.hold = false;
   r.implausible = false;
+  r.lossy = false;
   r.release = () => held.splice(0).forEach((f) => f());
   const geometry = {
     async rebuild(d: CadDocument): Promise<RebuildReply> {
@@ -89,6 +92,7 @@ function rig(doc: CadDocument, opts: { busy?: boolean; errors?: (d: CadDocument)
                 index, ok: true,
                 count: it.sel.by === "normal" || it.sel.by === "all" ? 2 : 1,
                 entities: [{ body: it.body ?? "body1", sel: it.sel }],
+                diagnostics: r.lossy && it.sel.by === "match" ? [{ kind: "edge", lossy: true, resolved: 1, confidence: 0.2 }] : [],
               }),
         },
       };
@@ -109,8 +113,8 @@ function rig(doc: CadDocument, opts: { busy?: boolean; errors?: (d: CadDocument)
         store.markSaved(store.filePath!);
         return null;
       },
-      export: async (path, fmt, body) => {
-        r.exports.push({ path, fmt, ...(body ? { body } : {}) });
+      export: async (path, fmt, o) => {
+        r.exports.push({ path, fmt, ...(o.body ? { body: o.body } : {}), ...(o.separate ? { separate: true } : {}) });
         return { ok: true, paths: [path], warnings: [] };
       },
     },
@@ -274,7 +278,8 @@ describe("the silent-failure classes are refused by path, with nothing written",
     expect(code(res)).toBe("fieldBound");
     if (!res.ok) {
       expect(res.error.message).toContain("d1");
-      expect(JSON.parse(res.error.fix!)).toEqual({ op: "param.set", name: "d1", expr: "height" });
+      // the fix names what the expression uses, not the binding's current value
+      expect(JSON.parse(res.error.fix!)).toEqual({ op: "param.set", name: "height", expr: "<new value>" });
     }
     expect(snapshot(r.store)).toEqual(before);
   });
@@ -682,5 +687,78 @@ describe("what the cold agent found", () => {
     await settle();
     const res = await r.call("doc.export", { format: "stl", path: "/tmp/a.stl", overwrite: false });
     expect(code(res)).toBe("badRequest");
+  });
+});
+
+describe("what the cold agent found (run 3)", () => {
+  it("a combine that lost one of its tools takes the batch back", async () => {
+    const doc = humanDoc();
+    doc.features.push({ id: "c1", type: "combine", operation: "join", target: "body1", tools: ["body2"] } as Feature);
+    const r = rig(doc, { diags: (d) => d.features.some((f) => f.type === "cylinder")
+      ? [{ feature_id: "c1", kind: "combine", resolved: 1, confidence: 0, lossy: true, reason: "1 of 2 tool bodies already consumed or missing" } as ResolveDiag]
+      : [] });
+    await settle();
+    const before = snapshot(r.store);
+    const res = await r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "cylinder", radius: 1, height: 2 } }] });
+    expect(code(res)).toBe("reverted");
+    expect(snapshot(r.store).doc).toBe(before.doc);
+    // and build_status, asked straight after, describes the document as it is again
+    const st = await r.call("build.status");
+    expect((st as { result: { building: boolean; brokenReferences: unknown[] } }).result.building).toBe(false);
+    expect((st as { result: { brokenReferences: unknown[] } }).result.brokenReferences).toEqual([]);
+  });
+
+  it("a reference that only resolves to its nearest candidate now is refused as stale", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await issue(r);
+    r.lossy = true;
+    const before = snapshot(r.store);
+    const res = await r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "chamfer", distance: 1, edges: [{ body: "body1", sel: { kind: "edge", by: "match", fp: FP_EDGE } }] } }] });
+    expect(code(res)).toBe("staleReference");
+    expect(snapshot(r.store)).toEqual(before);
+    r.deps.view = { show: () => ({ faces: 1, edges: 0 }) };
+    const shown = await r.call("view.show", { refs: [{ body: "body1", sel: { kind: "face", by: "match", fp: FP_TOP } }] });
+    expect((shown as { result: { staleRefs?: number[] } }).result.staleRefs).toEqual([0]);
+  });
+
+  it("ofFace takes the whole entity geom_query returned", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await issue(r);
+    const entity = { body: "body1", sel: { kind: "face", by: "match", fp: FP_TOP }, createdBy: "f1" };
+    const res = await r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "chamfer", distance: 0.5, edges: [{ body: "body1", sel: { kind: "edge", by: "ofFace", face: entity } }] } }] });
+    expect(code(res)).toBe("ok");
+  });
+
+  it("a reference on a body that is not built yet, or sent with the wrong body, says so", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await issue(r);
+    const wrong = await r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "chamfer", distance: 1, edges: [{ body: "lid", sel: { kind: "edge", by: "match", fp: FP_EDGE } }] } }] });
+    expect(code(wrong)).toBe("unknownBody");
+    if (!wrong.ok) expect(wrong.error.message).toContain("second doc_apply");
+    // body2 exists once a second box is built; the fp was issued for body1
+    await r.call("doc.apply", { label: "b", ops: [{ op: "feature.add", feature: { type: "box", length: 2, width: 2, height: 2, x: 50 } }] });
+    const other = await r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "chamfer", distance: 1, edges: [{ body: "body2", sel: { kind: "edge", by: "match", fp: FP_EDGE } }] } }] });
+    expect(code(other)).toBe("unknownReference");
+    if (!other.ok) expect(other.error.message).toContain("handed out for body body1");
+  });
+
+  it("exports one file per body when asked to, and says so in the request", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const res = await r.call("doc.export", { format: "3mf", path: "/tmp/parts.3mf", separate: true });
+    expect((res as { error: { details: { asking: string[] } } }).error.details.asking[0]).toContain("each visible body as its own file");
+    const id = (res as { error: { details: { approvalId: string } } }).error.details.approvalId;
+    await agentState(r.deps).approvals.decide(id, "allow");
+    expect(code(await r.call("approval.wait", { id }))).toBe("ok");
+    expect(r.exports).toEqual([{ path: "/tmp/parts.3mf", fmt: "3mf", separate: true }]);
+  });
+
+  it("a wrong tool name points at the MCP name of the schema tool", async () => {
+    const r = rig(humanDoc());
+    const res = await r.call("doc.patch");
+    if (!res.ok) expect(res.error.message).toContain("sindri_schema");
   });
 });

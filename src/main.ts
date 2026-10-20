@@ -339,7 +339,7 @@ const agentDeps: BridgeDeps = {
   // never a native dialog: no one is guaranteed to be there to dismiss it
   files: {
     save: () => saveToCurrentPath(store),
-    export: (path, fmt, body) => exportVisibleTo(store, geometry, path, fmt, body ? { body } : {}),
+    export: (path, fmt, opts) => exportVisibleTo(store, geometry, path, fmt, opts),
   },
   solveSketch: async (f, parameters) => {
     const r = await compileAndSolve(resolveRealEntities(f, parameters), f.constraints ?? []);

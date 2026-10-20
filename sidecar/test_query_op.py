@@ -496,6 +496,11 @@ def test_offace_and_tangentchain_take_the_reference_query_returns():
     assert as_fp["ok"] and as_fp["count"] == 4, as_fp
     assert as_ref["count"] == as_fp["count"], (as_ref["count"], as_fp["count"])
     assert as_ref["match"].get("via") == "ofFace", as_ref["match"]
+    # and the whole ENTITY geom.query returned ({body, sel, createdBy}), which a
+    # cold agent passed and got `error: "'centroid'"` again
+    as_entity = _q(BOX, {"id": "q", "kind": "edge",
+                         "sel": {"kind": "edge", "by": "ofFace", "face": top["entities"][0]}})[0]
+    assert as_entity["ok"] and as_entity["count"] == 4, as_entity
 
     edge = _q(TUBE, {"id": "e", "kind": "edge",
                      "where": {"curve": "circle", "radius": {"min": 9, "max": 11}},
@@ -559,6 +564,19 @@ def test_an_axis_outside_xyz_is_refused_by_name():
     print(PASS, "an axis outside X/Y/Z is refused with the values that work")
 
 
+def test_a_zero_direction_and_an_unknown_predicate_are_refused_helpfully():
+    """`by:"normal"` with dir [0,0,0] answered ok, count 0 (no direction can
+    match it); an unknown `where` key named itself but not the keys that exist."""
+    zero = _q(BOX, {"id": "q", "kind": "face", "sel": {"kind": "face", "by": "normal", "dir": [0, 0, 0]}})[0]
+    assert not zero["ok"] and zero["code"] == "badRequest", zero
+    assert "zero" in zero["error"], zero["error"]
+    wz = _q(BOX, {"id": "q", "kind": "face", "where": {"normal": {"dir": [0, 0, 0]}}})[0]
+    assert not wz["ok"] and wz["code"] == "badRequest", wz
+    unk = _q(BOX, {"id": "q", "kind": "face", "where": {"z": 3}})[0]
+    assert not unk["ok"] and "area" in unk["error"] and "within" in unk["error"], unk
+    print(PASS, "a zero direction is refused; an unknown predicate lists the ones that exist")
+
+
 def test_a_range_predicate_in_the_wrong_shape_is_refused():
     """`"where": {"radius": 3}` answered ok with count 0: the per-candidate
     loop swallowed the AttributeError of `3.get("min")`, which reads as "no
@@ -600,6 +618,7 @@ def main():
     test_limit_zero_is_refused_not_quietly_defaulted()
     test_an_axis_outside_xyz_is_refused_by_name()
     test_a_range_predicate_in_the_wrong_shape_is_refused()
+    test_a_zero_direction_and_an_unknown_predicate_are_refused_helpfully()
     print("ALL PASS")
 
 

@@ -577,7 +577,7 @@ export async function exportVisibleTo(
   geometry: GeometryBackend,
   path: string,
   fmt: ExportFormat,
-  opts: { body?: string } = {},
+  opts: { body?: string; separate?: boolean } = {},
 ): Promise<{ ok: true; paths: string[]; warnings: FeatureError[] } | { ok: false; code: string; message: string }> {
   const { refusal } = visibleModel(store);
   // a named body may be hidden (as with right-click Export); only a live preview stops it

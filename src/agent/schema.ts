@@ -330,7 +330,8 @@ export const TOOLS: ToolDef[] = [
     name: "doc.export",
     description:
       "Export the VISIBLE model (what the user sees: hidden bodies are left out) as STL, 3MF, STEP or GLB to " +
-      "`path` (absolute; its extension must match the format), or one body by id. Refuses while a tool is open " +
+      "`path` (absolute; its extension must match the format), or one body by id. All bodies go into ONE file " +
+      "(one object) unless separate:true, which writes one file per body. Refuses while a tool is open " +
       "or nothing is visible. Always asks the user, and an existing file at `path` is replaced (the request the " +
       "user approves says so).",
     inputSchema: {
@@ -339,6 +340,7 @@ export const TOOLS: ToolDef[] = [
         format: { enum: ["stl", "3mf", "step", "glb"] },
         path: { type: "string", minLength: 2, maxLength: 1024 },
         body: ID,
+        separate: { type: "boolean", description: "one file per visible body, named <path base>-<body>.<ext>, instead of all bodies in one file" },
       },
       required: ["format", "path"],
       additionalProperties: false,

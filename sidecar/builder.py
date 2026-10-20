@@ -21180,6 +21180,16 @@ def _do_combine(f, bodies, find_body, diag=None):
     if not tools:
         _skip_feature(diag, f, "combine", "tool bodies already consumed or missing")
         return
+    # Some named tools gone, the rest found: the combine still runs on what it
+    # found, and says how much that was. Silent, this let a deleted or
+    # reordered tool body drop out of a join with nothing on the chip.
+    named = [tid for tid in (f.get("tools") or []) if tid != target["id"]]
+    if named and len(tools) < len(named) and diag is not None:
+        diag.append({
+            "feature_id": f.get("id"), "kind": "combine", "resolved": len(tools),
+            "confidence": 0.0, "lossy": True,
+            "reason": f"{len(named) - len(tools)} of {len(named)} tool bodies already consumed or missing",
+        })
 
     shape = target["shape"]
     before_vol = _try_vol(shape)
@@ -30002,6 +30012,11 @@ def query_geometry(document, items, prefix=False, strict=True):
             for one in (item.get("sel") if isinstance(item.get("sel"), list) else [item.get("sel")]):
                 if isinstance(one, dict) and one.get("by") == "axis" and one.get("axis") not in ("X", "Y", "Z"):
                     raise GeomError('query: `axis` must be "X", "Y" or "Z", got %r' % (one.get("axis"),), ERR.BAD_REQUEST)
+                # a zero direction matches nothing, and answered as if no face faced that way
+                if (isinstance(one, dict) and one.get("by") == "normal" and isinstance(one.get("dir"), list)
+                        and all(isinstance(x, (int, float)) for x in one["dir"])
+                        and not any(abs(x) > 1e-12 for x in one["dir"])):
+                    raise GeomError("query: `dir` is a zero vector, which points nowhere", ERR.BAD_REQUEST)
             # 0 is a value, not "unset": `or 200` read it as the default.
             limit = item.get("limit")
             limit = 200 if limit is None else int(limit)

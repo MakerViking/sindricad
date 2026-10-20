@@ -46,7 +46,7 @@ export const BUILD_WAIT_MS = 45_000;
  *  fakes in tests. Neither ever opens a native dialog. */
 export interface AgentFiles {
   save(): Promise<string | null>;
-  export(path: string, fmt: ExportFormat, body?: string): Promise<{ ok: true; paths: string[]; warnings: FeatureError[] } | { ok: false; code: string; message: string }>;
+  export(path: string, fmt: ExportFormat, opts: { body?: string; separate?: boolean }): Promise<{ ok: true; paths: string[]; warnings: FeatureError[] } | { ok: false; code: string; message: string }>;
 }
 
 export interface WriteDeps {
@@ -145,10 +145,11 @@ function agentDiag(d: ResolveDiag) {
 }
 
 /** A reference that now resolves to nothing (a Combine whose tool body is
- *  gone, a fillet whose edges are gone): the feature built, as a no-op. The
+ *  gone, a fillet whose edges are gone), or a Combine that lost some of its
+ *  tool bodies: the feature built, as a no-op or as less than it was. The
  *  sidecar files it as a lossy diagnostic, not an error, but for a batch it is
  *  the same as breaking that feature. */
-const unresolved = (d: ResolveDiag) => d.lossy && d.resolved === 0;
+export const unresolved = (d: ResolveDiag) => d.lossy && (d.resolved === 0 || d.kind === "combine");
 
 /** The settled build in the agent's terms: what is new since `before`. */
 function buildReport(s: RebuildState | "timeout", before: RebuildState, store: DocumentStore) {
@@ -355,6 +356,9 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
   const broke = build.newFeatureErrors.length + build.brokenReferences.length > 0;
   if (broke && !args.keepOnError) {
     if (store.undoAndForget(r.step)) {
+      // answer once the document as it was is built again, or build_status
+      // straight after would still describe the state that was taken back
+      await store.awaitSettled(store.generation, BUILD_WAIT_MS);
       return fail("reverted", "after this batch, features failed to build or now act on nothing (listed), so it was taken back and the document is as it was. Fix the cause, or pass keepOnError to keep it and let the user see the errors", {
         details: { newFeatureErrors: build.newFeatureErrors, brokenReferences: build.brokenReferences, newDiagnostics: build.newDiagnostics },
       });
@@ -440,7 +444,7 @@ export async function docSave(deps: WriteDeps, s: AgentSession, writes: boolean,
 
 const EXT: Record<ExportFormat, string[]> = { stl: [".stl"], "3mf": [".3mf"], step: [".step", ".stp"], glb: [".glb"] };
 
-export async function docExport(deps: WriteDeps, s: AgentSession, args: { format: ExportFormat; path: string; body?: string }, writes: boolean, trace: WriteTrace): Promise<ToolResult> {
+export async function docExport(deps: WriteDeps, s: AgentSession, args: { format: ExportFormat; path: string; body?: string; separate?: boolean }, writes: boolean, trace: WriteTrace): Promise<ToolResult> {
   const blocked = gate(deps, writes) ?? rateLimited(deps.sessions, s);
   if (blocked) return blocked;
   if (!deps.files) return fail("unsupported", "exporting needs the desktop app");
@@ -453,11 +457,14 @@ export async function docExport(deps: WriteDeps, s: AgentSession, args: { format
   if (args.body !== undefined && !(deps.store.buildState.result?.bodies ?? []).some((b) => b.id === args.body)) {
     return fail("unknownBody", `there is no body ${JSON.stringify(args.body)}`, { fix: "call doc_read for the body ids" });
   }
-  const what = args.body ? t("agent.ask.exportBody", { body: deps.store.bodyName(args.body) ?? args.body }) : t("agent.ask.exportVisible");
+  if (args.body !== undefined && args.separate) return fail("badRequest", "body and separate do not go together: one body is one file", { at: { op: 0, path: "separate" } });
+  const what = args.body
+    ? t("agent.ask.exportBody", { body: deps.store.bodyName(args.body) ?? args.body })
+    : args.separate ? t("agent.ask.exportSeparate") : t("agent.ask.exportVisible");
   const run = async (): Promise<ToolResult> => {
     const again = gate(deps, s.writes);
     if (again) return again;
-    const r = await deps.files!.export(path, format, args.body);
+    const r = await deps.files!.export(path, format, { ...(args.body ? { body: args.body } : {}), ...(args.separate ? { separate: true } : {}) });
     if (!r.ok) return fail(r.code === "toolOpen" || r.code === "allHidden" || r.code === "nothing" ? "exportRefused" : r.code, r.message);
     return {
       ok: true,

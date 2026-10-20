@@ -91,10 +91,11 @@ function setDimension(draft: CadDocument, f: Feature, field: string, kind: Field
     if (bound) {
       const def = params.defsOf(draft)[bound]!;
       if (!isNumericLiteral(def.expr)) {
-        refuse("fieldBound", `${path} is driven by parameter ${bound} (= ${def.expr}), so a number written here would not stick; change the parameter instead`, {
+        const uses = refsIn(def.expr);
+        refuse("fieldBound", `${path} is driven by parameter ${bound} (= ${def.expr}), so a number written here would not stick; change ${uses.length ? uses.join(" or ") : bound} instead, or set ${bound} to a new expression`, {
           at: at(op, path),
-          fix: JSON.stringify({ op: "param.set", name: bound, expr: def.expr }),
-          details: { parameter: bound, expr: def.expr, value: def.value },
+          fix: JSON.stringify({ op: "param.set", name: uses[0] ?? bound, expr: "<new value>" }),
+          details: { parameter: bound, expr: def.expr, value: def.value, uses },
         });
       }
       // a bound field keeps its parameter and the literal is replaced (the
@@ -153,7 +154,7 @@ function checkNumber(field: string, kind: FieldKind, n: number, op: number, path
 function selectorsFor(refs: unknown, want: "face" | "edge", ctx: OpContext, op: number, path: string): Selector[] {
   if (!Array.isArray(refs) || !refs.length) refuse("badRequest", `${path} needs at least one reference`, { at: at(op, path) });
   return (refs as AgentRef[]).map((r, k) => {
-    const sel = toSelector(r, want, ctx.issued, op, `${path}[${k}]`);
+    const sel = toSelector(r, want, ctx.issued, op, `${path}[${k}]`, ctx.bodies);
     ctx.used.push({ op, field: `${path}[${k}]`, sel });
     return sel;
   });
@@ -238,7 +239,7 @@ function translate(draft: CadDocument, id: string, a: AgentFeature, ctx: OpConte
       if (ref.sel.by !== "match") {
         refuse("badRequest", `${base}.from.face must name ONE face (a by:"match" reference from geom_query)`, { at: { op, path: `${base}.from.face` } });
       }
-      const face = toSelector(ref, "face", ctx.issued, op, `${base}.from.face`);
+      const face = toSelector(ref, "face", ctx.issued, op, `${base}.from.face`, ctx.bodies);
       const fp = ref.sel.fp as { surface?: string; normal?: [number, number, number]; centroid?: [number, number, number] };
       if (fp.surface !== "plane" || !fp.normal || !fp.centroid) {
         refuse("notPlanar", `${base}.from.face is a ${fp.surface ?? "non-planar"} face; a plane needs a planar one`, { at: { op, path: `${base}.from.face` } });

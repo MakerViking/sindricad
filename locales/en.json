@@ -19,6 +19,7 @@
       "delete": "delete {feature}",
       "export": "export {what} as {format} to {path}, replacing that file if it exists",
       "exportBody": "the body {body}",
+      "exportSeparate": "each visible body as its own file",
       "exportVisible": "the visible model",
       "feature": "{type} #{index}",
       "fieldChange": "{field} {from} to {to}",

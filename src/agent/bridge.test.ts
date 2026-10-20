@@ -74,7 +74,7 @@ describe("handleTool", () => {
     expect(r.ok).toBe(false);
     if (r.ok) return;
     expect(r.error.code).toBe("unknownTool");
-    expect(r.error.message).toContain("sindri.schema");
+    expect(r.error.message).toContain("sindri_schema");
   });
 
   it("refuses a key a tool does not take, rather than ignoring it", async () => {

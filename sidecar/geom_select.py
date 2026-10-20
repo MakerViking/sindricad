@@ -1472,6 +1472,9 @@ def ref_fp(ref):
     Taking only the bare one failed as a KeyError naming no parameter."""
     if isinstance(ref, dict) and ref.get("by") == "match" and isinstance(ref.get("fp"), dict):
         return ref["fp"]
+    # the whole entity a query result lists, {body, sel, createdBy}
+    if isinstance(ref, dict) and isinstance(ref.get("sel"), dict):
+        return ref_fp(ref["sel"])
     return ref
 
 
@@ -1887,7 +1890,8 @@ def query_entities(part, kind, where, cands=None, owners=None, tick=None):
     unknown = set(where) - keys
     if unknown:
         raise errors.GeomError(
-            f"unknown {kind} predicate: {', '.join(sorted(unknown))}", errors.BAD_REQUEST)
+            f"unknown {kind} predicate: {', '.join(sorted(unknown))} (a {kind} takes "
+            f"{', '.join(sorted(keys))})", errors.BAD_REQUEST)
     if kind == "edge" and "createdBy" in where:
         # _owners is a FACE map; an edge has two adjacent faces and no single
         # owner, so answering would mean inventing a rule.
@@ -1928,7 +1932,10 @@ def query_entities(part, kind, where, cands=None, owners=None, tick=None):
     ndir = nslack = None
     if kind == "face" and "normal" in where:
         spec = where["normal"]
-        ndir = _unit(_v(spec["dir"] if isinstance(spec, dict) else spec))
+        raw = _v(spec["dir"] if isinstance(spec, dict) else spec)
+        if raw.length < 1e-12:
+            raise errors.GeomError("normal: `dir` is a zero vector, which points nowhere", errors.BAD_REQUEST)
+        ndir = _unit(raw)
         nslack = _cos_slack(spec, "normal")
     edir = None
     if kind == "edge" and "dir" in where:

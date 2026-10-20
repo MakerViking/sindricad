@@ -36,7 +36,7 @@ import { Approvals, WAIT_MS } from "./policy";
 import type { AuditRecord, AuditSink } from "./audit";
 import { agentField, settableFields } from "./features";
 import {
-  BUILD_WAIT_MS, docApply, docExport, docSave, docUndoRedo, flatRefRefusal, gate, nearestRefusal, revisionOf,
+  BUILD_WAIT_MS, docApply, docExport, docSave, docUndoRedo, flatRefRefusal, gate, nearestRefusal, revisionOf, unresolved,
   type AgentFiles, type ApplyArgs, type WriteDeps, type WriteTrace,
 } from "./apply";
 
@@ -188,6 +188,11 @@ async function buildStatus(deps: BridgeDeps, waitFor?: number): Promise<ToolResu
       // looking at, with the `{body}` slot already filled.
       error: b.errorMessage ?? null,
       errorFeatureId: b.errorFeatureId ?? null,
+      // features that built but act on nothing (or on less than they name):
+      // not errors to the kernel, broken to anyone reading the model
+      brokenReferences: (b.result?.diagnostics ?? []).filter(unresolved).map((d) => ({
+        feature_id: d.feature_id ?? null, kind: d.kind, resolved: d.resolved, ...(d.reason ? { reason: d.reason } : {}),
+      })),
       featureErrors: (b.result?.featureErrors ?? []).map((e) => ({
         feature_id: e.feature_id ?? null,
         message: e.message,
@@ -357,7 +362,7 @@ async function geomQuery(deps: BridgeDeps, params: Record<string, unknown>, stat
     return fail("unsupported", "this geometry backend cannot query (VITE_GEOM=rust)");
   }
   if (!Array.isArray(params.items)) {
-    return fail("badRequest", "geom.query needs an `items` array; call sindri.schema for the shape");
+    return fail("badRequest", "geom_query needs an `items` array; call sindri_schema for the shape");
   }
   const r = await deps.geometry.queryForAgent(liveDoc(deps.store), params.items as object[]);
   if (!r.ok) return fail(r.code ?? "queryFailed", r.message ?? "query failed");
@@ -387,7 +392,10 @@ async function viewShow(deps: BridgeDeps, params: { refs: unknown[]; frame?: boo
   }
   const r = await deps.geometry.queryForAgent(liveDoc(deps.store), items as object[]);
   if (!r.ok) return fail(r.code ?? "queryFailed", r.message ?? "query failed");
-  const results = (r.result as { results?: { ok?: boolean; code?: string; error?: string; entities?: { sel?: { kind?: string; fp?: Record<string, number[] | number> } }[] }[] }).results ?? [];
+  const results = (r.result as { results?: { ok?: boolean; code?: string; error?: string; diagnostics?: { lossy?: boolean }[]; entities?: { sel?: { kind?: string; fp?: Record<string, number[] | number> } }[] }[] }).results ?? [];
+  // a reference taken before the model changed may still resolve, to its
+  // nearest candidate: say which ones did, rather than highlight in silence
+  const stale = results.flatMap((x, i) => ((x.diagnostics ?? []).some((d) => d.lossy) ? [i] : []));
   const refusedAt = results.findIndex((x) => !x.ok);
   if (refusedAt >= 0) {
     return fail(results[refusedAt]!.code ?? "queryFailed", `refs[${refusedAt}]: ${results[refusedAt]!.error ?? "did not resolve"}`);
@@ -412,6 +420,7 @@ async function viewShow(deps: BridgeDeps, params: { refs: unknown[]; frame?: boo
     result: {
       highlighted: { faces: shown.faces, edges: shown.edges },
       ...(missing ? { notOnScreen: missing } : {}),
+      ...(stale.length ? { staleRefs: stale, note: "these references were taken before the model changed and resolved to their nearest candidate; query again to be sure" } : {}),
       framed: params.frame === true,
     },
   };
@@ -451,7 +460,7 @@ export async function handleTool(
   if (!def) {
     // Named explicitly so a model that guessed `doc.patch` learns the surface
     // rather than that it mistyped.
-    return fail("unknownTool", `no such tool: ${tool}. Call sindri.schema for the list.`);
+    return fail("unknownTool", `no such tool: ${tool.replace(".", "_")}. Call sindri_schema for the list.`);
   }
   // nearest first: the schema would only call it "not allowed"
   const nearest = def.write ? (nearestRefusal(params) ?? flatRefRefusal(params)) : null;
@@ -485,7 +494,7 @@ export async function handleTool(
       r = await docSave(w, session, writes, trace);
       break;
     case "doc.export":
-      r = await docExport(w, session, params as unknown as { format: "stl"; path: string; body?: string }, writes, trace);
+      r = await docExport(w, session, params as unknown as { format: "stl"; path: string; body?: string; separate?: boolean }, writes, trace);
       break;
     default:
       r = fail("unknownTool", `no such tool: ${tool}`);

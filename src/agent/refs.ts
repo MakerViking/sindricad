@@ -63,6 +63,13 @@ export class IssuedRefs {
     return this.keys.has(IssuedRefs.key(kind, body, fp));
   }
 
+  /** The body this fingerprint WAS issued on, when it was issued on another
+   *  one than the reference says (a lid's face sent with the box's id). */
+  issuedOn(kind: "face" | "edge", fp: unknown, bodies: Iterable<string>): string | null {
+    for (const b of bodies) if (this.has(kind, b, fp)) return b;
+    return null;
+  }
+
   get size(): number {
     return this.keys.size;
   }
@@ -73,7 +80,8 @@ const FIX_QUERY = 'call geom_query and pass a reference from its result verbatim
 /** The fingerprint inside an `ofFace` face / `tangentChain` seed: the whole
  *  reference geom_query returned, or its bare fp (the query op takes both). */
 function innerFp(v: unknown): unknown {
-  const o = v as { by?: unknown; fp?: unknown } | null;
+  const o = v as { by?: unknown; fp?: unknown; sel?: unknown } | null;
+  if (o && typeof o === "object" && o.sel && typeof o.sel === "object") return innerFp(o.sel); // the whole entity
   return o && typeof o === "object" && o.by === "match" && o.fp ? o.fp : v;
 }
 
@@ -81,27 +89,39 @@ function innerFp(v: unknown): unknown {
  * The selector a feature stores for `ref`, or a refusal naming `path`.
  * `want` is the entity kind the field takes (a fillet's edges, a shell's faces).
  */
-export function toSelector(ref: AgentRef, want: "face" | "edge", issued: IssuedRefs, op: number, path: string): Selector {
+export function toSelector(ref: AgentRef, want: "face" | "edge", issued: IssuedRefs, op: number, path: string, bodies: ReadonlySet<string>): Selector {
   const sel = ref.sel;
   const at = { op, path };
   if (sel.kind !== want) {
     refuse("badRequest", `${path} takes ${want} references; this one is a ${String(sel.kind)}`, { at });
   }
   const body = ref.body;
+  if (!bodies.has(body)) {
+    refuse("unknownBody", `${path}.body: there is no body ${JSON.stringify(body)} in the model as built now (a body this batch makes gets its id from the build after it, so reference its faces in a second doc_apply)`, {
+      at,
+      fix: "call doc_read for the body ids, then geom_query for the reference",
+    });
+  }
+  /** Refuse an fp this app did not issue for `body`, saying where it WAS issued. */
+  const notIssued = (kind: "face" | "edge", fp: unknown, where: string): never => {
+    const other = issued.issuedOn(kind, fp, bodies);
+    return refuse("unknownReference", other
+      ? `${where} was handed out for body ${other}, not ${body}: a fingerprint resolves on whatever body it is sent to`
+      : `${where} is not a reference this app handed out: an invented or edited fingerprint resolves to something rather than failing, so edits take only issued ones`,
+      { at, fix: other ? `send it with "body": "${other}"` : FIX_QUERY });
+  };
   switch (sel.by) {
     case "match":
-      if (!issued.has(want, body, sel.fp)) {
-        refuse("unknownReference", `${path} is not a reference this app handed out: an invented or edited fingerprint resolves to something rather than failing, so edits take only issued ones`, { at, fix: FIX_QUERY });
-      }
+      if (!issued.has(want, body, sel.fp)) notIssued(want, sel.fp, path);
       return { kind: want, by: "match", fp: sel.fp, ...(sel.nth !== undefined ? { nth: sel.nth } : {}), body } as Selector;
     case "ofFace": {
       const fp = innerFp(sel.face);
-      if (!issued.has("face", body, fp)) refuse("unknownReference", `${path}.sel.face is not a face reference this app handed out`, { at, fix: FIX_QUERY });
+      if (!issued.has("face", body, fp)) notIssued("face", fp, `${path}.sel.face`);
       return { kind: "edge", by: "ofFace", face: fp as FaceFingerprint, body };
     }
     case "tangentChain": {
       const fp = innerFp(sel.seed);
-      if (!issued.has("edge", body, fp)) refuse("unknownReference", `${path}.sel.seed is not an edge reference this app handed out`, { at, fix: FIX_QUERY });
+      if (!issued.has("edge", body, fp)) notIssued("edge", fp, `${path}.sel.seed`);
       return { kind: "edge", by: "tangentChain", seed: fp as EdgeFingerprint, body };
     }
     case "normal":
@@ -163,6 +183,16 @@ export async function preflight(
         { at, fix: FIX_QUERY, details: { match: res?.match, diagnostics: res?.diagnostics } });
     }
     if (!res!.count) refuse("unknownReference", `${u.field} matches nothing on the model as it is now`, { at, fix: FIX_QUERY });
+    // A match that only resolved by falling back to the nearest candidate: the
+    // geometry it was taken from has changed (an edit since geom_query). It
+    // may well bind the right entity, but nothing says so, and an edit is not
+    // the place to find out.
+    const lossy = (Array.isArray(res!.diagnostics) ? res!.diagnostics : []).some((d) => (d as { lossy?: boolean }).lossy);
+    if (lossy) {
+      refuse("staleReference", `${u.field} was taken from the model before it changed, and now only resolves to its nearest candidate`, {
+        at, fix: "call geom_query again and pass the reference it returns now", details: { diagnostics: res!.diagnostics },
+      });
+    }
     for (const e of res!.entities ?? []) issued.noteEntity(e);
     return { op: u.op, field: u.field, count: res!.count!, refs: res!.entities ?? [] };
   });
