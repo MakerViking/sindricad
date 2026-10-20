@@ -1210,6 +1210,19 @@ export interface CadDocument {
    *  Display only: never part of what is built (effectiveDoc leaves them out),
    *  and the image itself is not in here, only its content hash. */
   canvases?: CanvasRef[];
+  /** Which features an AI agent made (feature id → who and when), for the
+   *  "made by" badge. Display only: the build never reads it. Kept IN the
+   *  document like viewOverrides rather than in a store overlay, so undo takes
+   *  it back with its feature: feature ids are reused (DocumentStore.nextId),
+   *  and an overlay would badge the human's next feature as the agent's. */
+  agentProvenance?: Record<string, AgentProvenance>;
+}
+
+/** Who made a feature, when an agent did: the MCP client's self-reported name
+ *  (display only, never a security boundary) and an ISO time. */
+export interface AgentProvenance {
+  client: string;
+  at: string;
 }
 
 /** The image formats a canvas takes, by the suffix its bytes are stored under
