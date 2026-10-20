@@ -11,10 +11,19 @@
 //!                         ◀──── JSON line ────             ◀── agent_result ──
 //! ```
 //!
-//! READ-ONLY BY CONSTRUCTION. This layer forwards a tool name and parameters and
-//! returns what the frontend hands back; there is no mutation verb in the
-//! protocol and no path into `DocumentStore.mutate()`. That is what collapses
-//! most of the security surface — a read-only agent cannot wreck a document.
+//! READS ALWAYS, EDITS ONLY WHEN THE USER SAID SO. This layer forwards a tool
+//! name and parameters and returns what the frontend hands back. Write tools
+//! exist (`WRITE_TOOLS`: apply, undo, redo, approval wait, save, export), and
+//! every write is DECIDED in the webview's policy layer, which has the document
+//! and so is the only place that can tell "adds a feature" from "rewrites the
+//! user's own work" and ask for approval. This layer is the SECOND wall: while
+//! the user has not turned on "Let AI agents edit documents" it refuses every
+//! write tool by name, before the webview hears about it, so an edit cannot get
+//! through on a webview bug alone. The toggle lives here, in Rust, for that
+//! reason, and Stop (`agent_stop`) turns it off as well as rotating the token.
+//!
+//! Every write the webview runs is appended to `audit.jsonl` (`agent_audit`); the
+//! webview builds the record and keeps parameter values, names and keys out of it.
 //!
 //! **Why a socket and not loopback HTTP.** The Figma `127.0.0.1:3845` shape
 //! produced MCP Inspector CVE-2025-49596. Origin validation does not save you:
@@ -55,6 +64,26 @@ const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// The event the webview listens on, and the command it answers with.
 const REQUEST_EVENT: &str = "agent://request";
 
+/// The tools that change something: the document, or a file on disk. Refused by
+/// name here while agent edits are off (see `write_wall`). `approval.wait` is on
+/// the list because an approved wait RUNS the parked edit.
+///
+/// A new write tool in the webview's schema has to be added here too, or it is
+/// guarded by the webview alone. Keep the two lists in step.
+const WRITE_TOOLS: &[&str] = &["doc.apply", "doc.undo", "doc.redo", "approval.wait", "doc.save", "doc.export"];
+
+/// The longest client name kept, in characters. It is a label on a badge and in
+/// the audit log, not a place for a paragraph.
+const MAX_CLIENT_CHARS: usize = 64;
+
+/// One audit line, at most. A record is a handful of ids and codes; anything this
+/// size is a bug in the webview (or parameter values that must not be logged).
+const MAX_AUDIT_LINE: usize = 8 * 1024;
+
+/// Past this the log is rotated to `audit.1.jsonl`, keeping one older generation:
+/// a log that grows without bound on a machine left running is its own problem.
+const MAX_AUDIT_BYTES: u64 = 5 * 1024 * 1024;
+
 #[derive(Debug, Deserialize)]
 struct WireRequest {
     token: String,
@@ -65,6 +94,12 @@ struct WireRequest {
     tool: String,
     #[serde(default)]
     params: Value,
+    /// The MCP client's own name for itself (`clientInfo.name`), as the shim
+    /// heard it. SELF-REPORTED: anything can claim to be "Claude Code", so this
+    /// is a label for the badge and the audit log and never a security boundary.
+    /// Absent from an older shim, which is fine.
+    #[serde(default)]
+    client: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,23 +111,33 @@ struct RequestEvent {
     /// "Let AI agents edit documents", read HERE for every request: this side
     /// owns the setting, so the webview never decides it on its own.
     writes: bool,
+    /// The client name after `clean_client`, or null. Display and provenance only.
+    client: Option<String>,
 }
 
 pub struct AgentIpc {
-    token: String,
+    /// Behind a lock because Stop ROTATES it. `serve` reads the current value for
+    /// every line, so a connection that authenticated before Stop cannot keep
+    /// sending on the old token.
+    token: Mutex<String>,
     seq: AtomicU64,
     pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     handshake: PathBuf,
+    /// What the handshake's `socket` field says: the socket path, or the pipe
+    /// name on Windows. Kept rather than recomputed, because the pipe name is
+    /// built from the ORIGINAL token and has to survive a rotation unchanged.
+    address: String,
     /// The socket file to remove on exit (None for a Windows pipe, which goes
     /// with its last handle). Not always beside the handshake: see socket_path.
     socket: Option<PathBuf>,
 }
 
 /// The Settings toggle "Let AI agents edit documents" (off by default). Owned by
-/// Rust, not the webview, because the broker has to read it too: once there are
-/// write tools it refuses them here when the toggle is off, as a second wall that
-/// does not depend on the webview being honest. Managed whether or not the
-/// bridge itself starts, so the Settings dialog always has something to ask.
+/// Rust, not the webview, because the broker has to read it too: it refuses the
+/// write tools here when the toggle is off (`write_wall`), as a second wall that
+/// does not depend on the webview being honest, and Stop turns it off from here.
+/// Managed whether or not the bridge itself starts, so the Settings dialog
+/// always has something to ask.
 pub struct AgentSettings {
     writes: AtomicBool,
     /// None when the app data folder could not be made: the toggle then stays
@@ -150,6 +195,208 @@ fn load_settings(app: &AppHandle) -> AgentSettings {
     AgentSettings { writes: AtomicBool::new(on), path }
 }
 
+/// Unicode's format characters (general category Cf, as of Unicode 15.1):
+/// invisible, and some of them REORDER the text around them. A client name with
+/// U+202E in it would read backwards on the badge, so "edoC edualC" can show as
+/// whatever an attacker likes. Spelled out because the std library has no
+/// category table and a crate for one table is not worth an ungated dependency.
+const FORMAT_CHARS: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x180E, 0x180E),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
+
+fn is_format_char(c: char) -> bool {
+    let c = c as u32;
+    FORMAT_CHARS.iter().any(|&(lo, hi)| (lo..=hi).contains(&c))
+}
+
+/// The client's self-reported name, made safe to show: controls (Cc) and format
+/// characters (Cf, the bidi overrides among them) dropped, any run of whitespace
+/// one space, trimmed, at most 64 characters (cut by CHARACTER: a byte cut can
+/// land inside one). Nothing left means no name at all.
+///
+/// Whitespace is turned into a space BEFORE controls are dropped, so a tab
+/// between two words separates them instead of gluing them together.
+fn clean_client(raw: Option<&str>) -> Option<String> {
+    let kept: String = raw?
+        .chars()
+        .filter_map(|c| {
+            if c.is_whitespace() {
+                Some(' ')
+            } else if c.is_control() || is_format_char(c) {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+    let collapsed = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    let capped: String = collapsed.chars().take(MAX_CLIENT_CHARS).collect();
+    let name = capped.trim_end();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The second wall: a write tool while agent edits are off gets this refusal,
+/// and the webview never hears of it. None means "not this wall's business"
+/// (a read, or edits are on); the webview's policy still decides every write.
+fn write_wall(tool: &str, writes: bool) -> Option<Value> {
+    if writes || !WRITE_TOOLS.contains(&tool) {
+        return None;
+    }
+    Some(err(
+        "writesDisabled",
+        "agents may not edit documents on this machine: the user can turn on \"Let AI agents edit documents\" in Settings",
+    ))
+}
+
+/// The kill switch: the chip's Stop. In this order, because each step closes a
+/// door the next one would otherwise leave open:
+///
+///  1. Agent edits OFF, and saved off. Rotating the token alone disconnects
+///     nobody: the shim re-reads the handshake on every call, so it would simply
+///     pick up the new token and carry on editing.
+///  2. A new token, written to the handshake. Anything holding the old one (a
+///     connection mid-conversation, a copy of the old file) is refused from the
+///     next line on.
+///  3. Every request still waiting on the webview is answered "stopped", so no
+///     client hangs on a Stop and nothing parked finishes after it.
+///
+/// Every step is attempted even when an earlier one fails: a kill switch that
+/// stops halfway because a settings file was read-only is worse than one that
+/// does what it can and says what it could not.
+#[tauri::command]
+pub fn agent_stop(app: AppHandle) -> Result<(), String> {
+    let mut failures: Vec<String> = Vec::new();
+
+    if let Some(settings) = app.try_state::<AgentSettings>() {
+        // The atomic first: it is what every request reads, and it cannot fail.
+        settings.writes.store(false, Ordering::SeqCst);
+        if let Some(path) = &settings.path {
+            if let Err(e) = save_writes_enabled(path, false) {
+                failures.push(format!("edits are off now, but could not be saved off ({e})"));
+            }
+        }
+    }
+
+    let Some(state) = app.try_state::<AgentIpc>() else {
+        // No bridge, so no token to rotate and nothing parked. Edits are off.
+        println!("[agent] stopped by the user: edits off (the bridge was not running)");
+        return if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) };
+    };
+
+    let token = random_token();
+    // In memory FIRST: from this line on the old token is refused, whether or not
+    // the file below can be written. If it cannot, agents stay locked out until
+    // a restart, which is the safe way for a kill switch to fail.
+    *state.token.lock().unwrap_or_else(|e| e.into_inner()) = token.clone();
+    match handshake_body(&state.address, &token, std::process::id()) {
+        Ok(body) => {
+            if let Err(e) = write_handshake(&state.handshake, &body) {
+                failures.push(format!("the old token is refused, but the new handshake could not be written ({e})"));
+            }
+        }
+        Err(e) => failures.push(format!("the old token is refused, but the new handshake could not be built ({e})")),
+    }
+
+    let parked: Vec<oneshot::Sender<Value>> = {
+        let mut map = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        map.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in parked {
+        // A dropped receiver means that request already timed out; nothing to tell.
+        let _ = tx.send(err("stopped", "the user stopped agent access"));
+    }
+
+    println!("[agent] stopped by the user: edits off, token rotated");
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        eprintln!("[agent] stop was incomplete: {}", failures.join("; "));
+        Err(failures.join("; "))
+    }
+}
+
+/// Append one record to `<app data>/agent/audit.jsonl`. The webview builds it
+/// (time, client, tool, op kinds and ids, result, approval decision) and keeps
+/// parameter values, names and keys out; this side only writes it down safely.
+#[tauri::command]
+pub fn agent_audit(app: AppHandle, record: Value) -> Result<(), String> {
+    let dir = agent_dir(&app)?;
+    append_audit(&dir, &record)
+}
+
+/// The audit log's writer, kept free of Tauri so it can be tested on a real
+/// filesystem: one compact JSON line per record, refused past 8 KiB, the log
+/// rotated past 5 MiB, and owner-only from the moment it exists.
+fn append_audit(dir: &Path, record: &Value) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut line = serde_json::to_string(record).map_err(|e| e.to_string())?;
+    if line.len() > MAX_AUDIT_LINE {
+        return Err(format!("audit record too large ({} bytes, at most {MAX_AUDIT_LINE})", line.len()));
+    }
+    line.push('\n');
+
+    let path = dir.join("audit.jsonl");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_AUDIT_BYTES {
+            // Renamed OVER the older generation, so there is only ever one.
+            std::fs::rename(&path, dir.join("audit.1.jsonl")).map_err(|e| format!("rotating {path:?}: {e}"))?;
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true).create(true);
+    // The mode is set in the same syscall that creates the file, so the log is
+    // never briefly readable by others (the write_handshake rule).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&path).map_err(|e| format!("{path:?}: {e}"))?;
+
+    // `mode` only applies on CREATE: a log that already exists keeps whatever it
+    // had (an older build, a restore from backup, a hand edit). Narrow it, and
+    // say so either way rather than leave a silent hole.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match f.metadata() {
+            Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
+                let was = meta.permissions().mode() & 0o777;
+                match f.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                    Ok(()) => eprintln!("[agent] narrowed {path:?} from {was:o} to 600"),
+                    Err(e) => eprintln!("[agent] WARNING: {path:?} is {was:o} and could not be narrowed to 600: {e}"),
+                }
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[agent] WARNING: cannot read the mode of {path:?}: {e}"),
+        }
+    }
+
+    f.write_all(line.as_bytes()).map_err(|e| format!("{path:?}: {e}"))
+}
+
 impl AgentIpc {
     /// Park a slot for one in-flight request and return its key + receiver.
     fn park(&self) -> (u64, oneshot::Receiver<Value>) {
@@ -188,17 +435,24 @@ pub fn agent_result(state: tauri::State<'_, AgentIpc>, seq: u64, payload: Value)
 }
 
 /// Hand one request to the webview and wait for its answer.
-async fn dispatch(app: &AppHandle, tool: String, params: Value) -> Value {
+async fn dispatch(app: &AppHandle, client: Option<String>, tool: String, params: Value) -> Value {
     let Some(state) = app.try_state::<AgentIpc>() else {
         return err("bridgeUnavailable", "the agent bridge is not running");
     };
-    let (seq, rx) = state.park();
+    // Read ONCE: the wall below and the webview's policy must judge this request
+    // by the same answer, even if the user flips the toggle mid-request.
     let writes = app
         .try_state::<AgentSettings>()
         .map(|s| s.writes.load(Ordering::SeqCst))
         .unwrap_or(false);
+    // Before parking or emitting anything: a refused write leaves no slot behind
+    // and the webview never sees it.
+    if let Some(refusal) = write_wall(&tool, writes) {
+        return refusal;
+    }
+    let (seq, rx) = state.park();
 
-    if app.emit(REQUEST_EVENT, RequestEvent { seq, tool, params, writes }).is_err() {
+    if app.emit(REQUEST_EVENT, RequestEvent { seq, tool, params, writes, client }).is_err() {
         state.abandon(seq);
         return err("bridgeUnavailable", "the app window is not accepting requests");
     }
@@ -271,6 +525,20 @@ fn agent_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// The handshake file's contents. ONE builder for the Unix socket, the Windows
+/// pipe and a Stop's rotation, so the three cannot drift into writing different
+/// shapes: rotation must change the token and nothing else, or the shim would
+/// go looking for an address that is not there.
+fn handshake_body(address: &str, token: &str, pid: u32) -> Result<String, String> {
+    serde_json::to_string_pretty(&json!({
+        "version": 1,
+        "socket": address, // the address to connect to: a socket path or a pipe name
+        "token": token,
+        "pid": pid,
+    }))
+    .map_err(|e| e.to_string())
+}
+
 /// Write the handshake file so it is NEVER briefly world-readable.
 ///
 /// `create_new(true)` + `.mode(0o600)` sets the permissions in the same syscall
@@ -308,6 +576,13 @@ fn write_handshake(path: &PathBuf, body: &str) -> std::io::Result<()> {
     }
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     f.write_all(body.as_bytes())
+}
+
+/// Neither Unix nor Windows: there is no bridge, so nothing to write. Here only
+/// so Stop compiles everywhere `setup` does.
+#[cfg(not(any(unix, windows)))]
+fn write_handshake(_path: &PathBuf, _body: &str) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no agent bridge on this platform"))
 }
 
 /// Start the broker. Best-effort: a failure here costs the agent bridge, not the
@@ -386,21 +661,17 @@ fn setup(app: &AppHandle) -> Result<PathBuf, String> {
     let sock = socket_path(&dir, private_runtime_dir().as_deref(), std::process::id())?;
     let handshake = dir.join("handshake.json");
     let token = random_token();
+    let address = sock.to_string_lossy().into_owned();
 
-    let body = serde_json::to_string_pretty(&json!({
-        "version": 1,
-        "socket": sock.to_string_lossy(),
-        "token": token,
-        "pid": std::process::id(),
-    }))
-    .map_err(|e| e.to_string())?;
+    let body = handshake_body(&address, &token, std::process::id())?;
     write_handshake(&handshake, &body).map_err(|e| format!("handshake {handshake:?}: {e}"))?;
 
     app.manage(AgentIpc {
-        token,
+        token: Mutex::new(token),
         seq: AtomicU64::new(1),
         pending: Mutex::new(HashMap::new()),
         handshake: handshake.clone(),
+        address,
         socket: Some(sock.clone()),
     });
 
@@ -513,9 +784,11 @@ where
             }
         };
 
+        // The CURRENT token, every line: after a Stop the old one is refused
+        // even on a connection that authenticated with it a moment ago.
         let authed = app
             .try_state::<AgentIpc>()
-            .map(|s| token_eq(&s.token, &req.token))
+            .map(|s| token_eq(&s.token.lock().unwrap_or_else(|e| e.into_inner()), &req.token))
             .unwrap_or(false);
         if !authed {
             // Say nothing about WHY beyond "bad token", and close. An
@@ -529,8 +802,9 @@ where
 
         let app2 = app.clone();
         let out2 = out.clone();
+        let client = clean_client(req.client.as_deref());
         tauri::async_runtime::spawn(async move {
-            let mut reply = dispatch(&app2, req.tool, req.params).await;
+            let mut reply = dispatch(&app2, client, req.tool, req.params).await;
             // The frontend answers with the body only; the envelope is ours, and
             // the client's id goes back untouched.
             if let Some(obj) = reply.as_object_mut() {
@@ -566,15 +840,13 @@ fn setup(app: &AppHandle) -> Result<PathBuf, String> {
     // A per-launch name, so a stale pipe from a crashed instance can never be
     // mistaken for this one. Unlike a Unix socket there is no file to unlink:
     // a named pipe disappears with its last handle.
+    //
+    // Built from the token at launch and NEVER rebuilt: a Stop rotates the token
+    // but keeps this name (AgentIpc.address), because the pipe already exists
+    // under it and the handshake goes on pointing at it.
     let pipe = format!(r"\\.\pipe\sindricad-agent-{}-{}", std::process::id(), &token[..16]);
 
-    let body = serde_json::to_string_pretty(&json!({
-        "version": 1,
-        "socket": pipe,           // same field: "the address to connect to"
-        "token": token,
-        "pid": std::process::id(),
-    }))
-    .map_err(|e| e.to_string())?;
+    let body = handshake_body(&pipe, &token, std::process::id())?;
     write_handshake(&handshake, &body).map_err(|e| format!("handshake {handshake:?}: {e}"))?;
 
     // Built before anything is advertised: without it the pipe would get the
@@ -583,10 +855,11 @@ fn setup(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("cannot restrict the agent pipe to this user: {e}"))?;
 
     app.manage(AgentIpc {
-        token,
+        token: Mutex::new(token),
         seq: AtomicU64::new(1),
         pending: Mutex::new(HashMap::new()),
         handshake: handshake.clone(),
+        address: pipe.clone(),
         socket: None,
     });
 
@@ -808,8 +1081,198 @@ mod tests {
 
     #[test]
     fn a_request_carries_the_toggle_to_the_webview() {
-        let ev = RequestEvent { seq: 3, tool: "build.status".into(), params: json!({}), writes: false };
+        let ev = RequestEvent { seq: 3, tool: "build.status".into(), params: json!({}), writes: false, client: None };
         assert_eq!(serde_json::to_value(&ev).unwrap()["writes"], false);
+    }
+
+    #[test]
+    fn a_request_carries_the_client_to_the_webview() {
+        let ev = RequestEvent {
+            seq: 4,
+            tool: "doc.apply".into(),
+            params: json!({}),
+            writes: true,
+            client: Some("Claude Code".into()),
+        };
+        assert_eq!(serde_json::to_value(&ev).unwrap()["client"], "Claude Code");
+        let anon = RequestEvent { client: None, ..ev };
+        assert_eq!(serde_json::to_value(&anon).unwrap()["client"], Value::Null);
+    }
+
+    #[test]
+    fn the_wire_request_reads_an_optional_client() {
+        let with: WireRequest =
+            serde_json::from_str(r#"{"token":"t","id":1,"tool":"doc.read","client":"opencode"}"#).unwrap();
+        assert_eq!(with.client.as_deref(), Some("opencode"));
+        // an older shim sends no client at all, and must keep working
+        let without: WireRequest = serde_json::from_str(r#"{"token":"t","id":1,"tool":"doc.read"}"#).unwrap();
+        assert_eq!(without.client, None);
+    }
+
+    // --- client name -----------------------------------------------------------
+
+    #[test]
+    fn a_client_name_loses_controls_and_bidi_tricks() {
+        assert_eq!(clean_client(Some("Claude Code")).as_deref(), Some("Claude Code"));
+        // controls go; a tab or newline is whitespace and collapses with its neighbours
+        assert_eq!(clean_client(Some("  Claude\t\n Code\u{0}\u{7}\u{1b}[31m ")).as_deref(), Some("Claude Code[31m"));
+        // DEL and the C1 range go too; NEL (U+0085) is a line break, so a space
+        assert_eq!(clean_client(Some("a\u{7f}b\u{85}c\u{9f}d")).as_deref(), Some("ab cd"));
+        // a right-to-left override would make the badge read backwards ("edoC")
+        assert_eq!(clean_client(Some("\u{202e}edoC\u{202c}")).as_deref(), Some("edoC"));
+        assert_eq!(
+            clean_client(Some("x\u{200b}\u{200d}\u{200f}\u{2066}\u{2069}\u{feff}\u{ad}\u{e0041}y")).as_deref(),
+            Some("xy")
+        );
+    }
+
+    #[test]
+    fn a_client_name_is_capped_by_characters_not_bytes() {
+        let long = "é".repeat(100); // 2 bytes each: a byte cap would cut a char in half
+        let got = clean_client(Some(&long)).unwrap();
+        assert_eq!(got.chars().count(), 64);
+        // and a cut that lands on a space does not leave it trailing
+        let spaced = format!("{} tail", "a".repeat(63));
+        assert_eq!(clean_client(Some(&spaced)).unwrap(), "a".repeat(63));
+    }
+
+    #[test]
+    fn an_empty_client_name_is_no_client() {
+        assert_eq!(clean_client(None), None);
+        assert_eq!(clean_client(Some("")), None);
+        assert_eq!(clean_client(Some(" \t\n ")), None);
+        assert_eq!(clean_client(Some("\u{202e}\u{200b}\u{0}")), None);
+    }
+
+    // --- the write-name wall ---------------------------------------------------
+
+    #[test]
+    fn every_write_tool_is_refused_while_edits_are_off() {
+        for tool in WRITE_TOOLS {
+            let refusal = write_wall(tool, false).unwrap_or_else(|| panic!("{tool} got through with edits off"));
+            assert_eq!(refusal["ok"], false);
+            assert_eq!(refusal["error"]["code"], "writesDisabled", "{tool}");
+            let msg = refusal["error"]["message"].as_str().unwrap();
+            assert!(msg.contains("Let AI agents edit documents"), "{msg}");
+        }
+        for tool in ["doc.apply", "doc.undo", "doc.redo", "approval.wait", "doc.save", "doc.export"] {
+            assert!(WRITE_TOOLS.contains(&tool), "{tool} must be on the wall");
+        }
+    }
+
+    #[test]
+    fn write_tools_pass_the_wall_while_edits_are_on() {
+        for tool in WRITE_TOOLS {
+            assert!(write_wall(tool, true).is_none(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_read_tool_is_never_refused_by_the_wall() {
+        for tool in ["doc.read", "geom.query", "geom.measure", "build.status", "sindri.schema", "agent.tools"] {
+            assert!(write_wall(tool, false).is_none(), "{tool}");
+            assert!(write_wall(tool, true).is_none(), "{tool}");
+        }
+    }
+
+    // --- handshake body --------------------------------------------------------
+
+    #[test]
+    fn rotating_the_token_changes_only_the_token() {
+        let a: Value = serde_json::from_str(&handshake_body("/run/x/sock", "aaaa", 4242).unwrap()).unwrap();
+        let b: Value = serde_json::from_str(&handshake_body("/run/x/sock", "bbbb", 4242).unwrap()).unwrap();
+        assert_eq!(a["token"], "aaaa");
+        assert_eq!(b["token"], "bbbb");
+        assert_eq!(a["socket"], "/run/x/sock");
+        assert_eq!(a["pid"], 4242);
+        assert_eq!(a["version"], 1);
+        let (mut a, mut b) = (a, b);
+        a.as_object_mut().unwrap().remove("token");
+        b.as_object_mut().unwrap().remove("token");
+        assert_eq!(a, b, "anything but the token moved");
+    }
+
+    // --- audit log -------------------------------------------------------------
+
+    fn audit_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sindri-agent-audit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_audit_record_is_one_compact_line() {
+        let dir = audit_dir("lines");
+        append_audit(&dir, &json!({ "tool": "doc.apply", "result": "ok" })).unwrap();
+        append_audit(&dir, &json!({ "tool": "doc.undo", "result": "ok" })).unwrap();
+        let text = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(serde_json::from_str::<Value>(lines[1]).unwrap()["tool"], "doc.undo");
+        assert!(!lines[0].contains(": "), "compact, not pretty: {}", lines[0]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_audit_log_is_owner_only_and_a_loose_one_is_narrowed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = audit_dir("mode");
+        let path = dir.join("audit.jsonl");
+        append_audit(&dir, &json!({ "tool": "doc.apply" })).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "created at {mode:o}");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        append_audit(&dir, &json!({ "tool": "doc.undo" })).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a 0644 log must be narrowed, got {mode:o}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2, "and nothing lost");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_audit_log_rotates_past_5_mib_and_keeps_one_older_generation() {
+        let dir = audit_dir("rotate");
+        let path = dir.join("audit.jsonl");
+        let big = vec![b'x'; (MAX_AUDIT_BYTES + 1) as usize];
+
+        // at exactly the limit nothing rotates
+        std::fs::write(&path, &big[..MAX_AUDIT_BYTES as usize]).unwrap();
+        append_audit(&dir, &json!({ "n": 0 })).unwrap();
+        assert!(!dir.join("audit.1.jsonl").exists(), "rotated at the limit, not past it");
+
+        std::fs::write(&path, &big).unwrap();
+        append_audit(&dir, &json!({ "n": 1 })).unwrap();
+        assert_eq!(std::fs::metadata(dir.join("audit.1.jsonl")).unwrap().len(), big.len() as u64);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"n\":1}\n");
+
+        // a second rotation replaces the older generation rather than adding one
+        std::fs::write(&path, &big).unwrap();
+        append_audit(&dir, &json!({ "n": 2 })).unwrap();
+        let mut names: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["audit.1.jsonl", "audit.jsonl"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"n\":2}\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_oversized_audit_record_is_refused_and_nothing_is_written() {
+        let dir = audit_dir("oversize");
+        let huge = json!({ "tool": "doc.apply", "pad": "y".repeat(MAX_AUDIT_LINE) });
+        let e = append_audit(&dir, &huge).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        assert!(!dir.join("audit.jsonl").exists(), "a refused record must not create the log");
+
+        // and one that fits exactly is written
+        let pad = MAX_AUDIT_LINE - r#"{"p":""}"#.len();
+        append_audit(&dir, &json!({ "p": "z".repeat(pad) })).unwrap();
+        let len = std::fs::metadata(dir.join("audit.jsonl")).unwrap().len();
+        assert_eq!(len as usize, MAX_AUDIT_LINE + 1, "the line plus its newline");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     // --- socket path ---------------------------------------------------------

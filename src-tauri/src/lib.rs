@@ -360,7 +360,9 @@ pub fn run() {
         spacemouse::spacemouse_inventory,
         agent_ipc::agent_result,
         agent_ipc::agent_writes_get,
-        agent_ipc::agent_writes_set
+        agent_ipc::agent_writes_set,
+        agent_ipc::agent_stop,
+        agent_ipc::agent_audit
     ]);
     #[cfg(not(feature = "rust-geom"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -409,7 +411,9 @@ pub fn run() {
         spacemouse::spacemouse_inventory,
         agent_ipc::agent_result,
         agent_ipc::agent_writes_get,
-        agent_ipc::agent_writes_set
+        agent_ipc::agent_writes_set,
+        agent_ipc::agent_stop,
+        agent_ipc::agent_audit
     ]);
 
     let app = builder
