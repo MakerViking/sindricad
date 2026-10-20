@@ -18,17 +18,30 @@ export interface ChoiceOption<T extends string> {
 // "e" -> Extrude) can't fire underneath an awaiting modal (Mirror, Split,
 // Combine, Revolve, Sweep, Primitive, Pattern, Section axis-pick, ...).
 let openModals = 0;
+/** What each open modal is, innermost last, so an agent told to wait can be
+ *  told for what ("the welcome screen"): the title a choose() shows, or the
+ *  name a modal built elsewhere gave pushModal. Kept beside the counter, which
+ *  stays the one thing anything decides on. */
+const modalNames: string[] = [];
 export function isChoiceOpen(): boolean {
   return openModals > 0;
 }
 
+/** The innermost open modal's name, or null when none is open. */
+export function openModalName(): string | null {
+  return openModals > 0 ? (modalNames[modalNames.length - 1] ?? null) : null;
+}
+
 /** For modals built outside this module (welcome screen, sign-in, publish form):
- *  count them in the same gate so global shortcuts stay blocked underneath. */
-export function pushModal(): void {
+ *  count them in the same gate so global shortcuts stay blocked underneath.
+ *  `name` says what it is, for an agent that has to wait for it. */
+export function pushModal(name = ""): void {
   openModals++;
+  modalNames.push(name);
 }
 export function popModal(): void {
   openModals = Math.max(0, openModals - 1);
+  modalNames.pop();
 }
 
 export function choose<T extends string>(
@@ -36,7 +49,7 @@ export function choose<T extends string>(
   options: ChoiceOption<T>[],
 ): Promise<T | null> {
   return new Promise((resolve) => {
-    openModals++;
+    pushModal(title);
     const backdrop = document.createElement("div");
     backdrop.className = "choice-backdrop";
 
@@ -107,7 +120,7 @@ export function choose<T extends string>(
 
     function done(value: T | null) {
       window.removeEventListener("keydown", onKey, true);
-      openModals--;
+      popModal();
       backdrop.remove();
       resolve(value);
     }
@@ -124,7 +137,7 @@ export function chooseMulti<T extends string>(
 ): Promise<T[] | null> {
   const min = opts.min ?? 1;
   return new Promise((resolve) => {
-    openModals++;
+    pushModal(title);
     const backdrop = document.createElement("div");
     backdrop.className = "choice-backdrop";
     const card = document.createElement("div");
@@ -201,7 +214,7 @@ export function chooseMulti<T extends string>(
 
     function done(value: T[] | null) {
       window.removeEventListener("keydown", onKey, true);
-      openModals--;
+      popModal();
       backdrop.remove();
       resolve(value);
     }

@@ -44,8 +44,19 @@ const EXTRA_FIELDS: Partial<Record<Feature["type"], Record<string, FieldSpec>>> 
   patternCircular: { axis: { enum: ["X", "Y", "Z"] } },
 };
 
-/** The agent's name for a field the document stores under another one. */
-const STORED_AS: Record<string, string> = { openFaces: "faces" };
+/** The agent's name for a field the document stores under another one: a
+ *  shell's `faces` are the faces it leaves OPEN, which the bare name hides. */
+const STORED_AS: Partial<Record<Feature["type"], Record<string, string>>> = { shell: { openFaces: "faces" } };
+
+/** The document's key for an agent's field name on a `type` feature. */
+export const storedField = (type: Feature["type"], field: string): string => STORED_AS[type]?.[field] ?? field;
+
+/** The agent's name for a document key, so doc_read shows each field under
+ *  the name feature.set takes. */
+export function agentField(type: Feature["type"], stored: string): string {
+  for (const [agent, key] of Object.entries(STORED_AS[type] ?? {})) if (key === stored) return agent;
+  return stored;
+}
 
 export function settableFields(f: Feature): Record<string, FieldSpec> {
   const out: Record<string, FieldSpec> = {};
@@ -272,7 +283,7 @@ function setFields(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.set"
     }
     const value = o.fields[key];
     const cur = draft.features[index]!;
-    const stored = STORED_AS[key] ?? key;
+    const stored = storedField(f.type, key);
     const was = (cur as unknown as Record<string, unknown>)[stored];
     let changed = false;
     if (s === "length" || s === "angle" || s === "count") {

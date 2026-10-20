@@ -548,6 +548,17 @@ def test_limit_zero_is_refused_not_quietly_defaulted():
     print(PASS, "limit is 1..5000; 0 refuses instead of meaning 200")
 
 
+def test_an_axis_outside_xyz_is_refused_by_name():
+    """A cold agent asked for `"axis":"z"` and got `badRequest` with the whole
+    message `'z'`: the resolver's raw KeyError. Say which values work."""
+    low = _q(BOX, {"id": "q", "kind": "edge", "sel": {"kind": "edge", "by": "axis", "axis": "z"}})[0]
+    assert not low["ok"] and low["code"] == "badRequest", low
+    assert '"X", "Y" or "Z"' in low["error"], low["error"]
+    fine = _q(BOX, {"id": "q", "kind": "edge", "sel": {"kind": "edge", "by": "axis", "axis": "Z"}})[0]
+    assert fine["ok"] and fine["count"] == 4, fine
+    print(PASS, "an axis outside X/Y/Z is refused with the values that work")
+
+
 def main():
     print("Query-op tests")
     test_a_returned_reference_survives_a_mutation()
@@ -574,6 +585,7 @@ def main():
     test_offace_and_tangentchain_take_the_reference_query_returns()
     test_stray_selector_keys_are_refused_like_stray_predicates()
     test_limit_zero_is_refused_not_quietly_defaulted()
+    test_an_axis_outside_xyz_is_refused_by_name()
     print("ALL PASS")
 
 

@@ -202,8 +202,9 @@ export const TOOLS: ToolDef[] = [
     name: "build.status",
     description:
       "Whether a rebuild is in flight, the current error if any, body count, `generation` (bumped by every edit, " +
-      "yours or the user's; pass it to doc_apply as ifGeneration) and `revision` (a digest of the built model; " +
-      "equal revisions = the same model). `waitFor`: a generation to wait for, up to 45 s.",
+      "yours or the user's; pass it to doc_apply as ifGeneration), `revision` (a digest of the built model; " +
+      "equal revisions = the same model) and `userBusy` (what the user has open, which refuses edits until they " +
+      "close it, or null). `waitFor`: a generation to wait for, up to 45 s.",
     inputSchema: { type: "object", properties: { waitFor: { type: "integer", minimum: 0 } }, additionalProperties: false },
     write: false,
     annotations: RO,
@@ -247,7 +248,8 @@ export const TOOLS: ToolDef[] = [
     name: "geom.query",
     description:
       "Which faces or edges match a description, returned as references you can pass to doc_apply and view_show " +
-      "verbatim. See sindri_schema for the item shape and the selector forms.",
+      "verbatim. See sindri_schema for the item shape and the selector forms. One bad item does not fail the " +
+      "call: check each result's `ok` and `count`, not only whether the call errored.",
     inputSchema: {
       type: "object",
       properties: { items: { type: "array", items: { type: "object" }, maxItems: 64 } },

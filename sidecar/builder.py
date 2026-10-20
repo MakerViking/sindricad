@@ -29997,6 +29997,11 @@ def query_geometry(document, items, prefix=False, strict=True):
                     "query: `sel` has " + ", ".join("`%s`" % k for k in stray)
                     + ", which its selector form does not read (call sindri.schema"
                     " for each form's keys)", ERR.BAD_REQUEST)
+            # The resolver indexes its axis table with this, and a lowercase "z"
+            # surfaced as the bare KeyError text "'z'".
+            for one in (item.get("sel") if isinstance(item.get("sel"), list) else [item.get("sel")]):
+                if isinstance(one, dict) and one.get("by") == "axis" and one.get("axis") not in ("X", "Y", "Z"):
+                    raise GeomError('query: `axis` must be "X", "Y" or "Z", got %r' % (one.get("axis"),), ERR.BAD_REQUEST)
             # 0 is a value, not "unset": `or 200` read it as the default.
             limit = item.get("limit")
             limit = 200 if limit is None else int(limit)

@@ -100,7 +100,7 @@ export async function publishToTinkerAtlas(
 
 function publishForm(defaultTitle: string): Promise<PublishMeta | null> {
   return new Promise((resolve) => {
-    pushModal();
+    pushModal("the TinkerAtlas publish form"); // i18n-ignore what an agent is told it waits for
     const backdrop = document.createElement("div");
     backdrop.className = "choice-backdrop";
     const card = document.createElement("div");

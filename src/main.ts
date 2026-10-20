@@ -50,7 +50,7 @@ import { openSignInDialog, signOutFlow } from "./tinkeratlas/account";
 import { publishToTinkerAtlas } from "./tinkeratlas/publish";
 import { currentAccount } from "./tinkeratlas/client";
 import { Menubar, dismissContextMenu } from "./ui/menu";
-import { choose, isChoiceOpen, type ChoiceOption } from "./ui/choice";
+import { choose, isChoiceOpen, openModalName, type ChoiceOption } from "./ui/choice";
 import { toast, warningToast } from "./ui/toast";
 import { StallNotice, wireImportStallNotice } from "./ui/stallNotice";
 import { hiddenBodiesCue } from "./ui/hiddenBodiesCue";
@@ -942,14 +942,16 @@ function toolBusy(): boolean {
 /** What toolBusy() is true about, in a word an agent can act on ("sketch",
  *  "dialog"), or null. Only for saying so: toolBusy decides. */
 function busyTool(): string | null {
+  // i18n-ignore-start these words are read by an agent over MCP, never shown
   const open: [boolean, string][] = [
     [sketch.active, "sketch"], [extrude.active, "extrude"], [edgeFeature.active, "fillet or chamfer"],
     [pressPull.active, "press/pull"], [faceOffset.active, "offset face"], [loftTool.active, "loft"],
     [planeOffset.active, "offset plane"], [moveTool.active, "move"], [textureTool.active, "texture"],
     [textOnFaceTool.active, "text"], [threadTool.active, "thread"], [splitTool.active, "split"],
     [planePick, "picking a plane"], [measure.active, "measure"], [section.active, "section view"],
-    [isChoiceOpen(), "a dialog"],
+    [isChoiceOpen(), openModalName() || "a dialog"],
   ];
+  // i18n-ignore-end
   return open.find(([on]) => on)?.[1] ?? null;
 }
 // True when the current rebuild produced a solid body (something to modify).

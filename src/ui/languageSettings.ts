@@ -29,7 +29,7 @@ export interface LanguageSettingsDeps {
 export function openLanguageSettings(deps: LanguageSettingsDeps): void {
   if (document.querySelector(".settings-card")) return;
   const startedOn = getLocale();
-  pushModal();
+  pushModal("the settings"); // i18n-ignore what an agent is told it waits for
   const backdrop = document.createElement("div");
   backdrop.className = "choice-backdrop";
   const card = document.createElement("div");

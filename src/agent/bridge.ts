@@ -34,7 +34,7 @@ import { IssuedRefs } from "./refs";
 import { Sessions, type AgentSession } from "./session";
 import { Approvals, WAIT_MS } from "./policy";
 import type { AuditRecord, AuditSink } from "./audit";
-import { settableFields } from "./features";
+import { agentField, settableFields } from "./features";
 import {
   BUILD_WAIT_MS, docApply, docExport, docSave, docUndoRedo, gate, nearestRefusal, revisionOf,
   type AgentFiles, type ApplyArgs, type WriteDeps, type WriteTrace,
@@ -165,7 +165,8 @@ const liveDoc = (store: DocumentStore) => store.buildDocument();
 
 // --- reads ---------------------------------------------------------------------
 
-async function buildStatus(store: DocumentStore, waitFor?: number): Promise<ToolResult> {
+async function buildStatus(deps: BridgeDeps, waitFor?: number): Promise<ToolResult> {
+  const store = deps.store;
   if (waitFor !== undefined) {
     if (waitFor > store.generation) {
       return fail("badRequest", `generation ${waitFor} does not exist yet; the document is at ${store.generation}`);
@@ -178,6 +179,9 @@ async function buildStatus(store: DocumentStore, waitFor?: number): Promise<Tool
     result: {
       building: b.building,
       generation: store.generation,
+      // what would refuse a write right now (userBusy), so an agent can see it
+      // without trying one
+      userBusy: deps.toolBusy() ? (deps.busyTool?.() ?? "a tool") : null,
       revision: await revisionOf(liveDoc(store)),
       bodies: b.result?.bodies?.length ?? 0,
       // The composed sentence, not the raw one: it is the same text the human is
@@ -237,7 +241,7 @@ function docRead(store: DocumentStore, detail: "summary" | "full" = "summary", o
       const fields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(f)) {
         if (k === "id" || k === "type" || k === "name" || k === "entities" || k === "constraints" || k === "patterns") continue;
-        fields[k] = v;
+        fields[agentField(f.type, k)] = v;
       }
       const settable = settableFields(f);
       const drivenBy: Record<string, { parameter: string; expr: string }> = {};
@@ -492,7 +496,7 @@ async function read(tool: string, params: Record<string, unknown>, deps: BridgeD
     case "sindri.schema":
       return { ok: true, result: schemaDoc() };
     case "build.status":
-      return buildStatus(deps.store, params.waitFor as number | undefined);
+      return buildStatus(deps, params.waitFor as number | undefined);
     case "doc.read":
       return { ok: true, result: docRead(deps.store, params.detail as "full" | undefined, params.features as string[] | undefined) };
     case "sketch.read":
