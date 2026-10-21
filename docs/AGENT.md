@@ -1,8 +1,10 @@
-# The agent bridge (read-only MCP)
+# The agent bridge (MCP)
 
-SindriCAD can let an external agent — Claude Code, or any MCP client — **read** the
-document you have open. It cannot change it. There is no mutation verb in the
-protocol and nothing on the path imports `DocumentStore.mutate()`.
+SindriCAD lets an external agent (Claude Code, Codex, OpenCode, any MCP client)
+**read** the document you have open, and, once you turn on Settings > "Let AI
+agents edit documents" (off by default), **edit** it. Every edit is one undo
+step labelled for the agent, and anything that changes your own work, and every
+save or export, waits for you to allow it on screen.
 
 ## Configure a client
 
@@ -19,8 +21,21 @@ protocol and nothing on the path imports `DocumentStore.mutate()`.
 { "mcpServers": { "sindricad": { "command": "sindri-mcp" } } }
 ```
 
-With Claude Code: `claude mcp add sindricad -- sindri-mcp` (give the full path
-on macOS and Windows). The shim finds the running app by itself: it reads
+Claude Code (checked against code.claude.com, 2026-10-21):
+`claude mcp add --scope user sindricad -- sindri-mcp` (user scope lands in
+`~/.claude.json`; give the full path on macOS and Windows). Stdio servers have
+no per-request timer there, so a 45 s `approval_wait` is fine.
+
+Codex (checked against the codex-rs source, 2026-10-21): `codex mcp add
+sindricad -- sindri-mcp`, which writes `[mcp_servers.sindricad]` with
+`command = "sindri-mcp"` to `~/.codex/config.toml`. Its per-tool timeout
+(`tool_timeout_sec`) defaults to 300 s; no call here waits longer than 45 s.
+
+OpenCode (checked against opencode.ai/docs/mcp-servers, 2026-10-21), in
+`opencode.json`:
+`{"$schema":"https://opencode.ai/config.json","mcp":{"sindricad":{"type":"local","command":["sindri-mcp"],"enabled":true}}}`.
+Its tool-list fetch times out after 5 s by default; the shim gives the app 3 s
+to answer `tools/list` and otherwise lists the read tools on its own. The shim finds the running app by itself: it reads
 `handshake.json` (socket path + per-launch token) from the app's data folder,
 `$XDG_DATA_HOME/dev.sindricad.app/agent/` on Linux (default
 `~/.local/share/...`), `~/Library/Application Support/dev.sindricad.app/agent/`
@@ -38,17 +53,58 @@ src-tauri/sindri-mcp/Cargo.toml` (its own crate, see the script), or
 
 ## The tools
 
+The list a client sees comes from the running app (`agent.tools`, the same
+schema objects the bridge validates every call against: `src/agent/schema.ts`).
+With the app closed the shim lists the five read tools.
+
 | tool | answers |
 |---|---|
-| `sindri_schema` | the tool list, the selector vocabulary, and the traps. Call it first. |
-| `build_status` | is a rebuild in flight, what failed, how many bodies, and a `revision` of the built model |
-| `doc_read` | the feature tree and the live bodies, named as the Browser names them, hidden ones marked |
+| `sindri_schema` | the operations, the selector vocabulary, and the traps. Call it first. |
+| `build_status` | rebuild in flight, errors, features that act on nothing, body count, `generation`, `revision`, and `userBusy` (what the user has open); `waitFor` blocks up to 45 s |
+| `doc_read` | features, parameters, bodies; `detail:"full"` adds each feature's fields, what `feature.set` takes on it, what drives each dimension, and which agent made it |
+| `sketch_read` | one sketch: frame, entities, constraints, degrees of freedom (read only) |
 | `geom_measure` | exact kernel volume, area, centre of mass, bbox, entity counts |
-| `geom_query` | which faces or edges match a description, as storable references |
+| `geom_query` | which faces or edges match a description, as references to pass on verbatim |
+| `view_show` | selects and frames references on the user's screen; changes nothing |
+| `doc_apply` | a batch of ops (`param.set/delete/rename`, `feature.add/set/rename/move/delete`), one undo step |
+| `doc_undo`, `doc_redo` | free across the agent's own steps, asked across the user's |
+| `approval_wait` | waits up to 45 s for the user's answer to an `approvalRequired` |
+| `doc_save` | saves to the document's current file only; always asked |
+| `doc_export` | the visible model (or one body, or one file per body) as STL/3MF/STEP/GLB; always asked |
 
 `geom_measure` reports **kernel** values, not numbers measured off the display
-mesh, so they are exact for curved bodies — the mesh under-reported every curved
+mesh, so they are exact for curved bodies; the mesh under-reported every curved
 body by up to 1.4%.
+
+### How an edit runs (`src/agent/apply.ts`)
+
+1. Refused, never queued, while edits are off (Rust refuses the write tools by
+   name before the webview hears of them, and the webview checks again), while
+   the user has a tool, a sketch or a dialog open (`userBusy` names it), while
+   the timeline is rolled back, or past 10 writes a second.
+2. A dry run of every op on a copy: unknown keys, ids and fields, bad
+   expressions, a number on a field an expression drives (`fieldBound`), sizes
+   that must be positive, counts that must be whole, `by:"nearest"`, and any
+   `by:"match"` reference this app did not hand out from `geom_query` are
+   refused by path, with nothing written.
+3. Every reference is resolved strictly against the model as built; an
+   implausible or stale (lossy) match refuses the batch.
+4. An op on the user's own features or parameters, an insert mid-timeline, an
+   undo across the user's step, a save and an export park the request for the
+   user's approval (a non-modal chip: Allow, Allow for this session, Deny).
+5. The batch lands through `DocumentStore.transact`: one undo step, labelled,
+   credited to the agent; features it made carry a "made by" badge.
+6. The answer comes after the build that includes it, with the errors and
+   warnings the batch CAUSED. A batch that leaves a feature failing, or acting
+   on nothing, is taken back unless `keepOnError`.
+
+**Stop** (on the connected-agent chip) turns agent edits off and saved off,
+rotates the token, ends every pending approval, and takes back a batch that is
+still building. The shim re-reads the handshake on every call, so a new token
+alone would disconnect nobody; turning edits off is what stops an agent. Every
+write call is logged to `<app data>/agent/audit.jsonl` (0600, rotated at 5 MiB:
+time, client, tool, op kinds, ids, result code, approval; never a name, a value
+or a path).
 
 ## How it fits together
 
@@ -83,8 +139,10 @@ What is done, and why:
   world-readable.
 - **A fresh token per launch**, 32 bytes from the OS CSPRNG, compared in constant
   time.
-- **Read-only**, which collapses most of the remaining surface: an agent that
-  cannot write cannot wreck a document.
+- **Edits only when you say so.** Off by default; when on, the user's own work,
+  saves and exports wait for an on-screen approval, every edit is one undo step,
+  and Stop turns edits off again. Any process running as you that can drive the
+  socket can edit while the switch is on: that is what the switch is for.
 
 ### Untrusted text
 
@@ -160,7 +218,7 @@ means.
 ## Status
 
 Verified end to end against a running app with real geometry, on Linux: the
-socket, the token, the handshake permissions, all five tools, the shim's stdio
+socket, the token, the handshake permissions, the read tools, the shim's stdio
 protocol, and the binary extracted from a built `.deb`. `geom.measure`'s volume,
 area, centre of mass and entity counts were cross-checked against the same
 document measured directly through the sidecar, bypassing the bridge entirely —
@@ -176,11 +234,14 @@ entry, full access for that user), so only this user's processes can open it:
 the Windows shape of the socket's `0600` in a `0700` folder. If that descriptor
 cannot be built, the bridge stays off rather than fall back to the default DACL.
 
-Not done:
-
-- a demonstration of a model *authoring a feature* against this surface. The
-  reference-selection half is measured above; P2 is read-only, so building
-  something with those references is P3's question, not this one.
+Edits (W1) were run the same way, through the real `sindri-mcp` into the real
+app on Linux: a parameter change (8 mm taller), a wall change and a fillet edit
+on a hand-built enclosure, each approved on the chip and measured by the kernel
+against the hand calculation; undo back to the identical revision; an approved
+save and an approved STL export written to disk; Stop pressed while a batch was
+building (taken back, edits off, token rotated, the next write refused by Rust).
+Scripted calls with no model run in CI (`e2e/agent_writes_e2e.cjs`, the calls in
+`evals/ai-control/calls/`).
 
 A socket path that does not fit is handled. A Unix socket path is limited to 107
 bytes (103 on macOS), and the socket normally sits in the app's data folder, so
@@ -190,13 +251,13 @@ folder instead (`$XDG_RUNTIME_DIR` on Linux, the per-user `$TMPDIR` on macOS),
 only if that folder is closed to other users; the handshake names the path, so
 the shim needs nothing. With no such folder it stays off and says why on stderr.
 
-## Letting agents edit (not yet)
+## Not done yet
 
-Settings will have "Let AI agents edit documents", off by default. The row is
-hidden until the build has agent writes (`AGENT_WRITES_AVAILABLE` in
-`src/agent/bridge.ts`, false until `doc_apply` lands), so no beta shows a switch
-that does nothing. Nothing reads the setting yet beyond carrying it: the Rust side owns it (`<app data>/agent/settings.json`,
-`writesEnabled`), stamps it on every request it hands the webview, and the
-webview's `writeRefusal` is the check every write tool will make first, together
-with "the user is mid-tool" (`userBusy`). There are no write tools, so the
-toggle changes nothing an agent can do today.
+- Sketches, extrudes and the other sketch-based features cannot be authored by
+  an agent (W2), and a construction plane made from a face is placed where the
+  face is, not tied to it (the face-following resolver needs a picked point).
+- Suppressing a feature is not exposed: suppression lives outside the document
+  and outside undo, so it could not be one undo step with the rest.
+- Body ids are positional, so an insert or delete before other features can
+  re-aim a later feature that names a body by id; the answer warns and lists the
+  ids that changed, but cannot stop it.
