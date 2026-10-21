@@ -1,4 +1,4 @@
-# The read-only MCP server, as its OWN crate rather than a second `[[bin]]` of
+# The MCP server, as its OWN crate rather than a second `[[bin]]` of
 # the app.
 #
 # It was a bin of `sindricad` first, and that broke the Windows MSI: WiX refused
@@ -23,7 +23,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.77"
 license = "AGPL-3.0-only"
-description = "Read-only MCP server for the document open in SindriCAD"
+description = "MCP server for the document open in SindriCAD: reads always, edits when the user allows them"
 
 [[bin]]
 name = "sindri-mcp"
