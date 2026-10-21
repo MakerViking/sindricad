@@ -141,7 +141,7 @@ const isPlainNumber = (v: unknown): v is string =>
 
 /** Sizes that must be above zero, or the kernel fails the feature after the
  *  user has already been asked to approve it. */
-const POSITIVE: Partial<Record<string, readonly string[]>> = {
+export const POSITIVE: Partial<Record<string, readonly string[]>> = {
   box: ["length", "width", "height"],
   cylinder: ["radius", "height"],
   sphere: ["radius"],

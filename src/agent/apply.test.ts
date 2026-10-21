@@ -817,6 +817,17 @@ describe("what the cold agent found (run 4)", () => {
     expect(snapshot(r.store)).toEqual(before);
   });
 
+  it("a size a parameter makes zero or negative is refused", async () => {
+    const r = rig(literalDoc());
+    await settle();
+    agentState(r.deps).sessions.touch("test", true).grant = true;
+    const before = snapshot(r.store);
+    const res = await ok(r, [{ op: "param.set", name: "height", expr: -2 }]);
+    expect(code(res)).toBe("badRequest");
+    if (!res.ok) expect(res.error.message).toContain("greater than 0");
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
   it("deleting a parameter that drives a field says the field stops following it", async () => {
     const r = rig(literalDoc());
     await settle();

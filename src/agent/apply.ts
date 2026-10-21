@@ -30,7 +30,7 @@ import { envelope } from "./untrusted";
 import { featureErrorText } from "../geometry/featureErrorText";
 import { newContext, type OpContext } from "./context";
 import { applyParamOp, type ParamOp } from "./params";
-import { applyFeatureOp, type FeatureOp } from "./features";
+import { applyFeatureOp, POSITIVE, type FeatureOp } from "./features";
 import { preflight, type IssuedRefs, type Resolved } from "./refs";
 import type { AgentSession, Sessions } from "./session";
 import type { Approvals, ApprovalKind } from "./policy";
@@ -217,16 +217,22 @@ function runOps(deps: WriteDeps, draft: CadDocument, args: ApplyArgs, ctx: OpCon
   checkCounts(draft);
 }
 
-/** A count a parameter drives must come out whole. A number written straight
- *  into the field is checked where it is written; one that arrives through a
- *  parameter (`cnt = 2.5` driving a pattern's count) was rounded on the way to
- *  the field, silently, and the parameter kept saying 2.5. */
+/** What a parameter drives must still make sense. A number written straight
+ *  into a field is checked where it is written; one that arrives through a
+ *  parameter was not: `cnt = 2.5` driving a pattern's count was rounded on the
+ *  way to the field, silently, and `wall = -2` built as a 2 mm wall. */
 function checkCounts(draft: CadDocument): void {
   const probe = structuredClone(draft);
   params.recompute(probe);
   for (const [name, def] of Object.entries(probe.paramDefs ?? {})) {
     const tg = def.target;
     if (tg?.kind !== "feature") continue;
+    const type = probe.features.find((f) => f.id === tg.feature)?.type;
+    if (type && POSITIVE[type]?.includes(tg.field) && !(def.value > 0)) {
+      refuse("badRequest", `parameter ${name} = ${def.value} drives ${tg.feature}.${tg.field}, which must be greater than 0`, {
+        fix: `give ${name} a positive value`,
+      });
+    }
     const min = INT_FIELDS[tg.field];
     if (min === undefined) continue;
     if (!Number.isInteger(def.value) || def.value < min) {
