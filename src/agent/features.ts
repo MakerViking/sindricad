@@ -85,9 +85,10 @@ function setDimension(draft: CadDocument, f: Feature, field: string, kind: Field
   const target: ParamTarget = { kind: "feature", feature: f.id, field };
   const bound = params.boundParam(draft, target);
   const raw = typeof value === "string" ? value.trim() : value;
-  if (typeof raw === "number" || (typeof raw === "string" && isNumericLiteral(raw))) {
+  if (typeof raw === "number" || isPlainNumber(raw)) {
     const n = Number(raw);
     checkNumber(field, kind, n, op, path);
+    checkPositive(f.type, field, n, op, path);
     if (bound) {
       const def = params.defsOf(draft)[bound]!;
       if (!isNumericLiteral(def.expr)) {
@@ -124,11 +125,33 @@ function setDimension(draft: CadDocument, f: Feature, field: string, kind: Field
   }
   const c = params.classifyExprInput(draft, raw as string, kind, bound);
   if (!c.ok) refuse("badExpression", `${path}: ${c.error}`, { at: at(op, path) });
+  if (c.ok) checkPositive(f.type, field, c.value, op, path);
   if (c.ok && !c.name && bound && params.defsOf(draft)[bound]!.expr === c.expr) return false;
   releaseFromGrid(draft, target);
   if (c.ok && c.name) params.commitNamedFieldExpr(draft, target, c.name, c.expr, kind);
   else if (c.ok) params.commitFieldExpr(draft, target, c.expr, kind);
   return { via: c.ok && c.name ? c.name : bound };
+}
+
+/** A string that IS a plain number ("28", "-1.5"). "90 deg" is a literal to
+ *  the parser but not a number to JavaScript: it is an expression with a unit,
+ *  evaluated as one (it used to be read as NaN and refused as not finite). */
+const isPlainNumber = (v: unknown): v is string =>
+  typeof v === "string" && isNumericLiteral(v.trim()) && Number.isFinite(Number(v.trim()));
+
+/** Sizes that must be above zero, or the kernel fails the feature after the
+ *  user has already been asked to approve it. */
+const POSITIVE: Partial<Record<string, readonly string[]>> = {
+  box: ["length", "width", "height"],
+  cylinder: ["radius", "height"],
+  sphere: ["radius"],
+  fillet: ["radius"],
+  chamfer: ["distance"],
+  shell: ["thickness"],
+};
+
+function checkPositive(type: string, field: string, n: number, op: number, path: string) {
+  if (POSITIVE[type]?.includes(field) && !(n > 0)) refuse("badRequest", `${path} must be greater than 0 (got ${n})`, { at: at(op, path) });
 }
 
 /** The parameter names an expression uses; none when it does not parse (the
@@ -162,6 +185,9 @@ function selectorsFor(refs: unknown, want: "face" | "edge", ctx: OpContext, op: 
 
 function needBodies(ids: unknown, ctx: OpContext, op: number, path: string): string[] {
   const list = Array.isArray(ids) ? (ids as string[]) : [ids as string];
+  const twice = list.find((id, k) => list.indexOf(id) !== k);
+  // a body named twice is acted on twice (a move moved it double the distance)
+  if (twice) refuse("badRequest", `${path} names ${twice} twice`, { at: at(op, path) });
   for (const id of list) {
     if (!ctx.bodies.has(id)) {
       refuse("unknownBody", `${path}: there is no body ${JSON.stringify(id)} in the model as built now (a body this batch makes gets its id from the build after it, so use it in a second doc_apply)`, {
@@ -175,6 +201,12 @@ function needBodies(ids: unknown, ctx: OpContext, op: number, path: string): str
 
 // --- feature.add ----------------------------------------------------------
 
+/** Body ids are POSITIONAL (body1, body2... in the order the timeline makes
+ *  them), so a feature inserted or deleted mid-timeline renumbers every body
+ *  made after it, and a later feature that names a body by id (Combine, Move,
+ *  a reference's body) acts on whatever now holds that number. */
+const RENUMBER_NOTE = "this changed the timeline before later features: body ids made after this point may have shifted, so a later Combine, Move or reference that names a body by id may now act on a different body. Check doc_read and measure.";
+
 /** A fresh feature, as the UI tool makes it, with `pending` the fields an
  *  expression drives (bound once the feature is in the draft). */
 function translate(draft: CadDocument, id: string, a: AgentFeature, ctx: OpContext, op: number, at0: number): { f: Feature; pending: [string, string][] } {
@@ -186,13 +218,15 @@ function translate(draft: CadDocument, id: string, a: AgentFeature, ctx: OpConte
     const v = a[field];
     if (v === undefined) return fallback;
     const kind = kinds.get(field) ?? "length";
-    if (typeof v === "number" || (typeof v === "string" && isNumericLiteral(v.trim()))) {
+    if (typeof v === "number" || isPlainNumber(v)) {
       const n = Number(v);
       checkNumber(field, kind, n, op, `${base}.${field}`);
+      checkPositive(a.type, field, n, op, `${base}.${field}`);
       return n;
     }
     const vr = params.validateExpr(draft, null, String(v), kind);
     if (!vr.ok) refuse("badExpression", `${base}.${field}: ${vr.error}`, { at: { op, path: `${base}.${field}` } });
+    if (vr.ok) checkPositive(a.type, field, vr.value, op, `${base}.${field}`);
     pending.push([field, String(v).trim()]);
     return vr.ok ? vr.value : 0;
   };
@@ -245,7 +279,12 @@ function translate(draft: CadDocument, id: string, a: AgentFeature, ctx: OpConte
         refuse("notPlanar", `${base}.from.face is a ${fp.surface ?? "non-planar"} face; a plane needs a planar one`, { at: { op, path: `${base}.from.face` } });
       }
       ctx.used.push({ op, field: `${base}.from.face`, sel: face });
-      return { f: { id, type: "datumPlane", plane: planeFromFace(fp.normal!, fp.centroid!), face, offset, ...name }, pending };
+      // Placed where the face IS, and not tied to it: the face-following
+      // resolver (geom_select.resolve_face_on_plane) reads a picked POINT on
+      // the face, which a by:"match" reference does not carry, so a stored
+      // `face` here reported the face gone on every build and the plane
+      // never moved (cold run 4). Following a face is W2's sketch-on-face.
+      return { f: { id, type: "datumPlane", plane: planeFromFace(fp.normal!, fp.centroid!), offset, ...name }, pending };
     }
     case "mirror": {
       const plane = a.plane as string;
@@ -279,11 +318,18 @@ function addFeature(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.add
     index = featureAt(draft, ctx, o.at.before, i, `ops[${i}].at.before`).index;
     // mid-timeline: what follows is rebuilt on top of it
     ctx.asks.push(t("agent.ask.insert", { type: o.feature.type, before: featureWords(draft.features[index]!, index) }));
+    ctx.notes.push(RENUMBER_NOTE);
   }
   if (o.as && ctx.aliases.has(o.as)) refuse("badRequest", `ops[${i}].as ${JSON.stringify(o.as)} is already used in this call`, { at: at(i, `ops[${i}].as`) });
+  // an alias that is also a feature id would make later ops in the call mean
+  // the new feature where the id meant the old one
+  if (o.as && draft.features.some((f) => f.id === o.as)) {
+    refuse("badRequest", `ops[${i}].as ${JSON.stringify(o.as)} is already a feature id; pick another alias`, { at: at(i, `ops[${i}].as`) });
+  }
   const id = nextIdIn(draft);
   const { f, pending } = translate(draft, id, o.feature, ctx, i, index);
   draft.features.splice(index, 0, f);
+  ctx.createdAt.set(id, i);
   for (const [field, expr] of pending) {
     const kind = (FEATURE_NUM_FIELDS[f.type] ?? []).find((r) => r[0] === field)?.[2] ?? "length";
     params.commitFieldExpr(draft, { kind: "feature", feature: id, field }, expr, kind);
@@ -320,9 +366,15 @@ function setFields(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.set"
       via = d ? d.via : null;
       if (via) ctx.notes.push(`${o.id}.${key} is driven by parameter ${via}; the change went to ${via}, so everything else ${via} drives follows`);
     } else if (s === "edges" || s === "faces") {
-      const sels = selectorsFor(value, s === "edges" ? "edge" : "face", ctx, i, path);
+      // a shell may be closed (no open faces); a fillet needs an edge
+      const closing = s === "faces" && Array.isArray(value) && value.length === 0;
+      const sels = closing ? [] : selectorsFor(value, s === "edges" ? "edge" : "face", ctx, i, path);
       changed = JSON.stringify(sels) !== JSON.stringify(Array.isArray(was) ? was : was === undefined ? [] : [was]);
-      if (changed) draft.features[index] = { ...cur, [stored]: sels } as Feature;
+      if (changed) {
+        const next = { ...cur, [stored]: sels } as Record<string, unknown>;
+        if (closing) delete next[stored];
+        draft.features[index] = next as unknown as Feature;
+      }
     } else if (s === "boolean") {
       if (typeof value !== "boolean") refuse("badRequest", `${path} must be true or false`, { at: at(i, path) });
       changed = (was === true) !== value;
@@ -338,9 +390,12 @@ function setFields(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.set"
       if (changed) draft.features[index] = { ...cur, [stored]: value } as Feature;
     }
     if (changed) {
+      const refs = s === "edges" || s === "faces";
       changes.push(via
         ? t("agent.ask.fieldChangeParam", { field: key, from: shown(was), to: shown(value), param: via })
-        : t("agent.ask.fieldChange", { field: key, from: shown(was), to: shown(value) }));
+        : refs
+          ? t("agent.ask.refsChange", { field: key, from: shown(was), to: shown(value) })
+          : t("agent.ask.fieldChange", { field: key, from: shown(was), to: shown(value) }));
     }
   }
   if (!changes.length) {
@@ -404,8 +459,18 @@ function deleteFeature(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.
     // reuse it
     refuse("featureSuppressed", `ops[${i}].id: ${f.id} is suppressed; the user can unsuppress or delete it in the timeline`, { at: at(i, `ops[${i}].id`) });
   }
-  if (!ownsFeature(ctx, f.id)) ctx.asks.push(t("agent.ask.delete", { feature: featureWords(f, index) }));
   draft.features.splice(index, 1);
+  // added and deleted in the same call: the pair is nothing at all
+  const addedAt = ctx.createdAt.get(f.id);
+  if (addedAt !== undefined) {
+    ctx.noops.push(addedAt, i);
+    ctx.created = ctx.created.filter((c) => c.id !== f.id);
+    ctx.touched.delete(f.id);
+    for (const [alias, id] of ctx.aliases) if (id === f.id) ctx.aliases.delete(alias);
+    return;
+  }
+  if (!ownsFeature(ctx, f.id)) ctx.asks.push(t("agent.ask.delete", { feature: featureWords(f, index) }));
+  if (index < draft.features.length) ctx.notes.push(RENUMBER_NOTE);
   for (const [alias, id] of ctx.aliases) if (id === f.id) ctx.aliases.delete(alias);
   ctx.touched.add(f.id);
 }

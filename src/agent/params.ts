@@ -44,12 +44,16 @@ export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpC
         if (!v.ok) refuse("badExpression", `ops[${i}].expr: ${v.error}`, { at: { op: i, path: `ops[${i}].expr` } });
         if (!owns(ctx, o.name)) ctx.asks.push(t("agent.ask.paramSet", { name: o.name, from: def.expr, to: expr }));
         params.commitParamExpr(draft, o.name, expr);
+        // its value now, for the later ops of this call that evaluate it (the
+        // full recompute runs once, after the batch)
+        if (v.ok) def.value = v.value;
       } else {
         const bad = params.validateName(defs, o.name);
         if (bad) refuse("badName", `ops[${i}].name: ${bad}`, { at: { op: i, path: `ops[${i}].name` } });
         const v = params.validateExpr(draft, o.name, expr, kindOf(o.unit));
         if (!v.ok) refuse("badExpression", `ops[${i}].expr: ${v.error}`, { at: { op: i, path: `ops[${i}].expr` } });
         params.commitParamExpr(draft, o.name, expr, o.unit ?? "mm");
+        if (v.ok) params.defsOf(draft)[o.name]!.value = v.value;
         ctx.paramsCreated.push(o.name);
       }
       if (o.comment !== undefined) {
@@ -63,7 +67,16 @@ export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpC
       if (!defs[o.name]) refuse("unknownParameter", `there is no parameter ${o.name}`, { at: { op: i, path: `ops[${i}].name` } });
       const blocked = params.deleteBlockers(draft, o.name);
       if (blocked) refuse("parameterInUse", blocked, { at: { op: i, path: `ops[${i}].name` } });
-      if (!owns(ctx, o.name)) ctx.asks.push(t("agent.ask.paramDelete", { name: o.name }));
+      const drives = defs[o.name]!.target;
+      if (drives) {
+        const where = drives.kind === "feature" ? `${drives.feature}.${drives.field}` : `a dimension in sketch ${drives.sketch}`;
+        ctx.notes.push(`${o.name} drove ${where}; that field keeps its value ${defs[o.name]!.value} and no longer follows a parameter`);
+      }
+      if (!owns(ctx, o.name)) {
+        ctx.asks.push(drives
+          ? t("agent.ask.paramDeleteDriving", { name: o.name, value: defs[o.name]!.value })
+          : t("agent.ask.paramDelete", { name: o.name }));
+      }
       params.commitDeleteParam(draft, o.name);
       return;
     }

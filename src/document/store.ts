@@ -533,6 +533,11 @@ export class DocumentStore {
   /** The epoch of the latest rebuild to START. Read before asking for a
    *  rebuild, it tells that rebuild's settle apart from the settle of one
    *  already in flight, which builds the older document (addFeatureAndBuild). */
+  /** A rebuild is running or scheduled: `buildState` does not yet describe
+   *  the document as it is. */
+  get rebuildDue(): boolean {
+    return this.rebuilding || this.rebuildTimer !== null;
+  }
   get buildEpoch(): number {
     return this.epoch;
   }

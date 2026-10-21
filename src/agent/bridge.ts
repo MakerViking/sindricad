@@ -177,7 +177,10 @@ async function buildStatus(deps: BridgeDeps, waitFor?: number): Promise<ToolResu
   return {
     ok: true,
     result: {
-      building: b.building,
+      // true from the moment an edit schedules its build: the fields below
+      // describe the last build, which may not include the latest edit yet
+      building: b.building || store.rebuildDue,
+      builtGeneration: b.generation,
       generation: store.generation,
       // what would refuse a write right now (userBusy), so an agent can see it
       // without trying one
@@ -207,8 +210,10 @@ async function buildStatus(deps: BridgeDeps, waitFor?: number): Promise<ToolResu
 function docRead(store: DocumentStore, detail: "summary" | "full" = "summary", only?: string[]): unknown {
   const doc = liveDoc(store);
   const raw = store.document;
+  const unknownIds = (only ?? []).filter((id) => !raw.features.some((f) => f.id === id));
   const summary = {
     generation: store.generation,
+    ...(unknownIds.length ? { unknownIds } : {}),
     // Feature NAMES are user- and file-supplied; types and ids are ours.
     features: doc.features.map((f, i) => ({
       index: i,
@@ -217,7 +222,7 @@ function docRead(store: DocumentStore, detail: "summary" | "full" = "summary", o
       ...(("name" in f && (f as { name?: string }).name)
         ? { name: envelope((f as { name?: string }).name, "name") }
         : {}),
-    })),
+    })).filter((f) => !only || only.includes(f.id)),
     // Hidden bodies are still built and measurable, but an export leaves them out.
     bodies: (store.buildState.result?.bodies ?? []).map((b) => ({
       id: b.id,
@@ -381,6 +386,9 @@ async function viewShow(deps: BridgeDeps, params: { refs: unknown[]; frame?: boo
   });
   const bad = items.findIndex((x) => x === null);
   if (bad >= 0) return fail("badRequest", `refs[${bad}] is not a reference ({body, sel}) from geom_query`);
+  const built = new Set((deps.store.buildState.result?.bodies ?? []).map((b) => b.id));
+  const noBody = params.refs.findIndex((ref) => !built.has((ref as { body?: string }).body ?? ""));
+  if (noBody >= 0) return fail("unknownBody", `refs[${noBody}].body: there is no such body in the model as built now`, { fix: "call doc_read for the body ids" });
   // as in edits: a fingerprint this app did not hand out would still resolve,
   // and the user would be shown something the agent only imagined
   const invented = params.refs.findIndex((ref) => {

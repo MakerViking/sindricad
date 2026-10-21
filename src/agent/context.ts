@@ -33,6 +33,8 @@ export interface OpContext {
    *  the session once it lands. */
   paramsCreated: string[];
   paramsRenamed: [string, string][];
+  /** Feature id -> the op that added it, in this call. */
+  createdAt: Map<string, number>;
   /** Things the agent should know about what an op did beyond what it asked
    *  (a field change that went to the parameter driving it). */
   notes: string[];
@@ -50,6 +52,7 @@ export function newContext(base: Pick<OpContext, "client" | "session" | "issued"
     paramsCreated: [],
     paramsRenamed: [],
     notes: [],
+    createdAt: new Map(),
   };
 }
 

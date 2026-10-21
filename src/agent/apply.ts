@@ -34,7 +34,9 @@ import { applyFeatureOp, type FeatureOp } from "./features";
 import { preflight, type IssuedRefs, type Resolved } from "./refs";
 import type { AgentSession, Sessions } from "./session";
 import type { Approvals, ApprovalKind } from "./policy";
-import { fail, OpRefusal, refused, type ToolResult } from "./result";
+import { fail, OpRefusal, refuse, refused, type ToolResult } from "./result";
+import * as params from "../params/engine";
+import { INT_FIELDS } from "../document/numFields";
 import { t } from "../i18n";
 
 /** Plan 2.3: a write answers after the build that includes it, waiting at
@@ -132,14 +134,18 @@ function agentError(e: FeatureError, store?: DocumentStore) {
   };
 }
 
-function agentDiag(d: ResolveDiag) {
+function agentDiag(d: ResolveDiag, store?: DocumentStore) {
+  // the reason's {body} slot names a body the way the Browser does
+  const shown = d.body_id ? (store?.bodyName(d.body_id) ?? d.subject ?? d.body_id) : d.subject;
+  const reason = d.reason?.includes("{body}") && shown ? d.reason.split("{body}").join(envelope(shown, "name")) : d.reason;
   return {
     feature_id: d.feature_id ?? null,
     kind: d.kind,
     code: d.code ?? null,
     lossy: d.lossy,
     resolved: d.resolved,
-    ...(d.reason ? { reason: d.reason } : {}),
+    ...(reason ? { reason } : {}),
+    ...(d.body_id ? { body_id: d.body_id } : {}),
     ...(d.subject ? { subject: envelope(d.subject, "name") } : {}),
   };
 }
@@ -154,7 +160,7 @@ export const unresolved = (d: ResolveDiag) => d.lossy && (d.resolved === 0 || d.
 /** The settled build in the agent's terms: what is new since `before`. */
 function buildReport(s: RebuildState | "timeout", before: RebuildState, store: DocumentStore) {
   const noBodies: string[] = [];
-  if (s === "timeout") return { state: "pending" as const, newFeatureErrors: [], newDiagnostics: [], brokenReferences: [], bodies: before.result?.bodies?.length ?? 0, newBodies: noBodies };
+  if (s === "timeout") return { state: "pending" as const, newFeatureErrors: [], newDiagnostics: [], brokenReferences: [], bodies: before.result?.bodies?.length ?? 0, newBodies: noBodies, removedBodies: noBodies };
   const preErr = new Set((before.result?.featureErrors ?? []).map(errKey));
   const preDiag = new Set((before.result?.diagnostics ?? []).filter(notable).map(diagKey));
   const errs = s.result?.featureErrors ?? [];
@@ -169,10 +175,13 @@ function buildReport(s: RebuildState | "timeout", before: RebuildState, store: D
       // the whole build failing (no partial result) is an error of its own
       ...(outright && !before.errorMessage ? [{ feature_id: s.errorFeatureId, code: null, message: s.errorMessage }] : []),
     ],
-    newDiagnostics: newDiags.map(agentDiag),
-    brokenReferences: newDiags.filter(unresolved).map(agentDiag),
+    newDiagnostics: newDiags.map((d) => agentDiag(d, store)),
+    brokenReferences: newDiags.filter(unresolved).map((d) => agentDiag(d, store)),
     bodies: s.result?.bodies?.length ?? 0,
+    // ids, which are positional: a body consumed by a Combine, or renumbered
+    // by an insert before it, shows here
     newBodies: (s.result?.bodies ?? []).map((b) => b.id).filter((id) => !had.has(id)),
+    removedBodies: [...had].filter((id) => !(s.result?.bodies ?? []).some((b) => b.id === id)),
   };
 }
 
@@ -205,6 +214,27 @@ function runOps(deps: WriteDeps, draft: CadDocument, args: ApplyArgs, ctx: OpCon
     if (o.op.startsWith("param.")) applyParamOp(draft, o as ParamOp, i, ctx);
     else applyFeatureOp(draft, o as FeatureOp, i, ctx, isSuppressed);
   });
+  checkCounts(draft);
+}
+
+/** A count a parameter drives must come out whole. A number written straight
+ *  into the field is checked where it is written; one that arrives through a
+ *  parameter (`cnt = 2.5` driving a pattern's count) was rounded on the way to
+ *  the field, silently, and the parameter kept saying 2.5. */
+function checkCounts(draft: CadDocument): void {
+  const probe = structuredClone(draft);
+  params.recompute(probe);
+  for (const [name, def] of Object.entries(probe.paramDefs ?? {})) {
+    const tg = def.target;
+    if (tg?.kind !== "feature") continue;
+    const min = INT_FIELDS[tg.field];
+    if (min === undefined) continue;
+    if (!Number.isInteger(def.value) || def.value < min) {
+      refuse("badRequest", `parameter ${name} = ${def.value} drives ${tg.feature}.${tg.field}, which must be a whole number of at least ${min}`, {
+        fix: `give ${name} a whole value`,
+      });
+    }
+  }
 }
 
 function contextFor(deps: WriteDeps, s: AgentSession): OpContext {
@@ -278,7 +308,9 @@ export async function docApply(deps: WriteDeps, s: AgentSession, args: ApplyArgs
   const blocked = gate(deps, writes) ?? rateLimited(deps.sessions, s);
   if (blocked) return blocked;
   if (args.ifGeneration !== undefined && args.ifGeneration !== deps.store.generation) {
-    return fail("staleGeneration", `the document is at generation ${deps.store.generation}, not ${args.ifGeneration}: someone edited it since you read it`, {
+    return fail("staleGeneration", args.ifGeneration > deps.store.generation
+      ? `generation ${args.ifGeneration} does not exist yet; the document is at ${deps.store.generation}`
+      : `the document is at generation ${deps.store.generation}, not ${args.ifGeneration}: someone edited it since you read it`, {
       fix: "call doc_read again, then retry with the new generation",
       details: { generation: deps.store.generation },
     });
@@ -339,7 +371,8 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
   const c = ctx as OpContext | null;
   // every parameter the batch added, the auto-named ones an expression field
   // makes (d1, d2...) included: they are in the user's parameter table now
-  const parametersCreated = Object.keys(store.document.paramDefs ?? {}).filter((n) => !(n in paramsBefore));
+  const renamedTo = new Set((ctx as OpContext | null)?.paramsRenamed.map(([, to]) => to) ?? []);
+  const parametersCreated = Object.keys(store.document.paramDefs ?? {}).filter((n) => !(n in paramsBefore) && !renamedTo.has(n));
   for (const name of c?.paramsCreated ?? []) s.params.add(name);
   for (const [from, to] of c?.paramsRenamed ?? []) if (s.params.delete(from)) s.params.add(to);
 
@@ -351,7 +384,7 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
       : "the user stopped agent access while this batch was building; it could not be taken back because the user edited on top of it");
   }
   const build = args.wait === "none"
-    ? { state: "pending" as const, newFeatureErrors: [], newDiagnostics: [], brokenReferences: [], bodies: store.buildState.result?.bodies?.length ?? 0, newBodies: [] as string[] }
+    ? { state: "pending" as const, newFeatureErrors: [], newDiagnostics: [], brokenReferences: [], bodies: store.buildState.result?.bodies?.length ?? 0, newBodies: [] as string[], removedBodies: [] as string[] }
     : buildReport(settled, before, store);
   const broke = build.newFeatureErrors.length + build.brokenReferences.length > 0;
   if (broke && !args.keepOnError) {

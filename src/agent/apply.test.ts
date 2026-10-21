@@ -762,3 +762,135 @@ describe("what the cold agent found (run 3)", () => {
     if (!res.ok) expect(res.error.message).toContain("sindri_schema");
   });
 });
+
+describe("what the cold agent found (run 4)", () => {
+  const ok = async (r: Rig, ops: unknown[], label = "x") => r.call("doc.apply", { label, ops });
+
+  it("a body named twice is refused, not moved twice", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    expect(code(await ok(r, [{ op: "feature.add", feature: { type: "move", bodies: ["body1", "body1"], dx: 5 } }]))).toBe("badRequest");
+  });
+
+  it("an alias that is already a feature id is refused", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    expect(code(await ok(r, [{ op: "feature.add", as: "f1", feature: { type: "sphere", radius: 2 } }]))).toBe("badRequest");
+  });
+
+  it("adding and deleting the same feature in one call is nothing at all", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const before = snapshot(r.store);
+    const res = await ok(r, [{ op: "feature.add", as: "s", feature: { type: "sphere", radius: 2 } }, { op: "feature.delete", id: "s" }]);
+    expect(code(res)).toBe("nothingToDo");
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
+  it("an angle with a unit is evaluated, not refused as not a number", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const res = await ok(r, [{ op: "feature.add", feature: { type: "move", bodies: ["body1"], rz: "90 deg" } }]);
+    expect(code(res), JSON.stringify(res)).toBe("ok");
+    const mv = r.store.document.features.at(-1) as { rz: number };
+    expect(mv.rz).toBe(90);
+  });
+
+  it("a size that must be positive is refused before anyone is asked", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    for (const radius of [0, -1, "0 * 3"]) {
+      const res = await ok(r, [{ op: "feature.set", id: "f2", fields: { radius } }]);
+      expect(code(res), String(radius)).toBe("badRequest");
+    }
+    expect(agentState(r.deps).approvals.pending()).toEqual([]);
+  });
+
+  it("a count that a parameter makes fractional is refused", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await ok(r, [{ op: "param.set", name: "n", expr: 3, unit: "count" }, { op: "feature.add", feature: { type: "patternRect", countX: "n", countY: 1, spacingX: 50, spacingY: 50 } }]);
+    const before = snapshot(r.store);
+    const res = await ok(r, [{ op: "param.set", name: "n", expr: 2.5 }]);
+    expect(code(res)).toBe("badRequest");
+    if (!res.ok) expect(res.error.message).toContain("whole number");
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
+  it("deleting a parameter that drives a field says the field stops following it", async () => {
+    const r = rig(literalDoc());
+    await settle();
+    const res = await ok(r, [{ op: "param.delete", name: "height" }]);
+    expect((res as { error: { details: { asking: string[] } } }).error.details.asking[0]).toContain("stays at 20");
+    const id = (res as { error: { details: { approvalId: string } } }).error.details.approvalId;
+    await agentState(r.deps).approvals.decide(id, "allow");
+    const done = await r.call("approval.wait", { id });
+    expect((done as { result: { notes: string[] } }).result.notes.join(" ")).toContain("no longer follows a parameter");
+  });
+
+  it("a plane from a face is placed, not tied to a face reference it cannot follow", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await issue(r);
+    const res = await ok(r, [{ op: "feature.add", feature: { type: "datumPlane", from: { face: { body: "body1", sel: { kind: "face", by: "match", fp: FP_TOP } } }, offset: 5 } }]);
+    expect(code(res)).toBe("ok");
+    const dp = r.store.document.features.at(-1) as { face?: unknown; plane: { origin: number[] } };
+    expect(dp.face).toBeUndefined();
+    expect(dp.plane.origin[2]).toBeCloseTo(20);
+  });
+
+  it("build_status says building straight after a wait:none edit, before its build has begun", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await ok(r, [{ op: "param.set", name: "w", expr: 2 }]);
+    await r.call("doc.apply", { label: "x", wait: "none", ops: [{ op: "feature.add", feature: { type: "sphere", radius: 2 } }] });
+    const st = await r.call("build.status");
+    expect((st as { result: { building: boolean } }).result.building).toBe(true);
+  });
+
+  it("an insert before other features warns that body ids after it may shift, and lists ids that went", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    agentState(r.deps).sessions.touch("test", true).grant = true;
+    const res = await ok(r, [{ op: "feature.add", at: { before: "f1" }, feature: { type: "sphere", radius: 2, x: -100 } }]);
+    expect(code(res)).toBe("ok");
+    const out = (res as { result: { notes: string[]; build: { newBodies: string[] } } }).result;
+    expect(out.notes.join(" ")).toContain("body ids made after this point may have shifted");
+    expect(out.build.newBodies).toEqual(["body2"]);
+  });
+
+  it("openFaces: [] makes the shell a closed one", async () => {
+    const doc = humanDoc();
+    doc.features.push({ id: "f3", type: "shell", thickness: 2, faces: [{ kind: "face", by: "nearest", point: [0, 0, 20], body: "body1" }] } as Feature);
+    const r = rig(doc);
+    await settle();
+    agentState(r.deps).sessions.touch("test", true).grant = true;
+    expect(code(await ok(r, [{ op: "feature.set", id: "f3", fields: { openFaces: [] } }]))).toBe("ok");
+    expect("faces" in r.store.document.features[2]!).toBe(false);
+  });
+
+  it("doc_read filters by feature id in summary too, and names ids it does not know", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const res = await r.call("doc.read", { features: ["f2", "f99"] });
+    const out = (res as { result: { features: { id: string; index: number }[]; unknownIds: string[] } }).result;
+    expect(out.features).toEqual([{ index: 1, id: "f2", type: "fillet" }]);
+    expect(out.unknownIds).toEqual(["f99"]);
+  });
+
+  it("view_show refuses a body that is not built", async () => {
+    const r = rig(humanDoc());
+    r.deps.view = { show: () => ({ faces: 1, edges: 0 }) };
+    await settle();
+    await issue(r);
+    expect(code(await r.call("view.show", { refs: [{ body: "body7", sel: { kind: "face", by: "match", fp: FP_TOP } }] }))).toBe("unknownBody");
+  });
+
+  it("a renamed parameter is not reported as created", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await ok(r, [{ op: "param.set", name: "a1", expr: 1 }]);
+    const res = await ok(r, [{ op: "param.rename", from: "a1", to: "a2" }]);
+    expect((res as { result: { parametersCreated?: string[] } }).result.parametersCreated).toBeUndefined();
+  });
+});
