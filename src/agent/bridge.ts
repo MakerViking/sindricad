@@ -80,6 +80,8 @@ export interface BridgeDeps {
   /** Headless solve of a sketch for sketch_read's degrees of freedom. */
   solveSketch?: (sketch: Extract<Feature, { type: "sketch" }>, params: Params) => Promise<{ dof: number; ok: boolean; conflicts: string[] } | null>;
   audit?: AuditSink;
+  /** Whether this build offers agent edits; AGENT_WRITES_AVAILABLE when absent. */
+  writesAvailable?: boolean;
   /** Stop (the kill switch) on the Rust side: edits off, token rotated. */
   stopBroker?: () => Promise<void>;
 }
@@ -137,6 +139,7 @@ export class AgentState {
       geometry: this.deps.geometry,
       toolBusy: this.deps.toolBusy,
       ...(this.deps.busyTool ? { busyTool: this.deps.busyTool } : {}),
+      writesAvailable: writesOffered(this.deps),
       issued: this.issued,
       sessions: this.sessions,
       approvals: this.approvals,
@@ -438,13 +441,18 @@ async function viewShow(deps: BridgeDeps, params: { refs: unknown[]; frame?: boo
 export const writeRefusal = (deps: BridgeDeps, writes: boolean): ToolResult | null => gate(deps, writes);
 
 /**
- * Whether this build has agent writes at all: the Settings switch "Let AI
- * agents edit documents" is shown only when it does. Writes are still OFF until
- * the user turns that switch on.
+ * Whether this build offers agent edits at all: the Settings switch "Let AI
+ * agents edit documents" is shown, and the write tools are listed to MCP
+ * clients, only when it does. False until the W2 bar holds (decision 15: no
+ * agent edits visible in a public beta before then); with it false the switch
+ * cannot be turned on, so Rust refuses every write tool by name.
  */
-export const AGENT_WRITES_AVAILABLE = true;
+export const AGENT_WRITES_AVAILABLE = false;
 
 // --- dispatch -----------------------------------------------------------------
+
+/** Does this build offer agent edits (deps can say, for tests; else the flag). */
+const writesOffered = (deps: BridgeDeps) => deps.writesAvailable ?? AGENT_WRITES_AVAILABLE;
 
 export interface CallContext {
   writes?: boolean;
@@ -462,7 +470,13 @@ export async function handleTool(
   const session = state.sessions.touch(call.client, writes);
 
   // The shim's tools/list: the schema the validator below uses, verbatim.
-  if (tool === "agent.tools") return { ok: true, result: { tools: mcpTools() } };
+  // A build without agent edits lists the read tools only, so a model is not
+  // handed tools that can only ever refuse.
+  if (tool === "agent.tools") {
+    const all = mcpTools();
+    const offered = writesOffered(deps) ? all : all.filter((t) => !toolDef(t.name.replace("_", "."))?.write);
+    return { ok: true, result: { tools: offered } };
+  }
 
   const def = toolDef(tool);
   if (!def) {

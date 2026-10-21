@@ -335,6 +335,7 @@ const agentDeps: BridgeDeps = {
   geometry,
   toolBusy,
   busyTool,
+  writesAvailable: AGENT_WRITES_AVAILABLE,
   view: { show: (faces, edges, frame) => viewport.showAgentRefs(faces, edges, frame) },
   // never a native dialog: no one is guaranteed to be there to dismiss it
   files: {

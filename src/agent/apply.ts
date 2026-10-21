@@ -56,6 +56,8 @@ export interface WriteDeps {
   geometry: GeometryBackend;
   toolBusy: () => boolean;
   busyTool?: () => string | null;
+  /** This build offers agent edits (bridge.AGENT_WRITES_AVAILABLE). */
+  writesAvailable?: boolean;
   issued: IssuedRefs;
   sessions: Sessions;
   approvals: Approvals;
@@ -93,9 +95,12 @@ export async function revisionOf(doc: unknown): Promise<string> {
 }
 
 /** Why a write must not run now, or null. Reads ignore all of this. */
-export function gate(deps: Pick<WriteDeps, "store" | "toolBusy" | "busyTool">, writes: boolean): ToolResult | null {
+export function gate(deps: Pick<WriteDeps, "store" | "toolBusy" | "busyTool" | "writesAvailable">, writes: boolean): ToolResult | null {
   if (!writes) {
-    return fail("writesDisabled", "agents may not edit documents on this machine: the user can turn on \"Let AI agents edit documents\" in Settings");
+    // a build without agent edits has no switch to point the user at
+    return fail("writesDisabled", deps.writesAvailable === false
+      ? "this version of SindriCAD does not let agents edit documents; reading works"
+      : "agents may not edit documents on this machine: the user can turn on \"Let AI agents edit documents\" in Settings");
   }
   if (deps.toolBusy()) {
     const tool = deps.busyTool?.() ?? null;

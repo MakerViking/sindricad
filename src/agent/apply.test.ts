@@ -106,6 +106,8 @@ function rig(doc: CadDocument, opts: { busy?: boolean; errors?: (d: CadDocument)
     store,
     geometry,
     toolBusy: () => opts.busy === true,
+    // the flag ships false until the W2 bar; these tests are of a build that offers edits
+    writesAvailable: true,
     audit: (rec) => void r.audit.push(rec),
     files: {
       save: async () => {
@@ -903,5 +905,26 @@ describe("what the cold agent found (run 4)", () => {
     await ok(r, [{ op: "param.set", name: "a1", expr: 1 }]);
     const res = await ok(r, [{ op: "param.rename", from: "a1", to: "a2" }]);
     expect((res as { result: { parametersCreated?: string[] } }).result.parametersCreated).toBeUndefined();
+  });
+});
+
+describe("a build that does not offer agent edits (AGENT_WRITES_AVAILABLE false)", () => {
+  it("lists the read tools only, and a write says this version does not edit rather than pointing at a hidden switch", async () => {
+    const r = rig(humanDoc());
+    r.deps.writesAvailable = false;
+    await settle();
+    const list = await r.call("agent.tools");
+    const names = (list as { result: { tools: { name: string }[] } }).result.tools.map((t) => t.name).sort();
+    expect(names).toEqual(["build_status", "doc_read", "geom_measure", "geom_query", "sindri_schema", "sketch_read", "view_show"]);
+    const before = snapshot(r.store);
+    const res = await r.call("doc.apply", { label: "x", ops: [{ op: "param.set", name: "w", expr: 1 }] }, { writes: false });
+    expect(code(res)).toBe("writesDisabled");
+    if (!res.ok) expect(res.error.message).toContain("this version of SindriCAD does not let agents edit");
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
+  it("the shipped flag is what main.ts hands the bridge and the Settings dialog", async () => {
+    const { AGENT_WRITES_AVAILABLE } = await import("./bridge");
+    expect(AGENT_WRITES_AVAILABLE, "decision 15: no agent edits in a public beta before the W2 bar").toBe(false);
   });
 });
