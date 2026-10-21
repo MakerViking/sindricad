@@ -2174,6 +2174,8 @@ button.finish:hover {
   gap: var(--s-2);
   max-width: 380px;
 }
+/* `display: flex` above outranks the hidden attribute's UA display:none */
+.agent-dock[hidden] { display: none; }
 .agent-chip {
   background: rgba(18, 20, 25, 0.94);
   border: 1px solid var(--line-strong);
