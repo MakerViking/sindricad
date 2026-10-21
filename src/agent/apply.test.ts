@@ -580,12 +580,12 @@ describe("what an agent reads", () => {
   });
 
   it("the audit never carries a name, a value or a path", async () => {
-    const r = rig(humanDoc(), { path: "/home/someone/secret.sindri" });
+    const r = rig(humanDoc(), { path: "/home/user/secret.sindri" });
     await settle();
     await r.call("doc.apply", { label: "the SECRET label", ops: [{ op: "param.set", name: "secretname", expr: 1234 }] });
-    await r.call("doc.export", { format: "stl", path: "/home/someone/secret.stl" });
+    await r.call("doc.export", { format: "stl", path: "/home/user/secret.stl" });
     const text = JSON.stringify(r.audit);
-    for (const leak of ["SECRET", "secretname", "1234", "/home/someone"]) expect(text).not.toContain(leak);
+    for (const leak of ["SECRET", "secretname", "1234", "/home/user"]) expect(text).not.toContain(leak);
     expect(r.audit.map((a) => a.ops ?? a.tool)).toEqual([["param.set"], "doc.export"]);
   });
 

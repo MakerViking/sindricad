@@ -1367,7 +1367,7 @@ jobs:
         run: node e2e/agent_writes_setting_e2e.cjs
 
       # The AI-control regression suite: scripted agent tool calls (no model)
-      # from evals/ai-control/calls, through the real bridge against the real
+      # from e2e/agent_calls, through the real bridge against the real
       # sidecar, answering approvals on the real chip. Every refusal must leave
       # the document byte-identical; every edit is checked by kernel volume.
       - name: Agent edits regression end-to-end

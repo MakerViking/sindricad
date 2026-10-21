@@ -4,7 +4,7 @@
 // (window.__sindri.agent.call runs bridge.answer, the function the broker's
 // listener calls). Approvals are answered by clicking the REAL approval chip.
 //
-// The calls live in evals/ai-control/calls/*.jsonl, one step per line:
+// The calls live in e2e/agent_calls/*.jsonl, one step per line:
 //   {"step": name, "call": tool, "params": {...}, "writes"?: bool (default true),
 //    "client"?: str, "capture"?: {var: "path.in.result"},
 //    "expect": {"code": "ok" | refusal, "effect"?: {...}, "result"?: {path: value}}}
@@ -43,7 +43,7 @@ const URL = process.env.SC_URL || "http://localhost:5173";
 const CHROME = process.env.SC_CHROME
   || ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome-stable",
       "/opt/google/chrome/chrome"].find((p) => fs.existsSync(p));
-const ROOT = path.join(__dirname, "..", "evals", "ai-control");
+const ROOT = path.join(__dirname, "agent_calls");
 const SCRATCH = fs.mkdtempSync(path.join(os.tmpdir(), "sindri-agent-e2e-"));
 
 let fails = 0;
@@ -100,7 +100,7 @@ async function runFile(browser, file) {
     const st = JSON.parse(line);
     const label = `${path.basename(file)} :: ${st.step}`;
     if (st.load) {
-      const json = fs.readFileSync(path.join(ROOT, "fixtures", st.load), "utf8");
+      const json = fs.readFileSync(path.join(ROOT, st.load), "utf8");
       await page.evaluate((j) => window.__sindri.store.load(j), json);
       await page.waitForTimeout(300);
       await settled(page);
@@ -198,7 +198,7 @@ async function runFile(browser, file) {
     ...(CHROME ? { executablePath: CHROME } : {}),
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
-  const dir = path.join(ROOT, "calls");
+  const dir = ROOT;
   for (const f of fs.readdirSync(dir).filter((x) => x.endsWith(".jsonl")).sort()) await runFile(browser, path.join(dir, f));
   await browser.close();
   fs.rmSync(SCRATCH, { recursive: true, force: true });

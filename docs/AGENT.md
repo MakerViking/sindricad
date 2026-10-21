@@ -241,7 +241,7 @@ against the hand calculation; undo back to the identical revision; an approved
 save and an approved STL export written to disk; Stop pressed while a batch was
 building (taken back, edits off, token rotated, the next write refused by Rust).
 Scripted calls with no model run in CI (`e2e/agent_writes_e2e.cjs`, the calls in
-`evals/ai-control/calls/`).
+`e2e/agent_calls/`).
 
 A socket path that does not fit is handled. A Unix socket path is limited to 107
 bytes (103 on macOS), and the socket normally sits in the app's data folder, so
