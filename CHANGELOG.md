@@ -52,6 +52,137 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Modelling
 
+- **A Press/Pull on a part made in SindriCAD no longer leaves a broken body behind a green
+  feature.** After a Press/Pull, Mirror, Shell or Pattern I merge the faces that now lie on
+  one surface. On a plate with counterbored holes, three Press/Pulls in a row came back
+  broken with no error: the merge tried to join a hole's wall with its new extension, gave
+  up, and damaged the wall it left alone, and nothing checked a body made in SindriCAD, so
+  the next fillet, chamfer or Split failed on it. I now check the few faces beside each
+  edit that the merge could have damaged. When one is, I merge again without it, and the
+  plate comes out valid with one extra seam around that hole. The check costs about 1% of
+  a document's rebuild.
+- **An edit no longer loosens the part it was made from, even when it fails.** The kernel's
+  booleans and offsets wrote into the shapes they were given. A Press/Pull on a split,
+  filleted box, which I then refused, still loosened both halves to 0.28 mm where they had
+  been exact, so a later fillet or Split on them could go wrong, and reopening the
+  document gave a different part than the one on screen. Fillet, chamfer, Press/Pull,
+  Offset Face, Shell, Thicken, Draft, Mirror, Pattern, Delete Face and Clean Up now work on
+  a copy of the part. When an edit comes back far looser than what it was made from, I first
+  measure again what its geometry really needs (an imported enclosure's Press/Pull claimed
+  3.4 mm over gaps of 0.002 mm, and now builds at the part's own tolerance). Only a result
+  with real gaps that wide is refused, in words, with the part kept as it was. Thicken also comes out exact now where it used to reach 9 mm.
+- **A fillet or chamfer on one part no longer pulls in the parts it was separated from.**
+  On a part that came out of a Separate or a Split of a multi-part body, a fillet or
+  chamfer could come back holding every part of the original body: a 0.1 mm fillet on a
+  1,358 mm³ part of one of my test documents came back as 9,901 mm³, with no error. It now
+  changes only the part you picked.
+- **An edit that leaves a part damaged now says so.** When the kernel's own check passed
+  on a part before an edit and fails after it, the edit gets an amber note naming the
+  part, because the next fillet, chamfer or Split on it may be refused. The part is still
+  built as before, and Clean Up can often mend it.
+- **Delete Face on an imported part no longer hides a gap that breaks the next edits.** When
+  the faces around a deleted face do not quite meet, the kernel can still call the result
+  sound, by giving a corner a much bigger allowance than the gap: on an imported phone case,
+  0.9 mm over a real gap of 0.3 mm. A Press/Pull above that corner then lost 266 mm³ of its
+  14,672 mm³ with no error, left a face with no area and kept all of its 382 side faces
+  apart, and a chamfer round the rim failed at every size. I now cut the allowance back to
+  what the faces really need. The same Press/Pull adds all of its material and comes out
+  894 faces instead of 1,177, and the rim chamfers at 0.5 mm. On a part made in SindriCAD
+  nothing changes.
+- **A fillet or chamfer round a rim is put on once.** When the kernel cannot blend all the
+  edges you picked in one go, I blend them one at a time. The kernel carries each blend on
+  round the whole rim, and a second edge you picked on that rim was then found again on the
+  new chamfer and chamfered a second time, which could crash the geometry engine. Each rim
+  is now blended once. A fillet or chamfer that builds in one go is unchanged.
+- **A picked edge that an earlier step merged away is left out, not swapped for another.**
+  A fillet or chamfer keeps where you clicked each edge. When a tiny edge you picked was
+  later merged into the edges beside it, that spot became a corner, and the pick went to
+  whichever edge at the corner was shortest: on the phone case, an upright edge the rim
+  chamfer then failed on. When the spot lies on other edges you picked, I now leave that
+  pick out and say so on the feature. Otherwise the feature stops and says the edge is gone,
+  so you can pick it again, instead of rounding a different edge.
+- **A fillet or chamfer too big for an edge says which edge and what size fits.** Instead
+  of the kernel's "try a smaller length value(s)", the error names the edge it does not fit
+  along and the largest size that edge takes on its own, for example 0.94 mm where a rim
+  runs 0.95 mm from an opening. I look for that size only after the blend has failed, and in
+  a separate process, so a size that crashes the geometry kernel cannot close the app.
+- **A fillet or chamfer that crashes the geometry kernel is refused instead of closing the
+  app.** I try a fillet or chamfer on a big part in a separate process first. When the kernel
+  crashes there, I try once more in a fresh process, and when it crashes again I do not run it
+  on your model: the feature says so, and suggests a smaller size or fewer edges. Before, the
+  blend then ran in the app itself and took the session down. A crash that a fresh process does
+  not repeat, for example damage an earlier failed blend left behind, no longer counts against
+  the blend after it.
+- **Changing a fillet or chamfer on a big imported part takes half the time.** Before a
+  fillet or chamfer on a body with many edges, I try it in a separate process first, so a
+  blend the kernel never finishes cannot freeze the app. For every new size, that process
+  was sent the whole body again and checked the whole result too. It now keeps the body
+  between sizes and only checks that the blend finishes, and the real build checks its
+  result on all cores. On a 14,800-face imported phone case, a new chamfer or fillet size
+  went from 11 seconds to 6, with the same result. On a part made in SindriCAD nothing
+  changes.
+- **Press/Pull on an imported part is several times faster and leaves a valid body.** After
+  every Press/Pull, Mirror, Shell, Pattern or Join, I tidied up the whole body. On an
+  imported mesh that rejoined flat pieces the import keeps apart on purpose, so the body
+  came back broken: the next fillet, chamfer or Split on it failed. It was also slow: a
+  1 mm Press/Pull on the back of a 12,600-face imported phone case took from 50 seconds to
+  over 2 minutes. I now do the slow part of the tidy-up only where the edit touched, and when
+  the tidy-up would break the body I leave the pieces the import kept apart. The same
+  Press/Pull takes about 10 seconds, a second one on top about 14, the body stays valid, and
+  fillet, chamfer and Split work on it afterwards. A Mirror of that part went from invalid to
+  valid and from 25 to about 9 seconds. On a part made in SindriCAD every edit comes out face
+  for face as before, in about the same time.
+- **Press/Pull starts sooner on a big flat face of an imported part.** Checking whether the
+  face is one facet of a curved surface took about 9 seconds on a face with 3,700 edges. It
+  now takes a fraction of a second, with the same answer.
+- **Flat text survives a Press/Pull, Cut, Join, Mirror, Combine or Shell elsewhere on the
+  body.** Editing another face of a body with flat lettering merged the letters back into
+  the face they were printed on, and a Join anywhere on the body dropped their colours. The
+  lettering and its colours now stay, and a Mirror keeps them on both halves.
+- **A Press/Pull that comes back broken is an error, not a green feature.** Pushing the back
+  of an imported phone case in by half a millimetre returned a broken body with all of its
+  volume gone, and no error. A push can only add or remove what it covers, so when the
+  result changes more than that, Press/Pull now says so and leaves the part as it was.
+- **A Shell that comes back broken is an error, not a green feature.** Shelling some parts,
+  for example a plate with a pocket and counterbored holes, returned walls that were not a
+  solid at all, with no error, and the next edit failed on a body that was not there. On an
+  imported part, Shell could also return walls holding almost nothing (under a cubic
+  millimetre of a part of 12,769). Shell now says the walls could not be built and leaves the
+  part as it was.
+- **Offset Face on a flat face no longer closes the geometry engine.** Offsetting any face
+  of a plate with a pocket and counterbored holes crashed it, on parts made in SindriCAD
+  and imported alike. A flat face whose surrounding walls run straight along its normal
+  now moves the way a Press/Pull of it does, with the walls following, and on an imported
+  part ringed only by flat walls it no longer waits up to 20 seconds in a sandbox first.
+  Next to a round wall such as a hole, the round wall still grows with the face and stays
+  one face where the kernel's offset works. On an imported part, a round wall that meets the
+  face along a chain of short straight edges can come back as a band of flat faces instead. Where the kernel still cannot offset a face, it says so in words, and when it
+  gives up with nothing to show I say so at once instead of trying it a second time.
+- **Shell on a big imported part can no longer crash or freeze the app.** On an imported
+  part with more than 300 faces I now run the kernel's shell in a separate process first,
+  with a 20 second limit, and keep its result when it works. Parts made in SindriCAD normally
+  shell in the app as before, at any size; one with looser edges, such as a fillet where two
+  curved faces meet or a modelled thread, also goes to the separate process past 300 faces,
+  where a Shell that needs more than 20 seconds is refused. When it crashes or runs out of time,
+  Shell says so and leaves the part as it was. When the kernel cannot build the inner walls
+  of the shape at any thickness, Shell says that, instead of suggesting a thinner wall.
+- **A Press/Pull that changes almost nothing is an error too.** The kernel can hand back a
+  valid body that barely moved: on an imported phone case, 0.05 mm³ of a 4,462 mm³ push.
+  Faces next to unrecognised curves were already checked for that; now every push by a
+  distance is. When
+  a push moves less than a thousandth of what it covers, Press/Pull says so and leaves the
+  part as it was.
+- **A small Press/Pull on an imported part is no longer refused as broken.** On an imported
+  part the volume the kernel reports is off by a few hundredths of a cubic millimetre where two
+  curved faces meet along a straight edge, so a 0.02 or 0.05 mm push of a small flat face read
+  as more than the push can add, and was refused. Before I refuse a push on an imported part, I
+  now measure its volume a second way, on a fine triangle mesh that closes, and check that the
+  face really moved to its new place. When both say the push did what it should, it builds.
+  Refusals now also show small volumes in readable numbers instead of "0 mm³".
+- **Mirror and Pattern check what they built on an imported part.** Their join of the part
+  with its copies was never checked, so a broken result would have gone green. On an
+  imported part the faces the join rebuilt are now checked, and a broken join is refused in
+  words. On a part made in SindriCAD nothing changes.
 - **Thread works on a body an earlier step left slightly broken.** When an earlier cut left
   a flaw in the body, for example a face with no area where the cut ran along an existing
   wall, every Thread on that body failed with "this cut produced an invalid shape", although
@@ -93,6 +224,137 @@ This file starts on 2026-08-03. For anything before that, see the
   Join could come back with less than it started with, even nothing, and the body was
   replaced without a word. It now stops with an error and leaves the bodies as they were.
 
+### Import
+
+- **An import remembers where it came from.** Every import now records which file it was
+  read from (a fingerprint of its bytes) and which version of my importer made it, and a
+  mesh file up to 48 MB is carried inside the .sindri, so the document can be updated from
+  its source on a computer that never had the file. A 1.2 MB phone case STL adds about
+  0.3 MB to its document. A file over 48 MB is not carried, and the import says so.
+- **Importing the same file again is instant.** The same bytes imported again with the same
+  importer come back from a cache instead of being recognised all over again: under a second
+  instead of about a minute on a 25,000-triangle phone case.
+- **Update Import from Source.** Right-click an import on the timeline to rebuild it with the
+  current importer, from the copy inside the document or from the original file. Before
+  anything changes I build the document both ways and show you every later feature: whether
+  it stays the same, changes (with its bodies, faces and volume before and after) or fails
+  after the update. Update applies it as one step, and Undo puts the old import back exactly.
+  A document whose imports were made by an older importer gets a notice offering the update;
+  nothing is re-imported without you asking.
+- **The same file gives the same body on any machine.** My surface search used to race the clock,
+  so on a busy machine it skipped steps: the reported phone case came in at 868 faces on a quiet
+  machine and at 1,734 or even 3,686 faces with nothing recognised on a loaded one. With the mesh
+  on screen while it works, the search now always finishes every step. Only a search that is
+  still going many minutes past the import's usual time is cut short, and you can still stop an
+  import at any time. Imports made before this are offered Update Import from Source.
+- **The mesh shows first.** While an STL, 3MF or OBJ is being recognised, its bare mesh is
+  on screen within a fraction of a second, in grey, and the finished body replaces it when the
+  import is done. Stop still cancels the import, and the grey mesh goes with it.
+- **Split works on imported STLs with hair-thin triangles.** Many exporters leave triangles
+  a millionth of a millimetre thin. On a flat side they could make the imported body invalid,
+  and Split then refused it as damaged. The import now keeps them apart, so the body is valid
+  and splits.
+- **An imported STL with hair-thin triangles keeps more of its flat sides whole.** When merging
+  a flat side came out broken, I meant to keep apart only the thin triangles inside that side,
+  but that step never found them, so every thin triangle in the file was kept apart. It finds
+  them now, so those sides come in as fewer, larger faces, with the same shape and still valid.
+- **Press/Pull works on a flat face beside a faceted curve.** On an imported part, a flat face
+  next to a curve I did not recognise, or next to a rounded corner that met it a hair off
+  tangent, was refused as "a tessellation facet": the floor and the outer walls of an imported
+  phone case could not be pressed at all. I now refuse only a face whose shallow neighbours are
+  about its own size, which is what a facet of a curve looks like, so every facet still refuses
+  and the large flat faces beside them press. A document whose Press/Pull was refused for this
+  builds when you reopen it, and features after it that pick faces of that body can land on
+  different faces. On a part whose curves stayed faceted, a few large flat faces that cut
+  across a rounded edge of the original press now too (3 faces in 2 of my 60 test parts), and
+  they move as the flat faces they are. When a push on one of these newly freed faces comes back
+  broken or moves less than half of the material it should, I refuse it in words, as before,
+  instead of keeping the result.
+- **Slots through an imported plate come back as exact slots.** When I could not recognise the
+  curves of a mesh as a whole, a slot or rounded cut-out through a flat plate came in as a strip
+  of 20 to 40 narrow flat faces, and merging the plate's flat faces could fail outright on two
+  points a few hundred-thousandths of a millimetre apart. I now merge past those points, read
+  each such cut as an outline of straight sides and round ends, and rebuild it as that exact
+  shape, 4 faces for a slot, so its rim takes a fillet, a chamfer or a Split. The reported phone
+  case now comes in editable with all 61 slots exact, where it used to arrive with 13,022
+  faces, too detailed to edit. A polygon hole stays a polygon, a
+  drafted or tapered cut stays as it was, and every rebuilt outline is checked against your
+  mesh first: when the result does not match it, I keep the flat faces as before, and the import
+  message says how many cuts I rebuilt.
+- **Curves are recognised on imported parts whose flat faces had to be cleaned up first.** When
+  the flat faces of a mesh came in broken into many pieces and I could not recognise its curves,
+  I cleaned the flat faces up but then kept every curve as a strip of flat faces. I now look for
+  curves again on the cleaned-up part, and keep that result when it is editable and has no more
+  faces. On that cleaned-up part, one curve I cannot rebuild cleanly no longer costs every other
+  curve I found: I leave the pieces next to it flat and try again. A rounded corner that bends
+  around another curve no longer becomes a chain of slightly tilted cylinders it never was. The
+  reported phone case now comes in with the rounded edges of its walls as real curves, where it
+  used to arrive with 1,734 faces. When the result does not pass my check against the mesh, for any
+  reason, I fall back to the cleaned-up part with its rebuilt cut outlines, and then to its
+  flat faces.
+- **A chamfer round a rounded corner comes back as a cone, and the edge beside it takes a
+  fillet.** A mesh gives such a chamfer as one row of facets, and I never recognised it: it came
+  in as flat strips, or on some parts as a chain of slightly tilted cylinders. A fillet or a
+  chamfer of the straight edge next to it then ran into those strips and failed. I now rebuild
+  the band as the exact cone it is, with its edge on the flat face as a true arc, also at a
+  corner the part cuts short. The reported phone case comes in at about 870 faces instead of
+  1,340, and a 0.5 or 0.2 mm fillet or a 0.5 mm chamfer of its lip's inner edge now builds. A
+  band on a polygon of fewer than 16 sides stays flat, and a band that meets its neighbours
+  smoothly, as a small fillet does, is not taken for a cone.
+- **The curve search on a cleaned-up part no longer runs twice for one loose corner.** When my
+  rebuild of a part's curves left one flat face with a needless point-sized edge where two of its
+  edges already meet, I threw the whole result away and searched again without the curves next
+  to it. I now drop that edge, check the part again, and keep it. The reported phone case
+  imports about 4 seconds sooner and keeps two more rounded slot ends.
+- **Large meshes import faster.** On a mesh with thousands of faces I now skip a curve search that
+  could not bring it under the editable limit, and I give curve recognition a time limit inside
+  the import's own, so a slow step is left out instead of the whole import running out of time.
+  The reported phone case imports in about a minute, with the time it saves here spent on
+  recognising more of its curves.
+- **An imported part is never left with loose edges.** When rebuilding the curved surfaces of
+  an import would leave edges more than 0.1 mm apart, the import keeps its flat faces instead.
+  Loose edges made Split and other operations on the part take minutes.
+- **Split cuts imported parts it used to call damaged.** An imported part is only as exact as
+  its tolerance, and cutting it shifts its volume very slightly. Split took that for damage and
+  left the part whole: a rotated plate with one hole was enough. It now allows for the part's
+  tolerance, and still refuses a cut that really loses or doubles material.
+- **A part split on one of its own faces can be extruded.** Splitting an imported case on the
+  plane of its back panel's top face left an empty copy of that face in the body, and Press/Pull
+  on the panel then refused it as an ambiguous face. Split now drops a piece with no material in it.
+- **Import progress shows again.** For about a week no import sent its progress to the app, so
+  the busy chip sat on its first step without a percentage. The chip moves through the steps
+  again, never goes backwards, and starts over when a crashed import is read a second time. A STEP
+  import's bar no longer sits near half way through its longest step and then jumps to the end.
+- **Split cuts an imported part with a hole next to a needle triangle.** Rebuilding the hole's
+  rim could leave a tiny looped edge, too small to see, and Split refused the part as damaged on
+  some axes. The import now removes those loops.
+- **An imported mesh is checked against itself before it arrives.** After rebuilding a mesh's
+  surfaces, I now compare the result with every triangle of the file. If a rebuilt surface ended
+  up off the mesh, or the solid came out open, empty or inside out, I try the next simpler
+  version (flat faces, then the mesh's own merged triangles) and use the first one that matches.
+  If none does, the file comes in as a reference scan and the message says which check failed.
+- **Flat faces of an import no longer move.** Merging the facets of a flat side used to be allowed
+  to shift them by up to 0.12 mm, which flattened real small steps. They now stay within a few
+  thousandths of a millimetre of the mesh, so a 0.05 mm step comes in as a step.
+- **An inside-out STL comes in the right way round.** A mesh whose triangles all faced inwards
+  imported as a solid with negative volume, silently. I now turn it outward and say so. A hollow
+  part keeps its hollow.
+- **A stray sheet in an STL stays a sheet.** A loose open surface next to a solid used to come in
+  as a broken solid. It now comes in as a separate surface body beside the valid solid.
+- **A mesh that crashes the geometry engine after it was read is read again, not scanned.** I now
+  read it again without merging its faces, instead of falling straight back to a reference scan.
+  A small mesh comes back as a solid; a detailed one comes in as reference geometry you can
+  Thicken.
+- **Specks with no volume are left out of a mesh import.** A few exporters leave tiny closed
+  scraps of zero thickness beside the real part. They no longer come in as junk bodies, and they
+  no longer send the whole file to a reference scan.
+- **Simplify Mesh no longer leaves a broken body.** When merging faces would make the body
+  invalid, Simplify Mesh now keeps the body as it was.
+- **Big mesh imports are much faster.** A large closed mesh is now read in seconds instead of
+  minutes: a 147,000-triangle model went from about 14 minutes to about a minute and a half, and a
+  94,000-triangle scan from over 5 minutes to one. Some smaller imports take a few seconds longer
+  than before, because each one is now checked against its triangles.
+
 ### Export
 
 - **3MF and STL exports come out closed where a part has a hair-thin edge.** Where two
@@ -112,6 +374,11 @@ This file starts on 2026-08-03. For anything before that, see the
   From the update prompt at startup, a failure used to go unreported.
 - **The window opens centred.** On Windows it used to appear in the upper right corner. It now
   opens centred on the monitor it starts on.
+- **A slow import asks before it is stopped.** An import that showed no progress for its whole
+  time limit was stopped there, even when it was a big file on a slow computer that only needed
+  longer. It now asks you instead, the way a slow step in the timeline does: Wait gives it more
+  time (the button says how much, at least 5 minutes) and asks again if it is still stuck after
+  that, and Stop ends it cleanly, adds nothing, and leaves the file ready to import again.
 
 ## 0.1.274 (2026-10-29)
 

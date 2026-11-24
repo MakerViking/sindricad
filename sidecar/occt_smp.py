@@ -55,5 +55,30 @@ def configure() -> int:
 
     BOPAlgo_Options.SetParallelMode_s(True)
 
+    _parallel_is_valid()
+
     _configured = True
     return n
+
+
+def _parallel_is_valid():
+    """Make build123d's `Shape.is_valid` the parallel check it asks for.
+
+    It builds `BRepCheck_Analyzer(shape)` and THEN calls `SetParallel(True)`,
+    but the constructor has already run the whole analysis, serially, so the
+    flag changes nothing. Every fillet and chamfer ends with that check: 2.9 s
+    of a 7 s chamfer on a 14,800-face import. Passing the flag to the
+    constructor runs the same checks across the pool, with the same verdict
+    (713 bodies of the mesh corpus, 9 of them invalid: no verdict differs).
+    The faces themselves are not split, so a face with thousands of edges is
+    still checked on one thread."""
+    import OCP.BRepCheck as brepcheck
+    from build123d.topology.shape_core import Shape
+
+    def is_valid(self) -> bool:
+        if self._wrapped is None:
+            return True
+        return brepcheck.BRepCheck_Analyzer(self.wrapped, True, True).IsValid()
+
+    is_valid.__doc__ = Shape.is_valid.__doc__
+    Shape.is_valid = property(is_valid)

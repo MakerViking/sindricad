@@ -36,3 +36,36 @@ describe("importGeometry reply", () => {
     expect(r.ok && "meshOnly" in r).toBe(false);
   });
 });
+
+// The import gate's fields (M2): `importCheck` and `fitOffMm` drive toasts in
+// files.ts, and `noUnify` decides how the feature rebuilds. The whitelist
+// above dropped every one of them until they were listed.
+describe("importGeometry reply: the import gate's fields", () => {
+  it("keeps importCheck, fitOffMm and noUnify", async () => {
+    const r = await withReply({
+      geom: "abc", name: "bored", solid: true, faces: 90, fitSkipped: "offMesh", fitOffMm: 0.0154, noUnify: true,
+      importCheck: { rung: "R2", step: "plain", flipped: 0, recognise: true,
+                     attempts: [{ rung: "R2", step: "fit", pass: false, item: "G4", code: "checkOffMesh" }] },
+    }).importGeometry("/x/bored.stl", "stl");
+    expect(r.ok && r.importCheck?.step).toBe("plain");
+    expect(r.ok && r.importCheck?.attempts?.[0]?.code).toBe("checkOffMesh");
+    expect(r.ok && r.fitOffMm).toBe(0.0154);
+    expect(r.ok && r.noUnify).toBe(true);
+  });
+
+  it("keeps a failed check's item and code on the reference", async () => {
+    const r = await withReply({
+      geom: "abc", name: "hinge", solid: false, faces: 0, meshOnly: true, triangles: 900,
+      reference: { why: "failedCheck", triangles: 900, item: "G8", code: "checkLostPart" },
+      importCheck: { rung: "R4", step: "reference" },
+    }).importGeometry("/x/hinge.stl", "stl");
+    expect(r.ok && r.reference?.code).toBe("checkLostPart");
+    expect(r.ok && r.importCheck?.rung).toBe("R4");
+  });
+
+  it("adds no noUnify key when the sidecar does not send it", async () => {
+    const r = await withReply({ geom: "abc", name: "box", solid: true, faces: 6 }).importGeometry("/x/box.stl", "stl");
+    expect(r.ok && "noUnify" in r).toBe(false);
+    expect(r.ok && "importCheck" in r).toBe(false);
+  });
+});

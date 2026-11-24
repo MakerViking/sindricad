@@ -238,7 +238,7 @@ def _import_reply(path, fmt, crashes):
     calls, canonicalised = [], []
     real_run_stall, real_canon = server._run_stall, builder._canonicalize
 
-    async def fake_run_stall(loop, fn, *args, stall=None, on_progress=None):
+    async def fake_run_stall(loop, fn, *args, stall=None, on_progress=None, **_kw):
         calls.append(fn.__name__)
         if len(calls) <= crashes:
             return {"error": {"message": "the geometry kernel crashed on this operation"}}

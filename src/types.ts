@@ -837,6 +837,11 @@ export type Feature =
       // of becoming an inside-out body of its own. Absent on imports saved
       // before, which keep their old split so no later body id moves.
       keepCavities?: true;
+      // Set only by the sidecar's crash retry (the first try at the mesh took
+      // the geometry engine down after reading it): every rebuild explodes the
+      // bodies WITHOUT merging their faces, so it cannot rerun the call that
+      // crashed. Load-bearing like keepCavities; absent everywhere else.
+      noUnify?: true;
       // explode:false keeps a multi-solid payload as ONE body (large imported
       // assemblies: divides body count by solids-per-import). Absent/true =
       // historical one-body-per-solid behavior.
@@ -862,6 +867,16 @@ export type Feature =
       // would delete the small pieces of an assembly that document kept whole.
       nodes?: { name: string; parent: number | null; color?: string }[];
       parts?: { node: number; faces: number; intact?: boolean }[];
+      // Provenance (sidecar/import_source.py), set on every import made from
+      // now on and absent on every older one, which rebuilds exactly as it
+      // did. `sourceHash` is the sha256 of the file's bytes; `importerVersion`
+      // the importer that made `geom` (an older one OFFERS "Update import from
+      // source", src/io/importUpdate.ts); `sourceEmbedded` says a copy of the
+      // file rides in the .sindri (container.rs `source/`), so the update works
+      // on a machine that never had the file. Never read by a rebuild.
+      sourceHash?: string;
+      importerVersion?: number;
+      sourceEmbedded?: true;
     }
   // Cut a body by a plane. keep=top/bottom keeps one side; keep=both splits it
   // into separate bodies. `body` targets a specific body (default: the active one);
@@ -1429,6 +1444,27 @@ export type RebuildReply =
   | { ok: true; result: RebuildResult }
   | { ok: false; error: FeatureError };
 
+/** One row of "Update import from source"'s comparison (sidecar
+ *  import_update.py): what the import and each feature after it left behind,
+ *  built as it is (`before`) and with the updated import (`after`). */
+export interface ImportCompareState {
+  bodies: number;
+  faces: number;
+  volume: number;
+  // faces whose last modifier is this feature (the build's face ownership)
+  owned: number;
+  error: { message: string; code?: string } | null;
+  // low-confidence reference resolutions this feature logged
+  shaky: number;
+}
+export interface ImportCompareRow {
+  id: string;
+  type: string;
+  before: ImportCompareState;
+  after: ImportCompareState;
+  verdict: "same" | "changed" | "broken" | "fixed";
+}
+
 export type ExportFormat = "step" | "stl" | "3mf" | "glb";
 
 // Import: the format the user picks, and the sidecar's reply for an `import` op —
@@ -1488,6 +1524,30 @@ export type ImportReply =
       triangles?: number;
       // copied onto the import feature; see `keepCavities` there
       keepCavities?: true;
+      // copied onto the import feature; see `noUnify` there
+      noUnify?: true;
+      // The import gate's record of a MESH import (sidecar import_gate.py, M2):
+      // which rung shipped ("R2" fit/plain/unified/replane, "R3" raw, "R4" the
+      // reference scan), what it measured, and every refused attempt. Import
+      // time only, never persisted. describeImportCheck() in src/io/files.ts
+      // reads `flipped` and `recognise`.
+      importCheck?: ImportCheck;
+      // How far off the mesh the refused fit was, in mm, when a distance check
+      // turned the fit down and the flat faces shipped instead (fitSkipped
+      // "offMesh"). Absent otherwise.
+      fitOffMm?: number;
+      // Provenance, copied onto the feature (see the `import` feature above).
+      // `sourceNotEmbedded`: the file is past the embed cap, so only its hash
+      // and path are kept. `cached`: this reply came from the result cache.
+      // `from` / `sourceChanged`: a reimport's source, and whether the file at
+      // the path no longer holds the bytes the import recorded.
+      sourceHash?: string;
+      importerVersion?: number;
+      sourceEmbedded?: true;
+      sourceNotEmbedded?: { bytes: number; limit: number };
+      cached?: true;
+      from?: "embedded" | "path";
+      sourceChanged?: true;
       reference?: {
         why: string;
         triangles?: number;
@@ -1497,10 +1557,36 @@ export type ImportReply =
         bodyIndex?: number;
         bodyCount?: number;
         directions?: number;
+        // why "failedCheck": the check that refused the last attempt
+        item?: string | null;
+        code?: string | null;
+        dVertMax?: number;
       } }
   // `cancelled` = the user stopped it. Distinct from a failure so the UI can
   // dismiss quietly instead of showing an error the user already knows about.
   | { ok: false; cancelled?: boolean; message: string };
+
+/** One mesh import's gate record (`importCheck` on the import reply). */
+export interface ImportCheck {
+  rung: string;
+  step?: string;
+  bV?: number | null;
+  D?: number | null;
+  gateSecondsTotal?: number;
+  // closed shells of the mesh that were inside out and were turned outward
+  flipped?: number;
+  // false only on the crash retry (no surface recognition, no face merge)
+  recognise?: boolean;
+  // through-cuts the profile pass rebuilt as exact outlines, and their arcs
+  profiles?: number;
+  profileArcs?: number;
+  item?: string | null;
+  code?: string | null;
+  metrics?: Record<string, unknown>;
+  attempts?: { rung: string; step: string; pass: boolean; item?: string | null; code?: string | null;
+               dVertMax?: number | null; seconds?: number | null }[];
+  bodies?: { bV?: number; codes?: string[] }[];
+}
 
 /** What the sidecar's `insertDocument` sends back (Insert > Part from File):
  *  the same embeddable payload an assembly import produces, one part per

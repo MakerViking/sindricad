@@ -63,15 +63,17 @@ def test_every_code_raised_in_the_tree_is_in_the_vocabulary():
     """
     import re
 
-    files = ("geom_select.py", "server.py", "builder.py", "font_coverage.py")
+    files = ("geom_select.py", "server.py", "builder.py", "font_coverage.py", "import_gate.py")
     seen = set()
     for path in files:
         src = open(os.path.join(os.path.dirname(__file__), path)).read()
         seen |= set(re.findall(r"errors(?:_mod)?\.([A-Z][A-Z_]+)", src))
-    seen -= {"ALL"}
+    seen -= {"ALL", "IMPORT_CHECK"}
     for name in seen:
         assert hasattr(errors, name), f"{name} is not defined in errors.py"
-        assert getattr(errors, name) in errors.ALL, f"{name} is missing from errors.ALL"
+        # the import gate's codes are not feature errors: they ride in an
+        # import's `reference.code` (test_every_import_check_code_is_worded)
+        assert getattr(errors, name) in errors.ALL | errors.IMPORT_CHECK, f"{name} is missing from errors.ALL"
     assert seen, "found no code constants at all — the regex or the wiring is wrong"
 
     literals = set()
@@ -91,6 +93,20 @@ def test_every_code_raised_in_the_tree_is_in_the_vocabulary():
     assert "wibble" not in errors.ALL
     print(PASS, f"all {len(seen)} constants and {len(literals)} literal codes are in "
                 f"errors.ALL (scan verified against a planted literal)")
+
+
+def test_every_import_check_code_is_worded():
+    """Every import-gate code (errors.IMPORT_CHECK) completes the reference
+    scan's sentence in English: `file.import.check.<code>` in locales/en.json.
+    A code without one would read as the plain sentence with no reason."""
+    import json
+
+    en = json.load(open(os.path.join(os.path.dirname(__file__), "..", "locales", "en.json")))
+    words = en["file"]["import"]["check"]
+    missing = sorted(c for c in errors.IMPORT_CHECK if not isinstance(words.get(c), str))
+    assert not missing, f"no en.json wording for {missing}"
+    assert not (errors.IMPORT_CHECK & errors.ALL), "an import-gate code is also a feature error code"
+    print(PASS, f"all {len(errors.IMPORT_CHECK)} import-gate codes have their en.json wording")
 
 
 def test_reply_for_forwards_the_code():
@@ -191,6 +207,7 @@ def main():
     print("Error-code plumbing tests")
     test_geom_error_survives_a_pickle_round_trip()
     test_every_code_raised_in_the_tree_is_in_the_vocabulary()
+    test_every_import_check_code_is_worded()
     test_reply_for_forwards_the_code()
     test_fatal_from_copies_the_whole_error()
     test_error_from_preserves_a_coded_exception()

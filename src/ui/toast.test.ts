@@ -158,6 +158,38 @@ describe("Show leaves the message up (4875dacc)", () => {
   });
 });
 
+// A stalled import asks a question with two answers: "Wait 5 more minutes"
+// and Stop. Both are buttons on the one toast, in that order, and either
+// answer settles the question.
+describe("a toast with two answers (a stalled import)", () => {
+  const ASK = "Importing bracket.stl has not moved for over 3 minutes.";
+  function buttons(message: string): El[] {
+    return toastEl(message).children.filter((c) => (c.className ?? "").startsWith("toast-action")) as El[];
+  }
+
+  it("shows both buttons, the main one first, and either one runs and closes it", () => {
+    const picked: string[] = [];
+    const ask = () => toast(ASK, {
+      kind: "warning", timeout: 0,
+      action: { label: "Wait 5 more minutes", onClick: () => picked.push("wait") },
+      secondaryAction: { label: "Stop", onClick: () => picked.push("stop") },
+    });
+    ask();
+    const [main, second] = buttons(ASK);
+    expect([main?.textContent, second?.textContent]).toEqual(["Wait 5 more minutes", "Stop"]);
+    expect(second!.className).toContain("toast-action-secondary");
+    second!.dispatch("click");
+    vi.advanceTimersByTime(200);
+    expect(picked).toEqual(["stop"]);
+    expect(onScreen()).not.toContain(ASK);
+    ask();
+    buttons(ASK)[0]!.dispatch("click");
+    vi.advanceTimersByTime(200);
+    expect(picked).toEqual(["stop", "wait"]);
+    expect(onScreen()).not.toContain(ASK);
+  });
+});
+
 // Feature request 9a902591: "wherever an error message or just a message is
 // displayed... it would be good to have a 'copy' icon next to it so it can be
 // easily copied and pasted". Built for error and warning only — those carry

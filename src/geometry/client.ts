@@ -2,7 +2,7 @@
 // One request/response per message, matched by `id`. Calls made before the
 // socket opens are queued and flushed on connect; the socket auto-reconnects.
 
-import type { CadDocument, EdgeFingerprint, ExportFormat, F32Wire, Feature, FeatureError, GeomErrorCode, ImportFormat, ImportReply, InsertReply, MassPropertiesResult, PlaneSpec, ProjectedCurve, ProjectedSource, RebuildReply, RebuildResult, Selector, U32Wire } from "../types";
+import type { CadDocument, EdgeFingerprint, ExportFormat, F32Wire, Feature, FeatureError, GeomErrorCode, ImportCheck, ImportCompareRow, ImportFormat, ImportReply, InsertReply, MassPropertiesResult, PlaneSpec, ProjectedCurve, ProjectedSource, RebuildReply, RebuildResult, Selector, U32Wire } from "../types";
 import { RebuildAssembly, manifestFromBodies } from "./assembly";
 import { t } from "../i18n";
 import type {
@@ -104,6 +104,67 @@ export interface BuildStall {
   featureId: string | null;
 }
 
+/** An import that has gone past its stall budget without progress, and the
+ *  sidecar is waiting for the user instead of stopping it: how long it has
+ *  been quiet, how many seconds a Wait buys (the sidecar's number, so the
+ *  button says what will happen), and the file's name (null when the sidecar
+ *  sent none). */
+export interface ImportStall {
+  /** The request id of the import the frame came from. Wait and Stop name
+   *  this, never "whatever is busy now": the user can start a rebuild or a
+   *  second import while this one is quiet, and either would take its place. */
+  target: string;
+  seconds: number;
+  wait: number;
+  name: string | null;
+}
+
+/** Mesh first, then swap: the bare triangles of a mesh being imported, sent
+ *  by the sidecar before recognition starts (a `preview` frame), so the app
+ *  can draw them read-only while the import runs. World coordinates, xyz per
+ *  vertex and three corners per triangle. */
+export interface ImportPreview {
+  positions: Float32Array;
+  indices: Uint32Array;
+  triangles: number;
+}
+
+/** "Update import from source" (sidecar `reimport`): the import again, from
+ *  the copy embedded in the document or from the path. `missing` when neither
+ *  is there, so the app words it. */
+export type ReimportReply = ImportReply | { ok: true; missing: true };
+
+/** The before/after of every feature from the import on (sidecar
+ *  `compareImport`). */
+export type CompareImportReply =
+  | { ok: true; rows: ImportCompareRow[]; summary: Record<ImportCompareRow["verdict"], number> }
+  | { ok: false; cancelled?: boolean; message: string };
+
+/** The `import` / `reimport` reply as it comes off the wire. */
+type ImportWire = {
+  geom: string; name: string; solid: boolean; faces: number; color?: string;
+  nodes?: { name: string; parent: number | null; color?: string }[];
+  parts?: { node: number; faces: number }[];
+  fitted?: number; faceted?: number; fitSkipped?: string;
+  meshOnly?: true; triangles?: number; keepCavities?: true; noUnify?: true;
+  importCheck?: ImportCheck; fitOffMm?: number;
+  reference?: { why: string; faces?: number; limit?: number; bodies?: number;
+                bodyIndex?: number; bodyCount?: number; directions?: number;
+                triangles?: number; item?: string | null; code?: string | null;
+                dVertMax?: number };
+  sourceHash?: string; importerVersion?: number; sourceEmbedded?: true;
+  sourceNotEmbedded?: { bytes: number; limit: number }; cached?: true;
+  from?: string; sourceChanged?: true;
+};
+
+/** Decode a base64 string of little-endian 4-byte values. */
+function b64Array<T extends Float32Array | Uint32Array>(s: string, Kind: { new (b: ArrayBuffer): T }): T {
+  const bin = atob(s);
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return new Kind(u8.buffer);
+}
+
 export interface GeometryBackend {
   rebuild(doc: CadDocument, tolerance?: number): Promise<RebuildReply>;
   /** Per-glyph 2D outlines for a sketch text entity (the sidecar owns fonts, so
@@ -171,7 +232,19 @@ export interface GeometryBackend {
   // `import` feature). Path-based: the sidecar reads the file directly.
   // `onStarted` receives the request id, so a caller that may later cancel
   // can target THIS op rather than whatever ran most recently.
-  importGeometry(path: string, format: ImportFormat, onStarted?: (id: string) => void): Promise<ImportReply>;
+  // `onPreview`, when given, asks for the mesh first (ImportPreview) and
+  // receives it before the import's own reply.
+  importGeometry(path: string, format: ImportFormat, onStarted?: (id: string) => void,
+                 onPreview?: (p: ImportPreview) => void): Promise<ImportReply>;
+  /** "Update import from source": read the import again with the current
+   *  importer. Optional: only the Python sidecar implements it. */
+  reimportGeometry?(req: { path?: string; format: ImportFormat; sourceHash?: string; name?: string },
+                    onStarted?: (id: string) => void): Promise<ReimportReply>;
+  /** Build `doc` as it is and with import `featureId`'s fields replaced by
+   *  `patch` (a null removes a field), and compare every feature from it on.
+   *  Optional, as above. */
+  compareImport?(doc: CadDocument, featureId: string, patch: Record<string, unknown>,
+                 onStarted?: (id: string) => void): Promise<CompareImportReply>;
   /** Insert > Part from File: build ANOTHER document and pack its visible
    *  bodies as an `import` payload, without touching the open document's warm
    *  cache. `doc` is that document as the app would build it after opening it
@@ -245,8 +318,17 @@ export interface GeometryBackend {
    *  the busy state owns, NOT the most recent one. Optional (the in-process
    *  backend has nothing to cancel). Resolves to whether anything stopped. */
   cancel?(target?: string): Promise<boolean>;
-  /** Coarse phase progress for a long op (import). Optional. */
-  onOpProgress?(fn: (pct: number, label: string) => void): () => void;
+  /** Coarse phase progress for a long op (import). Optional. `stalled` is
+   *  non-null while the import is past its stall budget and the sidecar is
+   *  asking "wait, or Stop?". `id` is the request the frame came from. */
+  onOpProgress?(fn: (pct: number, label: string, stalled: ImportStall | null, id: string) => void): () => void;
+  /** The "Wait" answer to a stalled import: the sidecar holds the question
+   *  for the extension it offered. `target` is the stalled import's request
+   *  id (ImportStall.target), never the busy op's: those differ once the user
+   *  starts something else.
+   *  Resolves to the seconds granted, or null when nothing took it. Optional
+   *  (the in-process backend never stalls an import). */
+  keepWaiting?(target: string): Promise<number | null>;
   readonly connected: boolean;
 }
 
@@ -439,7 +521,13 @@ export class Geometry implements GeometryBackend {
   private lastHeavyId: string | null = null;
   private outbox: string[] = [];
   private statusListeners = new Set<StatusListener>();
-  private opProgressListeners = new Set<(pct: number, label: string) => void>();
+  private opProgressListeners = new Set<(pct: number, label: string, stalled: ImportStall | null, id: string) => void>();
+  /** The highest import percentage shown so far per request id, with the
+   *  label of the frame that set it and the attempt it belongs to. */
+  private importPct = new Map<string, { pct: number; label: string; attempt: number }>();
+  /** Who draws an import's `preview` frame, per request id; dropped with the
+   *  reply, so a late frame finds nobody. */
+  private previewListeners = new Map<string, (p: ImportPreview) => void>();
   private progressListeners = new Set<(feature: number, meshed: number, meshTotal: number, stalled: BuildStall | null) => void>();
   private reconnectTimer: number | null = null;
   private reconnectDelay = 500; // ms; doubles on each failed attempt, capped, reset on open
@@ -523,7 +611,7 @@ export class Geometry implements GeometryBackend {
 
   /** Coarse progress for a long non-rebuild op (today: import). Phase-level
    *  only — OCCT exposes no usable sub-operation progress in this OCP build. */
-  onOpProgress(fn: (pct: number, label: string) => void): () => void {
+  onOpProgress(fn: (pct: number, label: string, stalled: ImportStall | null, id: string) => void): () => void {
     this.opProgressListeners.add(fn);
     return () => this.opProgressListeners.delete(fn);
   }
@@ -590,13 +678,55 @@ export class Geometry implements GeometryBackend {
             : null;
           for (const fn of this.progressListeners) fn(f, m, mt, st);
         } else if (msg.status === "importing") {
-          const pct = typeof msg.pct === "number" ? msg.pct : 0;
+          // Monotonic per request: the import re-publishes an earlier phase
+          // (READ again after a refused replane, RECOGNISE before the plain
+          // refacet, and every retry starts over), which must never wind the
+          // bar back.
+          // A crash retry reuses the request id; its frames carry a new
+          // `attempt`, and the bar starts over for it rather than sitting at
+          // the first try's high-water mark. While a re-published earlier
+          // phase is clamped, the label of the frame that SET the mark stays:
+          // "Reading file" at 65% named a phase the bar was not showing.
+          const raw = typeof msg.pct === "number" ? msg.pct : 0;
+          const key = typeof msg.id === "string" ? msg.id : "";
+          const attempt = typeof msg.attempt === "number" ? msg.attempt : 0;
           const label = typeof msg.label === "string" ? msg.label : "";
-          for (const fn of this.opProgressListeners) fn(pct, label);
+          const prev = this.importPct.get(key);
+          const fresh = !prev || prev.attempt !== attempt || raw >= prev.pct;
+          const shown = fresh ? { pct: raw, label, attempt } : prev;
+          this.importPct.set(key, shown);
+          // Past the budget: the sidecar is asking "wait, or Stop?" rather
+          // than stopping the import. A frame without it (moved on, or inside
+          // a Wait's extension) takes the question down.
+          const st: ImportStall | null = typeof msg.stalled === "number" && msg.stalled > 0
+            ? {
+                target: key,
+                seconds: msg.stalled,
+                wait: typeof msg.wait === "number" && msg.wait > 0 ? msg.wait : 0,
+                name: typeof msg.name === "string" && msg.name ? msg.name : null,
+              }
+            : null;
+          for (const fn of this.opProgressListeners) fn(shown.pct, shown.label, st, key);
+        } else if (msg.status === "preview") {
+          const fn = typeof msg.id === "string" ? this.previewListeners.get(msg.id) : undefined;
+          if (fn && typeof msg.positions === "string" && typeof msg.indices === "string") {
+            try {
+              fn({
+                positions: b64Array(msg.positions, Float32Array),
+                indices: b64Array(msg.indices, Uint32Array),
+                triangles: typeof msg.triangles === "number" ? msg.triangles : 0,
+              });
+            } catch (err) {
+              // A preview is a courtesy: a bad one is dropped, the import goes on.
+              console.warn("[geometry] import preview dropped:", err);
+            }
+          }
         }
         return;
       }
       const resolve = this.pending.get(msg.id);
+      this.importPct.delete(msg.id);
+      this.previewListeners.delete(msg.id);
       if (resolve) {
         this.pending.delete(msg.id);
         // A terminal TEXT reply for an id with a stream in flight is how the
@@ -627,6 +757,7 @@ export class Geometry implements GeometryBackend {
         resolve({ id, ok: false, error: { message } });
       }
       this.pending.clear();
+      this.previewListeners.clear();
       // Every pending call has just been settled, so no stream can still have
       // its partner entry — clear them (and their watchdogs) to keep the
       // streams/pending invariant true rather than merely usually true.
@@ -907,7 +1038,7 @@ export class Geometry implements GeometryBackend {
       // Recorded only once the call is actually going out: an id set before
       // the refusal above would name a request the sidecar never saw, and
       // cancelling it would silently no-op.
-      if (op !== "cancel" && op !== "ping") this.lastHeavyId = id;
+      if (op !== "cancel" && op !== "wait" && op !== "ping") this.lastHeavyId = id;
       onId?.(id);
       this.pending.set(id, resolve as Pending);
       if (this.connected) {
@@ -1132,17 +1263,45 @@ export class Geometry implements GeometryBackend {
     return { ok: false, message: msg.error?.message };
   }
 
-  async importGeometry(path: string, format: ImportFormat, onStarted?: (id: string) => void): Promise<ImportReply> {
-    const msg = await this.call<{
-      geom: string; name: string; solid: boolean; faces: number; color?: string;
-      nodes?: { name: string; parent: number | null; color?: string }[];
-      parts?: { node: number; faces: number }[];
-      fitted?: number; faceted?: number; fitSkipped?: string;
-      meshOnly?: true; triangles?: number; keepCavities?: true;
-      reference?: { why: string; faces?: number; limit?: number; bodies?: number;
-                    bodyIndex?: number; bodyCount?: number; directions?: number;
-                    triangles?: number };
-    }>("import", { path, format }, onStarted);
+  async importGeometry(path: string, format: ImportFormat, onStarted?: (id: string) => void,
+                       onPreview?: (p: ImportPreview) => void): Promise<ImportReply> {
+    // `cache: true`: the same bytes under the same importer come back from the
+    // sidecar's result cache instead of being imported again (import_source.py).
+    // `preview` only when someone will draw it: it costs the sidecar a read.
+    const msg = await this.call<ImportWire>(
+      "import", { path, format, cache: true, ...(onPreview ? { preview: true } : {}) },
+      (id) => {
+        if (onPreview) this.previewListeners.set(id, onPreview);
+        onStarted?.(id);
+      },
+    );
+    return this.importReplyOf(msg);
+  }
+
+  async reimportGeometry(req: { path?: string; format: ImportFormat; sourceHash?: string; name?: string },
+                         onStarted?: (id: string) => void): Promise<ReimportReply> {
+    const msg = await this.call<ImportWire & { missing?: true }>("reimport", {
+      format: req.format,
+      ...(req.path ? { path: req.path } : {}),
+      ...(req.sourceHash ? { sourceHash: req.sourceHash } : {}),
+      ...(req.name ? { name: req.name } : {}),
+    }, onStarted);
+    if (msg.ok && msg.result.missing === true) return { ok: true, missing: true };
+    return this.importReplyOf(msg);
+  }
+
+  async compareImport(doc: CadDocument, featureId: string, patch: Record<string, unknown>,
+                      onStarted?: (id: string) => void): Promise<CompareImportReply> {
+    const msg = await this.call<{ rows: ImportCompareRow[]; summary: Record<ImportCompareRow["verdict"], number> }>(
+      "compareImport", { document: doc, featureId, patch }, onStarted);
+    if (msg.ok) return { ok: true, rows: msg.result.rows, summary: msg.result.summary };
+    if (msg.cancelled) return { ok: false, cancelled: true, message: t("engine.error.importCancelled") };
+    return { ok: false, message: msg.error?.message ?? t("engine.error.importFailed") };
+  }
+
+  /** The import reply from the wire, through a WHITELIST: a field the sidecar
+   *  sends that is not named here is dropped before files.ts sees it. */
+  private importReplyOf(msg: RawReply<ImportWire>): ImportReply {
     if (msg.ok) {
       const r = msg.result;
       return {
@@ -1168,6 +1327,22 @@ export class Geometry implements GeometryBackend {
         // Load-bearing like meshOnly: dropped here, the feature would rebuild
         // with the old split and a hollow part's cavity would become a body.
         ...(r.keepCavities ? { keepCavities: true as const } : {}),
+        // Load-bearing too: the crash retry's import must rebuild WITHOUT the
+        // face merge that may be what crashed the engine.
+        ...(r.noUnify ? { noUnify: true as const } : {}),
+        // The import gate's record and the refused fit's distance (M2). Read by
+        // the describers in files.ts; dropped here, the toasts they drive would
+        // never show.
+        ...(r.importCheck !== undefined ? { importCheck: r.importCheck } : {}),
+        ...(r.fitOffMm !== undefined ? { fitOffMm: r.fitOffMm } : {}),
+        // Provenance (import_source.py), copied onto the feature by files.ts.
+        ...(typeof r.sourceHash === "string" ? { sourceHash: r.sourceHash } : {}),
+        ...(typeof r.importerVersion === "number" ? { importerVersion: r.importerVersion } : {}),
+        ...(r.sourceEmbedded === true ? { sourceEmbedded: true as const } : {}),
+        ...(r.sourceNotEmbedded !== undefined ? { sourceNotEmbedded: r.sourceNotEmbedded } : {}),
+        ...(r.cached === true ? { cached: true as const } : {}),
+        ...(r.from === "embedded" || r.from === "path" ? { from: r.from } : {}),
+        ...(r.sourceChanged === true ? { sourceChanged: true as const } : {}),
       };
     }
     if (!msg.ok && msg.cancelled) return { ok: false, cancelled: true, message: t("engine.error.importCancelled") };
@@ -1217,6 +1392,14 @@ export class Geometry implements GeometryBackend {
     if (!id) return false;
     const msg = await this.call<{ cancelled: boolean }>("cancel", { target: id });
     return msg.ok ? msg.result.cancelled : false;
+  }
+
+  /** "Wait" on a stalled import. Answered on the sidecar's read path like
+   *  cancel, so it is heard while the import holds the worker. Always names
+   *  its target: a Wait must never reach whatever runs after the import. */
+  async keepWaiting(target: string): Promise<number | null> {
+    const msg = await this.call<{ waiting: boolean; seconds: number }>("wait", { target });
+    return msg.ok && msg.result.waiting ? msg.result.seconds : null;
   }
 
   async interference(doc: CadDocument): Promise<{ ok: boolean; pairs?: ClashPair[]; message?: string }> {

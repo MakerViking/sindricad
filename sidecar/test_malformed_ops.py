@@ -96,6 +96,11 @@ PAYLOAD_FREE = {
     # reaches _dispatch or _malformed at all. Its _REQUIRED_FIELDS row is
     # documentation of that, not a check that runs.
     "cancel": "answered on the read path, so no guard ever sees it",
+    # The other answer to the import stall's "wait, or Stop?": answered on the
+    # read path beside cancel for the same reason (the job it is about holds
+    # the lock). A `target` that is not the running request's id grants
+    # nothing (`server._wait_running`), whatever its type.
+    "wait": "answered on the read path, so no guard ever sees it",
 }
 
 # Raw CPython leaking through a refusal. Each of these was OBSERVED on the wire
@@ -183,6 +188,8 @@ _INNER_JUNK = {
     # variants: a string here, a float below. `revision`/`baseRevision` are the
     # only int fields today and both ride on rebuild's delta path.
     "int": "1",
+    # the import op's opt-ins (`cache`, `preview`): a string is not a flag
+    "bool": "true",
 }
 # right outer type AND right container type — junk ELEMENTS. This is the shape
 # that found the second delta-state poisoning: `{"features": [7]}` IS a list, so
@@ -194,6 +201,7 @@ _ELEMENT_JUNK = {
     "str": "",
     "list": [7],
     "int": 1.5,
+    "bool": 1,
 }
 
 
@@ -495,7 +503,10 @@ async def test_r6_a_well_formed_request_is_still_served(ops):
         "tessellateText": "needs a real installed font family; test_text_on_face.py owns it",
         "projectGeometry": "needs real source entities on a real plane; covered by the geometry evals",
         "cancel": "answered on the read path, never reaches _dispatch",
-        "export": "exercised below via a temp file, then fed back to import",
+        "wait": "answered on the read path beside cancel, never reaches _dispatch",
+        "reimport": "needs an embedded source copy or a real path; test_import_source.py owns it",
+        "compareImport": "needs a real import feature and its patch; test_import_update.py owns it",
+        "export":"exercised below via a temp file, then fed back to import",
         "import": "exercised below",
     }
     with tempfile.TemporaryDirectory() as tmp:

@@ -547,6 +547,9 @@ def test_a_face_merge_that_breaks_the_solid_is_not_taken():
         def AllowInternalEdges(self, *a):
             pass
 
+        def KeepShapes(self, *a):  # the tidy-up keeps what the boolean did not touch
+            pass
+
         def Build(self):
             pass
 

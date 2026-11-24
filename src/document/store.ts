@@ -5,7 +5,7 @@
 
 import { isDriven, TRIMMED_AWAY } from "../types";
 import type { CadDocument, DimField, Feature, ParamDef, ParamTarget, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, Selector, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
-import type { BuildStall, GeometryBackend, ProjectionRequest, ProjectionResult, QueryResult } from "../geometry/client";
+import type { BuildStall, GeometryBackend, ImportPreview, ImportStall, ProjectionRequest, ProjectionResult, QueryResult } from "../geometry/client";
 import { featureErrorText } from "../geometry/featureErrorText";
 import { migrateDocument, savedVersion } from "./migrate";
 import { applyDrivingDimsDirect, dimBindingFor, planDimEdit, upsertDrivingDim, type DimBinding } from "../sketch/directDims";
@@ -212,6 +212,14 @@ export interface BusyState {
    *  necessity: OCCT gives no sub-operation progress, so this advances a few
    *  times and creeps on elapsed time in between. */
   pct: number | null;
+  /** An import is past its stall budget and the sidecar is asking "wait, or
+   *  Stop?" instead of stopping it. null, or absent, otherwise; cleared the
+   *  moment a frame for THAT import comes without it (it moved on, or the user
+   *  pressed Wait) and when that import ends. It belongs to the import, not to
+   *  the busy op: a rebuild or a second import the user starts meanwhile takes
+   *  `label`/`id` over, but the question (and its `target`) stays the stalled
+   *  import's, so it can be set while another op is the busy one. */
+  stalled?: ImportStall | null;
 }
 
 type DocListener = (doc: CadDocument) => void;
@@ -436,7 +444,9 @@ export class DocumentStore {
    *  addFeatureAndBuild, in place of "Rebuilding". */
   private buildLabel: string | null = null;
 
-  private busy: BusyState = { active: false, label: "", id: null, pct: null };
+  private busy: BusyState = { active: false, label: "", id: null, pct: null, stalled: null };
+  /** The import asking "wait, or Stop?" (see BusyState.stalled). */
+  private importStall: ImportStall | null = null;
 
   /** surfaced when the store hits something worth telling the user without
    *  failing (newer-version file on load, a dropped sketch binding, a param
@@ -472,9 +482,16 @@ export class DocumentStore {
       for (const fn of this.chunkListeners) fn(chunk);
     });
     // coarse phase progress for a long non-rebuild op (import) -> the busy chip
-    geometry.onOpProgress?.((pct, label) => {
-      if (!this.busy.active) return;
-      this.busy = { ...this.busy, pct, ...(label ? { label } : {}) };
+    geometry.onOpProgress?.((pct, label, stalled, id) => {
+      // The stall is tracked per import, whatever is busy now: Wait and Stop
+      // must reach the import that asked (a rebuild started during it, or a
+      // second import queued behind it, replaces the busy op's id).
+      const was = this.importStall;
+      if (stalled) this.importStall = stalled;
+      else if (was && was.target === (id ?? was.target)) this.importStall = null;
+      if (this.busy.active) {
+        this.busy = { ...this.busy, pct, ...(label ? { label } : {}) };
+      } else if (was === this.importStall) return;
       this.emitBusy();
     });
   }
@@ -518,21 +535,46 @@ export class DocumentStore {
     return () => this.busyListeners.delete(fn);
   }
 
+  // --- mesh first, then swap (strategy 2026-11-22 item 5) ---
+  // The bare triangles of the mesh an import is reading, drawn read-only by
+  // the viewport (main.ts) until the import lands, is stopped or fails. NOT in
+  // the document: nothing saves, builds or undoes it, so a preview can never
+  // outlive the import it belongs to.
+  private meshPreview: ImportPreview | null = null;
+  private meshPreviewListeners = new Set<(p: ImportPreview | null) => void>();
+  get importPreview(): ImportPreview | null {
+    return this.meshPreview;
+  }
+  setImportPreview(p: ImportPreview | null) {
+    if (p === null && this.meshPreview === null) return;
+    this.meshPreview = p;
+    for (const fn of this.meshPreviewListeners) fn(p);
+  }
+  /** Not replayed on subscribe: a preview is a moment, not a state to catch up on. */
+  onImportPreview(fn: (p: ImportPreview | null) => void): () => void {
+    this.meshPreviewListeners.add(fn);
+    return () => this.meshPreviewListeners.delete(fn);
+  }
+
   /** Run a long cancellable backend op with busy state around it. `fn` receives
    *  an `onStarted` callback to hand back the request id — without it a cancel
    *  cannot name the right op, because the document stays editable during the
    *  op and any rebuild the user triggers meanwhile would claim to be "most
    *  recent". Busy state is always cleared, including on throw. */
   async runBusy<T>(label: string, fn: (onStarted: (id: string) => void) => Promise<T>): Promise<T> {
-    this.busy = { active: true, label, id: null, pct: null };
+    this.busy = { active: true, label, id: null, pct: null, stalled: null };
     this.emitBusy();
+    let started: string | null = null;
     try {
       return await fn((id) => {
+        started = id;
         this.busy = { ...this.busy, id };
         this.emitBusy();
       });
     } finally {
-      this.busy = { active: false, label: "", id: null, pct: null };
+      // This op's question ends with it, whatever ran in between.
+      if (started !== null && this.importStall?.target === started) this.importStall = null;
+      this.busy = { active: false, label: "", id: null, pct: null, stalled: null };
       this.emitBusy();
     }
   }
@@ -547,6 +589,29 @@ export class DocumentStore {
     // documents for callers that never learned an id. Imports/exports still
     // pass their own id and are unaffected.
     return (await this.geometry.cancel?.(this.busy.id ?? undefined)) ?? false;
+  }
+
+  /** The "Wait" answer to the stalled import `target` (ImportStall.target):
+   *  the sidecar holds its question for the extension it offered. The
+   *  question comes down at once; if the sidecar took nothing (the import had
+   *  just finished, or an older sidecar), its next frame simply asks again.
+   *  Resolves to the seconds granted, or null. */
+  async waitImport(target: string): Promise<number | null> {
+    if (this.importStall?.target !== target) return null;
+    this.importStall = null;
+    this.emitBusy();
+    return (await this.geometry.keepWaiting?.(target)) ?? null;
+  }
+
+  /** The "Stop" answer to the stalled import `target`: cancels THAT request,
+   *  not the busy op, which may be a rebuild or another import by now.
+   *  Resolves to whether anything stopped. */
+  async stopImport(target: string): Promise<boolean> {
+    if (this.importStall?.target === target) {
+      this.importStall = null;
+      this.emitBusy();
+    }
+    return (await this.geometry.cancel?.(target)) ?? false;
   }
 
   /** Rename the busy op in flight, e.g. a rebuild loop iteration that is now
@@ -750,6 +815,7 @@ export class DocumentStore {
     for (const fn of this.buildListeners) fn(this.build);
   }
   private emitBusy() {
+    this.busy = { ...this.busy, stalled: this.importStall };
     for (const fn of this.busyListeners) fn(this.busy);
   }
   private emitMeta() {

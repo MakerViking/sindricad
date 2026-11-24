@@ -31,6 +31,7 @@ import ctypes
 import hashlib
 import hmac
 import json
+import math
 import multiprocessing as mp
 import os
 import re
@@ -173,14 +174,36 @@ JOB_TIMEOUT = 25.0
 # holds the GIL for the whole of ReadFile+Transfer, so nothing can tick inside it
 # and there is no progress to supervise.
 
-# Import phase labels and their share of the wall clock, measured on the 356 MiB
-# reference STEP: read+convert 90.6 s, canonicalize 93.9 s, encode 7.3 s.
-# Mirrors builder.IMPORT_PHASE_* codes.
+# Import phase labels and their share of the wall clock. Mirrors
+# builder.IMPORT_PHASE_* codes (READ, CANONICALIZE, RECOGNISE, CHECK, ENCODE).
+# The 356 MiB reference STEP measured read+convert 90.6 s, canonicalize 93.9 s,
+# encode 7.3 s; a mesh import now also recognises surfaces and runs the import
+# gate (M2 design 3.6). A STEP publishes READ, CANONICALIZE and ENCODE only, so
+# its bar steps over the two mesh-only shares. The weights are to be
+# recalibrated on the m2-1 eval's per-phase import seconds.
 _IMPORT_PHASES = (
-    ("Reading file", 0.47),
-    ("Simplifying faces", 0.49),
+    ("Reading file", 0.40),
+    ("Simplifying faces", 0.25),
+    ("Recognising surfaces", 0.20),
+    ("Checking the result", 0.11),
     ("Packaging", 0.04),
 )
+# A B-rep file (STEP, BREP, IGES) publishes READ, CANONICALIZE and ENCODE only,
+# so it keeps the shares measured on the reference STEP (90.6 / 93.9 / 7.3 s):
+# on the mesh table its long canonicalize plateaued near 53% and then jumped to
+# 96% (M2a review).
+_IMPORT_PHASES_BREP = (
+    ("Reading file", 0.47),
+    ("Simplifying faces", 0.49),
+    ("Recognising surfaces", 0.0),
+    ("Checking the result", 0.0),
+    ("Packaging", 0.04),
+)
+_BREP_FORMATS = ("step", "stp", "brep", "iges", "igs")
+# The first phase after the mesh read: a worker that died at or past it got
+# through Mesher().read, so the crash retry reads the file again WITHOUT the
+# stages that run after it (`_import_safe_job`) rather than as a scan.
+_IMPORT_PHASE_CANONICALIZE = 1
 
 # Per-request cancel token, bound to the dispatch task's context (see
 # _serialized). _run/_run_stall consult it so a killed worker is reported as a
@@ -1799,6 +1822,22 @@ def _import_raw_job(path, fmt):
         return _error_from(ex)
 
 
+def _import_safe_job(path, fmt):
+    """Worker: the first retry after `_import_job` took the WHOLE WORKER down on
+    a mesh past its read (the heartbeat's phase at death was CANONICALIZE or
+    later). Reads the file again with the import ladder's R3 only: the oriented
+    Mesher sew, no unify, no replane, no fit, no refacet, the light gate (no
+    BRepMesh), then the reference scan if the gate refuses it. The reply
+    carries `noUnify`, which the feature keeps so no rebuild runs the merge
+    that may have crashed."""
+    from builder import import_geometry
+
+    try:
+        return import_geometry(path, fmt, recognise=False)
+    except Exception as ex:
+        return _error_from(ex)
+
+
 def _import_as_scan_job(path, fmt):
     """Worker: the one retry after `_import_job` took the WHOLE WORKER down
     (see `_is_worker_crash` / the 'import' op in handle()). Skips the solid
@@ -1821,6 +1860,39 @@ def _insert_document_job(document, name):
 
     try:
         return insert_document(document, name)
+    except Exception as ex:
+        return _error_from(ex)
+
+
+def _import_preview_job(path, fmt):
+    """Worker: the mesh as bare triangles, the read-only preview the app draws
+    while the import recognises surfaces. No OCCT topology, nothing stored:
+    the arrays travel in the frame (base64 of little-endian f32 xyz and u32
+    triangle corners), because a rebuild to draw a stored blob would queue
+    behind the very import it is meant to precede."""
+    try:
+        import base64
+
+        import meshblob
+        import numpy as np
+
+        verts, idx = meshblob.read_mesh_file(path, fmt)
+        v = np.ascontiguousarray(verts, dtype="<f4")
+        t = np.ascontiguousarray(idx, dtype="<u4")
+        return {"positions": base64.b64encode(v.tobytes()).decode("ascii"),
+                "indices": base64.b64encode(t.tobytes()).decode("ascii"),
+                "vertices": int(len(v)), "triangles": int(len(t))}
+    except Exception as ex:
+        return _error_from(ex)
+
+
+def _compare_import_job(document, feature_id, patch):
+    """Worker: the document built as it is and with one import's fields
+    replaced, compared feature by feature (import_update.py)."""
+    import import_update
+
+    try:
+        return import_update.compare_import(document, feature_id, patch)
     except Exception as ex:
         return _error_from(ex)
 
@@ -2675,6 +2747,74 @@ def _export_stall_budget(document):
     return max(STALL_TIMEOUT, _EXPORT_SEC_PER_BODY * n)
 
 
+def _import_progress(ws, req_id, eta, fmt=None, name=None, wait=None):
+    """The import op's `on_progress` callback: one "importing" frame per poll.
+
+    Field bug B1 (2026-11-21): this used to be a closure inside the import op
+    with no `stalled=` keyword, while `_run_stall` has passed `stalled=` to
+    every listener since 3826405. Each call raised TypeError inside
+    `_run_stall`'s `except Exception: listening = False`, so no import frame
+    reached the app for a week of betas, and an import that went quiet past its
+    budget was reaped instead of left to the user, who has the busy chip's Stop
+    button. It lives at module level now so test_import_progress.py can drive
+    this exact function through the real `_run_stall`.
+
+    `code` is the heartbeat's index: a builder.IMPORT_PHASE_* code, or negative
+    for a liveness tick. `*_mesh` swallows the meshing counters `_run_stall`
+    passes positionally (an import does not mesh); without it they would bind to
+    nothing useful. `stalled` (seconds past the budget, 0 within it) is carried
+    on the frame so the app can tell a quiet phase from a working one.
+
+    The progress origin is PER PHASE, not per request: a `frac` measured from
+    the start of the request is pinned at its 0.95 cap by the time a later
+    phase starts, and the bar jumps straight to that phase's ceiling. A negative
+    code means "still alive", NOT "back to phase 0": mapping it onto a phase
+    would rewind the bar to "Reading file" and reset this phase's origin on
+    every tick. Nothing is observable INSIDE a phase (the GIL is held), so the
+    bar creeps on time since this phase began against the whole-import
+    estimate `eta`, never reaching the next phase's floor; dividing by the
+    phase's own share instead makes an overrunning phase plateau at its cap.
+
+    `.reset()` starts a fresh attempt (a crash retry reads the file again);
+    each frame carries `attempt` (0, 1, ...) so the app's monotonic bar starts
+    over for a retry instead of holding the first try's high-water mark. `fmt`
+    picks the phase shares: a B-rep file has its own (`_IMPORT_PHASES_BREP`).
+
+    A frame past the budget also carries `name` (the file's name, so the app's
+    "wait, or Stop?" can say which import) and `wait` (the seconds the `wait`
+    control op buys, so the Wait button says exactly what the sidecar will do
+    instead of the app guessing at it)."""
+    ph = {"i": -1, "t": None, "attempt": 0}
+    phases = _IMPORT_PHASES_BREP if (fmt or "").lower() in _BREP_FORMATS else _IMPORT_PHASES
+
+    async def _on_progress(code, *_mesh, stalled=0):
+        now = asyncio.get_running_loop().time()
+        if ph["t"] is None:
+            ph["t"] = now
+        i = code if 0 <= code < len(phases) else max(ph["i"], 0)
+        if i != ph["i"]:
+            ph["i"], ph["t"] = i, now
+        base = sum(w for _, w in phases[:i])
+        label, w = phases[i]
+        frac = min(0.95, max(0.0, (now - ph["t"]) / eta))
+        frame = {"id": req_id, "status": "importing", "phase": i, "label": label,
+                 "pct": int(100 * min(0.99, base + w * frac)), "attempt": ph["attempt"]}
+        if stalled > 0:
+            frame["stalled"] = int(stalled)
+            if wait:
+                frame["wait"] = int(wait)
+            if name:
+                frame["name"] = str(name)
+        await ws.send(json.dumps(frame))
+
+    def _reset():
+        ph["i"], ph["t"] = -1, None
+        ph["attempt"] += 1
+
+    _on_progress.reset = _reset
+    return _on_progress
+
+
 def _building_frame(ws, rid, document=None):
     """An `on_progress` callback that emits one interim "building" frame.
 
@@ -2745,7 +2885,7 @@ def _job_entry(fn, *args):
     return fn(*args)
 
 
-async def _run_stall(loop, fn, *args, stall=STALL_TIMEOUT, on_progress=None):
+async def _run_stall(loop, fn, *args, stall=STALL_TIMEOUT, on_progress=None, ask_user=True):
     """Run a rebuild-class job supervised by PROGRESS instead of wall clock: kill
     the worker only when the shared heartbeat hasn't moved for `stall` seconds.
     A 10k-feature cold build can legitimately run for minutes and is never
@@ -2763,7 +2903,19 @@ async def _run_stall(loop, fn, *args, stall=STALL_TIMEOUT, on_progress=None):
     `stalled` (seconds without progress) and the app asks "wait, or stop?".
     The reap comes back the moment that frame cannot be delivered (the app is
     gone, so nobody can press Cancel), and stays the rule for every op that has
-    no listener (export, queries, an agent's calls)."""
+    no listener (export, queries, an agent's calls).
+
+    `ask_user=False` keeps the progress frames but reaps at `stall` even with
+    the app listening, for an op whose app side has no "wait, or Stop?". The
+    import op used it while the app had no such question for an import (M2a
+    review: a wedged lib3mf read sat as a frozen bar holding the only worker);
+    it asks now, like a build (Thomas, 2026-11-21).
+
+    The answer "Wait" is the `wait` control op (`_wait_running`): it stamps
+    `waitUntil` on this request's cancel token, and until then the frames go
+    out WITHOUT `stalled`, so the question comes down and is asked again only
+    if the job is still quiet when the extension runs out. Stop is the cancel
+    op, as for a build."""
     global _pool
     err = _pool_available()
     if err is not None:
@@ -2806,12 +2958,15 @@ async def _run_stall(loop, fn, *args, stall=STALL_TIMEOUT, on_progress=None):
                 return _cancelled_result()
             if on_progress is not None:
                 silent = loop.time() - last_t
+                # The user pressed Wait: not past the limit until the extension
+                # they were offered runs out (see `_wait_running`).
+                waiting = bool(token) and loop.time() < token.get("waitUntil", 0.0)
                 try:
                     await on_progress(
                         int(_HB_IDX.value) if _HB_IDX is not None else -1,
                         int(_HB_MESH.value) if _HB_MESH is not None else -1,
                         int(_HB_MESH_TOTAL.value) if _HB_MESH_TOTAL is not None else -1,
-                        stalled=int(silent) if silent > stall else 0,
+                        stalled=int(silent) if silent > stall and not waiting else 0,
                     )
                     listening = True
                 except Exception:
@@ -2830,7 +2985,7 @@ async def _run_stall(loop, fn, *args, stall=STALL_TIMEOUT, on_progress=None):
             if warm is not None and not warm.done():
                 last_t = loop.time()
                 continue
-            if loop.time() - last_t > stall and listening:
+            if loop.time() - last_t > stall and listening and ask_user:
                 # The app saw the `stalled` frame and offers Cancel: leave the
                 # decision to the user. Say so in the log once, so a field
                 # report shows the wait rather than a silent gap.
@@ -3038,13 +3193,23 @@ _REQUIRED_FIELDS = {
     "interference": (("document", dict, True),),
     # PlaneSpec is Plane3 | PlaneDef (types.ts), so a bare "XY" is legal here
     "projectGeometry": (("document", dict, True), ("plane", (dict, str), True)),
-    "import": (("path", str, True), ("format", str, True)),
+    "import": (("path", str, True), ("format", str, True), ("cache", bool, False),
+               ("preview", bool, False)),
+    # "Update import from source" (import_source.py): the path is optional,
+    # since an embedded copy is enough and an import saved before provenance
+    # existed has no hash.
+    "reimport": (("path", str, False), ("format", str, True), ("sourceHash", str, False),
+                 ("name", str, False)),
+    # Before/after of every feature after an import whose fields `patch` replaces
+    # (import_update.py).
+    "compareImport": (("document", dict, True), ("featureId", str, True), ("patch", dict, True)),
     "insertDocument": (("document", dict, True), ("name", str, False)),
     "migrateGeometry": (("items", list, False),),
     "tessellateText": (("entity", dict, True),),
     "listFonts": (),
     "ping": (),
     "cancel": (),
+    "wait": (),  # read path too, like cancel (test_malformed_ops PAYLOAD_FREE)
 }
 
 
@@ -3232,9 +3397,14 @@ _MAX_GLB_JSON_BYTES = 32 * 1024 * 1024
 # slot until the user hits cancel (polled every second, see _CANCEL), while one
 # that fires too early destroys a working import with no recourse at all. That
 # is field f3b9c287.
-_MESH_READ_DIV = 10_300.0     # ntri -> seconds, squared
-_MESH_BUDGET_HEADROOM = 5.5   # shape spread (2.6x) x slower machine (2x)
-_MESH_BUDGET_FLOOR = 90.0     # never shorter than the old flat deadline
+# The formula and its constants live in import_budget.py, the one copy that
+# builder's recognition deadline (`builder._recog_deadline`) reads as well.
+from import_budget import (  # noqa: E402
+    MESH_BUDGET_FLOOR as _MESH_BUDGET_FLOOR,
+    MESH_BUDGET_HEADROOM as _MESH_BUDGET_HEADROOM,
+    MESH_READ_DIV as _MESH_READ_DIV,
+    mesh_import_budget as _shared_mesh_import_budget,
+)
 
 
 def _mesh_import_budget(ntri):
@@ -3254,8 +3424,7 @@ def _mesh_import_budget(ntri):
     lib3mf-based reader honestly needs for a file we still accept; if that is too
     long to wait, the lever is MAX_IMPORT_TRIANGLES, not this deadline.
     """
-    n = min(max(int(ntri), 0), MAX_IMPORT_TRIANGLES)
-    return max(_MESH_BUDGET_FLOOR, _MESH_BUDGET_HEADROOM * (n / _MESH_READ_DIV) ** 2)
+    return _shared_mesh_import_budget(ntri, MAX_IMPORT_TRIANGLES)
 
 
 def _count_needle(fh, needle, limit, max_bytes):
@@ -3489,6 +3658,66 @@ def _mesh_triangle_estimate(path, fmt):
 
 
 
+async def _import_prelude(ws, loop, req, req_id, op):
+    """The part of an `import` / `reimport` before any job runs.
+
+    Returns (request, provenance, cache key, where the source came from), or
+    None once a reply has already been sent: a cache hit, or a `reimport` with
+    nothing to read. The hashing and the source copy run on a thread, so the
+    read loop (and with it Cancel) stays responsive on a large file.
+
+    `reimport` reads the copy embedded in the document first, then the path;
+    with neither it answers `{"missing": true}` and runs nothing, so the app
+    words it. A `reimport` always consults the cache (an update to a result
+    the current importer already made is instant); an `import` only when the
+    request opts in with `cache: true`, so every older caller, and every test
+    that counts attempts, is unchanged."""
+    import import_source
+
+    fmt = req.get("format")
+    asked = req
+    src_from = None
+    if op == "reimport":
+        src_from, path = await loop.run_in_executor(
+            None, import_source.resolve_reimport, req.get("sourceHash"), req.get("path"), fmt)
+        if src_from is None:
+            await ws.send(_ok(req_id, {"missing": True}))
+            return None
+        req = dict(req, path=path)
+    try:
+        prov = await loop.run_in_executor(None, import_source.provenance, req["path"], fmt)
+    except (OSError, ValueError):
+        prov = None  # unreadable: the import itself reports the file, in its words
+    key = None
+    if prov is not None and (op == "reimport" or req.get("cache") is True):
+        key = import_source.cache_key(prov["sourceHash"], fmt)
+        hit = await loop.run_in_executor(None, import_source.cache_get, key)
+        if hit is not None:
+            hit["cached"] = True
+            await ws.send(_reply_for(req_id, _import_finish(asked, op, src_from, hit, prov)))
+            return None
+    return req, prov, key, src_from
+
+
+def _import_finish(req, op, src_from, res, prov):
+    """The import reply with its provenance; for a `reimport` also where the
+    source came from (`from`), whether the file at the path is no longer the
+    one recorded (`sourceChanged`), and the feature's own name, since an
+    embedded copy's file name is its hash."""
+    if not isinstance(res, dict) or "error" in res or res.get("cancelled") or prov is None:
+        return res
+    out = dict(res)
+    out.update(prov)
+    if op == "reimport":
+        out["from"] = src_from
+        want = req.get("sourceHash")
+        if src_from == "path" and isinstance(want, str) and want and want != prov["sourceHash"]:
+            out["sourceChanged"] = True
+        if isinstance(req.get("name"), str) and req["name"]:
+            out["name"] = req["name"]
+    return out
+
+
 async def _dispatch(ws, loop, req, req_id, op):
     """Run one request and send its reply. Split out of handle() so the read
     loop can stay responsive while this is running — see handle().
@@ -3598,7 +3827,16 @@ async def _dispatch(ws, loop, req, req_id, op):
         res = await _run_stall(loop, _interference_job, req["document"])
         await ws.send(_reply_for(req_id, res))
 
-    elif op == "import":
+    elif op in ("import", "reimport"):
+        # An import is a replaceable result (import_source.py): the reply says
+        # which bytes made it and keeps a copy of them, the same file again can
+        # come from the result cache, and `reimport` ("Update import from
+        # source") is this same import from the embedded copy or the path.
+        orig = req
+        pre = await _import_prelude(ws, loop, req, req_id, op)
+        if pre is None:
+            return
+        req, prov, cache_key, src_from = pre
         # A one-time import (file read + B-rep build) runs far longer than a
         # rebuild. Three things matter here:
         #
@@ -3635,7 +3873,9 @@ async def _dispatch(ws, loop, req, req_id, op):
             # lib3mf-based reader. Lowering it would refuse files that import
             # (slowly) today, so it is deliberately left alone here.
             budget = _mesh_import_budget(_ntri)
-            eta = max(3.0, (_ntri / 10690.0) ** 2)
+            # + the import gate: about 2 s plus 1 s per 4,000 triangles on the
+            # corpus (to be recalibrated on m2-1's gateSecondsTotal)
+            eta = max(3.0, (_ntri / 10690.0) ** 2) + (2.0 + _ntri / 4000.0)
         else:
             budget = max(90.0, 60.0 + 1.5 * _sz)
             # The REAPER budget above is deliberately generous, so it is the wrong
@@ -3647,57 +3887,49 @@ async def _dispatch(ws, loop, req, req_id, op):
             # "nearly there" rather than "stuck at 6%".
             eta = max(3.0, 0.5 * _sz)
 
-        # The progress origin has to be PER PHASE, not per request. `_t0` used to
-        # be bound once as a default argument, so `frac` measured total elapsed
-        # time: by the time a later phase started, frac was already pinned at its
-        # 0.95 cap and the bar jumped straight to that phase's ceiling instead of
-        # creeping through it. Publishing phases on the mesh path without fixing
-        # this would have moved the STL freeze from 44% to 93% — which reads
-        # worse, because 93% looks nearly done. The same discontinuity was
-        # visible on the STEP path.
-        _ph = {"i": -1, "t": loop.time()}
+        # Past the budget the app asks "wait, or Stop?" (it is listening, so
+        # `_run_stall` does not reap); Wait buys this much more (`wait` op).
+        # With no app to ask, the reap at the budget stays.
+        _wait_s = _import_wait_seconds(budget)
+        _tok = _CANCEL.get()
+        if _tok is not None:
+            _tok["waitFor"] = _wait_s
+        # One progress callback for every attempt of this import; each retry
+        # below calls `_ph_reset()` so its phases start from their own origin.
+        _importing = _import_progress(ws, req_id, eta, req.get("format"),
+                                      name=(orig.get("name") if op == "reimport" and orig.get("name")
+                                            else os.path.basename(str(req.get("path") or ""))),
+                                      wait=_wait_s)
+        _ph_reset = _importing.reset
 
-        async def _importing(code, *_mesh, _rid=req_id, _b=eta):
-            # *_mesh swallows the meshing counters _run_stall passes positionally
-            # (an import does not mesh). Without it they would bind to _rid/_b
-            # and corrupt every import frame.
-            #
-            # A NEGATIVE code is the documented "not a feature" liveness tick
-            # (builder.progress_tick, now published from inside _refacet_clean's
-            # loops). It means "still alive", NOT "back to phase 0": mapping it
-            # onto a phase would rewind the bar to "Reading file" and reset this
-            # phase's origin on every tick.
-            i = code if 0 <= code < len(_IMPORT_PHASES) else max(_ph["i"], 0)
-            if i != _ph["i"]:
-                _ph["i"], _ph["t"] = i, loop.time()
-            base = sum(w for _, w in _IMPORT_PHASES[:i])
-            label, w = _IMPORT_PHASES[i]
-            # Nothing is observable INSIDE a phase (the GIL is held), so creep on
-            # time elapsed SINCE THIS PHASE BEGAN and never let it reach the next
-            # phase's floor. The denominator stays the whole-import estimate
-            # rather than this phase's share: dividing by `_b * w` makes a phase
-            # that overruns its share hit the 0.95 cap early and then sit there
-            # (measured: a 12 s phase against a 4.9 s share plateaus at 93% for
-            # 7 s), which is the frozen-bar complaint again. Under-shooting keeps
-            # it moving.
-            frac = min(0.95, max(0.0, (loop.time() - _ph["t"]) / _b))
-            await ws.send(json.dumps({
-                "id": _rid, "status": "importing",
-                "phase": i, "label": label,
-                "pct": int(100 * min(0.99, base + w * frac)),
-            }))
-
+        # Mesh first, then swap (strategy item 5): with `preview: true` a mesh
+        # under the B-rep cap is read as bare triangles first (0.05 s on
+        # Thomas's case, 0.13-0.17 s on files whose import takes minutes) and
+        # sent as a `preview` frame, so the app can show it while recognition
+        # runs. A preview that fails is simply not sent: the import decides.
+        _pv_fmt = (req.get("format") or "").lower()
+        if (op == "import" and req.get("preview") is True and _pv_fmt in ("stl", "3mf", "obj")
+                and 0 < _ntri <= MAX_IMPORT_TRIANGLES):
+            pv = await _run(loop, _import_preview_job, req["path"], _pv_fmt, timeout=60)
+            if isinstance(pv, dict) and isinstance(pv.get("positions"), str) and not pv.get("cancelled"):
+                await ws.send(json.dumps({"id": req_id, "status": "preview", **pv}))
+            elif isinstance(pv, dict) and pv.get("cancelled"):
+                await ws.send(_reply_for(req_id, pv))
+                return
         res = await _run_stall(
             loop, _import_job, req["path"], req["format"],
             stall=budget, on_progress=_importing,
         )
+        # Only the normal path's own result is ever cached: a crash retry's
+        # degraded body must not come back for the same file next time.
+        first_ok = isinstance(res, dict) and "error" not in res and not res.get("cancelled")
         fmt = (req.get("format") or "").lower()
         if _is_worker_crash(res) and fmt in ("step", "stp"):
             # A STEP cannot be read as a scan, so the mesh retry below only ever
             # turned a crash into a false "too heavy" (row 1bd80dc2). Retry ONCE
             # as B-rep without surface simplification, the optional pass that
             # crashed; _on_broken already respawned the pool.
-            _ph["i"], _ph["t"] = -1, loop.time()
+            _ph_reset()
             res = await _run_stall(
                 loop, _import_raw_job, req["path"], req["format"],
                 stall=budget, on_progress=_importing,
@@ -3713,6 +3945,24 @@ async def _dispatch(ws, loop, req, req_id, op):
                 "the geometry kernel crashed while reading this file"
             )
         elif _is_worker_crash(res):
+            # A mesh. Which phase the worker died in decides the retry
+            # (M2 design 3.7). `feature_index` is the heartbeat's phase at
+            # death: at or past CANONICALIZE, the Mesher read had finished and
+            # the merge, the fit or the gate took the worker down, so read it
+            # again with none of those (R3 only, no unify anywhere, the light
+            # gate) and keep `noUnify` on the feature so no rebuild runs the
+            # merge either. Before that (the read itself), or if the safe
+            # retry dies too, the numpy-only scan below.
+            crashed_in = (res.get("error") or {}).get("feature_index", -1)
+            if not isinstance(crashed_in, int):
+                crashed_in = -1
+            if crashed_in >= _IMPORT_PHASE_CANONICALIZE:
+                _ph_reset()
+                res = await _run_stall(
+                    loop, _import_safe_job, req["path"], req["format"],
+                    stall=budget, on_progress=_importing,
+                )
+        if (fmt not in ("step", "stp", "brep") and _is_worker_crash(res)):
             # Field TA f70e9cf7: a scan STL took the worker down mid-solid-build
             # with no Python exception to catch (native OCCT crash), and the
             # generic reply named no file and offered no way forward. _on_broken
@@ -3720,7 +3970,7 @@ async def _dispatch(ws, loop, req, req_id, op):
             # scan path (_import_as_scan_job), which never reaches OCCT's sewing/
             # solid-build step and so cannot repeat this crash. Reset the phase
             # clock: this is a second, independent read of the same file.
-            _ph["i"], _ph["t"] = -1, loop.time()
+            _ph_reset()
             res = await _run_stall(
                 loop, _import_as_scan_job, req["path"], req["format"],
                 stall=budget, on_progress=_importing,
@@ -3735,6 +3985,18 @@ async def _dispatch(ws, loop, req, req_id, op):
                     "this file was too heavy for me to turn into solid "
                     "geometry, and reading it as a reference scan failed too"
                 )
+        if cache_key is not None and first_ok:
+            import import_source
+
+            import_source.cache_put(cache_key, res)
+        await ws.send(_reply_for(req_id, _import_finish(orig, op, src_from, res, prov)))
+
+    elif op == "compareImport":
+        # Two whole builds of the open document (as it is, and with the import
+        # replaced): the same shape of work as an export, so the same budget,
+        # doubled.
+        res = await _run_stall(loop, _compare_import_job, req["document"], req["featureId"],
+                               req["patch"], stall=2 * _export_stall_budget(req["document"]))
         await ws.send(_reply_for(req_id, res))
 
     elif op == "insertDocument":
@@ -3832,6 +4094,45 @@ def _cancel_running(running, target=None):
     return True
 
 
+def _wait_running(running, target, now):
+    """The user's "Wait" on a stalled import: give the job in flight the
+    extension its op offered, from `now` (the event loop's clock, the one
+    `_run_stall` reads). Until then `_run_stall` sends no `stalled` and asks
+    nothing; a job still quiet when the extension runs out is asked again.
+
+    Only an op that offered an extension can take one: the import op stamps
+    `waitFor` on its cancel token, a build does not (its question has Stop
+    only, and closing it is the "keep waiting"). `target` must be the request
+    the app is asking about, as for cancel, so a Wait meant for an import that
+    has just finished can never reach whatever runs next. Returns the seconds
+    granted, or None when nothing took it."""
+    token = running.get("token")
+    if token is None or target is None or running.get("id") != target:
+        return None
+    secs = token.get("waitFor")
+    if not secs:
+        return None
+    token["waitUntil"] = now + float(secs)
+    try:
+        print(f"STALL: the user chose to wait {int(secs)}s more for {target!r}", flush=True)
+    except Exception:
+        pass  # a diagnostic must never be able to fail the answer
+    return float(secs)
+
+
+def _import_wait_seconds(budget):
+    """What one "Wait" buys a stalled import: the import's own budget again,
+    never under five minutes, in whole minutes so the button's "Wait N more
+    minutes" is exact. A read that cannot tick (one lib3mf call) is the case
+    this is for. Its budget is fitted to the dev machine with headroom
+    (`_mesh_import_budget`), so the import most likely to outrun it is one on a
+    much slower computer, where one more budget is the honest next guess."""
+    return 60.0 * math.ceil(max(_IMPORT_WAIT_FLOOR, float(budget)) / 60.0)
+
+
+_IMPORT_WAIT_FLOOR = 300.0
+
+
 async def handle(ws):
     peer = ws.remote_address[0] if ws.remote_address else None
     if peer is not None:
@@ -3883,6 +4184,13 @@ async def handle(ws):
                 if op == "cancel":
                     hit = _cancel_running(running, req.get("target"))
                     await ws.send(_ok(req_id, {"cancelled": hit}))
+                    continue
+                if op == "wait":
+                    # The other answer to "wait, or Stop?", on the read path for
+                    # the same reason: the job it is about holds the lock.
+                    secs = _wait_running(running, req.get("target"), loop.time())
+                    await ws.send(_ok(req_id, {"waiting": secs is not None,
+                                               "seconds": int(secs or 0)}))
                     continue
 
                 task = asyncio.create_task(

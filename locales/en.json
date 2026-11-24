@@ -352,6 +352,18 @@
       "one": "Still working on one step, for over a minute now. A big model can take this long, but it may also be stuck. Wait for it, or press Stop.",
       "other": "Still working on one step, for over {count} minutes now. A big model can take this long, but it may also be stuck. Wait for it, or press Stop."
     },
+    "importStalledAsk": {
+      "one": "Importing {name} has not moved for over a minute. A big file can take this long, but it may also be stuck. I can keep waiting, or you can stop it.",
+      "other": "Importing {name} has not moved for over {count} minutes. A big file can take this long, but it may also be stuck. I can keep waiting, or you can stop it."
+    },
+    "importStalledAskUnnamed": {
+      "one": "This import has not moved for over a minute. A big file can take this long, but it may also be stuck. I can keep waiting, or you can stop it.",
+      "other": "This import has not moved for over {count} minutes. A big file can take this long, but it may also be stuck. I can keep waiting, or you can stop it."
+    },
+    "importStalledWait": {
+      "one": "Wait 1 more minute",
+      "other": "Wait {count} more minutes"
+    },
     "reportHere": "click the bug button in the bottom-right corner so I get the log",
     "warning": {
       "splitMissed": "The plane does not pass through {body}, so I left it as it was."
@@ -960,7 +972,9 @@
       "fitSkipped": {
         "checks": "I found curved surfaces here, but the rebuilt body did not pass its checks, so I kept the faceted import.",
         "coarse": "This mesh is too coarse to tell a curve from a corner, so every face stayed faceted.",
-        "dense": "This mesh is too dense for me to look for curved surfaces, so every face stayed faceted."
+        "dense": "This mesh is too dense for me to look for curved surfaces, so every face stayed faceted.",
+        "offMesh": "I found curved surfaces here, but the closest fit I could make was up to {d} mm off your mesh: close enough to look right, not close enough for Split and the other tools to cut it cleanly. So I kept the flat faces, which match your mesh exactly.",
+        "offMeshPlain": "I found curved surfaces here, but the closest fit I could make was off your mesh: close enough to look right, not close enough for Split and the other tools to cut it cleanly. So I kept the flat faces, which match your mesh exactly."
       },
       "fitSummary": "{recognised} {faceted}",
       "manyBodies": {
@@ -982,7 +996,12 @@
         "tooManyFacesInBody": "I recognised the curved surfaces I could here, and body {index} of {count} is still too detailed to edit at {n} faces against a limit of {limit}.",
         "tooManyTotalFaces": "Each part in this file is simple enough on its own, but together they come to {n} faces across {bodies} bodies, past the {limit} this document can draw comfortably.",
         "tooManyTriangles": "This mesh has {n} triangles, past the {limit} that can become an editable solid, so it came in as a reference scan. You can see it, snap sketch points to it and measure it, but the modelling tools will not change it.",
-        "workerCrashed": "This mesh was too heavy for me to turn into solid geometry — heavy enough that the attempt crashed the geometry engine outright — so it came in as a reference scan instead. You can see it, snap sketch points to it and measure it, but the modelling tools will not change it."
+        "workerCrashed": "This mesh was too heavy for me to turn into solid geometry: the attempt crashed the geometry engine outright, so it came in as a reference scan instead. You can see it, snap sketch points to it and measure it, but the modelling tools will not change it.",
+        "failedCheck": "I could not turn this mesh into a solid that matches it exactly: {reason}. It came in as a reference scan instead. You can see it, snap sketch points to it and measure it, but the modelling tools will not change it.",
+        "failedCheckPlain": "I could not turn this mesh into a solid that matches it exactly, so it came in as a reference scan instead. You can see it, snap sketch points to it and measure it, but the modelling tools will not change it.",
+        "unmerged": "I could not merge this mesh's triangles into larger faces without changing its shape, so it has {n} faces against a limit of {limit}.",
+        "tooManyFacesFlat": "Keeping the flat faces left this mesh too detailed to edit, at {n} faces against a limit of {limit}.",
+        "tooManyFacetDirectionsFlat": "This mesh has {n} distinct facet directions, where a clean CAD part has a few hundred at most, and keeping its flat faces left it too detailed to edit."
       },
       "stayedFaceted": {
         "one": "{n} face stayed faceted.",
@@ -991,6 +1010,67 @@
       "tooManyBodies": {
         "one": "Imported {n} body. Expect the 3D view to be slow: measured 27-37 fps at {slow} bodies against 60 at {smooth}. Modelling, export and printing are unaffected.",
         "other": "Imported {n} bodies. Expect the 3D view to be slow: measured 27-37 fps at {slow} bodies against 60 at {smooth}. Modelling, export and printing are unaffected."
+      },
+      "check": {
+        "checkInvalid": "the solid I built failed the geometry kernel's own check",
+        "checkSlit": "merging its flat faces left a face folded back on itself",
+        "checkPointLoop": "the solid I built had an edge too short to have a direction",
+        "checkOffMesh": "the surfaces I built were up to {d} mm away from your mesh",
+        "checkFacetOff": "some of your mesh's triangles ended up away from the surfaces I built",
+        "checkSurfaceOff": "parts of the surfaces I built bulged away from your mesh",
+        "checkLooseTolerance": "the edges I built did not meet closely enough",
+        "checkOpened": "the solid I built had gaps your mesh does not have",
+        "checkLostPart": "the solid I built was missing parts of your mesh",
+        "checkEmptySolid": "a part of the solid I built had no volume inside it",
+        "checkInsideOut": "the solid I built was inside out",
+        "checkInsideOutside": "the solid I built disagreed with your mesh about what is inside it",
+        "checkVolume": "the solid I built did not hold the same volume as your mesh",
+        "checkError": "my own check of the solid failed to run"
+      },
+      "flipped": {
+        "one": "This mesh was inside out, so I turned it the right way round.",
+        "other": "{n} parts of this mesh were inside out, so I turned them the right way round."
+      },
+      "recognitionOff": "My first try at this mesh crashed the geometry engine, so I imported it again without simplifying its faces.",
+      "profiles": {
+        "one": "I rebuilt {n} through-cut as an exact outline.",
+        "other": "I rebuilt {n} through-cuts as exact outlines."
+      },
+      "sourceNotEmbedded": "This file is {size} MB, too big for me to keep a copy inside the document (the limit is {limit} MB). Updating this import from its source later will need the original file where it is now."
+    },
+    "importUpdate": {
+      "apply": "Update",
+      "applied": "I updated {name}. Undo puts the old import back exactly.",
+      "busy": "Updating {name} from its source",
+      "comparing": "Checking what the update changes after {name}",
+      "current": "{name} is already what the current importer makes, so nothing changed.",
+      "detail": {
+        "bodies": "bodies {from} → {to}",
+        "error": "({message})",
+        "faces": "faces {from} → {to}",
+        "owned": "its faces {from} → {to}",
+        "volume": "volume {from} → {to} mm³"
+      },
+      "failed": "I couldn't update {name}: {reason}",
+      "fromPath": "The document has no copy of this file, so I read it from {path}.",
+      "keep": "Keep the current import",
+      "menu": "Update Import from Source…",
+      "missing": "I can't update {name}: the document has no copy of its source file, and there is no file at {path}.",
+      "missingNoPath": "I can't update {name}: the document has no copy of its source file and no path to it.",
+      "outdated": {
+        "one": "{name} was imported by an older version of my importer. Update it from its source to get the current result. I'll show you what changes before anything does.",
+        "other": "{n} imports in this document were made by an older version of my importer. Update them from their source to get the current result. I'll show you what changes before anything does."
+      },
+      "outdatedAction": "Update…",
+      "row": "{feature}: {verdict} {detail}",
+      "sourceChanged": "The file at {path} has changed since it was imported. The update uses it as it is now.",
+      "title": "Update {name} from its source?",
+      "unavailable": "Updating an import needs the geometry engine, and it isn't running.",
+      "verdict": {
+        "broken": "fails after the update",
+        "changed": "changes",
+        "fixed": "works again",
+        "same": "stays the same"
       }
     },
     "insert": {

@@ -856,6 +856,64 @@ def _describe_edge(e):
     return f"an edge at ({c.X:.2f},{c.Y:.2f},{c.Z:.2f}){n}"
 
 
+# How close (mm) a stored edge pick may sit to an END of the edge that wins it
+# before the pick reads as a corner, not an edge (`_on_a_corner`). The app
+# stores a pick as the midpoint of the edge as drawn (`polylineMid`, by arc
+# length), so on a live edge it sits half the edge's length from either end.
+VANISHED_EDGE_TOL = 1e-4
+
+REASON_MERGED_PICK = ("An edge picked here is no longer there: an earlier step merged it into "
+                      "the picked edges beside it, so I left it out.")
+
+
+def _on_a_corner(won, p):
+    """Does the `by:"nearest"` edge pick at `p` land on a CORNER of its winner,
+    not on its middle?
+
+    A corner is ON every edge that meets there, so measured on the geometry it
+    is a tie between all of them, and the midpoint distance `_nearest_one`
+    ranks by then picks whichever of them is shortest. On a live edge the
+    stored midpoint is half the edge's length from both ends, so this is never
+    true of the edge that was picked: the edge named there is GONE. Measured on
+    Thomas's phone case: a 0.00004 mm edge among a rim chamfer's 15 picks,
+    merged away once an upstream Press/Pull tidied up, bound to the 1.5 mm
+    upright edge at that corner, and the chamfer failed on it with no word
+    about the swap."""
+    try:
+        to_end = min(_dist(v, p) for v in (won @ 0.0, won @ 1.0))
+        return to_end <= VANISHED_EDGE_TOL and _dist(won.center(), p) > 10.0 * VANISHED_EDGE_TOL
+    except Exception:
+        return False
+
+
+def _refuse_a_corner_pick(part, sel, p, diag, feature_id):
+    """Refuse an edge pick that lands on a corner (`_on_a_corner`), naming the
+    edges that meet there. Same code as any ambiguous pick, so the timeline
+    offers the re-pick."""
+    meet = sorted((e for e in part.edges() if e.distance_to(p) <= VANISHED_EDGE_TOL),
+                  key=_canonical_key_edge)
+    described = [_describe_edge(e) for e in meet[:3]]
+    where = f"{p.X:.2f}, {p.Y:.2f}, {p.Z:.2f}"
+    _push_diag(diag, feature_id, "edge", 0, 0.0, True, "edge pick on a corner",
+               at=sel.get("point"), candidates=described, code=errors.AMBIGUOUS_REFERENCE)
+    raise errors.GeomError(
+        f"The edge picked at ({where}) is no longer there: that point is now a corner where "
+        f"{len(meet)} edges meet ({' and '.join(described)}), so I cannot tell which one it "
+        "meant. Pick the edge again.",
+        errors.AMBIGUOUS_REFERENCE,
+    )
+
+
+def _nearest_edge(part, sel, diag, feature_id):
+    """The `by:"nearest"` winner for an edge pick and whether the pick lands
+    on one of its corners (`_on_a_corner`)."""
+    p = _v(sel["point"])
+    won = _nearest_one(part.edges(), lambda e: _dist(e.center(), p),
+                       _canonical_key_edge, _describe_edge, "edge", sel, diag, feature_id,
+                       fp_of=lambda e: edge_fingerprint(e, part))
+    return won, p, _on_a_corner(won, p)
+
+
 def resolve_edges(part, sel, diag=None, feature_id=None):
     """Resolve an edge selector — or a LIST of selectors — to build123d edges.
 
@@ -867,9 +925,27 @@ def resolve_edges(part, sel, diag=None, feature_id=None):
 
     # a list of selectors (multi-edge fillet/chamfer): union, de-duplicated.
     if isinstance(sel, list):
-        seen = {}
+        # A pick on a corner (`_on_a_corner`) named an edge that is gone. When
+        # the corner lies on other edges of this same selection, what it meant
+        # is already selected (a sliver merged into its picked neighbours), so
+        # it is left out with a note; otherwise it is refused, never rebound.
+        got = []
         for s in sel:
-            for e in resolve_edges(part, s, diag, feature_id):
+            if isinstance(s, dict) and s.get("by") == "nearest":
+                won, p, corner = _nearest_edge(part, s, diag, feature_id)
+                got.append((s, [won], p if corner else None))
+            else:
+                got.append((s, resolve_edges(part, s, diag, feature_id), None))
+        seen = {}
+        for i, (s, es, corner) in enumerate(got):
+            if corner is not None:
+                others = [e for j, (_, o, c) in enumerate(got) if j != i and c is None for e in o]
+                if not any(o.distance_to(corner) <= VANISHED_EDGE_TOL for o in others):
+                    _refuse_a_corner_pick(part, s, corner, diag, feature_id)
+                _push_diag(diag, feature_id, "edge", 0, 0.0, True, REASON_MERGED_PICK,
+                           at=s.get("point"))
+                continue
+            for e in es:
                 seen.setdefault(_edge_dedup_key(e), e)
         return list(seen.values())
 
@@ -879,10 +955,10 @@ def resolve_edges(part, sel, diag=None, feature_id=None):
     if by == "all":
         return list(part.edges())
     if by == "nearest":
-        p = _v(sel["point"])
-        return [_nearest_one(part.edges(), lambda e: _dist(e.center(), p),
-                             _canonical_key_edge, _describe_edge, "edge", sel, diag, feature_id,
-                             fp_of=lambda e: edge_fingerprint(e, part))]
+        won, p, corner = _nearest_edge(part, sel, diag, feature_id)
+        if corner:
+            _refuse_a_corner_pick(part, sel, p, diag, feature_id)
+        return [won]
     if by == "match":
         fp = sel["fp"]
         edges = list(part.edges())

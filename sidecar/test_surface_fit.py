@@ -837,6 +837,14 @@ def test_one_body_does_not_decide_another_bodys_fit():
     alone = _import_body(_plate_and_staircases_stl(d, 0))[0]
     solo_faces = len(alone.faces())
     assert _census(alone).get("Cylinder", 0) == 1, _census(alone)
+    # An offcut imported on its own: what every offcut must come back as. (It
+    # was 6 faces until M2: the import refacet snapped the offcut's REAL
+    # 0.05 mm step flat at tol 0.12. At tol = b_v it keeps the step, so the
+    # count is read from the offcut alone instead of pinned.)
+    from build123d import export_stl
+    sp = os.path.join(d, "stair_alone.stl")
+    export_stl(_staircase_box(), sp, tolerance=0.05, angular_tolerance=0.2)
+    stair_faces = len(_import_body(sp)[0].faces())
 
     for n in (1, 6):
         path = _plate_and_staircases_stl(d, n)
@@ -853,8 +861,9 @@ def test_one_body_does_not_decide_another_bodys_fit():
             f"the bracket did not come back as it does alone ({solo_faces}): "
             f"{per_body}")
         # ...and every offcut is still cleaned the way refacet alone cleans it
-        assert per_body.count(6) == n, (
-            f"an offcut kept its debris because another body fitted: {per_body}")
+        assert per_body.count(stair_faces) == n, (
+            f"an offcut did not come back as it does alone ({stair_faces}) because another "
+            f"body fitted: {per_body}")
 
 
 def test_the_debris_cleaner_is_not_run_once_the_fit_has_already_won():
@@ -1429,10 +1438,20 @@ def test_a_refused_body_still_gets_its_cylinders():
         builder._revolution_seams = keep_seams
     print(f"  cylinders only: {len(v1.faces())} faces {_census(v1)}; refused new pass: "
           f"{len(part.faces())} faces {_census(part)}, reply {payload.get('fitSkipped')}")
-    assert _census(v1).get("Cylinder"), "precondition: the cylinders-only fit finds the bore"
+    # Precondition. Since M2 the import gate judges the cylinders-only fit too:
+    # on this countersink it lays cylinder strips over the cone, one result
+    # point 0.0015 mm past the fit bar (G6), so that fit is refused and the flat
+    # faces ship (fitSkipped offMesh). The claim below holds either way: the
+    # refused revolutions pass ends EXACTLY where the cylinders-only import does.
+    assert _census(v1).get("Cylinder") or v1_payload.get("fitSkipped") == "offMesh", (
+        "precondition: the cylinders-only fit finds the bore, or the gate refused it for distance")
     assert _census(part) == _census(v1) and len(part.faces()) == len(v1.faces()), (
         f"a refused body should get the cylinders-only fit {_census(v1)}, got {_census(part)}")
-    assert payload["fitted"] == v1_payload["fitted"] and not payload.get("fitSkipped"), payload
+    assert payload["fitted"] == v1_payload["fitted"], payload.get("fitted")
+    # no skip reason of the fitter's own: the only one allowed is the gate's
+    # offMesh, and only where the cylinders-only import got it too
+    assert payload.get("fitSkipped") == v1_payload.get("fitSkipped") and payload.get("fitSkipped") in (None, "offMesh"), (
+        payload.get("fitSkipped"), v1_payload.get("fitSkipped"))
     print("  OK: refused, and the bore is still a cylinder")
 
 
@@ -1460,7 +1479,7 @@ def test_an_old_clean_up_keeps_rebuilding_the_way_it_did():
     path = _stl_of(sink, d, "countersink")
     keep_fit, keep_rf = builder._fit_surfaces, builder._refacet_clean
     builder._fit_surfaces = lambda shape, debug=False, report=None, **_kw: shape
-    builder._refacet_clean = lambda shape, tol=0.12, debug=False: shape
+    builder._refacet_clean = lambda shape, tol=0.12, debug=False, **_kw: shape
     try:
         payload = import_geometry(path, "stl")
     finally:
@@ -1966,7 +1985,7 @@ def test_clean_up_says_when_it_recognised_a_cylinder():
     d2 = tempfile.mkdtemp()
     stair = _stl_of(_staircase_box(), d2, "stair")
     keep_rf = builder._refacet_clean
-    builder._refacet_clean = lambda shape, tol=0.12, debug=False: shape
+    builder._refacet_clean = lambda shape, tol=0.12, debug=False, **_kw: shape
     try:
         stair_payload = import_geometry(stair, "stl")
     finally:
@@ -2019,7 +2038,12 @@ def test_clean_up_cannot_re_fit_a_body_that_already_carries_a_cylinder():
     # a cone fits some strips and declines the rest: partly analytic, partly
     # facets, which is exactly the body a user picks a refusing face on
     path = _stl_of(Cone(8, 0, 20), d, "cone")
-    part, bodies, _p = _import_body(path)
+    # Since M2 the import gate refuses cylinder strips laid over a cone (they
+    # are off the mesh), so the import ships the flat faces. The partially
+    # fitted body this characterises is taken from the fitter itself.
+    from build123d import Mesher
+    part = builder._fit_surfaces(builder._unify_if_valid(Mesher().read(path)[0]))
+    bodies = [{"shape": part}]
     assert _cylinder_faces(part), "precondition: something must have been fitted"
     refusing = sum(
         1 for f in part.faces()

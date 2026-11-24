@@ -18,6 +18,7 @@ corner keeps the kernel's own message.
 """
 
 import math
+import re
 import os
 
 os.environ.setdefault("SINDRI_DISK_CACHE", "0")
@@ -148,10 +149,15 @@ def test_a_failure_with_no_earlier_blend_in_its_corner_keeps_the_kernel_message(
         errs, _b, _d = _build(*feats, base=box)
         assert len(errs) == 1 and errs[0]["feature_id"] == "f5", errs
         assert "code" not in errs[0] and "feature_ref" not in errs[0], errs[0]
-        assert "try a smaller value" in errs[0]["message"], errs[0]
-        smaller = [*feats[:-1], _fillet("f5", 5, feats[-1]["edges"])]
-        assert _build(*smaller, base=box)[0] == [], "the smaller size the message promises must build"
-    print(PASS, "a fillet that is simply too big still says 'try a smaller value', and a smaller one builds")
+        # The size the edge takes on its own is named (test_rim_chamfer), and it
+        # must really build; without a number, the kernel's own advice stands.
+        msg = errs[0]["message"]
+        named = re.search(r"up to ([0-9.]+) mm", msg)
+        assert named or "try a smaller value" in msg, errs[0]
+        size = float(named.group(1)) if named else 5
+        smaller = [*feats[:-1], _fillet("f5", size, feats[-1]["edges"])]
+        assert _build(*smaller, base=box)[0] == [], f"the smaller size the message promises ({size}) must build"
+    print(PASS, "a fillet that is simply too big says to go smaller, and the size it names builds")
 
 
 def main():

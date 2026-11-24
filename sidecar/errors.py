@@ -110,6 +110,33 @@ ALL = frozenset({
     BLEND_CORNER_TAKEN, MIRROR_NO_PLANE,
 })
 
+# --- import result gate (import_gate.py) --------------------------------------
+# NOT feature errors and not in ALL: an import whose every rung the gate refused
+# lands as a reference scan, and its `reference.code` names the item that
+# refused the last attempt. The app words each one as the end of "...exactly:
+# {reason}." (`file.import.check.<code>` in en.json; test_error_codes.py holds
+# that every code has its key).
+CHECK_INVALID = "checkInvalid"                # G1 / G8 (e): the kernel's own check failed
+CHECK_SLIT = "checkSlit"                      # G2: a merged flat face folded back on itself
+CHECK_POINT_LOOP = "checkPointLoop"           # G3a: an edge inside its own vertex
+CHECK_OFF_MESH = "checkOffMesh"               # G4: a mesh vertex too far from the result
+CHECK_FACET_OFF = "checkFacetOff"             # G5: a facet's interior on the wrong side of its face
+CHECK_SURFACE_OFF = "checkSurfaceOff"         # G6: a point of the result away from the mesh
+CHECK_LOOSE_TOLERANCE = "checkLooseTolerance" # G7: an edge or vertex tolerance over 0.1 mm
+CHECK_OPENED = "checkOpened"                  # G8: free or non-manifold edges the mesh does not have
+CHECK_LOST_PART = "checkLostPart"             # G8: a closed part of the mesh is missing
+CHECK_EMPTY_SOLID = "checkEmptySolid"         # G8: a closed shell enclosing (almost) nothing
+CHECK_INSIDE_OUT = "checkInsideOut"           # G8: a solid of negative volume
+CHECK_INSIDE_OUTSIDE = "checkInsideOutside"   # G9: winding numbers disagree away from the surface
+CHECK_VOLUME = "checkVolume"                  # G10: volume off by more than the facets allow
+CHECK_ERROR = "checkError"                    # the gate itself raised (a refused attempt, never a pass)
+
+IMPORT_CHECK = frozenset({
+    CHECK_INVALID, CHECK_SLIT, CHECK_POINT_LOOP, CHECK_OFF_MESH, CHECK_FACET_OFF,
+    CHECK_SURFACE_OFF, CHECK_LOOSE_TOLERANCE, CHECK_OPENED, CHECK_LOST_PART,
+    CHECK_EMPTY_SOLID, CHECK_INSIDE_OUT, CHECK_INSIDE_OUTSIDE, CHECK_VOLUME, CHECK_ERROR,
+})
+
 # --- the body slot -----------------------------------------------------------
 
 # A message that is ABOUT a body no longer interpolates that body's name: the

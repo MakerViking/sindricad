@@ -114,6 +114,19 @@ jobs:
           uv run python test_val_guard.py
           uv run python test_body_binding.py
           uv run python test_shell_unchanged.py
+          # A Shell that hands back no solid (or a broken one) is an error, not
+          # a green chip on a body that is not there.
+          uv run python test_shell_broken.py
+          # Shell on a body past 300 faces runs its kernel offset in a sandbox:
+          # a crash or a hang is refused in words, never the worker.
+          uv run python test_shell_sandbox.py
+          # Offset Face on a pocketed plate segfaulted the worker (BRepOffset's
+          # NULL result); a flat face with square walls is moved as its prism.
+          uv run python test_offset_face_prismatic.py
+          # Press/Pull that moved almost nothing, and Mirror of an imported
+          # body that came back broken, are refused instead of going green.
+          uv run python test_press_pull_too_little.py
+          uv run python test_mirror_checked.py
           uv run python test_selector_ambiguity.py
           uv run python test_error_codes.py
           # Field report 88042d97: a degenerate line/arc/spline must name and
@@ -156,10 +169,43 @@ jobs:
           # TA 995a4717: a Join the kernel returned EMPTY deleted the body, and a
           # failed tidy-up damaged the body BEFORE the boolean.
           uv run python test_join_lost_material.py
+          # The tidy-up after a boolean merges only what the edit touched: the
+          # whole-body pass re-merged an imported body's kept-apart facets
+          # into an invalid face (and took minutes), and erased a flat text.
+          uv run python test_boolean_tidy_local.py
+          # A merge the tidy-up gave up on left a face beside it broken in
+          # place: three Press/Pulls on a native plate went invalid, green.
+          uv run python test_native_tidy_valid.py
+          # An edit never writes into the body it reads (a refused Press/Pull
+          # raised a body's tolerance to 0.28 mm in every cached snapshot),
+          # and a result far looser than its inputs is refused.
+          uv run python test_edit_inputs_untouched.py
           uv run python test_split.py
           uv run python test_mirror_plane.py
+          # The edit-chain fuzz's own self-test (2 chains of 3 edits on a box, ~25 s):
+          # a broken harness would report a clean product.
+          uv run python tools/mesh_eval/test_chain_fuzz.py
           uv run python test_mesh_reference.py
           uv run python test_heartbeat.py
+          # The import op's progress callback must take the stalled= keyword
+          # _run_stall passes: without it no import frame reached the app and a
+          # quiet import was reaped instead of left to the user (bug B1).
+          uv run python test_import_progress.py
+          # A quiet import asks "wait, or Stop?" instead of being reaped at its
+          # budget: the stalled frame, the Wait extension and Stop, through a
+          # real socket, a real worker and a real STL import.
+          uv run python test_import_stall.py
+          # An import is a replaceable result: its reply records the source
+          # hash and importer version and keeps a copy of the mesh, the same
+          # file again comes from the cache, a preview frame comes first, and
+          # reimport reads the embedded copy, then the path.
+          uv run python test_import_source.py
+          # Update Import from Source compares every later feature before and
+          # after (same / changed / broken / fixed) before anything changes.
+          uv run python test_import_update.py
+          # The same file imports to the same body on an idle recognition clock
+          # and on a late one (the case leg is local only).
+          uv run python test_import_deterministic.py
           # TA 5be73f3d: the fillet/chamfer hang probe answers from one warm
           # child, not a cold interpreter per preview value.
           uv run python test_blend_probe_warm.py
@@ -219,6 +265,60 @@ jobs:
           # already valid, watertight, one solid and within 0.02% on volume, so
           # every other suite in this list stays green when fitting breaks.
           uv run python test_surface_fit.py
+          # A clean STL with sliver triangles must import as a VALID solid (the
+          # merge used to fold a face's outline over itself, and Split refused
+          # the body), and a fit with edges looser than 0.1 mm is refused (it
+          # left Split in the splitter for minutes).
+          uv run python test_unify_slivers.py
+          # A valid imported part with loose edges must split: cutting it moves
+          # its volume by up to ~tolerance x cut area, and the 1e-4 backstop
+          # called that damage. A split that doubles material stays refused.
+          uv run python test_split_tolerant.py
+          # A cut on the plane of one of the part's own faces can return a solid
+          # with no volume (the face twice); Split must not keep it.
+          uv run python test_split_flat_piece.py
+          # A Delete Face heal keeps only the tolerance its geometry needs, and the
+          # per-edge blend fallback blends each tangent chain once.
+          uv run python test_rim_chamfer.py
+          # A needle beside a bore left a sub-tolerance point loop on the fitted
+          # rim circle; BRepCheck accepts it and Split refused the body.
+          uv run python test_needle_split.py
+          # The import gate (M2a): every mesh import is judged against its own
+          # triangles before it ships, and a refused result falls down the
+          # ladder (fit -> flat faces -> exact merge -> raw sew -> reference
+          # scan). Inside-out STLs come in outward; stray sheets stay sheets.
+          uv run python test_import_gate.py
+          # The indexed mesh read must equal Mesher's sewn read byte for byte
+          # (and turn a mesh it cannot build exactly over to the sew), the
+          # faster gate must give the same verdicts, and a multi-part import
+          # stores the gated bodies so a rebuild does not merge them again.
+          uv run python test_import_speed.py
+          # Recognition build R1: Press/Pull's facet screen frees a design face
+          # beside the leftovers of a curve (rule D) while every facet of a cone
+          # and a sphere still refuses, and tessellated through-cuts come back
+          # as exact outlines without rounding a polygon (the profile pass).
+          # Also the recognition deadline (a skipped stage is recorded, a later
+          # body keeps its time, a compose leaves time for the profile pass),
+          # the predictive bail of a fit that cannot land under the limit, the
+          # compose fit of the refacet with its region cap, torus screen and
+          # ruling test (no cylinders on cones or tori), a refused composed
+          # pick falling to the plain refacet, cylinder rims as arcs with their
+          # fallback, overlap remainders and the bad-region retry.
+          uv run python test_import_profiles.py
+          # One-row chamfer bands round a rounded corner come back as cones
+          # (no fabricated cylinders, a polygon frustum and a one-row blend
+          # stay out), their flat rims as arcs through their own vertices,
+          # a corner the part cut short still gets its axis, a mesh-clipped
+          # trim facet joins its cone, the edge beside them takes a fillet,
+          # and a retry reuses the regions its first attempt found.
+          uv run python test_import_cones.py
+          # A closed Shell is one solid with an inward cavity shell, and its
+          # export reaches a slicer that way: the shell orientation the import
+          # gate relies on (cavities face in, D10).
+          uv run python test_shell_closed.py
+          # A textured re-import must not be refused by the gate (a long
+          # boundary edge beside a texture read 0.33 mm "off" once).
+          uv run python test_reimport_textured.py
           # Two sketch shapes drawing the SAME edge (a square flush in a
           # rectangle's corner) must both own it, or the corner area loses its
           # name and the extrude drifts onto a neighbour (field report d7659f36).

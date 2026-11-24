@@ -263,19 +263,45 @@ def _maybe_unify(shape):
         up.Build()
         merged = _wrap_topods(up.Shape())
         if merged is not None and len(merged.faces()) > 0:
+            if getattr(_UNIFY_HISTORY, "want", False):
+                _UNIFY_HISTORY.got = (merged.wrapped, up.History())
             return merged
     except Exception:
         pass
     return shape
 
 
+# `_unify_if_valid` asks `_maybe_unify` for the History of THIS run (a rerun
+# builds new faces, which never match the bad faces of the first). Only while
+# asked, so no other caller keeps a whole mesh's history alive.
+_UNIFY_HISTORY = threading.local()
+
+
+# A triangle thinner than this (its height over its longest edge, mm) is a
+# sliver. CAD exporters leave thousands: 2,027 of the 24,860 triangles in one
+# case STL, ~1e-6 mm high on edges 0.1 to 0.3 mm long.
+_SLIVER_HEIGHT = 1e-4
+
+
 def _unify_if_valid(shape):
-    """`_maybe_unify`, but never on an invalid shape.
+    """`_maybe_unify`, but never on an invalid shape, and never INTO one.
 
     `ShapeUpgrade_UnifySameDomain.Build()` SEGFAULTS on an invalid solid — it
     does not raise — so `_maybe_unify`'s own `except Exception` catches nothing:
     the worker process dies and the app reports the generic "geometry kernel
     crashed on this operation" (GH #49, a Bambu Studio project 3MF).
+
+    Its RESULT is checked too. A clean, closed STL (a case, 24,860 triangles)
+    merged 4,739 coplanar triangles into one face whose outline doubled back
+    over itself: two sliver triangles along the plane's edge put four collinear
+    points on it in the order 16, 17, 18, 19 with 18 behind 17. BRepCheck calls
+    that wire self-intersecting, the solid invalid, and Split then refused the
+    whole body as damaged. Kept apart as faces of their own, the slivers cannot
+    fold an outline, so the merge is retried keeping first the slivers inside
+    the faces that came out invalid, then every sliver (on the case: valid,
+    13,022 faces against 11,470 invalid). Only if that fails too does the shape
+    stay unmerged, which costs the fitter after it its time (the case unmerged
+    ran past 20 minutes), so it is the last resort, not the first.
 
     Deliberately NOT folded into `_maybe_unify` itself. `_explode_solids` calls
     that once per body, and BRepCheck_Analyzer costs roughly 0.06 s per body, so
@@ -285,7 +311,101 @@ def _unify_if_valid(shape):
 
     if not BRepCheck_Analyzer(shape.wrapped).IsValid():
         return shape
-    return _maybe_unify(shape)
+    _UNIFY_HISTORY.want, _UNIFY_HISTORY.got = True, None
+    try:
+        merged = _maybe_unify(shape)
+        got = _UNIFY_HISTORY.got
+    finally:
+        _UNIFY_HISTORY.want, _UNIFY_HISTORY.got = False, None
+    if merged is shape:
+        return shape
+    hist = got[1] if got is not None and got[0].IsSame(merged.wrapped) else None
+    check = BRepCheck_Analyzer(merged.wrapped)
+    if check.IsValid():
+        return merged
+    bad = [f for f in merged.faces() if not check.IsValid(f.wrapped)]
+    slivers = _sliver_faces(shape)
+    if slivers:
+        progress_tick(keep_index=True)
+        for keep in (_slivers_inside(slivers, hist, bad), slivers):
+            if not keep:
+                continue
+            retry = _unify_keeping(shape, keep)
+            progress_tick(keep_index=True)
+            if retry is not None and BRepCheck_Analyzer(retry.wrapped).IsValid():
+                return retry
+            if keep is slivers:
+                break
+    print(f"[unify] the merged faces came out invalid ({len(bad)}); kept the "
+          "shape unmerged", file=sys.stderr, flush=True)
+    return shape
+
+
+def _sliver_faces(shape):
+    """The triangular faces of `shape` thinner than `_SLIVER_HEIGHT`."""
+    import numpy as np
+
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_VERTEX
+    from OCP.TopExp import TopExp
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+    from OCP.TopoDS import TopoDS
+
+    out = []
+    for f in shape.faces():
+        vm = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(f.wrapped, TopAbs_VERTEX, vm)
+        if vm.Size() != 3:
+            continue
+        a, b, c = (np.array(BRep_Tool.Pnt_s(TopoDS.Vertex_s(vm.FindKey(i))).Coord())
+                   for i in (1, 2, 3))
+        longest = max(np.linalg.norm(b - a), np.linalg.norm(c - b), np.linalg.norm(a - c))
+        if longest > 0 and np.linalg.norm(np.cross(b - a, c - a)) / longest < _SLIVER_HEIGHT:
+            out.append(f)
+    return out
+
+
+def _slivers_inside(slivers, hist, bad):
+    """The slivers the merge folded into one of the `bad` faces, by the History
+    of the SAME run that made `bad`. Never a rerun: a second UnifySameDomain
+    builds new faces, so nothing in its history is one of `bad` (that was the
+    M0 defect: this set was always empty). No history (a stubbed merge): []."""
+    if not bad or hist is None:
+        return []
+    from OCP.TopTools import TopTools_MapOfShape
+
+    badmap = TopTools_MapOfShape()
+    for f in bad:
+        badmap.Add(f.wrapped)
+    return [s for s in slivers
+            if any(badmap.Contains(m) for m in _list_shapes(hist.Modified(s.wrapped)))]
+
+
+def _unify_keeping(shape, keep):
+    """UnifySameDomain on a COPY of `shape`, keeping the edges of the faces in
+    `keep` so nothing merges across them. A copy, because a failed unify can
+    have rewritten edges it was handed (see `_serial_bool`). None on failure."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopTools import TopTools_MapOfShape
+
+    try:
+        copier = BRepBuilderAPI_Copy(shape.wrapped, True, False)
+        edges = TopTools_MapOfShape()
+        for f in keep:
+            ex = TopExp_Explorer(copier.ModifiedShape(f.wrapped), TopAbs_EDGE)
+            while ex.More():
+                edges.Add(ex.Current())
+                ex.Next()
+        up = ShapeUpgrade_UnifySameDomain(copier.Shape(), True, True, True)
+        up.KeepShapes(edges)
+        up.Build()
+        merged = _wrap_topods(up.Shape())
+    except Exception:
+        return None
+    return merged if merged is not None and merged.faces() else None
 
 
 def _list_shapes(lst):
@@ -341,9 +461,10 @@ _REGION_OK = "ok"
 _REGION_EMPTY = "collapsed by the snap"
 _REGION_NO_LOOP = "has no closed boundary"
 _REGION_NO_FACE = "MakeFace failed"
+_REGION_INVALID = "rebuilt face is invalid"
 
 
-def _planar_face_from_region(rtris, p0, nn, snapped, prune_collinear=False):
+def _planar_face_from_region(rtris, p0, nn, snapped, prune_collinear=False, outline_dedup=1e-6):
     """One planar face for one planar region, rebuilt from its triangles.
 
     The region's boundary is the DIRECTED edges that do not cancel against an
@@ -370,7 +491,12 @@ def _planar_face_from_region(rtris, p0, nn, snapped, prune_collinear=False):
     chain a one-vertex "loop" through the middle of an otherwise closed region.
     A dirty mesh export is full of them (17.8% of the triangles in the field
     file), and they are load-bearing for adjacency, so they are grown into
-    regions like any other triangle and only ignored here."""
+    regions like any other triangle and only ignored here.
+
+    `outline_dedup` (mm): two consecutive outline points closer than this are
+    one point. 1e-6 everywhere but the import's refacet (`_OUTLINE_DEDUP_MM`,
+    recognition design P1), where a needle pair 3e-5 mm apart folded the phone
+    case's outline back on itself and the whole refacet bailed."""
     import numpy as np
 
     from collections import Counter, defaultdict
@@ -455,7 +581,7 @@ def _planar_face_from_region(rtris, p0, nn, snapped, prune_collinear=False):
         out = []
         m = len(pts)
         for k in range(m):
-            if np.linalg.norm(pts[k] - pts[(k - 1) % m]) < 1e-6:
+            if np.linalg.norm(pts[k] - pts[(k - 1) % m]) < outline_dedup:
                 continue
             out.append(pts[k])
         m = len(out)
@@ -511,7 +637,14 @@ def _planar_face_from_region(rtris, p0, nn, snapped, prune_collinear=False):
         return _REGION_NO_FACE, None
     fx = ShapeFix_Face(mf.Face())
     fx.Perform()
-    return _REGION_OK, fx.Face()
+    face = fx.Face()
+    # A face whose outline folds back over itself (two sliver triangles on its
+    # edge, see `_unify_if_valid`) is invalid however it was built; handed on,
+    # it makes the whole body invalid. Its triangles are kept instead.
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    if not BRepCheck_Analyzer(face).IsValid():
+        return _REGION_INVALID, None
+    return _REGION_OK, face
 
 
 def _close_sewn_components(sewn, tol, keep_shells=False):
@@ -614,7 +747,7 @@ def _close_sewn_components(sewn, tol, keep_shells=False):
     return out
 
 
-def _refacet_clean(shape, tol=0.12, debug=False):
+def _refacet_clean(shape, tol=0.12, debug=False, plane_fit="anchor", outline_dedup=1e-6):
     """Collapse facet-import raggedness. STL→B-rep leaves sliver bands and
     near-coplanar "staircase" faces around every real design plane (the planar
     merge unifies only EXACT coplanarity), and that debris is what defeats face
@@ -626,7 +759,20 @@ def _refacet_clean(shape, tol=0.12, debug=False):
     the mesh vertices onto the intersection of their regions' planes, and
     rebuild the solid from the snapped mesh. Crisp planes meeting at crisp
     edges. Planar-only, best-effort, hard-validated: any doubt → the original
-    shape, unchanged."""
+    shape, unchanged.
+
+    `plane_fit="anchor"` is the algorithm above, byte for byte: Clean Up runs
+    it with its persisted `tolerance` (default 0.12) and every saved document
+    must rebuild unchanged. `plane_fit="lsq"` is the import's variant (M2,
+    design 3.5), used with tol = b_v: each region's plane is refit by least
+    squares after every face it absorbs, a face joins while all its vertices
+    are within tol/2 of the CURRENT fit, a vertex moves at most tol (not
+    3 tol) and the sew closes at tol (not 1.5 tol). The anchored grow at
+    tol = b_v sits ON the bar for a noisy mesh (0.94 to 0.99 b_v) and declines
+    above it; the refit merged noise up to 0.3 b_v to 6-7 faces at <= 0.44 b_v,
+    and on 8 clean corpus meshes gave the same faces as the anchored grow
+    (measured, `/tmp/m2/revise/`). `outline_dedup`: `_planar_face_from_region`'s;
+    only the import passes `_OUTLINE_DEDUP_MM`."""
     import numpy as np
 
     from OCP.BRepAdaptor import BRepAdaptor_Surface
@@ -646,7 +792,8 @@ def _refacet_clean(shape, tol=0.12, debug=False):
     # shared sewing pass would stitch them together at the contact
     parts = _explode_solids(shape)
     if len(parts) > 1:
-        cleaned_parts = [_refacet_clean(p, tol, debug=debug) for p in parts]
+        cleaned_parts = [_refacet_clean(p, tol, debug=debug, plane_fit=plane_fit, outline_dedup=outline_dedup)
+                         for p in parts]
         if all(cp is p for cp, p in zip(cleaned_parts, parts)):
             return shape
         return Compound(cleaned_parts)
@@ -711,6 +858,8 @@ def _refacet_clean(shape, tol=0.12, debug=False):
         # region-grow from the biggest faces: absorb an edge-adjacent face when
         # ALL its vertices lie within tol of the ANCHOR's plane (anchored, not
         # chained, so regions can't drift step by step across the part)
+        lsq = plane_fit == "lsq"
+        band = 0.5 * tol if lsq else tol
         region = {}
         planes = []  # region id -> (point, normal) as np arrays
         for grown, i in enumerate(sorted(faces_by_idx, key=lambda i: -faces_by_idx[i].area)):
@@ -725,15 +874,29 @@ def _refacet_clean(shape, tol=0.12, debug=False):
             planes.append((p0, nn))
             region[i] = rid
             queue = [i]
+            if lsq:
+                # running sums of x and x x^T over the region's face vertices
+                acc = [fverts[i].sum(0), fverts[i].T @ fverts[i], len(fverts[i])]
             while queue:
                 k = queue.pop()
                 for j in neighbors(k):
                     if j in region:
                         continue
                     d = np.abs((fverts[j] - p0) @ nn)
-                    if len(d) and d.max() <= tol:
+                    if len(d) and d.max() <= band:
                         region[j] = rid
                         queue.append(j)
+                        if lsq:
+                            acc[0] = acc[0] + fverts[j].sum(0)
+                            acc[1] = acc[1] + fverts[j].T @ fverts[j]
+                            acc[2] += len(fverts[j])
+                            cen = acc[0] / acc[2]
+                            _w, _v = np.linalg.eigh(acc[1] / acc[2] - np.outer(cen, cen))
+                            n_fit = _v[:, 0]
+                            if n_fit @ nn < 0:
+                                n_fit = -n_fit
+                            p0, nn = cen, n_fit
+            planes[rid] = (p0, nn)
         if len(planes) >= n:
             return shape  # nothing merged — no debris to clean
 
@@ -781,7 +944,7 @@ def _refacet_clean(shape, tol=0.12, debug=False):
                 x = v + A.T @ y
             except Exception:
                 continue
-            if np.linalg.norm(x - v) <= 3 * tol:
+            if np.linalg.norm(x - v) <= (tol if lsq else 3 * tol):
                 snapped[vi] = x
 
         # rebuild each REGION as one planar polygon face: boundary edges of the
@@ -809,7 +972,7 @@ def _refacet_clean(shape, tol=0.12, debug=False):
         for rebuilt, (rid, rtris) in enumerate(region_tris.items()):
             _tick_every(rebuilt, 16)  # a whole region per iteration: short stride
             p0, nn = planes[rid]
-            status, face = _planar_face_from_region(rtris, p0, nn, snapped)
+            status, face = _planar_face_from_region(rtris, p0, nn, snapped, outline_dedup=outline_dedup)
             if status == _REGION_EMPTY:
                 continue
             if status != _REGION_OK:
@@ -822,7 +985,7 @@ def _refacet_clean(shape, tol=0.12, debug=False):
         # near-parallel surviving regions (a real step ≤ tol whose wall got
         # absorbed) cannot lie on both planes, so the two regions' boundary
         # copies diverge by up to ~tol there — sewing tighter leaves open seams
-        sew = BRepBuilderAPI_Sewing(1.5 * tol)
+        sew = BRepBuilderAPI_Sewing(tol if lsq else 1.5 * tol)
         for f in new_faces:
             sew.Add(f)
         # The two calls below are the single most expensive thing in here and
@@ -1175,7 +1338,7 @@ def _matching_wire(face, wire, edmap):
     return None
 
 
-def _arc_runs(wire, region, fmap, emap, q, d, tol, blocked):
+def _arc_runs(wire, region, fmap, emap, q, d, tol, blocked, rad=None, rtol=None, rtol_trim=None):
     """The runs of `wire`'s chords that are one ARC of a parallel of the axis
     (q, d) — every vertex at one height along it and one radius from it, to
     `tol` — against ONE planar neighbour that nothing else is fitting, as
@@ -1188,7 +1351,16 @@ def _arc_runs(wire, region, fmap, emap, q, d, tol, blocked):
     the cover stand-in), which is past the 0.05 degrees at which
     `_facet_of_an_unrecognised_curve` reads the flat as a FACET of an
     unrecognised curve, so a body that fitted perfectly still refused Press/Pull
-    on its top face. One true arc, shared by both faces, has no such lean."""
+    on its top face. One true arc, shared by both faces, has no such lean.
+
+    `rad` / `rtol` (a fitted cylinder's rims, P6): every vertex must be within
+    `rtol` of the radius `rad` instead of at one radius to `tol`, and the run
+    is returned at `rad`.
+
+    `rtol_trim` (a one-row cone's flat rim, recognition round 2 E2 rule 3):
+    the radii of a run may differ by up to this, so a run can end on a TRIM
+    vertex the mesh cut on a chord inside the circle; the run is returned at
+    the median radius of its vertices."""
     import numpy as np
 
     from OCP.BRep import BRep_Tool
@@ -1227,13 +1399,22 @@ def _arc_runs(wire, region, fmap, emap, q, d, tol, blocked):
 
     def _joins(a, b):
         # step b continues step a's arc
+        if rad is not None:
+            return (steps[a][1] is not None and steps[a][1] == steps[b][1]
+                    and all(abs(steps[b][4][i][0] - steps[a][4][0][0]) <= tol
+                            and abs(steps[b][4][i][1] - rad) <= rtol for i in (0, 1)))
         return (steps[a][1] is not None and steps[a][1] == steps[b][1]
                 and all(abs(steps[b][4][i][0] - steps[a][4][0][0]) <= tol
-                        and abs(steps[b][4][i][1] - steps[a][4][0][1]) <= tol for i in (0, 1)))
+                        and abs(steps[b][4][i][1] - steps[a][4][0][1]) <= rt for i in (0, 1)))
+
+    rt = tol if rtol_trim is None else max(tol, rtol_trim)
 
     def _on_parallel(a):
         (h0, r0), (h1, r1) = steps[a][4]
-        return steps[a][1] is not None and abs(h1 - h0) <= tol and abs(r1 - r0) <= tol and r0 > tol
+        if rad is not None:
+            return (steps[a][1] is not None and abs(h1 - h0) <= tol and abs(r0 - rad) <= rtol
+                    and abs(r1 - rad) <= rtol and r0 > rtol)
+        return steps[a][1] is not None and abs(h1 - h0) <= tol and abs(r1 - r0) <= rt and r0 > tol
 
     if all(_on_parallel(i) for i in range(n)) and all(_joins(0, i) for i in range(n)):
         return []
@@ -1254,8 +1435,11 @@ def _arc_runs(wire, region, fmap, emap, q, d, tol, blocked):
                 break
             run.append(b)
         if len(run) >= 2:
+            r_run = steps[a][4][0][1] if rad is None else rad
+            if rtol_trim is not None and rad is None:
+                r_run = float(np.median([steps[k][4][s][1] for k in run for s in (0, 1)]))
             runs.append((steps[a][1], [steps[k][0] for k in run], steps[run[0]][2],
-                         steps[run[-1]][3], steps[a][4][0][0], steps[a][4][0][1]))
+                         steps[run[-1]][3], steps[a][4][0][0], r_run))
         i += len(run)
     return runs
 
@@ -1293,6 +1477,52 @@ def _arc_edge(q, d, height, radius, v_first, v_last, second):
             if gap * 2.0 > BRep_Tool.Tolerance_s(v):
                 bb.UpdateVertex(v, gap * 2.0)
         mke = BRepBuilderAPI_MakeEdge(circ, v_first, v_last)
+        if not mke.IsDone():
+            return None
+        return mke.Edge()
+    except Exception:
+        return None
+
+
+def _arc_edge_through(q, d, height, radius, v_first, v_last, second):
+    """E2 rule 2 (recognition round 2): the arc THROUGH both end vertices and
+    the parallel's point at the run's middle azimuth, on the side `second`
+    lies on, or None. It ends on its vertices by construction (round 1's arcs
+    on the true circle missed theirs by up to 0.0236 mm), so no vertex
+    tolerance is raised."""
+    import numpy as np
+
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.GC import GC_MakeArcOfCircle
+    from OCP.gp import gp_Pnt
+
+    center = q + height * d
+    pa = BRep_Tool.Pnt_s(v_first)
+    pb = BRep_Tool.Pnt_s(v_last)
+    a = np.array((pa.X(), pa.Y(), pa.Z())) - center
+    b = np.array((pb.X(), pb.Y(), pb.Z())) - center
+    s2 = np.asarray(second, dtype=float) - center
+    a -= (a @ d) * d
+    b -= (b @ d) * d
+    s2 -= (s2 @ d) * d
+    if np.linalg.norm(a) < 1e-12:
+        return None
+    e1 = a / np.linalg.norm(a)
+    e2 = np.cross(d, e1)
+    ang_b = math.atan2(b @ e2, b @ e1)
+    ang_s = math.atan2(s2 @ e2, s2 @ e1)
+    if ang_s < 0:   # go the way `second` lies
+        e2, ang_b = -e2, -ang_b
+    if ang_b <= 0:
+        ang_b += 2 * math.pi
+    mid = ang_b / 2.0
+    pm = center + radius * (math.cos(mid) * e1 + math.sin(mid) * e2)
+    try:
+        arc = GC_MakeArcOfCircle(pa, gp_Pnt(*pm), pb)
+        if not arc.IsDone():
+            return None
+        mke = BRepBuilderAPI_MakeEdge(arc.Value(), v_first, v_last)
         if not mke.IsDone():
             return None
         return mke.Edge()
@@ -1878,8 +2108,44 @@ def _sag_evidence(region, fverts, fnorm, farea, nbrs):
     return best
 
 
-def _revolution_regions(axes, n, fverts, fnorm, farea, nbrs, tol, seed_tol, diag, _tick_every):
+def _facet_circumcentres(n, fverts, fnorm, _tick_every):
+    """Per facet 1..n of 3 to 8 vertices: its circumcentre (least squares in
+    its own plane, exact for a triangle and for the concyclic quad a
+    structured tessellation merges two of them into). Returns (cc, small):
+    an (n + 1, 3) array and the mask of the facets that have one."""
+    import numpy as np
+
+    cc = np.zeros((n + 1, 3))
+    small = np.zeros(n + 1, dtype=bool)
+    for k in range(1, n + 1):
+        _tick_every(k, 256)
+        v = fverts[k]
+        if len(v) < 3 or len(v) > 8:
+            continue
+        c0 = v.mean(axis=0)
+        e1 = v[0] - c0
+        ne1 = float(np.linalg.norm(e1))
+        if ne1 < 1e-12:
+            continue
+        e1 = e1 / ne1
+        e2 = np.cross(fnorm[k], e1)
+        a, b = (v - c0) @ e1, (v - c0) @ e2
+        try:
+            sol, *_ = np.linalg.lstsq(np.column_stack((2.0 * a, 2.0 * b, np.ones(len(a)))),
+                                      a * a + b * b, rcond=None)
+        except Exception:
+            continue
+        cc[k] = c0 + float(sol[0]) * e1 + float(sol[1]) * e2
+        small[k] = True
+    return cc, small
+
+
+def _revolution_regions(axes, n, fverts, fnorm, farea, nbrs, tol, seed_tol, diag, _tick_every,
+                        two_row=False, circum=None):
     """Facet regions that are ONE cone, sphere or torus about one of `axes`.
+
+    `two_row` (import fits only, recognition round 2 E1): after each axis's
+    normal pass, `_two_row_pass` offers the one-row cone bands it skips.
 
     `axes` are (point, unit direction) pairs of exactly-fitted cylinders (see
     `_exact_axes`). Per axis, a SEED is a facet whose
@@ -1906,31 +2172,9 @@ def _revolution_regions(axes, n, fverts, fnorm, farea, nbrs, tol, seed_tol, diag
     out = []
     seen = set()
     ids = range(1, n + 1)
-    # Per facet, ONCE: its circumcentre (least squares in its own plane, exact
-    # for a triangle and for the concyclic quad a structured tessellation
-    # merges two of them into).
-    cc = np.zeros((n + 1, 3))
-    small = np.zeros(n + 1, dtype=bool)
-    for k in ids:
-        _tick_every(k, 256)
-        v = fverts[k]
-        if len(v) < 3 or len(v) > 8:
-            continue
-        c0 = v.mean(axis=0)
-        e1 = v[0] - c0
-        ne1 = float(np.linalg.norm(e1))
-        if ne1 < 1e-12:
-            continue
-        e1 = e1 / ne1
-        e2 = np.cross(fnorm[k], e1)
-        a, b = (v - c0) @ e1, (v - c0) @ e2
-        try:
-            sol, *_ = np.linalg.lstsq(np.column_stack((2.0 * a, 2.0 * b, np.ones(len(a)))),
-                                      a * a + b * b, rcond=None)
-        except Exception:
-            continue
-        cc[k] = c0 + float(sol[0]) * e1 + float(sol[1]) * e2
-        small[k] = True
+    # Per facet, ONCE: its circumcentre (`_facet_circumcentres`; the fit
+    # passes the one `_row_axes` used, A2 after check-a1).
+    cc, small = circum if circum is not None else _facet_circumcentres(n, fverts, fnorm, _tick_every)
     normals = np.zeros((n + 1, 3))
     for k in ids:
         normals[k] = fnorm[k]
@@ -2072,7 +2316,586 @@ def _revolution_regions(axes, n, fverts, fnorm, farea, nbrs, tol, seed_tol, diag
                 continue
             seen.add(key)
             out.append((kind, key, q, d, refit))
+        if two_row and FIT_CONE_TWO_ROW:
+            _two_row_pass(out, seen, seeds, q, d, tol, fverts, fnorm, farea, nbrs, _rz, _agrees, _grow,
+                          cos_ang, _tick_every, diag)
     return out
+
+
+# Recognition round 2, E1 (design .fable/recog2/design.md): every chamfer band
+# of a CAD tessellation is ONE row of facets between two parallels, and the
+# normal pass above skips a seed ring of three distinct points, so a chamfer
+# round a rounded corner was never offered as a cone. On the phone case the
+# lip's corner chamfers are cones to 5e-6 mm in the mesh; left as facets they
+# stopped every fillet and chamfer of the lip's straight edges
+# (ChFiDS_WalkingFailure), and on the direct fit they came back as fabricated
+# tilted cylinders (a chamfered plate: 12 of them, 82 faces for the native 18).
+FIT_CONE_TWO_ROW = True
+# D2: a one-row band whose facets span more than this azimuth each is a
+# polygon (an octagonal or 12-gon frustum), and stays planes.
+FIT_CONE_D2_DEG = 22.5
+# E2: the area band of a cone's arc swap. Only its flat rim becomes arcs; the
+# rim to a curved neighbour keeps its chords, whose pcurve cuts the band, so
+# the area moves more than a torus's does (measured 0.989 to 1.014 on the
+# case's cones, 0.990 on a plate at 15 degree facets; at 1% the arcs were
+# refused on 9 of 13 case cones). A bridge until both rims are exact (E6).
+FIT_CONE_ARC_AREA = 0.025
+# E2 rules 2 and 3 on (the switch for the cones' arc construction).
+FIT_CONE_ARC_THROUGH = True
+
+
+def _two_row_pass(out, seen, seeds, q, d, tol, fverts, fnorm, farea, nbrs, _rz, _agrees, _grow, cos_ang,
+                  _tick_every, diag):
+    """E1: one-row cone bands about the axis (q, d), after its normal pass,
+    on facets no accepted region holds; appended to `out` as the normal pass
+    appends. A seed whose vertices sit on exactly two parallels gives the cone
+    through them; the region is grown and refitted as the normal pass does,
+    then held to its tests (size, cone, no apex, every facet agrees, the sag
+    evidence) and to `_two_row_cone_refusal`. A facet the mesh cut at a trim
+    may join an accepted band (`_absorb_trim_facets`)."""
+    import numpy as np
+
+    taken = set()
+    for _kind, reg, *_rest in out:
+        taken |= set(reg)
+    # A seed inside a region already grown here grows that region again (the
+    # normal pass's `covered`). Without it turned-0002 regrew its rejected
+    # bands from every seed: 514 grows, 0.9 s -> 2.5 s, no cone found.
+    covered = set()
+    for si, k in enumerate(seeds):
+        _tick_every(si, 16)
+        if k in taken or k in covered:
+            continue
+        two = _two_parallels(_rz(k), tol)
+        if two is None:
+            continue
+        model = _meridian_fit(two, tol)
+        if model is None or model[0] != "cone":
+            continue
+        region = _grow(model, k)
+        for _ in range(4):
+            refit = _meridian_fit(np.vstack([_rz(j) for j in sorted(region)]), tol)
+            if refit is None or refit[0] != "cone":
+                break
+            model = refit
+            again = _grow(model, k)
+            if again == region:
+                break
+            region = again
+        covered |= region
+        if len(region) < FIT_MIN_REGION_FACES or region & taken:
+            continue
+        allrz = np.vstack([_rz(j) for j in sorted(region)])
+        refit = _meridian_fit(allrz, tol)
+        if refit is None or refit[0] != "cone":
+            continue
+        if float(allrz[:, 0].min()) <= 10.0 * tol:
+            continue
+        if not all(_agrees(refit, j) for j in sorted(region)):
+            continue
+        cs = np.vstack([fverts[j].mean(axis=0) for j in sorted(region)]) - q
+        hh = cs @ d
+        sag = float(_meridian_dist(refit, np.column_stack(
+            (np.linalg.norm(cs - np.outer(hh, d), axis=1), hh))).max())
+        if sag > FIT_REV_SAG_EVIDENCE * max(_sag_evidence(region, fverts, fnorm, farea, nbrs), tol):
+            continue
+        if _two_row_cone_refusal(region, allrz, q, d, tol, fverts, fnorm, nbrs):
+            taken |= region
+            continue
+        if FIT_CONE_ABSORB:
+            region = set(region) | (_absorb_trim_facets(region, refit, q, d, fverts, fnorm, nbrs, tol,
+                                                        cos_ang, diag) - taken)
+        key = frozenset(region)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(("cone", key, q, d, refit))
+        taken |= region
+
+
+def _two_parallels(rz, tol):
+    """The two (radius, height) points the rows `rz` sit on, each to 2 x tol,
+    as a 2 x 2 array; None for one point or more than two."""
+    import numpy as np
+
+    groups = []
+    for p in rz:
+        for g in groups:
+            if abs(p[0] - g[0][0]) <= 2 * tol and abs(p[1] - g[0][1]) <= 2 * tol:
+                g.append(p)
+                break
+        else:
+            groups.append([p])
+    if len(groups) != 2:
+        return None
+    return np.array([np.mean(g, axis=0) for g in groups])
+
+
+def _axis_frame(d):
+    """Two unit vectors square to `d` and to each other."""
+    import numpy as np
+
+    e1 = np.cross(d, (1.0, 0.0, 0.0))
+    if np.linalg.norm(e1) < 0.5:
+        e1 = np.cross(d, (0.0, 1.0, 0.0))
+    e1 = e1 / np.linalg.norm(e1)
+    return e1, np.cross(d, e1)
+
+
+def _two_row_cone_refusal(region, allrz, q, d, tol, fverts, fnorm, nbrs):
+    """Why a band of facets on two parallels of the axis (q, d) is NOT a
+    cone, or None:
+      * "rows": not exactly two parallels (more is the normal pass's);
+      * "span": a facet without vertices on both;
+      * "d2": a facet spanning more than FIT_CONE_D2_DEG of azimuth (D2: a
+        polygonal frustum stays planes);
+      * "rimSmooth": an edge of the band along a parallel meets the face
+        beyond it at under FIT_SHARP_DEG. A chamfer or a countersink is sharp
+        on both rims; a one-row blend is not (measured: realbrep-0003's
+        two-row blend candidates, 27 of them)."""
+    import numpy as np
+
+    lv = _two_parallels(allrz, tol)
+    if lv is None:
+        return "rows"
+
+    def _row(p):
+        w = p - q
+        h = float(w @ d)
+        r = float(np.linalg.norm(w - h * d))
+        for i, (r0, h0) in enumerate(lv):
+            if abs(r - r0) <= 3 * tol and abs(h - h0) <= 3 * tol:
+                return i
+        return None
+
+    e1, e2 = _axis_frame(d)
+    sharp = math.cos(math.radians(FIT_SHARP_DEG))
+    for k in sorted(region):
+        vk = fverts[k]
+        rows = [_row(v) for v in vk]
+        if None in rows or len(set(rows)) != 2:
+            return "span"
+        w = vk - q
+        az = np.unwrap(np.arctan2(w @ e2, w @ e1))
+        if math.degrees(float(np.ptp(az))) > FIT_CONE_D2_DEG + 1e-6:
+            return "d2"
+        for j in nbrs(k):
+            if j in region:
+                continue
+            vj = fverts[j]
+            dist = np.linalg.norm(vk[:, None, :] - vj[None, :, :], axis=2)
+            sh = [i for i in range(len(vk)) if (dist[i] < 1e-9).any()]
+            if len(sh) != 2 or rows[sh[0]] != rows[sh[1]]:
+                continue
+            if abs(float(fnorm[k] @ fnorm[j])) > sharp:
+                return "rimSmooth"
+    return None
+
+
+# E4: a facet next to an accepted one-row cone joins it when the mesh cut it
+# at a trim: every vertex within 2 x the band's chord sagitta of the cone
+# (capped at FIT_TRIM_BV_CAP x b_v, revision M1), its heights inside the band,
+# its normal the cone's. The case's top corners: the exporter clipped the mesh
+# at z = 158.1 after tessellating, so the last facet's vertex lies on a CHORD,
+# 0.024 mm inside the circle, and the fillet chain ended in a 0.58 mm facet
+# edge. 0 such facets on exact plates.
+FIT_CONE_ABSORB = True
+FIT_TRIM_BV_CAP = 10.0
+
+
+def _band_sagitta(region, lv, q, d, fverts):
+    """The chord sagitta of a one-row band with rows `lv`: from its widest
+    facet azimuth span on its larger parallel."""
+    import numpy as np
+
+    e1, e2 = _axis_frame(d)
+    span = 0.0
+    for k in region:
+        w = fverts[k] - q
+        span = max(span, float(np.ptp(np.unwrap(np.arctan2(w @ e2, w @ e1)))))
+    return float(lv[:, 0].max()) * (1.0 - math.cos(span / 2.0))
+
+
+def _rz_of(v, q, d):
+    """(radius, height) about the axis (q, d) of each row of `v`."""
+    import numpy as np
+
+    w = v - q
+    h = w @ d
+    return np.column_stack((np.linalg.norm(w - np.outer(h, d), axis=1), h))
+
+
+def _trim_tol(sagitta, diag):
+    """E2 rule 3 / E4: how far inside its circle a trim vertex may sit on a
+    part of bounding-box diagonal `diag`: two chord sagittas, never past
+    FIT_TRIM_BV_CAP x b_v (the gate's fit bar for the part)."""
+    import import_gate as _ig
+
+    return min(2.0 * sagitta, FIT_TRIM_BV_CAP * _ig.bv_of(diag))
+
+
+def _absorb_trim_facets(region, model, q, d, fverts, fnorm, nbrs, tol, cos_ang, diag):
+    """E4: the facets next to the accepted one-row cone `region` that the mesh
+    cut at a trim (see FIT_CONE_ABSORB)."""
+    import numpy as np
+
+    lv = _two_parallels(np.vstack([_rz_of(fverts[k], q, d) for k in sorted(region)]), tol)
+    if lv is None:
+        return set()
+    ttol = _trim_tol(_band_sagitta(region, lv, q, d, fverts), diag)
+    hmin, hmax = float(lv[:, 1].min()), float(lv[:, 1].max())
+    got = set()
+    # A cut through a facet's diagonal leaves it as two or three pieces, of
+    # which only the first touches the band: the pieces join one layer per
+    # round, every one held to the same tests, at most FIT_TRIM_ROUNDS.
+    frontier = sorted(region)
+    for _round in range(FIT_TRIM_ROUNDS):
+        added = _absorb_layer(frontier, region, got, model, q, d, fverts, fnorm, nbrs, ttol, hmin, hmax,
+                              cos_ang)
+        if not added:
+            break
+        got |= added
+        frontier = sorted(added)
+    return got
+
+
+FIT_TRIM_ROUNDS = 3
+
+
+def _absorb_layer(frontier, region, got, model, q, d, fverts, fnorm, nbrs, ttol, hmin, hmax, cos_ang):
+    """One round of `_absorb_trim_facets`: the facets next to `frontier` that
+    pass its tests."""
+    import numpy as np
+
+    new = set()
+    for k in frontier:
+        for j in nbrs(k):
+            if j in region or j in got or j in new or len(fverts[j]) > 4:
+                continue
+            rz = _rz_of(fverts[j], q, d)
+            if float(_meridian_dist(model, rz).max()) > ttol:
+                continue
+            if rz[:, 1].min() < hmin - ttol or rz[:, 1].max() > hmax + ttol:
+                continue
+            c = fverts[j].mean(axis=0) - q
+            h = float(c @ d)
+            rad = c - h * d
+            nr = float(np.linalg.norm(rad))
+            if nr < 1e-12:
+                continue
+            m = _meridian_normal(model, np.array(((nr, h),)))[0]
+            n3 = m[0] * (rad / nr) + m[1] * d
+            if abs(float(n3 @ fnorm[j])) < cos_ang:
+                continue
+            new.add(j)
+    return new
+
+
+# E3: the axis of a corner the part cut short. The phone case's top inner
+# corners are cut 20 degrees into their quarter, so their wall cylinder has 4
+# distinct round points (`_exact_axes` needs 6), no axis exists, and E1 has
+# nothing to work about; with the two axes the lip's fillet passes. A
+# candidate comes from a run of short chords on a planar face whose across
+# facets are one band to ONE other level; the two rows are fitted as
+# concentric circles, then REFINED on every unexplained facet near them
+# (revision M2: a candidate that does not refine is no axis; on a 20 degree
+# arc the two-row centre was 2.8e-3 mm off and the cones about it failed).
+FIT_ROW_AXES = True
+FIT_ROW_AXIS_MIN_PER_ROW = 3     # points each row keeps in the two-row fit
+FIT_ROW_AXIS_MIN_LEVELS = 3      # levels the refinement needs (two rows alone are no evidence)
+FIT_ROW_AXIS_MIN_POINTS = 9      # points the refinement keeps
+FIT_ROW_AXIS_EXPLAINED = 20.0    # x tol: a facet an existing axis accounts for
+FIT_ROW_AXIS_NEAR_MM = 3.0       # the refinement's radial window round the rows
+FIT_ROW_AXIS_LEVEL_MM = 0.01     # a level's points about the two-row centre: within this of its median radius
+
+
+def _row_axes(fmap, fverts, fnorm, nbrs, tol, axes, _tick_every, circum=None):
+    """E3: new (foot, unit direction) axes, normalised as `_exact_axes`'s, of
+    corner bands no axis in `axes` explains (see FIT_ROW_AXES). Never raises;
+    an empty list when there is nothing to offer."""
+    import numpy as np
+
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.GeomAbs import GeomAbs_SurfaceType
+    from OCP.TopAbs import TopAbs_WIRE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    try:
+        n = fmap.Extent()
+        same_dir = math.cos(1e-3)
+        same_foot = 10.0 * tol
+        # Per small facet (3 or 4 vertices), once: padded vertices, centroid,
+        # circumcentre (`_facet_circumcentres`, the same one
+        # `_revolution_regions` reads when the fit passes `circum`), and
+        # whether an existing axis meets its circumcentre normal line
+        # (explained).
+        cc, has_cc = circum if circum is not None else _facet_circumcentres(n, fverts, fnorm, _tick_every)
+        small = np.zeros(n + 1, dtype=bool)
+        V = np.zeros((n + 1, 4, 3))
+        vm = np.zeros((n + 1, 4), dtype=bool)
+        cen = np.zeros((n + 1, 3))
+        nrm_all = np.zeros((n + 1, 3))
+        for k in range(1, n + 1):
+            _tick_every(k, 512)
+            v = fverts[k]
+            nrm_all[k] = fnorm[k]
+            if not (3 <= len(v) <= 4 and has_cc[k]):
+                continue
+            cen[k] = v.mean(axis=0)
+            V[k, :len(v)] = v
+            vm[k, :len(v)] = True
+            small[k] = True
+        explained = np.zeros(n + 1, dtype=bool)
+        for q, d in axes:
+            w = np.cross(nrm_all, np.asarray(d, dtype=float))
+            sw = np.linalg.norm(w, axis=1)
+            ok = small & (sw > 1e-6) & ~explained
+            miss = np.full(n + 1, np.inf)
+            miss[ok] = np.abs(np.einsum("ij,ij->i", cc[ok] - np.asarray(q, dtype=float), w[ok])) / sw[ok]
+            explained |= miss <= FIT_ROW_AXIS_EXPLAINED * tol
+        free = np.nonzero(small & ~explained)[0]
+
+        def vkey(p):
+            return tuple(np.round(p, 7))
+
+        # A facet's vertex keys, rounded once per facet, not once per planar
+        # face it borders (the rounding was most of this pass: 95k calls on
+        # the phone case, A2 after check-a1).
+        keys_of = {}
+
+        def fkeys(j):
+            ks = keys_of.get(j)
+            if ks is None:
+                ks = keys_of[j] = [tuple(r) for r in np.round(fverts[j], 7)]
+            return ks
+
+        out = []
+        for i in range(1, n + 1):
+            _tick_every(i, 64)
+            if len(fverts[i]) < 6:
+                continue
+            f = TopoDS.Face_s(fmap.FindKey(i))
+            if BRepAdaptor_Surface(f).GetType() != GeomAbs_SurfaceType.GeomAbs_Plane:
+                continue
+            nrm = np.asarray(fnorm[i], dtype=float)
+            nrm = nrm / np.linalg.norm(nrm)
+            h0 = float(fverts[i][0] @ nrm)
+            # the small facet across each edge of the face, by its vertex pair
+            nb_of = {}
+            for j in nbrs(i):
+                if len(fverts[j]) > 4:
+                    continue
+                kj = fkeys(j)
+                for a_ in range(len(kj)):
+                    for b_ in range(a_ + 1, len(kj)):
+                        nb_of[frozenset((kj[a_], kj[b_]))] = j
+            ex = TopExp_Explorer(f, TopAbs_WIRE)
+            while ex.More():
+                wire = TopoDS.Wire_s(ex.Current())
+                ex.Next()
+                P = []
+                we = BRepTools_WireExplorer(wire)
+                while we.More():
+                    p = BRep_Tool.Pnt_s(we.CurrentVertex())
+                    P.append(np.array((p.X(), p.Y(), p.Z())))
+                    we.Next()
+                m = len(P)
+                if m < 4:
+                    continue
+                L = [float(np.linalg.norm(P[(k + 1) % m] - P[k])) for k in range(m)]
+                med = float(np.median(L))
+                e1 = P[1] - P[0]
+                e1 = e1 - (e1 @ nrm) * nrm
+                if np.linalg.norm(e1) < 1e-12:
+                    continue
+                e1 = e1 / np.linalg.norm(e1)
+                e2 = np.cross(nrm, e1)
+                ang = [math.atan2((P[(k + 1) % m] - P[k]) @ e2, (P[(k + 1) % m] - P[k]) @ e1)
+                       for k in range(m)]
+
+                def turn(k):   # at vertex k + 1, between chord k and chord k + 1
+                    t = ang[(k + 1) % m] - ang[k]
+                    return math.degrees((t + math.pi) % (2 * math.pi) - math.pi)
+
+                short = [L[k] <= PROFILE_LONG_EDGE_X_MEDIAN * med
+                         and frozenset((vkey(P[k]), vkey(P[(k + 1) % m]))) in nb_of for k in range(m)]
+                # start after a chord that is not short, so the wire's start
+                # cannot cut a run in two
+                start = next((k for k in range(m) if not short[k]), None)
+                if start is None:
+                    continue
+                k = 0
+                while k < m:
+                    c0 = (start + k) % m
+                    if not short[c0]:
+                        k += 1
+                        continue
+                    run = [c0]
+                    sgn = 0
+                    while k + len(run) < m:
+                        nk = (run[-1] + 1) % m
+                        if not short[nk]:
+                            break
+                        t = turn(run[-1])
+                        if abs(t) < 1e-3 or abs(t) > FIT_CONE_D2_DEG + 1e-6 or (sgn and math.copysign(1, t) != sgn):
+                            break
+                        sgn = math.copysign(1, t)
+                        run.append(nk)
+                    k += len(run)
+                    if len(run) < 2:
+                        continue
+                    got = _row_axis_of_run(P, run, m, nb_of, vkey, fverts, explained, nrm, e1, e2, h0, tol,
+                                           V, vm, cen, free)
+                    if got is None:
+                        continue
+                    foot, dd = got
+                    if not any(abs(float(dd @ np.asarray(b, dtype=float))) > same_dir
+                               and float(np.linalg.norm(foot - np.asarray(fb, dtype=float))) <= same_foot
+                               for fb, b in list(axes) + out):
+                        out.append((foot, dd))
+        return out
+    except Exception:
+        return []
+
+
+def _refine_row_centre(levels, e1, e2, tol):
+    """E3 refinement (M2): one centre (in the e1/e2 plane) for every level
+    of `levels` (lists of 3D points), one radius per level, worst point out
+    until every residual is within tol / 2. A level that falls below
+    FIT_ROW_AXIS_MIN_PER_ROW points is dropped whole: one or two points fit
+    any circle through them exactly with their own radius, so they witness
+    nothing (check-a1: the loop once "refined" elliptic levels down to 1-2
+    points each and put the centre 0.45 mm off). Success needs at least
+    FIT_ROW_AXIS_MIN_LEVELS witnessing levels and FIT_ROW_AXIS_MIN_POINTS
+    points; else None."""
+    from collections import Counter
+
+    import numpy as np
+
+    pts2 = [(v, li) for li, vs in enumerate(levels) for v in vs]
+    for _it in range(200):
+        cnt = Counter(li for _v, li in pts2)
+        pts2 = [(v, li) for v, li in pts2 if cnt[li] >= FIT_ROW_AXIS_MIN_PER_ROW]
+        live = sorted({li for _v, li in pts2})
+        if len(live) < FIT_ROW_AXIS_MIN_LEVELS or len(pts2) < FIT_ROW_AXIS_MIN_POINTS:
+            return None
+        col = {L_: i for i, L_ in enumerate(live)}
+        X = np.array([[2 * (v @ e1), 2 * (v @ e2)] + [1.0 if col[li] == i else 0.0 for i in range(len(live))]
+                      for v, li in pts2])
+        y = np.array([(v @ e1) ** 2 + (v @ e2) ** 2 for v, li in pts2])
+        sol2, *_ = np.linalg.lstsq(X, y, rcond=None)
+        c2 = sol2[:2]
+        rads = [math.sqrt(max(sol2[2 + i] + c2 @ c2, 0.0)) for i in range(len(live))]
+        res2 = [abs(math.hypot(v @ e1 - c2[0], v @ e2 - c2[1]) - rads[col[li]]) for v, li in pts2]
+        w2 = int(np.argmax(res2))
+        if res2[w2] <= tol / 2:
+            return c2
+        pts2.pop(w2)
+    return None
+
+
+def _row_axis_of_run(P, run, m, nb_of, vkey, fverts, explained, nrm, e1, e2, h0, tol, V, vm, cen, free):
+    """E3, one run of short chords `run` (indices into the wire's vertices
+    `P`) on a planar face of normal `nrm` at level `h0`: the refined axis
+    (foot, direction), or None."""
+    import numpy as np
+
+    row0 = {vkey(P[c]): P[c] for c in run}
+    row0[vkey(P[(run[-1] + 1) % m])] = P[(run[-1] + 1) % m]
+    other = {}
+    for c in run:
+        j = nb_of[frozenset((vkey(P[c]), vkey(P[(c + 1) % m])))]
+        if explained[j]:
+            continue
+        offv = [v for v in fverts[j] if vkey(v) not in row0]
+        hv = [float(v @ nrm) for v in offv]
+        if not offv or max(hv) - min(hv) > 2 * tol:
+            continue          # a trim facet spanning a third level: skipped, not fatal
+        for v in offv:
+            other[vkey(v)] = v
+    if len(other) < 2:
+        return None
+    hs = np.array([float(v @ nrm) for v in other.values()])
+    if float(np.ptp(hs)) > 2 * tol or abs(float(hs.mean()) - h0) <= 2 * tol:
+        return None
+    # two rows, one centre: x^2 + y^2 = 2 c.x + k_row; worst point out while
+    # each row keeps FIT_ROW_AXIS_MIN_PER_ROW
+    pts = [(v, 0) for v in row0.values()] + [(v, 1) for v in other.values()]
+    while True:
+        X = np.array([[2 * (v @ e1), 2 * (v @ e2), 1.0 if r == 0 else 0.0, 1.0 if r == 1 else 0.0]
+                      for v, r in pts])
+        y = np.array([(v @ e1) ** 2 + (v @ e2) ** 2 for v, r in pts])
+        sol, *_ = np.linalg.lstsq(X, y, rcond=None)
+        c = sol[:2]
+        rad = [math.sqrt(max(sol[2] + c @ c, 0.0)), math.sqrt(max(sol[3] + c @ c, 0.0))]
+        res = [abs(math.hypot(v @ e1 - c[0], v @ e2 - c[1]) - rad[r]) for v, r in pts]
+        worst = int(np.argmax(res))
+        if res[worst] <= tol:
+            break
+        if [r for _v, r in pts].count(pts[worst][1]) <= FIT_ROW_AXIS_MIN_PER_ROW:
+            return None
+        pts.pop(worst)
+    # Refine on every level of the corner: the free facets within
+    # FIT_ROW_AXIS_NEAR_MM of the rows' radii and inside the run's azimuth.
+    pc = c[0] * e1 + c[1] * e2
+    mid = np.mean([v for v, _r in pts], axis=0) - pc
+    m1 = mid - (mid @ nrm) * nrm
+    if np.linalg.norm(m1) < 1e-12:
+        return None
+    m1 = m1 / np.linalg.norm(m1)
+    m2 = np.cross(nrm, m1)
+    azs = [math.atan2((v - pc) @ m2, (v - pc) @ m1) for v, _r in pts]
+    a_lo, a_hi = min(azs), max(azs)
+    if a_hi - a_lo > math.pi:
+        return None
+    C = cen[free] - pc
+    rj = np.hypot(C @ e1, C @ e2)
+    sel = free[(rj > min(rad) - FIT_ROW_AXIS_NEAR_MM) & (rj < max(rad) + FIT_ROW_AXIS_NEAR_MM)]
+    if len(sel):
+        W = V[sel] - pc
+        az = np.arctan2(W @ m2, W @ m1)
+        inside = ((az >= a_lo - 1e-3) & (az <= a_hi + 1e-3)) | ~vm[sel]
+        sel = sel[inside.all(axis=1)]
+    # levels along the normal: heights split where they jump by over 2 tol
+    # (fixed bins would cut a level that sits on a bin edge in two)
+    uniq = {}
+    for jj in sel:
+        for v in V[jj][vm[jj]]:
+            uniq[vkey(v)] = v
+    by_h = sorted(uniq.values(), key=lambda v: float(v @ nrm))
+    levels, cur = [], []
+    for v in by_h:
+        if cur and float(v @ nrm) - float(cur[-1] @ nrm) > 2 * tol:
+            levels.append(cur)
+            cur = []
+        cur.append(v)
+    if cur:
+        levels.append(cur)
+    # About the two-row centre each level's points sit within a few microns
+    # of one radius; a vertex of some other face in the window (a cut's inner
+    # corner, measured 1.6 mm in) would pull the least squares off every
+    # true point, so a level keeps only the points near its median radius.
+    keep = []
+    for g in levels:
+        rr = np.array([math.hypot(v @ e1 - c[0], v @ e2 - c[1]) for v in g])
+        rm = float(np.median(rr))
+        g = [v for v, r_ in zip(g, rr) if abs(r_ - rm) <= FIT_ROW_AXIS_LEVEL_MM]
+        if len(g) >= 3:
+            keep.append(g)
+    levels = keep
+    if len(levels) < FIT_ROW_AXIS_MIN_LEVELS:
+        return None
+    c2 = _refine_row_centre(levels, e1, e2, tol)
+    if c2 is None:
+        return None          # M2: a candidate that does not refine is no axis
+    foot = c2[0] * e1 + c2[1] * e2
+    dd = nrm.copy()
+    if dd[int(np.argmax(np.abs(dd)))] < 0:
+        dd = -dd
+    return foot - float(foot @ dd) * dd, dd
 
 
 def _revolution_seams(q, d, region, fverts, fcent, farea, tol, loops, limit):
@@ -2215,6 +3038,68 @@ def _revolution_seams(q, d, region, fverts, fcent, farea, tol, loops, limit):
     return out
 
 
+def _drop_point_loops(shape):
+    """`shape` without its POINT LOOPS, or `shape` itself when it has none or
+    dropping them does not leave a valid shape.
+
+    A point loop is an edge that starts and ends at the SAME vertex and is no
+    longer than that vertex's tolerance: all of it lies inside the vertex, so
+    it bounds nothing, and taking it out of its wires leaves them closed.
+    BRepCheck calls a solid carrying one valid, and the splitter cannot cut it.
+
+    The fitter makes them. A needle at a pocket corner lifts one mesh vertex
+    1e-6 mm off the top plane, so the two top triangles that share it are
+    tilted, stay faces of their own through UnifySameDomain, and both reach
+    the rim of a bore at their far corner. Once that rim is one circle, the
+    corner is no vertex of it but sits just inside it, and ShapeFix_Shape's
+    intersecting-wires fix (FixIntersectingWiresMode, bisected) splits the
+    circle where the two triangles' edges cross it, 5e-9 mm apart, and fuses
+    the two new vertices into one. Measured on defect-0002
+    (6 needles, 32 faces, valid): two such arcs, 4.8e-9 and 5.5e-8 mm, the
+    corner 7.8e-8 mm inside the circle. Split refused the body as damaged on X,
+    Y and Z, the kernel returning one solid of volume 0 or half the part, and
+    `_fit_census` threw on the arcs and failed open (the reply said fitted 0).
+    Without them it cuts on all three, the halves summing to the part to 1e-12.
+
+    Only the fit's own output is cleaned: this is where the loops are made, and
+    two refaceted bodies in the corpus carry closed edges as long as 0.17 mm
+    inside 0.23 mm vertices, which are not this and are left alone."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.GCPnts import GCPnts_AbscissaPoint
+    from OCP.ShapeBuild import ShapeBuild_ReShape
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    emap = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape.wrapped, TopAbs_EDGE, emap)
+    reshape = None
+    for i in range(1, emap.Extent() + 1):
+        e = TopoDS.Edge_s(emap.FindKey(i))
+        if BRep_Tool.Degenerated_s(e):
+            continue  # a sphere's pole: a point by design, with a job to do
+        v0, v1 = TopExp.FirstVertex_s(e), TopExp.LastVertex_s(e)
+        if v0.IsNull() or not v0.IsSame(v1):
+            continue
+        if GCPnts_AbscissaPoint.Length_s(BRepAdaptor_Curve(e)) > BRep_Tool.Tolerance_s(v0):
+            continue  # a whole circle: one vertex, and a real edge
+        if reshape is None:
+            reshape = ShapeBuild_ReShape()
+        reshape.Remove(e)
+    if reshape is None:
+        return shape
+    try:
+        out = _wrap_topods(reshape.Apply(shape.wrapped))
+    except Exception:
+        return shape
+    if out is None or not BRepCheck_Analyzer(out.wrapped).IsValid():
+        return shape
+    return out
+
+
 def _degenerated_edges(face):
     """How many degenerated (point-sized) edges a face has."""
     from OCP.BRep import BRep_Tool
@@ -2229,6 +3114,64 @@ def _degenerated_edges(face):
             n += 1
         ex.Next()
     return n
+
+
+# A1-0 option 1 (recognition round 2, A2): a degenerated edge on a PLANE (no
+# pole) that ShapeFix put where two edges of the wire already meet at ONE
+# shared vertex is a closure of a 2D gap inside that vertex's tolerance, not
+# a hole. Dropping it, then the whole-body checks again, costs about 1 s; the
+# P5 retry it replaces cost 6-10 s and two regions (measured on the phone
+# case: 2D gap 2e-4 mm against a vertex tolerance 4.6e-3; the body then
+# passes BRepCheck with no free edge, 990 faces where the retry gave 1,022).
+FIT_PLANE_POLE_REPAIR = True
+
+
+def _drop_plane_poles(shape):
+    """`shape` (a fitted body) without the degenerated edges on its planar
+    faces, or None when there is nothing to drop or one of them is not a
+    pure 2D closure (its wire neighbours must meet at that very vertex, in
+    3D, in wire order). The caller judges the result like any fit."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepTools import BRepTools_ReShape, BRepTools_WireExplorer
+    from OCP.GeomAbs import GeomAbs_SurfaceType
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_WIRE
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    rs = BRepTools_ReShape()
+    n = 0
+    fx = TopExp_Explorer(shape.wrapped, TopAbs_FACE)
+    while fx.More():
+        f = TopoDS.Face_s(fx.Current())
+        fx.Next()
+        if not _degenerated_edges(f):
+            continue
+        if BRepAdaptor_Surface(f).GetType() != GeomAbs_SurfaceType.GeomAbs_Plane:
+            return None
+        wx = TopExp_Explorer(f, TopAbs_WIRE)
+        while wx.More():
+            w = TopoDS.Wire_s(wx.Current())
+            wx.Next()
+            es = []
+            we = BRepTools_WireExplorer(w, f)
+            while we.More():
+                es.append(we.Current())
+                we.Next()
+            for k, e in enumerate(es):
+                if not BRep_Tool.Degenerated_s(e):
+                    continue
+                prev, nxt = es[k - 1], es[(k + 1) % len(es)]
+                v = TopExp.FirstVertex_s(e)
+                if (len(es) < 4 or BRep_Tool.Degenerated_s(prev) or BRep_Tool.Degenerated_s(nxt)
+                        or not TopExp.LastVertex_s(prev, True).IsSame(v)
+                        or not TopExp.FirstVertex_s(nxt, True).IsSame(v)):
+                    return None
+                rs.Remove(e)
+                n += 1
+    if not n:
+        return None
+    return _wrap_topods(rs.Apply(shape.wrapped))
 
 
 def _revolution_surface(kind, q, d, model, x_dir, wraps, centroid):
@@ -2304,7 +3247,1209 @@ def _revolution_normal(kind, q, d, model, p):
     return v / nv if nv > 1e-12 else v
 
 
-def _fit_surfaces(shape, debug=False, report=None, revolutions=True):
+# The loosest edge a fitted body may keep (mm). Every fit the surface-fit suite
+# accepts stays under 0.068 (measured 2026-11-21); the case STL that defeated
+# Split came out at 0.358.
+_FIT_EDGE_TOL_CAP = 0.1
+
+
+# ---------------------------------------------------------------------------
+# The profile pass (recognition design S1, prototype /tmp/recog/rev/pp2.py):
+# a through-cut of a flat plate whose walls a refacet left as facet strips is
+# rebuilt as the exact outline it was drawn as.
+# ---------------------------------------------------------------------------
+
+# P1: two boundary points of a rebuilt planar region closer than this are one
+# point. At 1e-6 a needle pair 3e-5 mm apart (the phone case's refacet) folds
+# the outline back over itself, BRepCheck refuses the face and the whole
+# refacet bails. Import only (`plane_fit="lsq"`): Clean Up keeps 1e-6.
+_OUTLINE_DEDUP_MM = 1e-4
+
+PROFILE_WALL_DEG = 5.0             # a wall is within this of perpendicular to its caps
+PROFILE_MAX_WALL_FACES = 2000      # a wall walk that grows past this is not a through-cut
+PROFILE_SHARP_DEG = FIT_SHARP_DEG  # a rim vertex turning this much or more is a corner
+PROFILE_ARC_MAX_TURN_DEG = 22.5    # D2: an arc may turn at most this much per chord
+PROFILE_MIN_LINE_MM = 0.3          # a straight chord this long (or 5x the median) is a line
+PROFILE_LONG_EDGE_X_MEDIAN = 5
+PROFILE_PARALLEL_RAD = 2e-3        # two lines this close to parallel are made exactly parallel
+PROFILE_RIM_REACH = 5              # x bar: how far from the rims the mesh is judged
+_PROFILE_CAP_ROUNDS = 8            # bisection rounds over the jobs of one invalid cap
+
+
+def _profile_plane(face):
+    """(outward unit normal, a point) of a planar TopoDS face, as numpy."""
+    import numpy as np
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.TopAbs import TopAbs_REVERSED
+
+    pl = BRepAdaptor_Surface(face).Plane()
+    n, o = pl.Axis().Direction(), pl.Location()
+    nn = np.array((n.X(), n.Y(), n.Z()))
+    if face.Orientation() == TopAbs_REVERSED:
+        nn = -nn
+    return nn, np.array((o.X(), o.Y(), o.Z()))
+
+
+def _profile_edges(s):
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    out = []
+    ex = TopExp_Explorer(s, TopAbs_EDGE)
+    while ex.More():
+        out.append(TopoDS.Edge_s(ex.Current()))
+        ex.Next()
+    return out
+
+
+def _profile_samples(e, k=6):
+    import numpy as np
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.GeomAbs import GeomAbs_CurveType
+
+    c = BRepAdaptor_Curve(e)
+    u0, u1 = c.FirstParameter(), c.LastParameter()
+    us = [u0, u1] if c.GetType() == GeomAbs_CurveType.GeomAbs_Line else np.linspace(u0, u1, k)
+    return [np.array(c.Value(u).Coord()) for u in us]
+
+
+def _profile_rim(w, o, u, v):
+    """The rim polyline of wire `w` in the (u, v) frame at `o`, and per chord
+    whether it is a sample of a CURVED edge (such samples are never chords:
+    no turn, no line seed)."""
+    import numpy as np
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.GeomAbs import GeomAbs_CurveType
+    from OCP.TopAbs import TopAbs_REVERSED
+    from OCP.TopoDS import TopoDS
+
+    pts, curved = [], []
+    ex = BRepTools_WireExplorer(w)
+    while ex.More():
+        e = TopoDS.Edge_s(ex.Current())
+        s = _profile_samples(e)
+        if ex.Orientation() == TopAbs_REVERSED:
+            s = s[::-1]
+        cv = BRepAdaptor_Curve(e).GetType() != GeomAbs_CurveType.GeomAbs_Line
+        pts.extend(s[:-1])
+        curved.extend([cv] * (len(s) - 1))
+        ex.Next()
+    if len(pts) < 3:
+        return None, None
+    P = np.array(pts) - o
+    Q = np.column_stack((P @ u, P @ v))
+    keep = [0] + [i for i in range(1, len(Q)) if np.linalg.norm(Q[i] - Q[i - 1]) > 1e-6]
+    return Q[keep], np.array(curved, bool)[keep]
+
+
+def _profile_fit_line(P):
+    import numpy as np
+
+    c = P.mean(0)
+    _, _, vt = np.linalg.svd(P - c)
+    d = vt[0]
+    return c, d, np.array((-d[1], d[0]))
+
+
+def _profile_fit_circle(P):
+    import numpy as np
+
+    A = np.column_stack((2 * P[:, 0], 2 * P[:, 1], np.ones(len(P))))
+    b = (P ** 2).sum(1)
+    x = np.linalg.lstsq(A, b, rcond=None)[0]
+    c = x[:2]
+    r = math.sqrt(max(x[2] + c @ c, 0))
+    for _ in range(10):
+        d = P - c
+        L = np.linalg.norm(d, axis=1)
+        J = np.column_stack((-d[:, 0] / L, -d[:, 1] / L, -np.ones(len(P))))
+        dx = np.linalg.lstsq(J, -(L - r), rcond=None)[0]
+        c = c + dx[:2]
+        r = r + dx[2]
+    return c, r
+
+
+def _profile_golden(f, lo, hi, it=80):
+    for _ in range(it):
+        m1 = lo + (hi - lo) * 0.382
+        m2 = lo + (hi - lo) * 0.618
+        if f(m1) < f(m2):
+            hi = m2
+        else:
+            lo = m1
+    return (lo + hi) / 2
+
+
+def _profile_tangent_arc(lA, lB, P):
+    """The circle tangent to lines lA and lB (each (point, dir, normal)) that
+    best fits P: (centre, r, max deviation)."""
+    import numpy as np
+
+    cA, dA, nA = lA
+    cB, dB, nB = lB
+    cross = dA[0] * dB[1] - dA[1] * dB[0]
+    if abs(cross) < 1e-9:
+        # two parallel lines (a slot end): the circle spans the gap
+        gap = (cB - cA) @ nA
+        r = abs(gap) / 2
+        mid = cA + nA * gap / 2
+        dev = lambda s: np.abs(np.linalg.norm(P - (mid + s * dA), axis=1) - r)  # noqa: E731
+        ts = (P - mid) @ dA
+        s = _profile_golden(lambda s: (dev(s) ** 2).sum(), ts.min() - 2 * r, ts.max() + 2 * r)
+        return mid + s * dA, r, float(dev(s).max())
+    best = None
+    span = float(np.linalg.norm(np.ptp(P, 0))) + 1e-9
+    for sa in (1, -1):
+        for sb in (1, -1):
+            def centre(r, sa=sa, sb=sb):
+                pa = cA + sa * r * nA
+                pb = cB + sb * r * nB
+                t = np.linalg.solve(np.column_stack((dA, -dB)), pb - pa)
+                return pa + t[0] * dA
+
+            def cost(r, centre=centre):
+                return float(((np.linalg.norm(P - centre(r), axis=1) - r) ** 2).sum())
+
+            r = _profile_golden(cost, 1e-3 * span, 20 * span)
+            c = centre(r)
+            dev = float(np.abs(np.linalg.norm(P - c, axis=1) - r).max())
+            if best is None or dev < best[2]:
+                best = (c, r, dev)
+    return best
+
+
+def _fit_profile_2d(Q, curved, X, bar):
+    """The outline of one through-cut from its rim polyline Q (closed, 2D),
+    `curved` per chord, and X (every wall sample, 2D): `(("lines", lines,
+    corners), None)` or `(None, why)`.
+
+    The fitter's own evidence rule plus D2. A chord is a LINE when it is
+    straight and either long (max(PROFILE_MIN_LINE_MM, 5 x the median chord))
+    or SHARP at both ends, which makes every polygon side (and a chamfer) a
+    line. A run of 3 or more points between two lines is an ARC tangent to
+    both, and every turn in it must be at most PROFILE_ARC_MAX_TURN_DEG. No line
+    at all is a full circle, left to the fitter's bore fit (which has D2's
+    16-chord rule); no arc at all is a polygon, which is already exact: both
+    decline, and that is what keeps every native polygon a polygon."""
+    import numpy as np
+
+    n = len(Q)
+    D = np.roll(Q, -1, 0) - Q
+    a = np.arctan2(D[:, 1], D[:, 0])
+    t = a - np.roll(a, 1)
+    t = (t + np.pi) % (2 * np.pi) - np.pi
+    turn, L = np.degrees(np.abs(t)), np.linalg.norm(D, axis=1)
+    # turn[i] is at vertex i, between chord i-1 and chord i; a curved edge's
+    # own samples are not chords
+    turn = np.where(curved & np.roll(curved, 1), 0.0, turn)
+    sharp = turn >= PROFILE_SHARP_DEG
+    med = np.median(L)
+    line = np.array([(not curved[i]) and (L[i] >= max(PROFILE_MIN_LINE_MM, PROFILE_LONG_EDGE_X_MEDIAN * med)
+                                          or (sharp[i] and sharp[(i + 1) % n]))
+                     for i in range(n)])
+    if not line.any():
+        return None, "circleLeftToFitter"
+    runs = []
+    for i in [i for i in range(n) if line[i]]:
+        if runs and runs[-1][-1] == (i - 1) % n:
+            p, q = Q[runs[-1][0]], Q[(i + 1) % n]
+            d = (q - p) / np.linalg.norm(q - p)
+            if abs((Q[i] - p) @ np.array((-d[1], d[0]))) < bar:
+                runs[-1].append(i)
+                continue
+        runs.append([i])
+    if len(runs) > 1 and runs[0][0] == (runs[-1][-1] + 1) % n:
+        # the run across the rim's start joins only if it is straight, by the
+        # same test as any other chord (the prototype joined it unconditionally,
+        # so a chamfer chord just before the start point was erased, and
+        # whether a chamfer survived depended on which cap the walk began at)
+        i = runs[0][0]
+        p, q = Q[runs[-1][0]], Q[(i + 1) % n]
+        d = (q - p) / np.linalg.norm(q - p)
+        if abs((Q[i] - p) @ np.array((-d[1], d[0]))) < bar:
+            runs[0] = runs.pop() + runs[0]
+    if len(runs) < 2:
+        return None, "oneLine"
+    lf = []
+    for run in runs:
+        pts = np.array([Q[i] for i in run] + [Q[(run[-1] + 1) % n]])
+        c, d, nr = _profile_fit_line(pts)
+        tt = (pts - c) @ d
+        near = X[(np.abs((X - c) @ nr) < bar) & (((X - c) @ d) > tt.min() - 1e-6)
+                 & (((X - c) @ d) < tt.max() + 1e-6)]
+        if len(near):
+            c, d, nr = _profile_fit_line(np.vstack((pts, near)))
+        lf.append([run, c, d, nr])
+    for i in range(len(lf)):
+        for j in range(i + 1, len(lf)):
+            da, db = lf[i][2], lf[j][2]
+            if abs(da[0] * db[1] - da[1] * db[0]) < PROFILE_PARALLEL_RAD:
+                s = np.sign(da @ db)
+                dd = da + s * db
+                dd /= np.linalg.norm(dd)
+                lf[i][2], lf[i][3] = dd, np.array((-dd[1], dd[0]))
+                lf[j][2], lf[j][3] = s * dd, s * np.array((-dd[1], dd[0]))
+    corners, m, narcs = [], len(lf), 0
+    for k in range(m):
+        A, B = lf[k], lf[(k + 1) % m]
+        i0, i1 = (A[0][-1] + 1) % n, B[0][0]
+        idx = [i0]
+        while idx[-1] != i1:
+            idx.append((idx[-1] + 1) % n)
+        if len(idx) < 3:
+            corners.append(None)        # a corner: the lines meet
+            continue
+        if max(turn[i] for i in idx) > PROFILE_ARC_MAX_TURN_DEG + 1e-6:
+            return None, "arcTurn"
+        arcP = Q[idx]
+        c0, r0 = _profile_fit_circle(arcP)
+        near = X[np.abs(np.linalg.norm(X - c0, axis=1) - r0) < 5 * bar]
+        c, r, _dev = _profile_tangent_arc((A[1], A[2], A[3]), (B[1], B[2], B[3]), np.vstack((arcP, near)))
+        corners.append((c, r, arcP.mean(0)))
+        narcs += 1
+    if narcs == 0:
+        return None, "noArc"
+    return ("lines", [(l[1], l[2], l[3]) for l in lf], corners), None
+
+
+def _profile_wire(prof, o, u, v, nrm):
+    """The profile as a closed planar wire through `o` in the (u, v) frame."""
+    import numpy as np
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeVertex, BRepBuilderAPI_MakeWire
+    from OCP.GC import GC_MakeArcOfCircle
+    from OCP.gp import gp_Pnt
+
+    P3 = lambda q: gp_Pnt(*(o + q[0] * u + q[1] * v))  # noqa: E731
+    _, lines, corners = prof
+    m = len(lines)
+
+    def foot(c, ln):
+        cc, d, _ = ln
+        return cc + ((c - cc) @ d) * d
+
+    def meet(la, lb):
+        cA, dA, _ = la
+        cB, dB, _ = lb
+        t = np.linalg.solve(np.column_stack((dA, -dB)), cB - cA)
+        return cA + t[0] * dA
+
+    ends = []   # per corner: (point on line k, point on line k+1, arc mid or None)
+    for k in range(m):
+        cr = corners[k]
+        if cr is None:
+            p = meet(lines[k], lines[(k + 1) % m])
+            ends.append((p, p, None))
+        else:
+            c, r, mid = cr
+            dm = mid - c
+            dm /= np.linalg.norm(dm)
+            ends.append((foot(c, lines[k]), foot(c, lines[(k + 1) % m]), c + r * dm))
+    vs = []
+    for a, b, arc in ends:
+        va = BRepBuilderAPI_MakeVertex(P3(a)).Vertex()
+        vb = va if arc is None else BRepBuilderAPI_MakeVertex(P3(b)).Vertex()
+        vs.append((va, vb))
+    mw = BRepBuilderAPI_MakeWire()
+    for k in range(m):
+        a, b, arc = ends[k]
+        if arc is not None:
+            g = GC_MakeArcOfCircle(P3(a), P3(arc), P3(b)).Value()
+            mw.Add(BRepBuilderAPI_MakeEdge(g, vs[k][0], vs[k][1]).Edge())
+        mw.Add(BRepBuilderAPI_MakeEdge(vs[k][1], vs[(k + 1) % m][0]).Edge())
+    return mw.Wire()
+
+
+def _profile_wire_pts(w):
+    import numpy as np
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.TopAbs import TopAbs_REVERSED
+    from OCP.TopoDS import TopoDS
+
+    pts = []
+    ex = BRepTools_WireExplorer(w)
+    while ex.More():
+        s = _profile_samples(TopoDS.Edge_s(ex.Current()))
+        if ex.Orientation() == TopAbs_REVERSED:
+            s = s[::-1]
+        pts.extend(s[:-1])
+        ex.Next()
+    return np.array(pts)
+
+
+def _rebuild_cap_wires(F, drop, add):
+    """Planar face F with the inner wires in `drop` replaced by those in `add`
+    (each oriented as a hole), in F's orientation. None if an outer wire would
+    be dropped."""
+    import numpy as np
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepTools import BRepTools
+    from OCP.ElSLib import ElSLib
+    from OCP.gp import gp_Pnt
+    from OCP.TopAbs import TopAbs_FORWARD, TopAbs_WIRE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    Ff = TopoDS.Face_s(F.Oriented(TopAbs_FORWARD))
+    outer = BRepTools.OuterWire_s(Ff)
+    if any(outer.IsSame(d) for d in drop):
+        return None
+    pl = BRepAdaptor_Surface(Ff).Plane()
+    mk = BRepBuilderAPI_MakeFace(BRep_Tool.Surface_s(Ff), outer, True)
+    ex = TopExp_Explorer(Ff, TopAbs_WIRE)
+    while ex.More():
+        w = TopoDS.Wire_s(ex.Current())
+        ex.Next()
+        if w.IsSame(outer) or any(w.IsSame(d) for d in drop):
+            continue
+        mk.Add(w)
+    for w in add:
+        uv = np.array([ElSLib.Parameters_s(pl, gp_Pnt(*p)) for p in _profile_wire_pts(w)])
+        x, y = uv[:, 0], uv[:, 1]
+        hole = 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)) < 0
+        mk.Add(w if hole else TopoDS.Wire_s(w.Reversed()))
+    return TopoDS.Face_s(mk.Face().Oriented(F.Orientation()))
+
+
+def _judge_profile_job(wire, W, Wg, oF, u, v, nF, hh, bar, mesh):
+    """Judge one rebuilt outline against the MESH, not against the walls it
+    replaces (crit-geom F2): every mesh vertex inside the cap-to-cap slab and
+    within PROFILE_RIM_REACH bars of either rim must lie within the bar of the
+    profile, and every wall facet among them must have its centroid within its
+    chord's sagitta (L^2 / 8r on an arc, 0 on a line) plus the bar.
+    `mesh` is the pass's {"V", "F", "tree"} (the tree built once per call).
+    Returns (ok, why)."""
+    import numpy as np
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.GeomAbs import GeomAbs_CurveType
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from scipy.spatial import cKDTree
+
+    V, Fm = mesh["V"], mesh["F"]
+    step = bar / 5
+
+    def dense(w):
+        P, R = [], []
+        ex = TopExp_Explorer(w, TopAbs_EDGE)
+        while ex.More():
+            c = BRepAdaptor_Curve(TopoDS.Edge_s(ex.Current()))
+            ex.Next()
+            u0, u1 = c.FirstParameter(), c.LastParameter()
+            if c.GetType() == GeomAbs_CurveType.GeomAbs_Circle:
+                r = c.Circle().Radius()
+                k = max(8, int(math.ceil(r * abs(u1 - u0) / step)))
+            else:
+                r = math.inf
+                p0, p1 = np.array(c.Value(u0).Coord()), np.array(c.Value(u1).Coord())
+                k = max(2, int(math.ceil(np.linalg.norm(p1 - p0) / step)))
+            for t in np.linspace(u0, u1, k + 1):
+                q = np.array(c.Value(t).Coord()) - oF
+                P.append((q @ u, q @ v))
+                R.append(r)
+        return np.array(P), np.array(R)
+
+    prof, rad = dense(wire)
+    rim = np.vstack([dense(W)[0], dense(Wg)[0]])
+    lo, hi = rim.min(0) - (PROFILE_RIM_REACH + 1) * bar, rim.max(0) + (PROFILE_RIM_REACH + 1) * bar
+    if mesh.get("tree") is None:
+        mesh["tree"] = cKDTree(V)
+    mid2 = (lo + hi) / 2
+    centre = oF + mid2[0] * u + mid2[1] * v + nF * (hh / 2)
+    reach = math.hypot(float(np.linalg.norm(hi - lo)) / 2, abs(hh) / 2 + bar) + 1e-9
+    ids = np.array(sorted(mesh["tree"].query_ball_point(centre, reach)), dtype=np.int64)
+    if not len(ids):
+        return False, "noMeshPoints"
+    Vs = V[ids] - oF
+    s = Vs @ nF
+    P2 = np.column_stack((Vs @ u, Vs @ v))
+    box = ((s >= min(0.0, hh) - bar) & (s <= max(0.0, hh) + bar) & (P2[:, 0] >= lo[0]) & (P2[:, 0] <= hi[0])
+           & (P2[:, 1] >= lo[1]) & (P2[:, 1] <= hi[1]))
+    ids, P2 = ids[box], P2[box]
+    if not len(ids):
+        return False, "noMeshPoints"
+    drim, _ = cKDTree(rim).query(P2)
+    near = drim <= PROFILE_RIM_REACH * bar
+    ids, P2 = ids[near], P2[near]
+    if len(ids) < 4:
+        return False, "noMeshPoints"
+    kt = cKDTree(prof)
+    d, _ = kt.query(P2)
+    if float(d.max()) > bar:
+        return False, "vertexOff"
+    mask = np.zeros(len(V), bool)
+    mask[ids] = True
+    tsel = np.nonzero(mask[Fm].all(1))[0]
+    if len(tsel):
+        T = V[Fm[tsel]]
+        nn = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
+        ln = np.linalg.norm(nn, axis=1)
+        ok = ln > 1e-12
+        T, nn, ln = T[ok], nn[ok], ln[ok]
+        T = T[np.abs((nn / ln[:, None]) @ nF) < math.sin(math.radians(PROFILE_WALL_DEG))]
+        if len(T):
+            C = T.mean(1) - oF
+            C2 = np.column_stack((C @ u, C @ v))
+            T2 = np.stack([np.column_stack(((T[:, k] - oF) @ u, (T[:, k] - oF) @ v)) for k in range(3)], 1)
+            Lm = np.max(np.linalg.norm(T2 - np.roll(T2, 1, 1), axis=2), axis=1)
+            dc, jc = kt.query(C2)
+            r = rad[jc]
+            fin = np.isfinite(r)
+            sag = np.where(fin, Lm ** 2 / (8 * np.where(fin, r, 1.0)), 0.0)
+            if float((dc - (sag + bar)).max()) > 0:
+                return False, "facetOff"
+    return True, None
+
+
+def _profile_jobs(so, bar, mesh, stats, deadline=None):
+    """Find, fit and judge every through-cut of solid `so` (TopoDS). Returns
+    (fmap, emap, jobs); a job is (fi, gi, W, Wg, S, prof, oF, u, v, nF, hh)."""
+    import numpy as np
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepTools import BRepTools
+    from OCP.GeomAbs import GeomAbs_SurfaceType
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_WIRE
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
+    from OCP.TopoDS import TopoDS
+
+    wall_sin = math.sin(math.radians(PROFILE_WALL_DEG))
+    wall_cos = math.cos(math.radians(PROFILE_WALL_DEG))
+    fmap = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(so, TopAbs_FACE, fmap)
+    emap = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(so, TopAbs_EDGE, TopAbs_FACE, emap)
+    N = fmap.Extent()
+    face = lambda i: TopoDS.Face_s(fmap.FindKey(i))  # noqa: E731
+    fe = lambda e: [fmap.FindIndex(x) for x in _list_shapes(emap.FindFromKey(e))]  # noqa: E731
+    kinds = {}
+
+    def kind(i):
+        k = kinds.get(i)
+        if k is None:
+            a = BRepAdaptor_Surface(face(i))
+            t = a.GetType()
+            if t == GeomAbs_SurfaceType.GeomAbs_Plane:
+                k = ("plane", _profile_plane(face(i))[0])
+            elif t == GeomAbs_SurfaceType.GeomAbs_Cylinder:
+                ax = a.Cylinder().Axis().Direction()
+                k = ("cylinder", np.array((ax.X(), ax.Y(), ax.Z())))
+            else:
+                k = ("other", None)
+            kinds[i] = k
+        return k
+
+    seen = {}      # wall face -> the walk that visited it (failed walks too: walked from both caps)
+    jobs = []
+    walks = 0
+    for fi in range(1, N + 1):
+        if kind(fi)[0] != "plane":
+            continue
+        F = face(fi)
+        nF, oF = _profile_plane(F)
+        outer = BRepTools.OuterWire_s(F)
+        wex = TopExp_Explorer(F, TopAbs_WIRE)
+        while wex.More():
+            W = TopoDS.Wire_s(wex.Current())
+            wex.Next()
+            if W.IsSame(outer):
+                continue
+            progress_tick(keep_index=True)
+            if deadline is not None and time.monotonic() > deadline:
+                stats["why:deadline"] += 1
+                return fmap, emap, jobs
+            start = [j for e in _profile_edges(W) for j in fe(e) if j != fi]
+            if not start or any(j in seen for j in start):
+                continue
+            walks += 1
+            S, front, caps, ok = set(), [], set(), True
+            for j in start:
+                if j not in S:
+                    S.add(j)
+                    front.append(j)
+            steps = 0
+            while front and ok:
+                _tick_every(steps, 256)
+                steps += 1
+                k = front.pop()
+                t, ax = kind(k)
+                if t == "plane":
+                    if abs(ax @ nF) > 1 - 1e-9:
+                        S.discard(k)
+                        caps.add(k)
+                        continue
+                    if abs(ax @ nF) > wall_sin:
+                        ok = False
+                        break
+                elif t == "cylinder":
+                    if abs(ax @ nF) < wall_cos:
+                        ok = False
+                        break
+                else:
+                    ok = False
+                    break
+                for e in _profile_edges(face(k)):
+                    for j in fe(e):
+                        if j != fi and j not in S and j not in caps:
+                            S.add(j)
+                            front.append(j)
+                if len(S) > PROFILE_MAX_WALL_FACES:
+                    ok = False
+            for j in S:
+                seen[j] = walks
+            if not ok or len(caps) != 1:
+                stats["why:notThrough"] += 1
+                continue
+            gi = caps.pop()
+            G = face(gi)
+            gedges = set()
+            for k in S:
+                for e in _profile_edges(face(k)):
+                    if gi in fe(e):
+                        gedges.add(emap.FindIndex(e))
+            Wg = None
+            gex = TopExp_Explorer(G, TopAbs_WIRE)
+            while gex.More():
+                w = TopoDS.Wire_s(gex.Current())
+                gex.Next()
+                if {emap.FindIndex(e) for e in _profile_edges(w)} == gedges:
+                    Wg = w
+            if Wg is None or Wg.IsSame(BRepTools.OuterWire_s(G)):
+                stats["why:capWire"] += 1
+                continue
+            u = np.cross(nF, [1, 0, 0])
+            if np.linalg.norm(u) < 0.5:
+                u = np.cross(nF, [0, 1, 0])
+            u /= np.linalg.norm(u)
+            v = np.cross(nF, u)
+            Q, CV = _profile_rim(W, oF, u, v)
+            if Q is None:
+                stats["why:rim"] += 1
+                continue
+            X = []
+            for k in sorted(S):
+                for e in _profile_edges(face(k)):
+                    X.extend(_profile_samples(e))
+            X = np.array(X) - oF
+            X = np.column_stack((X @ u, X @ v))
+            try:
+                prof, why = _fit_profile_2d(Q, CV, X, bar)
+            except Exception:  # noqa: BLE001 - a degenerate rim declines its job
+                prof, why = None, "fitError"
+            if prof is None:
+                stats["why:" + why] += 1
+                continue
+            nel = len(prof[1]) + sum(1 for c in prof[2] if c is not None)
+            if len(S) == nel:
+                stats["why:alreadyExact"] += 1
+                continue
+            _nG, oG = _profile_plane(G)
+            hh = float((oG - oF) @ nF)
+            lean = False
+            for k in S:
+                t, ax = kind(k)
+                ln = abs(ax @ nF) if t == "plane" else math.sqrt(max(0.0, 1 - (ax @ nF) ** 2))
+                if ln * abs(hh) > bar:
+                    lean = True
+                    break
+            if lean:
+                stats["why:lean"] += 1
+                continue
+            try:
+                wire = _profile_wire(prof, oF, u, v, nF)
+                okj, why = _judge_profile_job(wire, W, Wg, oF, u, v, nF, hh, bar, mesh)
+            except Exception:  # noqa: BLE001
+                okj, why = False, "judgeError"
+            if not okj:
+                stats["judge:" + why] += 1
+                continue
+            jobs.append((fi, gi, W, Wg, S, prof, oF, u, v, nF, hh))
+    return fmap, emap, jobs
+
+
+def _profile_build_job(job, fmap, bar, B):
+    """The prism of one job: (bottom wire, top wire, lateral faces) or None
+    when it cannot be built, a lateral face fails BRepCheck, or the job's own
+    volume moves more than bar x perimeter x h."""
+    import numpy as np
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepGProp import BRepGProp
+    from OCP.BRepLProp import BRepLProp_SLProps
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+    from OCP.BRepTopAdaptor import BRepTopAdaptor_FClass2d
+    from OCP.ElSLib import ElSLib
+    from OCP.GProp import GProp_GProps
+    from OCP.gp import gp_Pnt, gp_Pnt2d, gp_Vec
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_IN, TopAbs_REVERSED, TopAbs_VERTEX
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    fi, gi, W, _Wg, _S, prof, oF, u, v, nF, _hh = job
+    wire = _profile_wire(prof, oF, u, v, nF)
+    G = TopoDS.Face_s(fmap.FindKey(gi))
+    nG, oG = _profile_plane(G)
+    pc = _profile_wire_pts(wire).mean(0)
+    dd = -nF
+    hh = float(((oG - pc) @ nG) / (dd @ nG))
+    pr = BRepPrimAPI_MakePrism(wire, gp_Vec(*(dd * hh)))
+    pr.Build()
+    if not pr.IsDone():
+        return None
+    bot, top = TopoDS.Wire_s(pr.FirstShape()), TopoDS.Wire_s(pr.LastShape())
+    # the caps are parallel only to the bar: the top edges carry what is left
+    for e in _profile_edges(top):
+        d = max(abs((p - oG) @ nG) for p in _profile_samples(TopoDS.Edge_s(e), 12))
+        if 2 * d > BRep_Tool.Tolerance_s(TopoDS.Edge_s(e)):
+            B.UpdateEdge(TopoDS.Edge_s(e), 2 * d)
+            vx = TopExp_Explorer(e, TopAbs_VERTEX)
+            while vx.More():
+                vv = TopoDS.Vertex_s(vx.Current())
+                vx.Next()
+                if BRep_Tool.Tolerance_s(vv) < 2 * d:
+                    B.UpdateVertex(vv, 2 * d)
+    prof_face = BRepBuilderAPI_MakeFace(wire, True).Face()
+    cl = BRepTopAdaptor_FClass2d(prof_face, 1e-7)
+    pl = BRepAdaptor_Surface(prof_face).Plane()
+    faces = []
+    ex = TopExp_Explorer(pr.Shape(), TopAbs_FACE)
+    while ex.More():
+        f = TopoDS.Face_s(ex.Current())
+        ex.Next()
+        a = BRepAdaptor_Surface(f)
+        pp = BRepLProp_SLProps(a, (a.FirstUParameter() + a.LastUParameter()) / 2,
+                               (a.FirstVParameter() + a.LastVParameter()) / 2, 1, 1e-9)
+        nn = pp.Normal()
+        if f.Orientation() == TopAbs_REVERSED:
+            nn.Reverse()
+        q = np.array(pp.Value().Coord()) + 1e-3 * np.array(nn.Coord())
+        uu, vv_ = ElSLib.Parameters_s(pl, gp_Pnt(*q))
+        if cl.Perform(gp_Pnt2d(uu, vv_)) != TopAbs_IN:
+            f = TopoDS.Face_s(f.Reversed())   # the wall faces into the cut
+        if not BRepCheck_Analyzer(f).IsValid():
+            return None
+        faces.append(f)
+
+    def area(w):
+        g = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(BRepBuilderAPI_MakeFace(w, True).Face(), g)
+        return g.Mass()
+
+    P = _profile_wire_pts(wire)
+    per = float(np.linalg.norm(np.roll(P, -1, 0) - P, axis=1).sum())
+    if abs(abs(area(wire)) - abs(area(W))) > bar * per:
+        return None
+    return bot, top, faces
+
+
+def _fit_profiles_solid(so, bar, mesh, stats, deadline=None):
+    """One solid (TopoDS) with its through-cuts rebuilt, or None."""
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_SHELL
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS, TopoDS_Shell, TopoDS_Solid
+    import import_gate
+
+    fmap, _emap, jobs = _profile_jobs(so, bar, mesh, stats, deadline=deadline)
+    if not jobs:
+        return None
+    est = fmap.Extent() + sum(len(j[5][1]) + sum(1 for c in j[5][2] if c is not None) - len(j[4]) for j in jobs)
+    if est > import_gate.G1_SHAPE_FACE_CAP:
+        stats["why:tooManyFacesToCheck"] += 1   # the result could not be checked: build nothing
+        return None
+    B = BRep_Builder()
+    built = []
+    for job in jobs:
+        progress_tick(keep_index=True)
+        try:
+            b = _profile_build_job(job, fmap, bar, B)
+        except Exception:  # noqa: BLE001 - one bad job costs only its job
+            b = None
+        if b is None:
+            stats["why:buildFailed"] += 1
+            continue
+        built.append((job, b))
+    if not built:
+        return None
+
+    def caps_for(live):
+        out = {}
+        for k in live:
+            job, (bot, top, _faces) = built[k]
+            out.setdefault(job[0], ([], [], []))
+            out[job[0]][0].append(job[2])
+            out[job[0]][1].append(bot)
+            out[job[0]][2].append(k)
+            out.setdefault(job[1], ([], [], []))
+            out[job[1]][0].append(job[3])
+            out[job[1]][1].append(top)
+            out[job[1]][2].append(k)
+        return out
+
+    def cap_ok(i, drop, add):
+        # one tick per cap rebuild + BRepCheck: the bisection below (`good`)
+        # and the clash loop call this many times inside one round, and on the
+        # case one bad job made a 2.8 s silent gap (8 bad jobs: 15.5 s)
+        progress_tick(keep_index=True)
+        f = _rebuild_cap_wires(TopoDS.Face_s(fmap.FindKey(i)), drop, add)
+        return f if f is not None and BRepCheck_Analyzer(f).IsValid() else None
+
+    live = list(range(len(built)))
+    for _round in range(_PROFILE_CAP_ROUNDS + 1):
+        progress_tick(keep_index=True)
+        caps = caps_for(live)
+        bad = None
+        rebuilt = {}
+        for i, (drop, add, ks) in caps.items():
+            f = cap_ok(i, drop, add)
+            if f is None:
+                bad = (i, drop, add, ks)
+                break
+            rebuilt[i] = f
+        if bad is None:
+            break
+        if _round == _PROFILE_CAP_ROUNDS:
+            stats["why:capInvalid"] += 1
+            return None
+        # bisect the bad cap's jobs: the halves that build are kept, the
+        # others are split again, so one bad job costs only its job
+        i, drop, add, ks = bad
+
+        def good(ps, depth):
+            if cap_ok(i, [drop[p] for p in ps], [add[p] for p in ps]) is not None:
+                return ps
+            if len(ps) == 1 or depth >= _PROFILE_CAP_ROUNDS:
+                return []
+            mid = len(ps) // 2
+            return good(ps[:mid], depth + 1) + good(ps[mid:], depth + 1)
+
+        ps = good(list(range(len(ks))), 0)
+        if ps and cap_ok(i, [drop[p] for p in ps], [add[p] for p in ps]) is None:
+            # every half builds and their union does not (two jobs that clash
+            # with each other): keep them one at a time, in order
+            acc = []
+            for p in ps:
+                if cap_ok(i, [drop[q] for q in acc + [p]], [add[q] for q in acc + [p]]) is not None:
+                    acc.append(p)
+            ps = acc
+        gone = set(ks) - {ks[p] for p in ps}
+        stats["why:capJobDropped"] += len(gone)
+        live = [k for k in live if k not in gone]
+        if not live:
+            return None
+    remove = set()
+    lateral_by_cap = {}
+    for k in live:
+        job, (_bot, _top, faces) = built[k]
+        remove |= job[4]
+        lateral_by_cap.setdefault(job[0], []).extend(faces)
+    out = TopoDS_Solid()
+    B.MakeSolid(out)
+    nfaces = 0
+    sx = TopExp_Explorer(so, TopAbs_SHELL)
+    while sx.More():
+        sh_in = TopoDS.Shell_s(sx.Current())
+        sx.Next()
+        idx = []
+        fx = TopExp_Explorer(sh_in, TopAbs_FACE)
+        while fx.More():
+            _tick_every(len(idx), 1024)
+            idx.append((fmap.FindIndex(fx.Current()), TopoDS.Face_s(fx.Current())))
+            fx.Next()
+        if not any(i in rebuilt or i in remove for i, _f in idx):
+            B.Add(out, sh_in)          # a cavity (or any shell the pass did not touch): as it was
+            nfaces += len(idx)
+            continue
+        sh = TopoDS_Shell()
+        B.MakeShell(sh)
+        for i, f in idx:
+            if i in remove:
+                continue
+            B.Add(sh, rebuilt[i].Oriented(f.Orientation()) if i in rebuilt else f)
+            nfaces += 1
+            for lf in lateral_by_cap.get(i, ()):
+                B.Add(sh, lf)
+                nfaces += 1
+        sh.Closed(True)
+        B.Add(out, sh)
+    if nfaces > import_gate.G1_SHAPE_FACE_CAP:
+        stats["why:tooManyFacesToCheck"] += 1
+        return None
+    if not BRepCheck_Analyzer(out).IsValid():
+        stats["why:resultInvalid"] += 1
+        return None
+    g = GProp_GProps()
+    BRepGProp.VolumeProperties_s(out, g)
+    if not g.Mass() > 0:
+        stats["why:resultVolume"] += 1
+        return None
+    stats["profiles"] += len(live)
+    stats["profileArcs"] += sum(sum(1 for c in built[k][0][5][2] if c is not None) for k in live)
+    return out
+
+
+def _fit_profiles(shape, mesh_V, mesh_F, bv, deadline=None, stats=None, mesh=None):
+    """Rebuild the through-cuts of a flat plate (slots, rounded rectangles,
+    chamfered openings) whose walls came in as facet strips, as the exact
+    outline they were drawn as: lines and tangent arcs, extruded cap to cap.
+    Returns `shape` itself when nothing changed.
+
+    Import only (`_fit_or_refacet_one(..., profiles=)`): Clean Up, the replane
+    and `fit=False` never call it. A through-cut is a component of wall faces
+    (planes within PROFILE_WALL_DEG of perpendicular to the cap, or cylinders
+    on an axis within it) between an inner wire of a planar cap F and exactly
+    one other planar cap G parallel to it. Its outline is fitted by
+    `_fit_profile_2d` and must then pass, per job: the walls lean less than the
+    bar over the cap distance (a draft is not a through-cut); it is not already
+    exact; every mesh vertex and wall facet near it is within the bar
+    (`_judge_profile_job`, against the MESH); its prism and lateral faces pass
+    BRepCheck; its own volume moves at most bar x perimeter x h. A cap shared
+    by many jobs is bisected over them when it fails BRepCheck. Only the shell
+    owning the caps is rebuilt, so a cavity is untouched, and the whole solid
+    must pass BRepCheck (the pass declines above G1_SHAPE_FACE_CAP faces).
+
+    The bar is `import_gate.FIT_BAR_FACTOR * bv`. `stats` (a Counter) gets
+    `profiles` (rebuilt through-cuts), `profileArcs` and every decline reason.
+    `mesh` is a shared {"V", "F", "tree"} holder so the KD-tree over the mesh
+    vertices is built once per import, not once per body."""
+    import collections
+
+    import numpy as np
+    from build123d import Compound, Solid
+    from OCP.TopAbs import TopAbs_COMPOUND, TopAbs_COMPSOLID, TopAbs_SOLID
+    from OCP.TopoDS import TopoDS, TopoDS_Iterator
+    import import_gate
+
+    if stats is None:
+        stats = collections.Counter()
+    if mesh_V is None or mesh_F is None or len(mesh_V) == 0:
+        return shape
+    if mesh is None:
+        mesh = {"V": np.asarray(mesh_V, float), "F": np.asarray(mesh_F), "tree": None}
+    bar = import_gate.FIT_BAR_FACTOR * bv
+    w = shape.wrapped
+    if w.ShapeType() == TopAbs_SOLID:
+        sols = [TopoDS.Solid_s(w)]
+    elif w.ShapeType() in (TopAbs_COMPOUND, TopAbs_COMPSOLID):
+        sols = []
+        it = TopoDS_Iterator(w)
+        while it.More():
+            if it.Value().ShapeType() != TopAbs_SOLID:
+                return shape            # free shells or faces: not a body this pass rebuilds
+            sols.append(TopoDS.Solid_s(it.Value()))
+            it.Next()
+    else:
+        return shape
+    outs, changed = [], False
+    for so in sols:
+        try:
+            r = _fit_profiles_solid(so, bar, mesh, stats, deadline=deadline)
+        except _PastDeadline:
+            raise
+        except Exception:  # noqa: BLE001 - any doubt: the solid as it was
+            traceback.print_exc()
+            stats["why:exception"] += 1
+            r = None
+        outs.append(so if r is None else r)
+        changed = changed or r is not None
+    if not changed:
+        return shape
+    if w.ShapeType() == TopAbs_SOLID:
+        return Solid(outs[0])
+    return Compound([Solid(s) for s in outs])
+
+
+# The torus-signature screen (recognition design S4, crit-geom F3.2a): two
+# accepted CYLINDER regions that share a facet edge, with radii within
+# FIT_TORUS_SIGNATURE[0] (relative) and axes FIT_TORUS_SIGNATURE[1] to [2]
+# degrees apart, are slices of one torus (a fillet round a bend, a rounded
+# box corner) the cylinder grow cut up, not two cylinders. Measured: every one
+# of mixed-0001's 48 fabricated cylinders, 33 faces on the phone case's
+# composed fit. Under 1 degree two pieces are one cylinder split by a seam or
+# a claim; past 35 degrees two equal tubes meet in a mitre, which is design.
+FIT_TORUS_SIGNATURE = (0.02, 1.0, 35.0)
+
+
+def _torus_signature(accepted, nbrs, tick):
+    """Indices into `accepted` (`_fit_one_body`'s per-region records) of the
+    cylinder regions that carry the torus signature: both of every pair.
+    Deterministic: the pairs are found in record order."""
+    import numpy as np
+
+    rel, lo, hi = FIT_TORUS_SIGNATURE
+    cos_lo, cos_hi = math.cos(math.radians(lo)), math.cos(math.radians(hi))
+    owner = {}
+    for j, rec in enumerate(accepted):
+        if rec[0] == "cylinder":
+            for k in rec[1]:
+                owner[k] = j
+    drop = set()
+    for j, rec in enumerate(accepted):
+        tick(j, 16)
+        if rec[0] != "cylinder":
+            continue
+        ax_j, r_j = rec[9]
+        touching = set()
+        for k in rec[1]:
+            for m in nbrs(k):
+                o = owner.get(m)
+                if o is not None and o > j:
+                    touching.add(o)
+        for o in sorted(touching):
+            ax_o, r_o = accepted[o][9]
+            if abs(r_j - r_o) > rel * max(r_j, r_o):
+                continue
+            c = abs(float(np.dot(ax_j, ax_o)))
+            if cos_hi <= c <= cos_lo:
+                drop.add(j)
+                drop.add(o)
+    return drop
+
+
+# The ruling test (recognition build 3, crit-geom F3.2b): on a cylinder every
+# fold between two of its facets is a ruling, parallel to the axis. On a cone
+# the rulings converge on the apex, and on a torus the folds turn with the
+# tube, so a cylinder fitted to a slice of either has folds that lean off its
+# axis. A compose-fit cylinder region with a fold more than FIT_RULING_DEG off
+# its fitted axis stays faceted. A fold is an edge between two facets of the
+# region whose normals differ by more than FIT_RULING_FOLD_DEG (a quad's
+# diagonal is not a fold), and also a SIDE of the region: an edge to a facet
+# outside it at a tessellation dihedral (under FIT_SHARP_DEG) that runs within
+# FIT_RULING_SIDE_DEG of the axis (a rim runs across it and is not a ruling).
+# Without the sides a region of two strips has one fold, its own centre line,
+# and a cone's pair of strips passed (measured, a 45 degree chamfer round an
+# R 10 corner at 15 degree facets: four tilted R 13.4 cylinders). A region
+# with fewer than FIT_RULING_MIN_FOLDS folds carries no evidence either way
+# and stays faceted too (two cone strips between sharp edges, measured at 10
+# degree facets: a tilted R 40.3 cylinder). Known cost: a true cylinder whose
+# mesh does not run along its rulings (twisted or gridded triangles) stays
+# faceted too, as on occt-sh1 (every region, folds 2 to 60 degrees off) and
+# one R 1 half-cylinder of the phone case. Measured margin on the case: true
+# axis-aligned regions at most 0.29 degrees, the cone slices 1.06 and up.
+FIT_RULING_DEG = 1.0
+FIT_RULING_MIN_FOLDS = 2
+FIT_RULING_FOLD_DEG = 0.5
+FIT_RULING_SIDE_DEG = 45.0
+
+# P6 (recognition design S5): a fitted cylinder's rim that runs as chords
+# against ONE flat neighbour becomes one true arc shared by both, as cones,
+# spheres and tori already do (`_arc_runs`). Import fits only. THOMAS'S CALL
+# (D4): the arc is the fitted circle, and the mesh's own rim vertices sit up to
+# a sagitta-sized gap off it, so the gate's dVertMax on the phone case rises
+# from 4.6 to about 6.5 b_v (still inside the 10 b_v fit bar). Off = chords,
+# as before S5.
+# OFF (recognition check 3, measured over all 112 corpus cases): the arc ends
+# do NOT lie on their vertices (gaps up to 0.0236 mm on the phone case, 5e-3
+# on thingi-135365, against under 1e-7 on every other edge); only the vertex
+# tolerance covers them. OCCT's classifier then disagrees with the visible
+# surface (thingi-153948: a mesh vertex 0.80 mm off the body by
+# BRepExtrema), Split X and Y on thingi-89417 came back "damaged", and a
+# Press/Pull +1 on the as-imported phone case's back face, and on a face of
+# prismatic-0003, returned an INVALID body with no error. Turn it on again
+# only once each arc is built through its two vertices AND the edit path
+# refuses an invalid result from a valid body, then rerun all 112 cases.
+FIT_CYL_RIM_ARCS = False
+# S5'' (recognition round 2, A2-c; read only when FIT_CYL_RIM_ARCS is on):
+# each cylinder rim arc is built THROUGH its two end vertices
+# (`_arc_edge_through`, end gap 0 by construction), and only on a run whose
+# every vertex lies within rev_tol of the fitted radius, an exact rim. False:
+# round 1's S5 (`_arc_edge` on the fitted circle, runs within pos_tol).
+FIT_CYL_ARC_THROUGH = True
+
+# P5 (S6): when the body checks refuse a compose fit only on `edge_tol` or
+# `no_stray_poles`, the fit is retried without the regions whose faces are
+# within FIT_RETRY_TOUCH_MM of a face that fails them, at most FIT_RETRY_MAX
+# times, and only when the recognition deadline allows another fit.
+FIT_RETRY_MAX = 4
+FIT_RETRY_TOUCH_MM = 1e-2
+# A1-0 (recognition round 2): a body's retries, P6 refits and cylinders-only
+# fallback reuse what its first fit computed before the claim loop (see
+# `_fit_one_body`'s `_memo`). False: every attempt recomputes it (the old way,
+# same bytes, kept for the test that proves that).
+FIT_RETRY_MEMO = True
+
+
+def _overlap_rest(region, used, largest_part):
+    """P4 (S6): what a grown cylinder `region` that overlaps claimed facets
+    `used` keeps: its largest connected free part (`largest_part`, the
+    fitter's deterministic picker), when that is at least
+    FIT_MIN_REGION_FACES facets and at least half the region (crit-geom
+    F3.2c, the guard the revolution remainder already has). None: nothing."""
+    rest = largest_part(region - used)
+    if rest is None or len(rest) < FIT_MIN_REGION_FACES or 2 * len(rest) < len(region):
+        return None
+    return frozenset(rest)
+
+
+def _p6_face_ok(face, cap):
+    """A flat neighbour rebuilt on P6 arcs is kept only with every edge
+    tolerance within `cap` (the part's fit bar). Validity is the body's
+    check (then the per-body fallback): measured on the phone case, a
+    BRepCheck of the face alone, before the sew, refused 1 of 13 flats that
+    the sewn and fixed body passes, and that cost every arc in the body."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    if face is None:
+        return False
+    exp = TopExp_Explorer(face, TopAbs_EDGE)
+    while exp.More():
+        if BRep_Tool.Tolerance_s(TopoDS.Edge_s(exp.Current())) > cap:
+            return False
+        exp.Next()
+    return True
+
+
+def _bad_faces(fitted, etol_cap, tick):
+    """The faces of `fitted` that fail the body's `edge_tol` (an edge over
+    `etol_cap`) or `no_stray_poles` check (a degenerated edge off a sphere)."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    bad = []
+    for k, f in enumerate(fitted.faces()):
+        tick(k, 256)
+        w = f.wrapped
+        if (_ANALYTIC_KIND.get(BRepAdaptor_Surface(w).GetType()) != "sphere"
+                and _degenerated_edges(w)):
+            bad.append(w)
+            continue
+        exp = TopExp_Explorer(w, TopAbs_EDGE)
+        while exp.More():
+            if BRep_Tool.Tolerance_s(TopoDS.Edge_s(exp.Current())) > etol_cap:
+                bad.append(w)
+                break
+            exp.Next()
+    return bad
+
+
+def _arcs_may_have_failed(fitted, failed, etol_cap, tick):
+    """Could P6's arcs be why the body checks `failed`? Not when only
+    `edge_tol` / `no_stray_poles` (or `fewer_faces`) failed and no face that
+    fails them has a partial circle edge: then the fit without arcs fails
+    the same way, and the second fit is wasted (measured on mixed-0001:
+    both of its direct fits, 3.4 s for nothing)."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.GeomAbs import GeomAbs_CurveType
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    if not failed <= {"edge_tol", "no_stray_poles", "fewer_faces"}:
+        return True
+    for w in _bad_faces(fitted, etol_cap, tick):
+        exp = TopExp_Explorer(w, TopAbs_EDGE)
+        while exp.More():
+            c = BRepAdaptor_Curve(TopoDS.Edge_s(exp.Current()))
+            exp.Next()
+            if (c.GetType() == GeomAbs_CurveType.GeomAbs_Circle
+                    and c.LastParameter() - c.FirstParameter() < 2.0 * math.pi - 1e-9):
+                return True
+    return False
+
+
+def _retry_drop(fitted, new_faces, regions_built, etol_cap, tick):
+    """P5: the facets of every fitted region whose new face is within
+    FIT_RETRY_TOUCH_MM of a face of `fitted` that fails the body's `edge_tol`
+    (an edge over `etol_cap`) or `no_stray_poles` check (a degenerated edge
+    off a sphere). A set of face-map indices; empty when nothing touches."""
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+
+    bad = _bad_faces(fitted, etol_cap, tick)
+    boxes = []
+    for nf in new_faces:
+        nb = Bnd_Box()
+        BRepBndLib.Add_s(nf, nb)
+        boxes.append(nb)
+    drop = set()
+    step = 0
+    for b in bad:
+        bb = Bnd_Box()
+        BRepBndLib.Add_s(b, bb)
+        bb.Enlarge(FIT_RETRY_TOUCH_MM)
+        for ri, nf in enumerate(new_faces):
+            step += 1
+            tick(step, 64)
+            if bb.IsOut(boxes[ri]):
+                continue
+            dss = BRepExtrema_DistShapeShape(b, nf)
+            if dss.IsDone() and dss.Value() <= FIT_RETRY_TOUCH_MM:
+                drop |= regions_built[ri]
+    return drop
+
+
+def _fold_offsets(region, axis, fmap, emap, fnorm):
+    """[(degrees off `axis`, length)] of every fold of `region` (face-map
+    indices): its inner folds and its sides (see FIT_RULING_DEG), in facet
+    order."""
+    import numpy as np
+
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    fold_cos = math.cos(math.radians(FIT_RULING_FOLD_DEG))
+    sharp_cos = math.cos(math.radians(FIT_SHARP_DEG))
+    out = []
+    for k in sorted(region):
+        exp = TopExp_Explorer(fmap.FindKey(k), TopAbs_EDGE)
+        while exp.More():
+            e = TopoDS.Edge_s(exp.Current())
+            exp.Next()
+            if not emap.Contains(e):
+                continue
+            others = [fmap.FindIndex(o) for o in _list_shapes(emap.FindFromKey(e))
+                      if fmap.FindIndex(o) != k]
+            if len(others) != 1 or not others[0]:
+                continue
+            m = others[0]
+            side = m not in region
+            if not side and m < k:
+                continue   # an inner fold, seen from its other facet
+            c_nm = float(np.clip(fnorm[k] @ fnorm[m], -1.0, 1.0))
+            if c_nm > fold_cos or (side and c_nm < sharp_cos):
+                continue
+            pa = BRep_Tool.Pnt_s(TopExp.FirstVertex_s(e))
+            pb = BRep_Tool.Pnt_s(TopExp.LastVertex_s(e))
+            t = np.array((pb.X() - pa.X(), pb.Y() - pa.Y(), pb.Z() - pa.Z()))
+            L = float(np.linalg.norm(t))
+            if L < 1e-12:
+                continue
+            c = min(1.0, abs(float(t @ axis)) / L)
+            off = math.degrees(math.acos(c))
+            if side and off > FIT_RULING_SIDE_DEG:
+                continue   # a rim, not a ruling
+            out.append((off, L))
+    return out
+
+
+def _ruling_breaks(region, axis, fmap, emap, fnorm):
+    """True when the cylinder region `region` has fewer than
+    FIT_RULING_MIN_FOLDS folds or one that is not a ruling of its fitted
+    `axis` (see FIT_RULING_DEG)."""
+    offs = _fold_offsets(region, axis, fmap, emap, fnorm)
+    return len(offs) < FIT_RULING_MIN_FOLDS or max(o for o, _L in offs) > FIT_RULING_DEG
+
+
+def _fit_surfaces(shape, debug=False, report=None, revolutions=True, need_under=None, recog=False,
+                  deadline=None, reserve_s=0.0, recog_report=None):
     """Recognise curved surfaces in a freshly-sewn mesh import and rebuild them
     as ANALYTIC faces: cylinders (bores, bosses, fillet strips along straight
     edges), and with `revolutions` also the cones, spheres and tori that share
@@ -2343,7 +4488,32 @@ def _fit_surfaces(shape, debug=False, report=None, revolutions=True):
     away, for the import reply's `fitSkipped`. Only "checks" is ever written:
     that is the one refusal this function can tell apart from "there was nothing
     curved here", and a body with no curves in it must produce SILENCE rather
-    than a reason. Returning the input object is not by itself news."""
+    than a reason. Returning the input object is not by itself news.
+
+    `need_under` (recognition design S3, the import's chooser on a body over
+    2 x MAX_IMPORT_FACES only): a fit that cannot end under this many faces is
+    not built. After the region grow, the faces no region can claim are
+    counted; when they alone are more, the fit returns `shape` with skipped
+    "wouldExceed" before the claim loop, the sew and the checks (the expensive
+    part), and the cylinders-only re-fit is skipped on that answer too: its
+    regions are a subset of the same grow.
+
+    `recog="compose"` (the import's fit of its refacet only, recognition
+    design S4) turns on the per-part region cap (P3), the torus-signature
+    screen, the ruling test (build 3), P4 (overlap remainders, S6) and the
+    P5 retry (S6, bounded by `deadline`, the import's recognition deadline);
+    any truthy `recog` (the import's direct fit too) turns on P6 (cylinder
+    rims as arcs, S5, FIT_CYL_RIM_ARCS). Clean Up never passes it:
+    Clean Up is a parametric feature that re-runs this fitter on every
+    rebuild, and a fitter that re-faces a saved body moves every face a
+    later feature names.
+
+    `reserve_s` (the compose only): seconds the optional stages inside the
+    fit (a P5 retry, a P6 refit with chords) must leave before `deadline`,
+    the time the import set aside for the profile pass after this fit and
+    for the bodies after this one. `recog_report`: where a stage skipped on
+    the deadline is recorded (`recogSkipped`), the import's report; `report`
+    stays the fit's own."""
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.GeomAbs import GeomAbs_SurfaceType
 
@@ -2379,13 +4549,24 @@ def _fit_surfaces(shape, debug=False, report=None, revolutions=True):
             # change.
             progress_tick(keep_index=True)
             fitted_parts.append(_fit_surfaces(p, debug=debug, report=report,
-                                              revolutions=revolutions))
+                                              revolutions=revolutions, need_under=need_under,
+                                              recog=recog, deadline=deadline, reserve_s=reserve_s,
+                                              recog_report=recog_report))
         if all(a is b for a, b in zip(fitted_parts, parts)):
             return shape
         return Compound(fitted_parts)
 
+    # P6 stays off on the direct fit of a body over 2 x MAX_IMPORT_FACES (the
+    # S3 bound, `need_under` set): its fallback is a whole second fit, and
+    # thingi-233970's direct fit went 45 -> 87 s for the same reference
+    # result. Decided here, once, so the cylinders-only fallback below (which
+    # drops `need_under`) cannot turn it back on.
+    big = need_under is not None and recog != "compose"
+    arcs = False if big else None
     if not revolutions:
-        return _fit_one_body(shape, comp, debug, report, revolutions=False)
+        return _fit_one_body(shape, comp, debug, report, revolutions=False, need_under=need_under,
+                             recog=recog, deadline=deadline, reserve_s=reserve_s,
+                             recog_report=recog_report, _cyl_arcs=arcs)
     # A body the new pass cannot fit is given to the v1 fitter, never left
     # faceted: one cone, sphere or torus that breaks the sew or the body gate
     # would otherwise cost the body every cylinder v1 finds, and a body that
@@ -2395,18 +4576,37 @@ def _fit_surfaces(shape, debug=False, report=None, revolutions=True):
     # rims went from editable to reference geometry. This costs a second fit
     # only on a refusal.
     tried = {}
-    fitted = _fit_one_body(shape, comp, debug, tried, revolutions=True)
+    memo = {} if FIT_RETRY_MEMO else None   # A1-0: one per body, shared by its retries and its fallback
+    fitted = _fit_one_body(shape, comp, debug, tried, revolutions=True, need_under=need_under,
+                           recog=recog, deadline=deadline, reserve_s=reserve_s,
+                           recog_report=recog_report, _cyl_arcs=arcs, _memo=memo)
+    if fitted is shape and tried.get("skipped") == "wouldExceed":
+        if report is not None:
+            report.setdefault("skipped", "wouldExceed")
+        return shape
     if fitted is shape and tried.get("skipped"):
         if debug:
             print("fit: refused with cones, spheres and tori; fitting cylinders only")
-        return _fit_one_body(shape, comp, debug, report, revolutions=False)
+        return _fit_one_body(shape, comp, debug, report, revolutions=False, recog=recog, deadline=deadline,
+                             reserve_s=reserve_s, recog_report=recog_report, _cyl_arcs=arcs, _memo=memo)
     return fitted
 
 
-def _fit_one_body(shape, comp, debug, report, revolutions):
+def _fit_one_body(shape, comp, debug, report, revolutions, need_under=None, recog=False, deadline=None,
+                  reserve_s=0.0, recog_report=None, _exclude=frozenset(), _depth=0, _cyl_arcs=None,
+                  _memo=None):
     """`_fit_surfaces` for ONE solid that has passed its screens (`comp` is
     `shape` as a compound). Same contract: any doubt returns `shape` itself,
-    and `report` only ever learns "checks"."""
+    and `report` only ever learns "checks".
+
+    `_memo` (a dict, one per `shape`, FIT_RETRY_MEMO; A1-0 of recognition
+    round 2): what a fit of this shape computed before its claim loop, the
+    facet arrays, the cylinder grow, the exact axes and the revolution
+    regions. None of it depends on `_exclude` or on the arcs switch, so a P5
+    retry, a P6 refit and the cylinders-only fallback reuse it and differ
+    from a fresh fit only in time (measured on the phone case's compose:
+    a first attempt 9.0 s, the memoised retry 6.3 s where a full one took
+    9.4 s)."""
     import numpy as np
 
     from OCP.BRepAdaptor import BRepAdaptor_Surface
@@ -2484,8 +4684,14 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
         # Index faces by the MAP, not by `comp.faces()`: the two orders are not
         # guaranteed to agree, and every neighbour lookup below comes back as a
         # map index.
-        fverts, fnorm, fcent, farea = {}, {}, {}, {}
-        for scanned in range(1, n + 1):
+        # (a memo a cylinders-only fit filled has no exact axes in it)
+        memo_hit = (_memo is not None and _memo.get("n") == n and "grown" in _memo
+                    and (_memo.get("revolutions") or not revolutions))
+        if memo_hit:
+            fverts, fnorm, fcent, farea = _memo["facets"]
+        else:
+            fverts, fnorm, fcent, farea = {}, {}, {}, {}
+        for scanned in (range(1, n + 1) if not memo_hit else ()):
             _tick_every(scanned, 256)
             f = Face(TopoDS.Face_s(fmap.FindKey(scanned)))
             fverts[scanned] = np.array([(v.X, v.Y, v.Z) for v in f.vertices()])
@@ -2507,8 +4713,47 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
         # facets are then "within tolerance" of a huge sphere and a plate fits
         # as an R=57.9 blob. The floor is the model's own numeric resolution.
         tol_floor = max(2e-6 * diag, 6e-7 * max_coord)
+        # P3 (recognition design S4), on the COMPOSE fit only (the fit of the
+        # import's refacet, `recog="compose"`): a region whose edge tolerance
+        # is past the gate's per-part bar, min(FIT_BAR_FACTOR x b_v,
+        # _FIT_EDGE_TOL_CAP), is dropped here and stays faceted, so it cannot
+        # cost the whole fit. The compose works on vertices the LSQ refacet
+        # moved onto planes, and with a looser cap it fabricated cylinders on
+        # cones and tori (mixed-0001 0 -> 39, prismatic-0002 0 -> 18). NOT on
+        # the direct fit, measured both ways: the per-part cap drops real
+        # coarse fillets the gate passes (a box with R 6 / R 3 fillets at 15
+        # degree facets: 176 faces, 36 recognised -> 286, 0), and a cap at
+        # _FIT_EDGE_TOL_CAP rescued fits the body check had rightly refused
+        # (mixed-0001: 54 fabricated cylinders, d_vert over b_v).
+        region_cap = math.inf
+        if recog == "compose":
+            import import_gate as _ig
 
-        nbr_cache = {}
+            region_cap = min(_ig.FIT_BAR_FACTOR * _ig.bv_of(diag), _FIT_EDGE_TOL_CAP)
+        loose = 0   # regions P3 dropped (a fit left with nothing says "checks", as before)
+        # Recognition build 3, import fits only (never Clean Up): P6
+        # (cylinder rims as arcs) on both import fits unless FIT_CYL_RIM_ARCS
+        # is off or this is the retry without them; P4 (a cylinder
+        # overlapping a claimed one keeps its free part) and the P5 retry on
+        # the compose fit only, where the torus screen and the ruling test
+        # stand behind them. On the direct fit P4 kept the remainders of
+        # torus slices: a box with R 6 corners and an R 3 top fillet went
+        # 348 -> 128 faces with its torus-signature pairs 18 -> 74.
+        p4 = recog == "compose"
+        p5 = recog == "compose"
+        # Not on the direct fit of a body over 2 x MAX_IMPORT_FACES (the S3
+        # bound): its fallback is a whole second fit, and thingi-233970's
+        # direct fit went 45 -> 87 s for the same reference result.
+        # `_fit_surfaces` also passes `_cyl_arcs=False` for such a body, so its
+        # cylinders-only fallback (no `need_under`) keeps the limit too.
+        p6 = (bool(recog) and FIT_CYL_RIM_ARCS and _cyl_arcs is not False
+              and (recog == "compose" or need_under is None))
+        cyl_arc_nbs = set()   # flat neighbours that take a P6 arc
+        import import_gate as _igp
+
+        part_cap = min(_igp.FIT_BAR_FACTOR * _igp.bv_of(diag), _FIT_EDGE_TOL_CAP)
+
+        nbr_cache = _memo.setdefault("nbrs", {}) if _memo is not None else {}
 
         def _nbrs(i):
             got = nbr_cache.get(i)
@@ -2536,7 +4781,7 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
         rev_tol = FIT_REV_TOL_REL * max_coord
         seed_tol = 4.0 * tol_floor
         exact_axes = []
-        for scanned in range(1, n + 1):
+        for scanned in (range(1, n + 1) if not memo_hit else ()):
             _tick_every(scanned, 256)
             for j in _nbrs(scanned):
                 if j <= scanned:
@@ -2629,21 +4874,59 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
             )
             for k in region:
                 by_face[k].append(gi)
+        if memo_hit:
+            grown, exact_axes = _memo["grown"], _memo["exact_axes"]
+            by_face = defaultdict(list, {k: list(v) for k, v in _memo["by_face"].items()})
+        elif _memo is not None and FIT_RETRY_MEMO:
+            # the claim loop below edits `by_face`: the memo keeps its own copy
+            _memo.update(n=n, facets=(fverts, fnorm, fcent, farea), grown=grown, exact_axes=exact_axes,
+                         by_face={k: list(v) for k, v in by_face.items()}, revolutions=revolutions)
         if not grown:
             return shape
 
         # --- cones, spheres and tori about the exact axes --------------------
+        # E1 / E3 (recognition round 2) on the import's fits only, and not on
+        # the direct fit of a body over 2 x MAX_IMPORT_FACES (the S3 bound):
+        # on the case's 13k-face direct fit E1 cost 4.4 s, the compose was
+        # then skipped on time, and that fit always bails `wouldExceed`.
+        # Never on Clean Up (`recog` False), which re-runs on every rebuild.
+        e_on = bool(recog) and (recog == "compose" or need_under is None)
         rev = []
-        if revolutions and exact_axes:
+        rev_key = ("rev", e_on)
+        if revolutions and exact_axes and memo_hit and rev_key in _memo:
+            rev = _memo[rev_key]
+        elif revolutions and exact_axes:
             axes = _exact_axes(exact_axes, fverts, fnorm, fcent, _nbrs, rev_tol,
                                seed_tol, _tick_every, debug)
+            # every facet's circumcentre once, for both passes (check-a1)
+            circum = _facet_circumcentres(n, fverts, fnorm, _tick_every)
+            if e_on and FIT_ROW_AXES:
+                axes = list(axes) + _row_axes(fmap, fverts, fnorm, _nbrs, rev_tol, axes, _tick_every,
+                                              circum=circum)
             if debug:
                 print(f"fit: {len(exact_axes)} exact seeds -> {len(axes)} axes")
             rev = _revolution_regions(axes, n, fverts, fnorm, farea, _nbrs,
-                                      rev_tol, seed_tol, diag, _tick_every)
+                                      rev_tol, seed_tol, diag, _tick_every, two_row=e_on, circum=circum)
+            if _memo is not None and FIT_RETRY_MEMO:
+                _memo[rev_key] = rev
         rev_faces = set()
         for _kind, reg, _q, _d, _m in rev:
             rev_faces |= reg
+
+        # --- predictive bail (recognition design S3) -------------------------
+        # Every face no grown or revolution region holds survives the claim
+        # loop as it is, so their count is a floor under the fitted face
+        # count. Over `need_under`, nothing after this can be good: skip the
+        # claims, the sew and the checks.
+        if need_under is not None:
+            claimable = set(rev_faces)
+            for g in grown:
+                claimable |= g[0]
+            if n - len(claimable) > need_under:
+                if debug:
+                    print(f"fit: {n - len(claimable)} faces no region can claim, over {need_under}: not built")
+                _skipped("wouldExceed")
+                return shape
 
         # --- greedy claiming in a TOTAL order --------------------------------
         order = sorted(
@@ -2692,7 +4975,7 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
                     best = piece
             return best
 
-        used = set()
+        used = set(_exclude)   # a P5 retry starts with the dropped facets claimed: they stay as they are
         rev_used = set()
         new_faces = []
         new_kinds = Counter()
@@ -2703,6 +4986,7 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
         pending_arcs = defaultdict(list)
         max_sagitta = 0.0
         max_theta = 0.0
+        accepted = []   # per accepted region, what it added (the torus screen below undoes some)
         for rank, (src, ci) in enumerate(claims):
             _tick_every(rank, 16)
             if src == "rev":
@@ -2712,6 +4996,20 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
             else:
                 kind = "cylinder"
                 region, ctr, unit_ax, radius, pos_tol, ang_tol, theta = grown[ci]
+                if recog == "compose":
+                    # A grown region this loop has already decided (claimed
+                    # or refused) is no longer a candidate, so it stops
+                    # blocking a later rim circle on its faces
+                    # (`_circle_loop_neighbour`; claimed faces stay blocked as
+                    # `used`). Compose fit only, where the P5 retry stands
+                    # behind it. Measured on thingi-190248: four refused R 31.7
+                    # regions held the flat pads, so each radial bore's outer
+                    # rim stayed 32 chords at a 0.0156 mm edge tolerance and
+                    # Split X and Z through the bores were refused as
+                    # "damaged".
+                    for k in region:
+                        if ci in by_face.get(k, ()):
+                            by_face[k].remove(ci)
                 # A grown cylinder runs a sagitta past its own surface, so the
                 # true bore beside a fillet has usually swallowed the fillet's
                 # first band of facets. When a torus or a sphere has claimed
@@ -2724,6 +5022,12 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
                             or 2 * len(rest) < len(region)):
                         continue
                     region = frozenset(rest)
+                # P4 (import fits): an overlap with a claimed cylinder keeps
+                # the largest connected free part, under the same guard as the
+                # revolution remainder above (one piece, most of what it was):
+                # a slot end's half turn was one quarter plus eight strips.
+                if p4 and region & used:
+                    region = _overlap_rest(region, used, _largest_part) or region
                 # A partially-claimed region's free remainder need not be
                 # connected, and an unconnected remainder has no single boundary
                 # — so an overlap drops the LATER region entirely and it stays
@@ -2739,6 +5043,11 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
                     continue
                 ctr, unit_ax, radius, resid = refit
                 if resid > pos_tol or not (radius > 0.0) or radius > 2.0 * diag:
+                    continue
+                # The ruling test (compose fit only): a slice of a cone or a
+                # torus is not claimed, so the facets stay free for the region
+                # that is right about them.
+                if recog == "compose" and _ruling_breaks(region, unit_ax, fmap, emap, fnorm):
                     continue
             mesh_area = sum(farea[k] for k in region)
             if not (mesh_area > 0.0):
@@ -3045,10 +5354,12 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
             while texp.More():
                 ftol = max(ftol, BRep_Tool.Tolerance_s(TopoDS.Edge_s(texp.Current())))
                 texp.Next()
-            if ftol > 3.0 * sagitta:
+            if ftol > min(3.0 * sagitta, region_cap):
                 if debug:
                     print(f"fit: {kind} region {ci} edge tol {ftol:.3e} over "
-                          f"3 * sagitta {3.0 * sagitta:.3e}")
+                          f"min(3 * sagitta, cap) {min(3.0 * sagitta, region_cap):.3e}")
+                if ftol <= 3.0 * sagitta:
+                    loose += 1
                 continue
 
             # Accepted — now rebuild it on the body's OWN edges, so the sew has
@@ -3058,16 +5369,33 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
             # for true arcs here (`_arc_runs`); if that build fails or comes
             # out a different size, the chords stay.
             arc_swaps = []
-            if kind != "cylinder":
+            if kind != "cylinder" or p6:
+                # P6: a cylinder's runs are judged against its fitted radius,
+                # to its own seed tolerance (crit-reg 3: the chords stay when
+                # the arc build fails or changes the area).
+                aq, ad = (rev_q, rev_d) if kind != "cylinder" else (ctr, unit_ax)
+                # S5'' (recognition round 2, A2-c): a cylinder's arcs go
+                # through their own vertices, and only on a run whose every
+                # vertex is within rev_tol of the fitted radius (an exact rim);
+                # a sagitta-wide run (pos_tol) put the arc off its vertices.
+                cyl_through = kind == "cylinder" and FIT_CYL_ARC_THROUGH
+                arc_kw = {} if kind != "cylinder" else {
+                    "rad": radius, "rtol": max(rev_tol if cyl_through else pos_tol, 1e-6)}
+                # E2 (recognition round 2, import fits): a cone's arcs go
+                # through their own vertices, a run may end on a trim vertex
+                # (`_trim_tol`), and the area band is FIT_CONE_ARC_AREA.
+                cone_e2 = e_on and kind == "cone" and FIT_CONE_ARC_THROUGH
+                if cone_e2:
+                    arc_kw = {"rtol_trim": _trim_tol(sagitta, diag)}
                 arc_wires = []
                 for w in real_wires:
                     pairs = []
                     for nb_idx, edges, v0, v1, hh, rr in _arc_runs(
-                            w, region, fmap, emap, rev_q, rev_d, rev_tol,
-                            used | rev_faces | set(by_face)):
+                            w, region, fmap, emap, aq, ad, rev_tol,
+                            used | rev_faces | set(by_face), **arc_kw):
                         pa = BRep_Tool.Pnt_s(TopExp.LastVertex_s(edges[0], True))
-                        arc = _arc_edge(rev_q, rev_d, hh, rr, v0, v1,
-                                        (pa.X(), pa.Y(), pa.Z()))
+                        arc = (_arc_edge_through if (cone_e2 or cyl_through) else _arc_edge)(
+                            aq, ad, hh, rr, v0, v1, (pa.X(), pa.Y(), pa.Z()))
                         if arc is not None:
                             pairs.append((nb_idx, edges, arc))
                     nw = _wire_with_arcs(w, [(e, a) for _n, e, a in pairs]) if pairs else w
@@ -3078,7 +5406,8 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
                     arc_swaps += pairs
                 with_arcs = _build(arc_wires, flip) if arc_wires and arc_swaps else None
                 if with_arcs is not None and abs(
-                        math.log(max(_area_of(with_arcs), 1e-300) / built_area)) < 0.01:
+                        math.log(max(_area_of(with_arcs), 1e-300) / built_area)) < (
+                            FIT_CONE_ARC_AREA if cone_e2 else 0.01):
                     built = with_arcs
                 else:
                     arc_swaps = []
@@ -3114,6 +5443,12 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
                 pending_swaps[nb_idx].append((nb_wire, circ_wire))
             for nb_idx, edges, arc in arc_swaps:
                 pending_arcs[nb_idx].append((edges, arc))
+                if kind == "cylinder":
+                    cyl_arc_nbs.add(nb_idx)
+            accepted.append((kind, frozenset(region), built, list(wire_swaps), list(arc_swaps), mesh_area,
+                             sagitta, theta if kind == "cylinder" else 0.0,
+                             3.0 * abs(built_area - mesh_area) if kind != "cylinder" else 0.0,
+                             (unit_ax, radius) if kind == "cylinder" else None))
             if kind == "cylinder":
                 curved_area += mesh_area
                 max_theta = max(max_theta, theta)
@@ -3126,7 +5461,45 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
                 print(f"fit: {kind} over {len(region)} facets, "
                       f"{rev_model if kind != 'cylinder' else ('R', radius)}, "
                       f"area ratio {ratio:.4f}, sagitta {sagitta:.3e}, edge tol {ftol:.3e}")
+        if recog == "compose" and accepted:
+            drop = _torus_signature(accepted, _nbrs, _tick_every)
+            if drop:
+                if debug:
+                    print(f"fit: torus signature, {len(drop)} cylinder regions stay faceted")
+                # Rebuild every accumulator from the regions that stay. The
+                # claims that came after a dropped region saw its facets as
+                # used; those facets now stay faceted, which is the point.
+                keep = [a for j, a in enumerate(accepted) if j not in drop]
+                accepted = keep
+                new_faces, new_kinds, used, rev_used = [], Counter(), set(_exclude), set()
+                cyl_arc_nbs = set()
+                pending_swaps, pending_arcs = defaultdict(list), defaultdict(list)
+                curved_area = rev_area_slack = dv_budget = max_sagitta = max_theta = 0.0
+                for kind_k, reg_k, built_k, sw_k, arc_k, area_k, sag_k, th_k, slack_k, _c in keep:
+                    new_faces.append(built_k)
+                    new_kinds[kind_k] += 1
+                    used |= reg_k
+                    for nb_idx, nb_wire, circ_wire in sw_k:
+                        pending_swaps[nb_idx].append((nb_wire, circ_wire))
+                    for nb_idx, edges, arc in arc_k:
+                        pending_arcs[nb_idx].append((edges, arc))
+                        if kind_k == "cylinder":
+                            cyl_arc_nbs.add(nb_idx)
+                    if kind_k == "cylinder":
+                        curved_area += area_k
+                        max_theta = max(max_theta, th_k)
+                    else:
+                        rev_used |= reg_k
+                        rev_area_slack += slack_k
+                    max_sagitta = max(max_sagitta, sag_k)
+                    dv_budget += 1.5 * area_k * sag_k
+        regions_built = [a[1] for a in accepted]   # facets of each new face, in new_faces order (P5)
+        del accepted
         if not new_faces:
+            if loose:
+                # every region it found was too loose to rebuild: that is the
+                # body check's refusal, reached one region at a time
+                _skipped("checks")
             return shape
 
         # --- hand the circles to the faces on the other side of them ---------
@@ -3137,6 +5510,7 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
         # free edges — so the body gate below turns it into a plain refusal
         # rather than into a broken solid.
         replaced = {}
+        p6_failed = False
         for swapped, nb_idx in enumerate(sorted(set(pending_swaps) | set(pending_arcs))):
             _tick_every(swapped, 16)
             nb_face = TopoDS.Face_s(fmap.FindKey(nb_idx))
@@ -3159,20 +5533,38 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
                         nw = _wire_with_arcs(w, mine)
                         if nw is not None:
                             swaps.append((w, nw))
+                        elif nb_idx in cyl_arc_nbs:
+                            p6_failed = True
             rebuilt = _rebuild_planar_face(nb_face, swaps)
+            if nb_idx in cyl_arc_nbs and not p6_failed and not _p6_face_ok(rebuilt, part_cap):
+                p6_failed = True
             if rebuilt is None:
                 if debug:
                     print(f"fit: could not rebuild neighbour face {nb_idx} on "
                           f"{len(pending_swaps[nb_idx])} circle(s)")
                 continue
             replaced[nb_idx] = rebuilt
+        if p6_failed:
+            # P6 per face (crit-reg 3): a flat that cannot take its arcs
+            # (invalid, or an edge past the part's bar) must not cost the
+            # fit, and its cylinder's face carries the same arcs, so the fit
+            # is built again with every rim as chords (when the deadline
+            # leaves time for a second fit).
+            if not _recog_allows(deadline, n, recog_report, "arcs", reserve_s, cost=RECOG_COMPOSE_S_PER_FACE):
+                return shape
+            if debug:
+                print("fit: a flat refused its cylinder arcs; fitting again with chords")
+            return _fit_one_body(shape, _as_compound(shape), debug, report, revolutions,
+                                 need_under=need_under, recog=recog, deadline=deadline,
+                                 reserve_s=reserve_s, recog_report=recog_report,
+                                 _exclude=_exclude, _depth=_depth, _cyl_arcs=False, _memo=_memo)
 
         # --- sew the fitted faces to every untouched face VERBATIM -----------
         sew = BRepBuilderAPI_Sewing(1e-3, True, True, True, False)
         for f in new_faces:
             sew.Add(f)
         for i in range(1, n + 1):
-            if i not in used:
+            if i not in used or i in _exclude:
                 sew.Add(replaced.get(i) or fmap.FindKey(i))
         sew.Perform()
         free_edges = sew.NbFreeEdges()
@@ -3196,6 +5588,10 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
         fitted = _wrap_topods(fixer2.Shape())
         if fitted is None:
             return shape
+        # ShapeFix can leave a sub-tolerance loop where a facet met a new rim
+        # circle at a single vertex; the gate below cannot see it and the
+        # splitter cannot cut through it (`_drop_point_loops`).
+        fitted = _drop_point_loops(fitted)
 
         # --- the body gate ---------------------------------------------------
         # Every term is necessary and none is sufficient: the faceted input
@@ -3239,11 +5635,21 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
             "solids": len(fitted.solids()) == len(shape.solids()),
             "one_shell": len(fitted.shells()) == 1,
             "watertight": len(fitted.shells()) - len(fitted.solids()) == 0,
-            "valid": BRepCheck_Analyzer(fitted.wrapped).IsValid(),
+            # filled in below, and only when every cheaper check passed: the
+            # whole-shape BRepCheck is 2.1-2.6 s per pass on Thomas's case
+            # file, and both of its passes are refused on edge_tol anyway.
+            # all() reads the same verdict either way.
+            "valid": True,
             "fewer_faces": n_fit < n,
             "volume": abs(fit_vol - base_vol) <= dv_allow,
             "area": abs(fit_area - base_area) <= da_allow,
-            "edge_tol": etol <= 3.0 * max_sagitta,
+            # ...and never looser than _FIT_EDGE_TOL_CAP, whatever the facets.
+            # The relative bar alone grows with the coarsest region: on a case
+            # STL one region read as 0.907 mm of sagitta, allowing 2.7 mm, and
+            # the fit passed with edges 0.358 mm loose (3,918 of them over
+            # 1e-3). Split on that body ran past 240 s in the splitter, against
+            # 8.1 s on the same body unfitted.
+            "edge_tol": etol <= min(3.0 * max_sagitta, _FIT_EDGE_TOL_CAP),
             # every curved face is one this built, of the kind it built: a
             # ShapeFix that split a face, or one that came back as some other
             # surface, is not the region that passed the gates above
@@ -3260,6 +5666,8 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
             checks["no_stray_poles"] = not any(
                 _degenerated_edges(f.wrapped) for f in fitted.faces()
                 if _ANALYTIC_KIND.get(BRepAdaptor_Surface(f.wrapped).GetType()) != "sphere")
+        if all(checks.values()):
+            checks["valid"] = BRepCheck_Analyzer(fitted.wrapped).IsValid()
         if debug:
             print(
                 f"fit: {n} -> {n_fit} faces, {len(new_faces)} regions "
@@ -3268,7 +5676,71 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
                 f"(allow {da_allow:.4f}), edge_tol {etol:.3e} "
                 f"(allow {3.0 * max_sagitta:.3e}), checks {checks}"
             )
-        if not all(checks.values()):
+        if (recog and FIT_PLANE_POLE_REPAIR and checks.get("no_stray_poles") is False
+                and all(v for k, v in checks.items() if k != "no_stray_poles")):
+            # A1-0 option 1: a stray pole on a plane that is only a 2D closure
+            # is dropped in this attempt, and the body is judged again
+            # (`_drop_plane_poles`); otherwise the P5 retry below, as before.
+            repaired = _drop_plane_poles(fitted)
+            if repaired is not None:
+                r_vol = abs(repaired.volume)
+                r_checks = dict(checks)
+                r_checks.update(
+                    solids=len(repaired.solids()) == len(shape.solids()),
+                    one_shell=len(repaired.shells()) == 1,
+                    watertight=len(repaired.shells()) - len(repaired.solids()) == 0,
+                    fewer_faces=len(repaired.faces()) < n,
+                    volume=abs(r_vol - base_vol) <= dv_allow,
+                    area=abs(abs(_area_of(repaired.wrapped)) - base_area) <= da_allow,
+                    no_stray_poles=not any(
+                        _degenerated_edges(f.wrapped) for f in repaired.faces()
+                        if _ANALYTIC_KIND.get(BRepAdaptor_Surface(f.wrapped).GetType()) != "sphere"),
+                    valid=True)
+                if all(r_checks.values()):
+                    r_checks["valid"] = BRepCheck_Analyzer(repaired.wrapped).IsValid()
+                if debug:
+                    print(f"fit: dropped the stray poles on planes; checks {r_checks}")
+                if all(r_checks.values()):
+                    fitted, checks, n_fit = repaired, r_checks, len(repaired.faces())
+        failed = {k for k, v in checks.items() if not v}
+        if (failed and cyl_arc_nbs
+                and _arcs_may_have_failed(fitted, failed, min(3.0 * max_sagitta, _FIT_EDGE_TOL_CAP),
+                                          _tick_every)
+                and _recog_allows(deadline, n, recog_report, "arcs", reserve_s, cost=RECOG_COMPOSE_S_PER_FACE)):
+            # P6 per body (crit-reg 3): refused with cylinder arcs in it, so
+            # once more without them, before any retry or refusal.
+            if debug:
+                print("fit: refused with cylinder arcs; fitting again with chords")
+            return _fit_one_body(shape, _as_compound(shape), debug, report, revolutions,
+                                 need_under=need_under, recog=recog, deadline=deadline,
+                                 reserve_s=reserve_s, recog_report=recog_report,
+                                 _exclude=_exclude, _depth=_depth, _cyl_arcs=False, _memo=_memo)
+        if failed and p5 and _depth < FIT_RETRY_MAX and failed <= {"edge_tol", "no_stray_poles"}:
+            drop = _retry_drop(fitted, new_faces, regions_built, min(3.0 * max_sagitta, _FIT_EDGE_TOL_CAP),
+                               _tick_every)
+            # The retry adds back at most the dropped facets, so it can only
+            # help when that still lands under `need_under`.
+            fits = need_under is None or n_fit + len(drop) <= need_under
+            # A1-0 (recognition round 2): a memoised retry costs its claim
+            # loop, sew, checks and (when it passes) merge only
+            # (RECOG_RETRY_S_PER_FACE). The FIRST retry of a revolutions fit,
+            # refused for time, hands the body to the cylinders-only fallback,
+            # which no deadline gates (Thomas, 2026-11-22: keep it), so that
+            # retry may borrow the fallback's time while the worst case
+            # (retry refused too, then the fallback) stays inside the import
+            # (`_retry_admits`, A2 after check-a1). The fallback's own retries
+            # borrow nothing: no fallback follows them.
+            r_cost = RECOG_RETRY_S_PER_FACE if _memo is not None else RECOG_COMPOSE_S_PER_FACE
+            r_loan = _retry_loan_s(n, revolutions, _memo is not None, _depth)
+            if drop and fits and _retry_admits(deadline, n, recog_report, reserve_s, r_cost, loan_s=r_loan):
+                if debug:
+                    print(f"fit: retry {_depth + 1}: {sorted(failed)}, {len(drop)} facets stay faceted")
+                return _fit_one_body(shape, _as_compound(shape), debug, report, revolutions,
+                                     need_under=need_under, recog=recog, deadline=deadline,
+                                     reserve_s=reserve_s, recog_report=recog_report,
+                                     _exclude=frozenset(_exclude) | frozenset(drop), _depth=_depth + 1,
+                                     _cyl_arcs=_cyl_arcs, _memo=_memo)
+        if failed:
             _skipped("checks")
             return shape
         # NEVER bare `_maybe_unify` here: UnifySameDomain SIGSEGVs on an invalid
@@ -3287,7 +5759,8 @@ def _fit_one_body(shape, comp, debug, report, revolutions):
         return shape
 
 
-def _fit_or_refacet_one(part, tol, report, revolutions=True):
+def _fit_or_refacet_one(part, tol, report, revolutions=True, fit=True, plane_fit="anchor", alt=None,
+                        memo=None, profiles=None, deadline=None, reserve_s=0.0):
     """The fit-vs-refacet choice for ONE body. Returns `part` unchanged when
     neither pass has anything to offer.
 
@@ -3312,19 +5785,205 @@ def _fit_or_refacet_one(part, tol, report, revolutions=True):
     reduction is POOR, so that is what the gate reads. The MAX_IMPORT_FACES arm
     keeps refacet in play for a body the fit reduced sharply and still left over
     the limit, where its extra reduction is the difference between an import and
-    a refusal."""
-    fitted = _fit_surfaces(part, report=report, revolutions=revolutions)
+    a refusal.
+
+    `tol=None` is the import's per-part bar: b_v of THIS part
+    (`import_gate.bv_of` its bounding-box diagonal), so refacet cannot snap a
+    vertex further off the mesh than the import gate allows. `fit=False` is
+    the ladder's R2:plain step (`_sew_mesh_file`): the refacet alone, after
+    the gate refused a fit for distance. `plane_fit` is `_refacet_clean`'s.
+    `alt` (optional dict): when the refacet wins over a fit that recognised
+    something, the losing fit is left in `alt["fit"]` for the import ladder.
+    `memo` (optional dict, the import ladder's, one per body): a refacet this
+    chooser ran and then DISCARDED because the fit won, kept for R2:plain,
+    which would otherwise run the same refacet of the same body again. Only a
+    discarded one: a refacet that ships in the R2:fit attempt goes through
+    that attempt's gate, whose clean-up of its own triangulations also strips
+    the edge polygons it shares with them, so reusing it would hand R2:plain
+    an object in another state than a fresh refacet. An entry is used once.
+    See `_fit_or_refacet`.
+
+    `profiles` (the import's only, recognition design S1): the gate mesh as
+    `_fit_profiles`' shared {"V", "F", "tree"} holder. The candidate the
+    chooser picks on the branch that refaceted goes through the profile pass;
+    a good direct fit (the early return) never does. When the pass changed
+    the pick, the unprofiled pick is left in `alt["noProfile"]` for the
+    ladder's R2:fitNoProfile, the counts go into `report["profiles"]` and
+    `report["profileArcs"]`, and a refacet the pass consumed is kept in the
+    memo like a discarded one (it never went through a gate itself), so a
+    later R2:plain does not run it again (crit-reg 9).
+
+    `deadline` (the import's only, recognition design S3: `_recog_deadline`):
+    the profile pass runs only when `_recog_allows` it, and a body over
+    2 x MAX_IMPORT_FACES gets the direct fit with `need_under=MAX_IMPORT_FACES`
+    (a fit that cannot land under the limit is not built). Smaller bodies keep
+    the full direct fit, and with no deadline nothing changes. `reserve_s`:
+    seconds the optional stages must leave for the bodies after this one.
+
+    The compose (S4, a fit of the refacet, only where the direct fit
+    recognised nothing) runs only when the deadline covers it at
+    RECOG_COMPOSE_S_PER_FACE plus the profile pass after it; its pick is
+    judged after that pass (shipped when the profiled result is editable)
+    and sets `alt["composed"]`, which sends any gate refusal of it on to
+    R2:plain."""
+    import import_gate
+
+    if tol is None:
+        tol = import_gate.bv_of(_bbox_diagonal(part))
+
+    def refacet():
+        hit = memo.pop((tol, plane_fit), None) if memo is not None else None
+        if hit is not None:
+            # "declined" is kept as such: the caller's identity test (every
+            # body declined -> the INPUT object) reads `out is part`, and this
+            # call has a new wrapper of the same body
+            return part if hit[0] else hit[1]
+        if plane_fit == "lsq":
+            return _refacet_clean(part, tol=tol, plane_fit=plane_fit, outline_dedup=_OUTLINE_DEDUP_MM)
+        return _refacet_clean(part, tol=tol, plane_fit=plane_fit)
+
+    def profile_of(pick, reserved=False):
+        # (the pick through the profile pass, its counts), no side effect;
+        # (pick, None) when the pass did not run or changed nothing.
+        # `reserved`: the compose already set this pass's time aside, so a
+        # compose that ran over its estimate cannot cost the slots (the
+        # pass is seconds: 3.0 s on the phone case's 61).
+        if profiles is None:
+            return pick, None
+        if not reserved and not _recog_allows(deadline, len(pick.faces()), report, "profiles", reserve_s):
+            return pick, None
+        import collections
+
+        st = collections.Counter()
+        out = _fit_profiles(pick, profiles["V"], profiles["F"], import_gate.bv_of(_bbox_diagonal(part)),
+                            deadline=None if reserved else deadline, stats=st, mesh=profiles)
+        return (pick, None) if out is pick else (out, st)
+
+    def profiled(pick, cleaned=None, got=None, fallback=True):
+        # `fallback=False`: the unprofiled pick is not offered to the ladder
+        # (a composed pick over MAX_IMPORT_FACES before its pass would land
+        # as reference geometry and end the ladder there; R2:plain, with the
+        # profiled refacet, comes next instead).
+        out, st = got if got is not None else profile_of(pick)
+        if st is None:
+            return pick
+        if report is not None:
+            report["profiles"] = report.get("profiles", 0) + st["profiles"]
+            report["profileArcs"] = report.get("profileArcs", 0) + st["profileArcs"]
+        if alt is not None and fallback:
+            alt["noProfile"] = pick
+        if cleaned is not None and memo is not None:
+            memo[(tol, plane_fit)] = (cleaned is part, cleaned)   # consumed by the pass, never gated
+        return out
+
+    if not fit:
+        # R2:plain. After a refused composed pick the ladder hands `profiles`
+        # (`_fit_or_refacet(profile_plain=True)`): the refacet then goes
+        # through the profile pass too, so the editable profiled refacet is
+        # tried before the plain one.
+        cleaned = refacet()
+        return profiled(cleaned, cleaned) if profiles is not None else cleaned
+
+    def composed_of(cleaned):
+        # P2 (recognition design S4, the import only): the fit OF the refacet,
+        # on the branch that refaceted anyway, when the deadline allows it. Its
+        # own fit report stays private: the user-facing reason is the direct
+        # fit's. None when it recognised nothing (or was not run).
+        if not recog or cleaned is part:
+            return None
+        # Only where it can make the body editable: a refacet over twice the
+        # limit, or a composed fit still over it, is reference geometry either
+        # way, and on freeform-0001 (7,851 -> 5,810) the compose then cost a
+        # refused gate and a second refacet (25 -> 52 s).
+        n_clean = len(cleaned.faces())
+        if n_clean > 2 * MAX_IMPORT_FACES:
+            return None
+        # The compose costs its own measured rate, and it must leave time for
+        # the profile pass after it (on at most n_clean faces): when the
+        # budget cannot cover both, the profile pass on the refacet is the
+        # one that runs (it is what makes the case's slots exact).
+        after = RECOG_COST_S_PER_FACE * min(n_clean, MAX_IMPORT_FACES) if profiles is not None else 0.0
+        if not _recog_allows(deadline, n_clean, report, "compose", reserve_s + after,
+                             cost=RECOG_COMPOSE_S_PER_FACE):
+            return None
+        # Its retries and arc refits keep the same reserve the compose was
+        # admitted on (crit 3): the profile pass after it runs reserved, so
+        # time they spent past it would come out of the later bodies' share.
+        out = _fit_surfaces(cleaned, report={}, revolutions=revolutions, recog="compose", deadline=deadline,
+                            reserve_s=reserve_s + after, recog_report=report)
+        if out is cleaned or len(out.faces()) > len(cleaned.faces()):
+            return None
+        return out
+
+    def discard(cleaned):
+        if memo is not None:
+            memo[(tol, plane_fit)] = (cleaned is part, cleaned)   # discarded, untouched
+
+    recog = deadline is not None
+    n_part = len(_as_compound(part).faces())
+    if recog and n_part > 2 * MAX_IMPORT_FACES:
+        fitted = _fit_surfaces(part, report=report, revolutions=revolutions, need_under=MAX_IMPORT_FACES,
+                               recog=True)
+    elif recog:
+        fitted = _fit_surfaces(part, report=report, revolutions=revolutions, recog=True)
+    else:
+        fitted = _fit_surfaces(part, report=report, revolutions=revolutions)
     if fitted is part:
-        # nothing recognised — the pre-fit path, unchanged
-        return _refacet_clean(part, tol=tol)
+        # nothing recognised — the pre-fit path (plus, on the import, the
+        # fit of the refacet when it has fewer faces)
+        cleaned = refacet()
+        composed = composed_of(cleaned)   # no more faces than the refacet: a tie goes to the curved one
+        if composed is not None:
+            # Judged AFTER its profile pass: a composed fit that keeps the
+            # slices of cones and tori faceted (the ruling test) can be over
+            # the limit before the pass rebuilds its slots and under it after
+            # (the phone case: 2,118 -> about 1,150).
+            got = profile_of(composed, reserved=True)
+            if len(got[0].faces()) <= MAX_IMPORT_FACES:
+                discard(cleaned)
+                if alt is not None:
+                    alt["composed"] = True   # any refusal of it goes on to R2:plain (the ladder)
+                # Its unprofiled form is a fallback only when it is editable
+                # itself (crit 3: the case's 2,118 would land read-only).
+                return profiled(composed, got=got, fallback=len(composed.faces()) <= MAX_IMPORT_FACES)
+            del got
+        del composed
+        return profiled(cleaned, cleaned)
     n_fit = len(fitted.faces())
-    if n_fit * 2 <= len(_as_compound(part).faces()) and n_fit <= MAX_IMPORT_FACES:
+    if n_fit * 2 <= n_part and n_fit <= MAX_IMPORT_FACES:
         return fitted
-    cleaned = _refacet_clean(part, tol=tol)
-    return fitted if n_fit <= len(cleaned.faces()) else cleaned
+    cleaned = refacet()
+    # NOT composed beside a direct fit that recognised something (the
+    # design's "fewest of three"): measured, the composed body then cut worse
+    # than the direct one (thingi-153948 1,557 -> 720 faces, and a Split
+    # through its middle changed nothing; realbrep-0001 reference -> 153
+    # faces, and a Split was refused as damaged). Only a refused or bailed
+    # direct fit (above) composes.
+    n_clean = len(cleaned.faces())
+    if n_fit <= n_clean:
+        discard(cleaned)
+        return profiled(fitted)
+    if alt is not None:
+        alt["fit"] = fitted
+    return profiled(cleaned, cleaned)
 
 
-def _fit_or_refacet(shape, tol=0.12, report=None, revolutions=True, max_faces=None):
+def _bbox_diagonal(shape):
+    """The bounding-box diagonal of `shape` (0 for an empty one)."""
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+
+    bb = Bnd_Box()
+    BRepBndLib.Add_s(shape.wrapped, bb)
+    if bb.IsVoid():
+        return 0.0
+    x0, y0, z0, x1, y1, z1 = bb.Get()
+    return math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 + (z1 - z0) ** 2)
+
+
+def _fit_or_refacet(shape, tol=0.12, report=None, revolutions=True, max_faces=None, fit=True,
+                    plane_fit="anchor", alts=None, refacets=None, profiles=None, deadline=None,
+                    profile_plain=False):
     """Recognise curved surfaces, or failing that collapse facet debris — PER
     BODY, and returning the INPUT OBJECT when no body changed.
 
@@ -3347,19 +6006,82 @@ def _fit_or_refacet(shape, tol=0.12, report=None, revolutions=True, max_faces=No
     body declined keeps the "any doubt returns the input object" contract, and
     that is the case Clean Up hits on a body it cannot improve.
 
-    `max_faces`: a body with more faces than this is left as it is."""
-    def one(p):
+    `max_faces`: a body with more faces than this is left as it is.
+    `tol=None`, `fit` and `plane_fit`: see `_fit_or_refacet_one`; the defaults
+    are Clean Up's call, unchanged. `alts` (optional dict, the import ladder's):
+    gets `alts["fit"]`, the same result with every body where the refacet beat
+    a fit swapped back to that fit, when there is one.
+
+    `refacets` (optional dict, the import ladder's): refacets kept per body
+    INDEX for a later call on the SAME object (R2:plain after R2:fit, both on
+    `unified`). By index because `_explode_solids` is deterministic but returns
+    new wrappers on every call. Bound to the first object it is used with: a
+    call on any other object neither reads nor writes it, so one attempt's
+    refacet cannot leak into a different shape's.
+
+    `profiles` (the import's gate mesh, or None) and `deadline` (the import's
+    recognition deadline, or None): see `_fit_or_refacet_one`.
+    The pass only ever runs where this is given, so Clean Up, the replane and
+    `fit=False` never profile (`fit=False` with `profile_plain`: the ladder's
+    R2:plain after a refused composed pick, the profiled refacet). With it,
+    `alts["noProfile"]` is the same result
+    with every body the pass changed put back as it was before the pass (the
+    ladder's R2:fitNoProfile), and `alts["fit"]` uses those unprofiled bodies
+    too."""
+    lost, noprof = [], []
+    if refacets is not None and refacets.setdefault("src", shape) is not shape:
+        refacets = None
+    if profiles is not None and (fit or profile_plain):
+        import numpy as np
+
+        profiles = {"V": np.asarray(profiles.V, float), "F": np.asarray(profiles.F), "tree": None}
+    else:
+        profiles = None
+
+    def one(i, p, reserve_s=0.0):
         if max_faces is not None and len(p.faces()) > max_faces:
+            lost.append(None)
+            noprof.append(None)
             return p
-        return _fit_or_refacet_one(p, tol, report, revolutions)
+        a = {} if alts is not None else None
+        memo = refacets.setdefault(i, {}) if refacets is not None else None
+        out = _fit_or_refacet_one(p, tol, report, revolutions, fit=fit, plane_fit=plane_fit, alt=a,
+                                  memo=memo, profiles=profiles, deadline=deadline, reserve_s=reserve_s)
+        lost.append(a.get("fit") if a else None)
+        noprof.append(a.get("noProfile") if a else None)
+        if a and a.get("composed") and alts is not None:
+            alts["composed"] = True
+        return out
 
     parts = _explode_solids(shape)
     if len(parts) > 1:
-        picked = [one(p) for p in parts]
+        # With a deadline, an optional stage on one body also leaves time for
+        # the fit and refacet every LATER body must still get (S3): on a file
+        # of nine bodies (thingi-74543) the composes of the first five cost
+        # 16 s and the import ran past its budget.
+        later = [0.0] * len(parts)
+        if deadline is not None:
+            # a body `max_faces` leaves alone costs no recognition time
+            sizes = [0 if max_faces is not None and n > max_faces else n
+                     for n in (len(p.faces()) for p in parts)]
+            for i in range(len(parts) - 2, -1, -1):
+                later[i] = later[i + 1] + RECOG_COST_S_PER_FACE * sizes[i + 1]
+        picked = [one(i, p, later[i]) for i, p in enumerate(parts)]
         if all(a is b for a, b in zip(picked, parts)):
             return shape
+        plain = [n if n is not None else p for n, p in zip(noprof, picked)]
+        if alts is not None and any(x is not None for x in lost):
+            alts["fit"] = Compound([x if x is not None else p for x, p in zip(lost, plain)])
+        if alts is not None and any(n is not None for n in noprof):
+            alts["noProfile"] = (shape if all(a is b for a, b in zip(plain, parts))
+                                 else Compound(plain))
         return Compound(picked)
-    return one(shape)
+    out = one(0, shape)
+    if alts is not None and lost and lost[0] is not None:
+        alts["fit"] = lost[0]
+    if alts is not None and noprof and noprof[0] is not None:
+        alts["noProfile"] = noprof[0]
+    return out
 
 
 class _DebrisMemo:
@@ -3637,6 +6359,137 @@ MAX_IMPORT_FACES = 2_000        # after merge: more faces than this = organic/cu
 # reference assembly is 133,284 faces and opens in ~8.5 s, so the worst case this
 # gate can now admit is the same order as a document that demonstrably works.
 MAX_IMPORT_TOTAL_FACES = 20_000
+
+# Recognition budget (recognition design S3). Surface recognition gets this
+# share of the import's own wall-clock budget, the one the server reaps on
+# (`import_budget.mesh_import_budget`, one formula for both), counted from the
+# start of `_sew_mesh_file`; the rest is the gate, the fallback rungs and the
+# packaging. A stage that can be skipped (the profile pass, the compose fit,
+# a retry) runs only when the clock plus RECOG_COST_S_PER_FACE per face of
+# what it works on still lands inside it. 2 ms per face: the phone case's
+# refacet plus fit measured 23 s over 13,022 faces (1.8 ms).
+RECOG_BUDGET_SHARE = 0.6
+RECOG_COST_S_PER_FACE = 2e-3
+# The compose fit's own rate, per face of the refacet it fits: measured on the
+# phone case, 11.2 to 15.9 s (fit plus its merge) on 3,686 faces, 3 to 4.3 ms.
+RECOG_COMPOSE_S_PER_FACE = 4e-3
+# Recognition round 2 (S-b, re-measured with E1-E4 inside, phone case, 3,686
+# faces, load 3-5): one compose attempt 9.0-10.3 s plus its merge 2.5-3 s
+# (3.4 to 3.6 ms per face, so the 4 ms above stands); a MEMOISED P5 retry
+# 6.3 s (1.7 ms); the cylinders-only fallback 10.4 s (2.8 ms). Each rate is
+# rounded towards the safe side: up for what a stage costs, down for the
+# fallback time a first retry may take over.
+# A2 (check-a1): the retry rate now carries the merge that only a PASSING
+# retry pays: 9.4-9.8 s per 3,686 faces under load (2.6-2.7 ms) incl.
+# `_unify_if_valid` 2.1 s; 6.3 s + 2.1 s on a quiet machine.
+RECOG_RETRY_S_PER_FACE = 2.7e-3
+RECOG_FALLBACK_S_PER_FACE = 2.5e-3
+# The first retry of a revolutions fit may borrow the time the cylinders-only
+# fallback would cost if it were refused (`_retry_admits`). A borrowed retry
+# that is refused too is followed by that fallback anyway (ungated: Thomas,
+# 2026-11-22), so the loan is taken only while that worst case, retry plus
+# fallback, still ends inside this share of the time the import keeps after
+# recognition (the gate, the fallback rungs, the packaging).
+RECOG_LOAN_SHARE = 0.5
+_recog_clock = time.monotonic   # a module attribute so a test can move the clock
+
+
+class _Deadline(float):
+    """A recognition deadline (a monotonic time, compares as a float) that
+    also knows the import's own hard budget end, `hard`, which a loaned
+    retry must not get near (`_retry_admits`)."""
+
+    def __new__(cls, t, hard, cap_only=False):
+        d = super().__new__(cls, t)
+        d.hard = float(hard)
+        d.cap_only = cap_only
+        return d
+
+
+# Recognition has NO wall-clock deadline (Thomas, 2026-11-23: drop it once the
+# mesh shows first, so the same file always gives the same body; the case gave
+# 868 or 1,734 faces depending on load). What is left is a hang guard: a stage
+# that STARTS more than RECOG_HARD_CAP_X import budgets after the import began
+# is skipped (8 x the 90 s floor = 12 minutes for the case, which recognises in
+# about a minute). The stall question (wait, or Stop?) and Stop are unchanged.
+# SINDRI_RECOG_DEADLINE=1 restores the old budget-share deadline, for evals only.
+RECOG_HARD_CAP_X = 8.0
+
+
+def _import_budget_s(ntri):
+    """The import's wall-clock budget for `ntri` triangles, in seconds: the
+    server's stall deadline, from the same formula."""
+    import import_budget
+
+    return import_budget.mesh_import_budget(ntri, MAX_IMPORT_TRIANGLES)
+
+
+def _recog_deadline(ntri, start=None):
+    """The monotonic time by which recognition must be done on a mesh of
+    `ntri` triangles whose import started at `start` (default: now)."""
+    t0 = _recog_clock() if start is None else start
+    budget = _import_budget_s(ntri)
+    if os.environ.get("SINDRI_RECOG_DEADLINE") == "1":
+        return _Deadline(t0 + RECOG_BUDGET_SHARE * budget, t0 + budget)
+    cap = t0 + RECOG_HARD_CAP_X * budget
+    return _Deadline(cap, cap, cap_only=True)
+
+
+def _retry_loan_s(n_faces, revolutions, memoised, depth):
+    """What a P5 retry may borrow (`_retry_admits`): the cylinders-only
+    fallback's time, for the FIRST retry of a memoised revolutions fit only.
+    Nothing for the fallback's own retries (no fallback follows them) or for
+    a later retry (the first one already borrowed)."""
+    if revolutions and memoised and depth == 0:
+        return RECOG_FALLBACK_S_PER_FACE * n_faces
+    return 0.0
+
+
+def _retry_admits(deadline, n_faces, report, reserve_s, cost, loan_s=0.0):
+    """May a P5 retry on `n_faces` faces run? Yes when it fits the deadline
+    with `reserve_s` left (`_recog_allows`, crit 3), or, for a first retry
+    that is refused would hand the body to the cylinders-only fallback
+    costing `loan_s`, when BOTH hold:
+    - a retry that passes ends no later than that fallback would have, and
+    - a retry that fails, plus the fallback after it, still ends inside
+      RECOG_LOAN_SHARE of the import's time after recognition
+      (`deadline.hard`; a plain float deadline lends nothing).
+    A loan is recorded in `report["recogLoan"]`, a refusal in
+    `report["recogSkipped"]` as "retry"."""
+    if _recog_allows(deadline, n_faces, None, "retry", reserve_s, cost=cost):
+        return True
+    hard = getattr(deadline, "hard", None)
+    if loan_s > 0.0 and hard is not None:
+        end = _recog_clock() + cost * n_faces + reserve_s
+        if end - loan_s <= deadline and end + loan_s <= deadline + RECOG_LOAN_SHARE * (hard - deadline):
+            if report is not None:
+                report.setdefault("recogLoan", []).append("retry")
+            return True
+    if report is not None:
+        report.setdefault("recogSkipped", []).append("retry")
+    return False
+
+
+def _recog_allows(deadline, n_faces, report, stage, reserve_s=0.0, cost=None):
+    """True when a skippable recognition `stage` on `n_faces` faces can still
+    finish inside `deadline` (None: no deadline, always), leaving `reserve_s`
+    seconds for the work still to come after it. A skipped stage is
+    recorded in `report["recogSkipped"]` (a list, in order), which the import
+    check carries so a run can tell a skipped stage from one that found
+    nothing."""
+    if deadline is None:
+        return True
+    # The hang guard (RECOG_HARD_CAP_X) judges the clock alone, never a cost
+    # estimate: an estimate times the machine's speed is exactly the load
+    # dependence the deadline was removed for.
+    if getattr(deadline, "cap_only", False) and _recog_clock() <= deadline:
+        return True
+    if not getattr(deadline, "cap_only", False) and \
+            _recog_clock() + (RECOG_COST_S_PER_FACE if cost is None else cost) * n_faces + reserve_s <= deadline:
+        return True
+    if report is not None:
+        report.setdefault("recogSkipped", []).append(stage)
+    return False
 # Untrusted-input guards (an import path or embedded BREP comes from a .sindri doc
 # the user opened, which may be hostile). Caps bound the worst case BEFORE a heavy
 # read/parse, so a crafted file can't OOM the worker or aim a parser fuzz at OCCT.
@@ -3812,6 +6665,73 @@ def _solid_of(shells):
 _KEEP_CAVITIES = contextvars.ContextVar("sindri_keep_cavities", default=False)
 
 
+def _shell_box(shell):
+    """(lo, hi) of a shell's plain bounding box (BRepBndLib.Add, not the
+    optimal box: this only prefilters which shells can nest, and the classifier
+    decides). Computed ONCE per shell: `bounding_box()` per pair ran
+    BRepTools.Clean plus AddOptimal 2 x n x (n - 1) times, 48 s at 1,000 parts."""
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+
+    bb = Bnd_Box()
+    BRepBndLib.Add_s(shell.wrapped, bb)
+    if bb.IsVoid():
+        return (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+    x0, y0, z0, x1, y1, z1 = bb.Get()
+    return (x0, y0, z0), (x1, y1, z1)
+
+
+def _encloses(outer, inner_shell):
+    """Whether the closed shell of `outer` (a solid of ONE shell, facing out)
+    encloses `inner_shell`, by the classifier at one of the inner shell's
+    vertices. Callers prefilter by bounding box (`import_gate._box_pairs`);
+    shared by `_shell_groups` (which cavity goes with which object) and
+    `_orient_shells` (which shell is a shell's parent)."""
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.TopAbs import TopAbs_IN
+
+    cls = BRepClass3d_SolidClassifier(outer.wrapped, inner_shell.vertices()[0].center().to_pnt(), 1e-6)
+    return cls.State() == TopAbs_IN
+
+
+def _parents(shells, facing_out, vols, solid_of=None):
+    """{i: j}: the smallest shell j (by |volume|) that encloses shell i, for
+    every enclosed shell, among `shells` (closed). Boxes once, nesting pairs
+    in numpy (`import_gate._box_pairs`), the classifier only on those pairs,
+    a tick per classifier call. `facing_out[j]` is a callable giving shell j
+    as a solid facing out (built lazily: most shells enclose nothing).
+    `solid_of` (per shell) restricts parents to the same solid: one 3MF object
+    never makes a cavity in another."""
+    import numpy as np
+    import import_gate
+
+    n = len(shells)
+    if n < 2:
+        return {}
+    lo = np.empty((n, 3))
+    hi = np.empty((n, 3))
+    for i, sh in enumerate(shells):
+        lo[i], hi[i] = _shell_box(sh)
+        progress_tick(keep_index=True)
+    vol = np.asarray(vols, float)
+    tick = lambda: progress_tick(keep_index=True)  # noqa: E731
+    inner, outer = import_gate._box_pairs(range(n), lo, hi, vol, same=solid_of, tick=tick)
+    if not len(inner):
+        return {}
+    o = np.lexsort((np.abs(vol[outer]), inner))   # per shell, smallest candidate first
+    cache = {}
+    best = {}
+    for i, j in zip(inner[o].tolist(), outer[o].tolist()):
+        if i in best:
+            continue   # already inside a smaller one
+        if j not in cache:
+            cache[j] = facing_out(j)
+        if _encloses(cache[j], shells[i]):
+            best[i] = j
+        progress_tick(keep_index=True)
+    return best
+
+
 def _shell_groups(shells):
     """The shells of one multi-shell solid, grouped into bodies, in order.
 
@@ -3821,63 +6741,182 @@ def _shell_groups(shells):
     encloses it, so a hollow part (Shell with no opening) imports back as one
     hollow body instead of a body plus an inside-out one. An inward shell that
     nothing encloses is still a body of its own, as before."""
-    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
-    from OCP.TopAbs import TopAbs_IN
+    import numpy as np
+    import import_gate
 
     alone = [_solid_of([sh]) for sh in shells]
     vols = [a.volume for a in alone]
     outward = [i for i, v in enumerate(vols) if v > 0]
 
-    def encloses(j, i):
-        box_j, box_i = alone[j].bounding_box(), alone[i].bounding_box()
-        if not (box_j.min.X <= box_i.min.X and box_j.min.Y <= box_i.min.Y and box_j.min.Z <= box_i.min.Z
-                and box_i.max.X <= box_j.max.X and box_i.max.Y <= box_j.max.Y and box_i.max.Z <= box_j.max.Z):
-            return False
-        cls = BRepClass3d_SolidClassifier(alone[j].wrapped, shells[i].vertices()[0].center().to_pnt(), 1e-6)
-        return cls.State() == TopAbs_IN
-
     groups = {i: [i] for i in outward}
-    for i, v in enumerate(vols):
-        if v > 0:
-            continue
-        hosts = [j for j in outward if encloses(j, i)]
-        if hosts:
-            groups[min(hosts, key=lambda j: vols[j])].append(i)
+    inward = [i for i, v in enumerate(vols) if v <= 0]
+    hosts = {}
+    if inward and outward:
+        lo = np.empty((len(shells), 3))
+        hi = np.empty((len(shells), 3))
+        for i, sh in enumerate(shells):
+            lo[i], hi[i] = _shell_box(sh)
+        side = np.array([v > 0 for v in vols])
+        inner, outer = import_gate._box_pairs(range(len(shells)), lo, hi, np.asarray(vols, float),
+                                              tick=lambda: progress_tick(keep_index=True))
+        va = np.abs(np.asarray(vols, float))
+        o = np.lexsort((va[outer], inner))   # per cavity, smallest host first
+        for i, j in zip(inner[o].tolist(), outer[o].tolist()):
+            if side[i] or not side[j] or i in hosts:
+                continue   # a cavity (inward) inside an object (outward) only
+            if _encloses(alone[j], shells[i]):
+                hosts[i] = j
+            progress_tick(keep_index=True)
+    for i in inward:
+        if i in hosts:
+            groups[hosts[i]].append(i)
         else:
             groups[i] = [i]
     return [[shells[k] for k in groups[i]] for i in sorted(groups)]
 
 
-def _explode_solids(shape, keep_cavities=None):
+def _orient_shells(shape, stats=None):
+    """`(shape, flipped)`: every CLOSED shell of every solid in `shape` facing
+    the way its nesting says it must (decision D10, M2 design 3.4), and
+    zero-volume specks dropped.
+
+    The PARENT rule (`import_gate.nesting_flips`, shared with the gate's mesh
+    side): a shell's parent is the smallest closed shell OF THE SAME SOLID that
+    encloses it. A shell with no parent faces out; a shell inside a parent
+    faces the other way from it, but a mismatch is fixed only on evidence of an
+    inverted file: the parent was flipped itself (a fully inverted hollow part:
+    outer and cavity both flip), or the shell faces in inside a cavity (an
+    inverted ball in a cage). An outward shell inside an outward parent is a
+    second object (overlapping parts of a plate, a speck inside a part) and is
+    left alone, its own body, as before D10. A flip also needs |V| > b_v x
+    area (a roundoff sign is no evidence). This fixes the plain inside-out STL
+    (it imported as a VALID solid of volume -6000 that every later stage read
+    through abs()); a correct cavity is never touched. (The first version
+    counted depth over every enclosing shell in the file, so a part inside
+    another part became a cavity: the user lost it, M2a review.)
+
+    A closed shell with |V| <= b_v x area and an area of at most
+    `import_gate.SPECK_AREA_SHARE` of all closed shells is DROPPED (the same
+    rule the gate's mesh side applies, so both sides agree): G8 refused the
+    whole of thingi-437350 for six such specks.
+
+    OPEN shells are never flipped: a sheet has no inside, so its volume sign
+    means nothing. Returns the input object, and 0, when nothing changed.
+    `stats` (optional dict) gets `specks`, the number dropped."""
+    import import_gate
+    from OCP.BRep import BRep_Tool
+
+    solids = shape.solids()
+    if not solids:
+        return shape, 0
+    entries = []   # (solid index, shell)
+    for si, sd in enumerate(solids):
+        for sh in sd.shells():
+            if BRep_Tool.IsClosed_s(sh.wrapped):
+                entries.append((si, sh))
+        progress_tick(keep_index=True)
+    if not entries:
+        return shape, 0
+    vols, areas, bvs, diags = [], [], [], []
+    for _si, sh in entries:
+        v = _solid_of([sh]).volume
+        vols.append(v)
+        areas.append(sh.area)
+        d = _bbox_diagonal(sh)
+        diags.append(d)
+        bvs.append(import_gate.bv_of(d))
+        progress_tick(keep_index=True)
+    total = sum(areas)
+    drop = set(import_gate._speck_ids(range(len(entries)), vols, areas, diags, total)) if len(entries) > 1 else set()
+    keep_ids = [i for i in range(len(entries)) if i not in drop]
+    shells = [entries[i][1] for i in keep_ids]
+
+    def facing_out(k):
+        i = keep_ids[k]
+        sh = entries[i][1]
+        return _solid_of([sh]) if vols[i] > 0 else _solid_of([Shell(sh.wrapped.Reversed())])
+
+    parent = _parents(shells, facing_out, [vols[i] for i in keep_ids],
+                      solid_of=[entries[i][0] for i in keep_ids])
+    order = sorted(range(len(keep_ids)), key=lambda k: -abs(vols[keep_ids[k]]))
+    flips = import_gate.nesting_flips(
+        order, parent, {k: vols[keep_ids[k]] > 0 for k in range(len(keep_ids))},
+        {k: abs(vols[keep_ids[k]]) > bvs[keep_ids[k]] * areas[keep_ids[k]] for k in range(len(keep_ids))})
+    flip_ids = {keep_ids[k] for k, f in flips.items() if f}
+    if stats is not None:
+        stats["specks"] = len(drop)
+    if not flip_ids and not drop:
+        return shape, 0
+    by_solid = {}
+    for i, (si, sh) in enumerate(entries):
+        if i in flip_ids or i in drop:
+            by_solid.setdefault(si, []).append((sh, i in drop))
+    rebuilt = []
+    for si, sd in enumerate(solids):
+        if si not in by_solid:
+            rebuilt.append(sd)
+            continue
+        marks = by_solid[si]
+        new_shells = []
+        for sh in sd.shells():
+            hit = next((dropped for f, dropped in marks if sh.wrapped.IsSame(f.wrapped)), None)
+            if hit is None:
+                new_shells.append(sh)
+            elif not hit:
+                # the same shells, in the same order, the flipped ones reversed
+                new_shells.append(Shell(sh.wrapped.Reversed()))
+        if new_shells:
+            rebuilt.append(_solid_of(new_shells))
+    n = len(flip_ids)
+    if len(rebuilt) == 1 and len(solids) == 1 and shape.wrapped.ShapeType() != _topabs_compound():
+        return rebuilt[0], n
+    return Compound(rebuilt + _loose_children(shape)), n
+
+
+def _topabs_compound():
+    from OCP.TopAbs import TopAbs_COMPOUND
+
+    return TopAbs_COMPOUND
+
+
+def _explode_solids(shape, keep_cavities=None, validate=False, unify=True):
     """Split an imported shape into individually-controllable bodies. A multi-object
     STL comes back as ONE solid with several disconnected shells (Mesher fuses
     objects); a multi-object 3MF comes back as several solids. So `.solids()` alone
     isn't enough — for each solid with >1 shell, wrap each shell in its own
     solid; with `keep_cavities` (default: _KEEP_CAVITIES), each object's shell,
     keeping a cavity with the shell around it (see _shell_groups).
-    A non-solid (open shell / surface) is passed through as one body."""
+    A non-solid (open shell / surface) is passed through as one body.
+
+    In a multi-shell solid an OPEN shell (a stray sheet beside a box) is a
+    bare Shell body, never wrapped in a Solid or grouped as a cavity: a solid
+    made of a sheet is invalid (measured V -166.7 for a box plus one sheet) and
+    its volume sign means nothing (M2 design 3.4).
+
+    `validate=True` merges each group with `_unify_if_valid` (the merge is kept
+    only if the result is still valid) instead of the bare `_maybe_unify`; the
+    import ladder and the import rebuild pass it, the other call sites keep the
+    cheaper merge (0.68 s vs 2.30 s per explode on a 200-part plate).
+    `unify=False` skips the merge: the crash retry's bodies (`noUnify`)."""
+    from OCP.BRep import BRep_Tool
+
     if keep_cavities is None:
         keep_cavities = _KEEP_CAVITIES.get()
     solids = shape.solids()
     if not solids:
         return [shape]
+    merge = (_unify_if_valid if validate else _maybe_unify) if unify else (lambda b: b)
     out = []
     for sd in solids:
         shells = sd.shells()
         if len(shells) <= 1:
             out.append(sd)
             continue
-        groups = _shell_groups(shells) if keep_cavities else [[sh] for sh in shells]
-        out.extend(_maybe_unify(_solid_of(group)) for group in groups)
-    # A compound can MIX a solid with a non-solid, and the `if not solids`
-    # fallback above never fires for it. A mesh file holding one watertight and
-    # one non-watertight object sews to exactly that: build123d hands back a
-    # Shell for anything that does not close (Mesher._get_shape returns the bare
-    # outer shell when `not outer_shell.is_manifold`). Dropping those made the
-    # caller's per-body face gates blind to them — measured, 60 of a compound's
-    # 66 faces were counted by neither MAX_IMPORT_FACES nor the whole-file
-    # backstop, so a scanned organic part rode into the document alongside a
-    # clean bracket. Judge each loose child as a body in its own right.
+        closed = [sh for sh in shells if BRep_Tool.IsClosed_s(sh.wrapped)]
+        sheets = [sh for sh in shells if not BRep_Tool.IsClosed_s(sh.wrapped)]
+        groups = _shell_groups(closed) if keep_cavities else [[sh] for sh in closed]
+        out.extend(merge(_solid_of(group)) for group in groups)
+        out.extend(Shell(sh.wrapped) for sh in sheets)
     out.extend(_loose_children(shape))
     return out
 
@@ -4497,14 +7536,17 @@ def _replane_mesh_file(path, tol=0.12, report=None, debug=False):
         return None
 
 
-def _judge_import_faces(shape, report):
+def _judge_import_faces(shape, report, bodies=None):
     """Note whether this import is editable, by face count. Returns `shape`.
 
     Judged PER BODY. "Did this reduce to something editable" is a question about
     ONE part, and a project file from Bambu, Orca or PrusaSlicer is inherently
     several parts, so summing them charged a multi-object plate N times the
-    budget of the same parts imported one at a time (GH #49)."""
-    bodies = _explode_solids(shape) or [shape]
+    budget of the same parts imported one at a time (GH #49).
+
+    `bodies`: the exploded bodies when the caller already has them (the import
+    ladder gates exactly those)."""
+    bodies = bodies or _explode_solids(shape) or [shape]
     per_body = [len(b.faces()) for b in bodies]
     nf = max(per_body)
     if nf > MAX_IMPORT_FACES:
@@ -4526,16 +7568,558 @@ def _judge_import_faces(shape, report):
     return shape
 
 
-def _sew_mesh_file(path, report=None):
-    """Read a triangle-mesh file (STL/3MF/OBJ) into a sewn, editable B-rep body.
+class ImportCheckRefused(Exception):
+    """Every rung of the import ladder was refused by the gate. Carries the
+    record (`importCheck`, rung R4) for the reference scan `_read_import`
+    lands the file on, so the app can say WHICH check refused it."""
+
+    def __init__(self, record):
+        super().__init__("the import check refused every rung")
+        self.record = record
+
+
+_FIT_REFUSAL_ITEMS = ("G4", "G5", "G6", "G7")
+_DISTANCE_CODES = ("checkOffMesh", "checkFacetOff", "checkSurfaceOff")
+# The deviation the refusing item itself measured, per distance code: the
+# app's "up to {d} mm off your mesh" quotes it. (dVertMax for all three was
+# the vertex distance G4 had just ACCEPTED when G5 or G6 refused.)
+_DEVIATION_METRIC = {"checkOffMesh": "dVertMax", "checkFacetOff": "facetDevMax", "checkSurfaceOff": "r2mDevMax"}
+
+
+def _has_curved_face(shape):
+    """True when `shape` has a face that is not a plane (a fitted surface)."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_SurfaceType
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    if shape is None:
+        return False
+    exp = TopExp_Explorer(shape.wrapped, TopAbs_FACE)
+    while exp.More():
+        if BRepAdaptor_Surface(TopoDS.Face_s(exp.Current()), False).GetType() != GeomAbs_SurfaceType.GeomAbs_Plane:
+            return True
+        exp.Next()
+    return False
+
+
+def _mesh_fmt(path):
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    return ext if ext in ("stl", "3mf", "obj") else "stl"
+
+
+class _Ladder:
+    """The import ladder's bookkeeping (M2 design 3.2): gates each attempt
+    once, records every verdict, and on a pass writes the winning attempt's
+    notes and the `check` record into the import's report.
+
+    An attempt is gated on the bodies the user gets on every rebuild
+    (`_explode_solids(validate=True)`, as `_handle_import` explodes them), and
+    a gate that RAISES is a refused attempt with code `checkError`, never a
+    crashed import: a gate bug must not turn a good file into
+    `failedToBuildSolid`."""
+
+    def __init__(self, report, mesh, recognise):
+        import weakref
+
+        self._weakref = weakref.ref
+        self.report = report if report is not None else {}
+        self.mesh = mesh
+        self.recognise = recognise
+        self.attempts = []
+        self._gated = []
+        self.jump_to_r4 = False
+        self.last_item = self.last_code = None
+        self.last_metrics = {}
+        self.flipped = 0
+        self.stats = {}          # _orient_shells: `specks` dropped
+        self.shape = None
+        self.raw = None
+        self.gate_total = 0.0
+
+    def _seen(self, shape):
+        return any(r() is shape for r in self._gated)
+
+    def accept(self, rung, step, shape, sub, fit_attempt=False, unmerged=False, unify=True):
+        import errors as errors_mod
+        import import_gate
+
+        if shape is None or self.jump_to_r4 or self._seen(shape):
+            return False
+        try:
+            self._gated.append(self._weakref(shape))
+        except TypeError:
+            pass
+        _import_phase(IMPORT_PHASE_CHECK)
+        profile = "faceted" if self.recognise else "light"
+        tick = lambda: progress_tick(keep_index=True)  # noqa: E731
+        try:
+            bodies = _explode_solids(shape, validate=True, unify=unify) or [shape]
+            v = import_gate.check_result(Compound(bodies), self.mesh, profile,
+                                         fit_attempt=fit_attempt, tick=tick)
+        except Exception as e:  # noqa: BLE001 - a gate bug is a refused attempt
+            bodies = None
+            v = import_gate.error_verdict(profile, e)
+        self.gate_total += float(v.get("seconds") or 0.0)
+        m = v.get("metrics") or {}
+        self.attempts.append({
+            "rung": rung, "step": step, "pass": bool(v["pass"]), "item": v.get("item"),
+            "code": v.get("code"), "dVertMax": m.get("dVertMax"), "overBv": m.get("overBv"),
+            "seconds": v.get("seconds"), "itemSeconds": v.get("itemSeconds"),
+            "fitAttempt": bool(fit_attempt)})
+        self.last_item, self.last_code, self.last_metrics = v.get("item"), v.get("code"), m
+        if not v["pass"]:
+            print(f"[import check] {rung}:{step} refused by {v.get('item')} ({v.get('code')})",
+                  file=sys.stderr, flush=True)
+            if (v.get("code") in (errors_mod.CHECK_LOST_PART, errors_mod.CHECK_OPENED)
+                    and self.raw is not None and shape is not self.raw):
+                # No rung can put back what the read lost: if the raw sew fails
+                # the same topology check, go straight to the reference scan
+                # (the hingebox: the Mesher dropped three of four parts).
+                try:
+                    rb = _explode_solids(self.raw, validate=False, unify=False) or [self.raw]
+                    rv = import_gate.check_result(Compound(rb), self.mesh, profile, only=("G8",), tick=tick)
+                    self.gate_total += float(rv.get("seconds") or 0.0)
+                    self.attempts.append({"rung": "R3", "step": "rawTopology", "pass": bool(rv["pass"]),
+                                          "item": rv.get("item"), "code": rv.get("code"),
+                                          "seconds": rv.get("seconds")})
+                    if not rv["pass"] and rv.get("code") == v.get("code"):
+                        self.jump_to_r4 = True
+                except Exception:  # noqa: BLE001
+                    traceback.print_exc()
+            return False
+        _judge_import_faces(shape, sub, bodies=bodies)
+        ref = sub.get("reference")
+        if unmerged and ref and ref.get("why") == "tooManyFaces":
+            ref["why"] = "unmerged"
+        self.report.update(sub)
+        bvs = [b.get("bV") for b in v.get("bodies") or []]
+        Ds = [b.get("D") for b in v.get("bodies") or []]
+        self.report["check"] = {
+            "rung": rung, "step": step,
+            "bV": max(bvs) if bvs else None, "D": max(Ds) if Ds else None,
+            "metrics": m, "attempts": self.attempts,
+            "gateSecondsTotal": round(self.gate_total, 4),
+            "flipped": int(self.flipped), "recognise": bool(self.recognise),
+            "specks": int(self.stats.get("specks", 0)),
+            "bodies": [{"bV": b.get("bV"), "codes": b.get("codes")} for b in v.get("bodies") or []],
+        }
+        if sub.get("recogSkipped"):
+            # recognition stages the deadline skipped (S3): a run must be able to
+            # tell a skipped stage from one that found nothing
+            self.report["check"]["recogSkipped"] = list(sub["recogSkipped"])
+        if sub.get("recogLoan"):
+            # a retry that ran on the fallback's time (`_retry_admits`)
+            self.report["check"]["recogLoan"] = list(sub["recogLoan"])
+        if sub.get("profiles") and not sub.get("reference"):
+            # through-cuts the profile pass rebuilt as exact outlines (the toast says so);
+            # not on read-only reference geometry, where nothing is editable to say it of
+            self.report["check"]["profiles"] = int(sub["profiles"])
+            self.report["check"]["profileArcs"] = int(sub.get("profileArcs") or 0)
+        if not unify:
+            self.report["noUnify"] = True
+        self.shape = shape
+        if unify and bodies is not None and len(bodies) > 1 and all(_one_shell_solid(b) for b in bodies):
+            # Ship the bodies this gate judged, not the shape they came from:
+            # the rebuild's validated explode (`_handle_import`) then passes
+            # each one straight through instead of merging the whole file
+            # again (thingi-314003: rebuild 18.7 -> 4.4 s, the same 4 bodies).
+            # Only when every body is a one-shell solid, because exactly those
+            # come back from that explode unchanged and in this order; a
+            # cavity group or an open sheet keeps the pre-explode shape and is
+            # rebuilt as before; so does an unmerged attempt (`noUnify`, the
+            # crash retry), whose rebuild decides the merge from that flag. The
+            # payload's `faces` then counts the faces the user gets.
+            self.shape = Compound(bodies)
+        return True
+
+    def record(self):
+        """The R4 record: the last refusing attempt names the reason."""
+        last = next((a for a in reversed(self.attempts) if not a["pass"]), {})
+        return {"rung": "R4", "step": "reference", "attempts": self.attempts,
+                "gateSecondsTotal": round(self.gate_total, 4), "flipped": int(self.flipped),
+                "recognise": bool(self.recognise), "item": last.get("item"),
+                "code": last.get("code"), "dVertMax": last.get("dVertMax")}
+
+
+_SEW_TOL = 1e-6                 # Mesher's BRepBuilderAPI_Sewing() default tolerance
+_SEWN_VERTEX_TOL = 1.0000000000000002e-07   # what that sewing leaves on every vertex it merges
+
+
+def _mesh_read(path):
+    """`Mesher().read(path)`, the same shapes, much faster on a big closed mesh.
+
+    Mesher builds one face per triangle and SEWS them (BRepBuilderAPI_Sewing),
+    and the sew is super-linear: 6.7 s at 25k triangles, ~250 s at 94k
+    (thingi-73877), 80% of the biggest imports. When a mesh object is a closed,
+    consistently wound 2-manifold whose vertices are all further apart than the
+    sewing tolerance, and no vertex lies within it of an edge it does not
+    bound (`_sewing_is_indexing`), sewing can only pair the triangles' edges by
+    vertex index, so that pairing is done directly (`_sewn_by_index`): the SAME
+    faces on the same planes, the edge each pair keeps, its pcurves, the vertex
+    tolerance, the regularity marks and the face order of the sewn shell
+    (`_quilt_order`, the order BRepTools_Quilt gives the sewn shells), checked
+    byte for byte against the sewn shape's binary BRep (test_import_speed).
+    Anything else is sewn exactly as before. Labels and colours as
+    `Mesher.read` sets them."""
+    from build123d import Color
+    from build123d.mesher import Mesher as _M
+
+    m = Mesher()
+    file_name = os.fsdecode(path)
+    ext = os.path.splitext(file_name)[1]
+    if ext not in (".3mf", ".stl"):
+        raise ValueError(f"Unknown file format {ext}")
+    reader = m.model.QueryReader(ext[1:])
+    reader.ReadFromFile(file_name)
+    m.unit = _M._map_3mf_to_b3d_unit[m.model.GetUnit()]
+    it = m.model.GetMeshObjects()
+    for _i in range(it.Count()):
+        it.MoveNext()
+        m.meshes.append(it.GetCurrentMeshObject())
+    shapes = []
+    for mesh in m.meshes:
+        shape = None
+        try:
+            V, F = _mesh_object_arrays(mesh)
+            if _sewing_is_indexing(V, F):
+                shape = _sewn_by_index(V, F)
+        except Exception:  # noqa: BLE001 - any doubt: sew, exactly as before
+            traceback.print_exc()
+            shape = None
+        if shape is None:
+            shape = m._get_shape(mesh)
+        shape.label = mesh.GetName()
+        base_mat_id, color_index, has_prop = mesh.GetObjectLevelProperty()
+        if has_prop:
+            base_mat = m.model.GetBaseMaterialGroupByID(base_mat_id)
+            shape.color = Color(*m.wrapper.ColorToFloatRGBA(base_mat.GetDisplayColor(color_index)))
+        shapes.append(shape)
+    return shapes
+
+
+def _mesh_object_arrays(mesh):
+    """(vertices (n, 3) float64, triangles (m, 3) int64) of a lib3mf mesh object."""
+    import numpy as np
+
+    V = np.array([p.Coordinates[0:3] for p in mesh.GetVertices()], np.float64).reshape(-1, 3)
+    F = np.array([mesh.GetTriangle(i).Indices[0:3] for i in range(mesh.GetTriangleCount())],
+                 np.int64).reshape(-1, 3)
+    progress_tick(keep_index=True)
+    return V, F
+
+
+def _sewing_is_indexing(V, F):
+    """True when Mesher's sewing of these triangles can only pair their edges by
+    vertex index (numpy, before any face is built):
+
+    - every edge is used by exactly two triangles, once each way (closed,
+      2-manifold, consistently wound: sewing has no free edge left over, no
+      choice of partner and no face to flip on its own);
+    - no triangle repeats a vertex or has an exactly zero cross product
+      (Mesher drops a zero-area triangle; `_sewn_by_index` re-checks with
+      Mesher's own test and gives up if it disagrees);
+    - every vertex is manifold, one fan of triangles around it (sewing keeps
+      a vertex per fan where index pairing would make one);
+    - no two used vertices lie within 2x the sewing tolerance (sewing would
+      merge them), and no used vertex lies within it of an edge it is not an
+      end of (sewing's cutting could split that edge), except the apex of a
+      triangle over its OWN edge: a needle. Measured: a needle's base is never
+      cut when both its copies pair by index (Thomas's case file, defect-0002
+      at 1e-6 mm, defect-0003 at 2.3e-7 mm: the sewn and the indexed shapes
+      are byte-identical)."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    if len(F) < 4 or len(V) < 4:
+        return False
+    if (F < 0).any() or (F >= len(V)).any():
+        return False
+    if ((F[:, 0] == F[:, 1]) | (F[:, 1] == F[:, 2]) | (F[:, 2] == F[:, 0])).any():
+        return False
+    T = V[F]
+    if not np.any(np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0]), axis=1).all():
+        return False
+    D = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    E = np.sort(D, axis=1)
+    key = E[:, 0] * len(V) + E[:, 1]
+    u, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+    if (cnt != 2).any():
+        return False
+    fwd = np.bincount(inv.reshape(-1), weights=(D[:, 0] < D[:, 1]).astype(np.float64), minlength=len(u))
+    if (fwd != 1).any():
+        return False
+    # Every vertex is manifold: its triangles form ONE edge-connected fan.
+    # Sewing merges vertices only through the edges it pairs, so two fans
+    # meeting at one index (two tets sharing a vertex, two cubes touching at a
+    # corner, a pinched solid) keep one vertex each in the sewn shape, where
+    # `_sewn_by_index` would make one (review 2026-11-22: 8 vs 7 vertices).
+    # Corners are nodes (corner k*n + t is triangle t's corner F[t, k], which
+    # is also where half-edge D[k*n + t] starts); each edge pair joins the
+    # corners at its two ends across its two triangles. A vertex is one fan
+    # exactly when all its corners are one component, so the count of
+    # components is the count of used vertices.
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    n3 = 3 * len(F)
+    order = np.argsort(inv.reshape(-1), kind="stable")
+    hi, hj = order[0::2], order[1::2]        # the two half-edges of each edge, opposite ways
+    rows = np.concatenate([hi, (hi + len(F)) % n3])
+    cols = np.concatenate([(hj + len(F)) % n3, hj])
+    graph = coo_matrix((np.ones(len(rows), np.int8), (rows, cols)), shape=(n3, n3))
+    used = np.unique(F)
+    if connected_components(graph, directed=False)[0] != len(used):
+        return False
+    progress_tick(keep_index=True)
+    P = V[used]
+    tree = cKDTree(P)
+    if len(tree.query_pairs(2 * _SEW_TOL, output_type="ndarray")):
+        return False
+    # the two vertices opposite each edge (its triangles' third corners)
+    opp = np.concatenate([F[:, 2], F[:, 0], F[:, 1]])[order].reshape(-1, 2)
+    # vertex near an edge it does not bound: ball around each edge's midpoint
+    ea, eb = V[u // len(V)], V[u % len(V)]
+    mid = 0.5 * (ea + eb)
+    half = 0.5 * np.linalg.norm(eb - ea, axis=1) + 2 * _SEW_TOL
+    ia, ib = u // len(V), u % len(V)
+    for s in range(0, len(u), 4096):
+        lists = tree.query_ball_point(mid[s:s + 4096], half[s:s + 4096], return_sorted=False)
+        cnt_ = np.fromiter((len(x) for x in lists), np.int64, len(lists))
+        if cnt_.sum():
+            vid = used[np.fromiter((i for x in lists for i in x), np.int64, int(cnt_.sum()))]
+            eid = np.repeat(np.arange(s, s + len(lists)), cnt_)
+            other = (vid != ia[eid]) & (vid != ib[eid]) & (vid != opp[eid, 0]) & (vid != opp[eid, 1])
+            vid, eid = vid[other], eid[other]
+            if len(vid):
+                a, b, q = ea[eid], eb[eid], V[vid]
+                ab = b - a
+                t = np.clip(((q - a) * ab).sum(1) / (ab * ab).sum(1), 0.0, 1.0)
+                if (np.linalg.norm(q - (a + ab * t[:, None]), axis=1) <= 2 * _SEW_TOL).any():
+                    return False
+        progress_tick(keep_index=True)
+    return True
+
+
+def _sewn_by_index(V, F):
+    """The shape `Mesher._get_shape` returns for these triangles, when
+    `_sewing_is_indexing` holds, built without the sew. None when a triangle
+    is one Mesher would drop (then the caller sews, as before).
+
+    What the sew leaves, reproduced step by step (each measured against the
+    sewn shape, binary BRep byte for byte):
+    - each face keeps the plane MakeFace fits to its polygon, and its
+      orientation as built;
+    - of an edge's two copies the sew keeps the one of the FIRST face that
+      uses it (same 3D line, same range), with the merged vertices at
+      tolerance 1.0000000000000002e-07 and the edge at 1e-07;
+    - its pcurve on that face is the plane's own projection; on the second
+      face it is that face's own edge's pcurve, reversed (direction negated,
+      not renormalised) and moved one edge length (origin + direction x L),
+      trimmed to [0, L];
+    - wires are closed; the shells are BRepTools_Quilt's (the sew's own last
+      step, `_quilt_order`), marked closed, in one compound, then BRepLib's
+      regularity at its default angle;
+    - one shell comes back as the shell, several in their compound; then
+      Mesher's own rule: the largest-box shell is the outer one, a solid
+      unless it is not manifold."""
+    from OCP.BRep import BRep_Builder, BRep_Tool
+    from OCP.BRepBuilderAPI import (
+        BRepBuilderAPI_MakeFace,
+        BRepBuilderAPI_MakePolygon,
+        BRepBuilderAPI_MakeSolid,
+    )
+    from OCP.BRepGProp import BRepGProp
+    from OCP.BRepLib import BRepLib
+    from OCP.Geom2d import Geom2d_Line, Geom2d_TrimmedCurve
+    from OCP.GProp import GProp_GProps
+    from OCP.gp import gp_Pnt, gp_Pnt2d
+    from OCP.TopAbs import TopAbs_FORWARD, TopAbs_REVERSED
+    from OCP.TopoDS import TopoDS_Compound, TopoDS_Edge, TopoDS_Face, TopoDS_Shell, TopoDS_Vertex, TopoDS_Wire
+
+    P = [gp_Pnt(*p) for p in V.tolist()]
+    bb = BRep_Builder()
+    verts = {}
+
+    def vertex(i):
+        v = verts.get(i)
+        if v is None:
+            v = TopoDS_Vertex()
+            bb.MakeVertex(v, P[i], _SEWN_VERTEX_TOL)
+            verts[i] = v
+        return v
+
+    edges = {}       # (lo, hi) -> (edge, its first vertex index, its length)
+    faces, pcurves = [], []
+    for n, (a, b, c) in enumerate(F.tolist()):
+        if not n % 256:
+            progress_tick(keep_index=True)
+        # Add / Close is what MakePolygon(Pa, Pb, Pc, True) does; Edge() after
+        # each step is the edge just made, i.e. the wire's a->b, b->c, c->a
+        poly = BRepBuilderAPI_MakePolygon()
+        poly.Add(P[a])
+        poly.Add(P[b])
+        own_edges = [poly.Edge()]
+        poly.Add(P[c])
+        own_edges.append(poly.Edge())
+        poly.Close()
+        own_edges.append(poly.Edge())
+        mf = BRepBuilderAPI_MakeFace(poly.Wire()).Face()
+        g = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(mf, g)
+        if g.Mass() == 0:
+            return None          # Mesher drops this one: let the sew handle the file
+        face = TopoDS_Face()
+        bb.MakeFace(face, BRep_Tool.Surface_s(mf), 1e-7)
+        wire = TopoDS_Wire()
+        bb.MakeWire(wire)
+        for own, (x, y) in zip(own_edges, ((a, b), (b, c), (c, a))):
+            k = (x, y) if x < y else (y, x)
+            kept = edges.get(k)
+            if kept is None:
+                f0, l0 = BRep_Tool.Range_s(own)
+                e = TopoDS_Edge()
+                bb.MakeEdge(e, BRep_Tool.Curve_s(own, 0.0, 0.0), 1e-7)
+                bb.Add(e, vertex(x).Oriented(TopAbs_FORWARD))
+                bb.Add(e, vertex(y).Oriented(TopAbs_REVERSED))
+                bb.Range(e, f0, l0)
+                edges[k] = (e, x, l0)
+                pcurves.append((e, BRep_Tool.CurveOnSurface_s(own, mf, 0.0, 0.0), face))
+                bb.Add(wire, e)
+            else:
+                e, x0, L = kept
+                lin = BRep_Tool.CurveOnSurface_s(own, mf, 0.0, 0.0).Lin2d()
+                o, d = lin.Location(), lin.Direction()
+                line = Geom2d_Line(gp_Pnt2d(o.X() + d.X() * L, o.Y() + d.Y() * L), d.Reversed())
+                pcurves.append((e, Geom2d_TrimmedCurve(line, 0.0, L), face))
+                bb.Add(wire, e if x0 == x else e.Reversed())
+        wire.Closed(True)
+        bb.Add(face, wire)
+        faces.append(face)
+    for k, (e, pc, face) in enumerate(pcurves):
+        bb.UpdateEdge(e, pc, face, 1e-7)
+        if not k % 4096:
+            progress_tick(keep_index=True)
+    sewn = TopoDS_Compound()
+    bb.MakeCompound(sewn)
+    tops = []
+    for group in _quilt_order(F):
+        sh = TopoDS_Shell()
+        bb.MakeShell(sh)
+        for k, i in enumerate(group):
+            bb.Add(sh, faces[i])
+            if not k % 4096:
+                progress_tick(keep_index=True)
+        sh.Closed(True)       # as Quilt marks it: every shell here is closed (each edge used twice)
+        bb.Add(sewn, sh)
+        tops.append(sh)
+    BRepLib.EncodeRegularity_s(sewn, 1e-10)
+    progress_tick(keep_index=True)
+    shells = [Shell(sh) for sh in tops]
+    # Mesher._get_shape from here on
+    outer = max(shells, key=lambda s: math.prod(s.bounding_box().size))
+    if not outer.is_manifold:
+        return outer
+    mk = BRepBuilderAPI_MakeSolid(outer.wrapped)
+    for s in shells:
+        if s is not outer:
+            mk.Add(s.wrapped)
+    return Solid(mk.Solid())
+
+
+def _quilt_order(F):
+    """The shells BRepTools_Quilt (the sew's last step) makes of these
+    triangles, as lists of triangle indices in its order, for a mesh whose
+    every edge is used twice, once each way (so no face is ever reversed): the
+    faces in order, each appended to the shell of its first edge (a->b, b->c,
+    c->a) already shared with an earlier face, or to a new shell when it shares
+    none; any OTHER shell it touches is then appended to that one, in edge
+    order. Quilt's own run is quadratic in OCCT (19.7 s of a 64k-triangle read,
+    most of the sew's ~250 s at 94k); this is the same order from Python lists
+    in well under a second. Checked against Quilt itself and against the sewn
+    shape byte for byte (test_import_speed)."""
+    owner = {}          # free edge -> shell id
+    shells = {}
+    alias = {}
+    order = []
+
+    def find(s):
+        root = s
+        while root in alias:
+            root = alias[root]
+        while s in alias and alias[s] != root:      # path compression
+            alias[s], s = root, alias[s]
+        return root
+
+    for i, (a, b, c) in enumerate(F.tolist()):
+        if not i % 4096:
+            progress_tick(keep_index=True)
+        found = []
+        keys = ((a, b) if a < b else (b, a), (b, c) if b < c else (c, b), (c, a) if c < a else (a, c))
+        for k in keys:
+            s = owner.get(k)
+            if s is not None:
+                s = find(s)
+                if s not in found:
+                    found.append(s)
+        if found:
+            sh = found[0]
+        else:
+            sh = len(order)
+            shells[sh] = []
+            order.append(sh)
+        shells[sh].append(i)
+        for s in found[1:]:
+            shells[sh].extend(shells.pop(s))
+            alias[s] = sh
+        for k in keys:
+            if owner.pop(k, None) is None:
+                owner[k] = sh
+    return [shells[s] for s in order if s in shells]
+
+
+def _one_shell_solid(body):
+    """True for a Solid with exactly one shell."""
+    from OCP.TopAbs import TopAbs_SHELL, TopAbs_SOLID
+    from OCP.TopExp import TopExp_Explorer
+
+    w = getattr(body, "wrapped", None)
+    if w is None or w.ShapeType() != TopAbs_SOLID:
+        return False
+    exp = TopExp_Explorer(w, TopAbs_SHELL)
+    n = 0
+    while exp.More() and n < 2:
+        n += 1
+        exp.Next()
+    return n == 1
+
+
+def _sew_mesh_file(path, report=None, recognise=True):
+    """Read a triangle-mesh file (STL/3MF/OBJ) into a sewn, editable B-rep body,
+    climbing the import ladder (M2 design 3.1, 3.2): every result is judged by
+    the import gate (import_gate.py) against the file's own triangles before
+    it ships, and a refused result falls to the next rung:
+
+      R2:replane  -> R2:fit -> R2:plain (only after a distance refusal of a
+      result with curved faces) -> R2:unified -> R3:raw -> R4 (raises
+      ImportCheckRefused; `_read_import` lands the file as a reference scan)
 
     Shared by the mesh formats and by the glTF path, which round-trips its
     triangles through a temporary STL to get here — the sew + unify + refacet
     sequence is what turns 12 triangles back into a 6-faced box, and duplicating
     it for glTF would mean maintaining two versions of the same recovery.
 
-    `report` is the optional out-dict `_fit_surfaces` writes its skip reason
-    into; `import_geometry` passes one so the reply can carry `fitSkipped`."""
+    `report` is the optional out-dict the winning attempt's notes go into
+    (`skipped`, `reference`, `check`, `fitOffMm`, `noUnify`); `import_geometry`
+    passes one so the reply can carry them.
+
+    `recognise=False` is the crash retry (server `_import_safe_job`): R3 only,
+    no unify anywhere, the light gate, then R4. The first attempt crashed the
+    worker somewhere after the read, and this repeats none of it."""
+    import import_gate
+
+    t_start = _recog_clock()   # the recognition deadline counts from here (S3)
     # A mesh too detailed to become an EDITABLE body is not a mesh we have to
     # refuse. The app already has a home for geometry you cannot edit: a surface
     # body arrives as read-only reference geometry, and Thicken is what turns it
@@ -4556,66 +8140,167 @@ def _sew_mesh_file(path, report=None):
     #
     # OBJ and glTF both round-trip through a temporary binary STL to get here, so
     # they inherit the screen; native 3MF does not and still takes the slow path.
+    # READ first: the gate's own read of the triangles (and, on a dense mesh,
+    # the replane below) used to run before ANY phase was published, so the
+    # bar opened at RECOGNISE (65%) and a refused replane then said "Reading
+    # file" at 65% or more.
+    _import_phase(IMPORT_PHASE_READ)
+    mesh = import_gate.load_mesh(path, _mesh_fmt(path), tick=lambda: progress_tick(keep_index=True))
+    lad = _Ladder(report, mesh, recognise)
     nn = _stl_distinct_normals(path)
     too_detailed_to_fit = nn is not None and nn > MAX_IMPORT_FACET_DIRECTIONS
-    if too_detailed_to_fit:
+    if too_detailed_to_fit and recognise:
         # A mesh this detailed is usually not detailed at all, it is DIRTY: a
         # few hundred real planes shattered into slivers whose jittered normals
         # defeat the exact-coplanar merge. Rebuilding from those planes is both
         # the fast path and the only one that ends in an editable body, so it
         # gets first refusal here. It declines (None) on a genuinely curved or
-        # genuinely detailed mesh, which then imports exactly as before.
-        replaned = _replane_mesh_file(path, report=report)
+        # genuinely detailed mesh, which then imports exactly as before. At
+        # tol = b_v of the file (not 0.12): a 0.12 snap is drift the gate
+        # refuses (2 of the 11 measured drift cases).
+        _import_phase(IMPORT_PHASE_RECOGNISE)
+        sub = {}
+        replaned = _replane_mesh_file(path, tol=import_gate.bv_of(mesh.D), report=sub)
         if replaned is not None:
-            _import_phase(IMPORT_PHASE_CANONICALIZE)
+            replaned, flipped = _orient_shells(replaned, stats=lad.stats)
+            lad.flipped += flipped
             if not replaned.solids():
                 # Said only here, where the shell is a REBUILD the user cannot
                 # inspect. An ordinary open mesh still imports as it always did,
                 # silently: this is a new reason, not a new policy.
-                _note_reference(report, "notWatertight")
-            return _judge_import_faces(replaned, report)
-    shapes = Mesher().read(path)
+                _note_reference(sub, "notWatertight")
+            if lad.accept("R2", "replane", replaned, sub):
+                return lad.shape
+            lad.flipped -= flipped
+            del replaned
+    # READ is published again here: after a refused replane, a crash inside
+    # this read is still a READ crash, which is what the server's crash retry
+    # reads from the heartbeat (the scan retry, not the safe one).
+    _import_phase(IMPORT_PHASE_READ)
+    shapes = _mesh_read(path)
     if not shapes:
         raise ValueError("no geometry found in the mesh file")
-    shape = shapes[0] if len(shapes) == 1 else Compound(list(shapes))
-    # Publish the same two phases the STEP branch does. The mesh path published
-    # NOTHING, so _HB_IDX stayed at phase 0 for the whole import — and phase 0's
-    # share is 0.47 with frac capped at 0.95, i.e. a hard ceiling of 44%. That is
-    # the "immer bei 44%" in field report b78de7ed: the bar was not stopping at a
-    # stage boundary, it had simply run out of phase 0 and had no phase 1 to move
-    # into. It also gives sew+unify+refacet its own stall budget instead of
-    # sharing a deadline sized from the file's byte count.
+    raw = shapes[0] if len(shapes) == 1 else Compound(list(shapes))
+    raw, flipped = _orient_shells(raw, stats=lad.stats)
+    lad.flipped += flipped
+    lad.raw = raw
+    cap = MAX_IMPORT_FACES if too_detailed_to_fit else None
+
+    def note(sub):
+        if too_detailed_to_fit:
+            _note_reference(sub, "tooManyFacetDirections", directions=nn)
+        return sub
+
+    if not recognise:
+        # unmerged=True: recognition never ran, so a raw sew over the face
+        # limit must not say "I recognised the curved surfaces I could".
+        if lad.accept("R3", "raw", raw, note({}), unify=False, unmerged=True):
+            return lad.shape
+        raise ImportCheckRefused(lad.record())
+    # Publish the same phases the STEP branch does. The mesh path published
+    # NOTHING, so _HB_IDX stayed at phase 0 for the whole import, and the bar
+    # sat at phase 0's ceiling (field report b78de7ed, "immer bei 44%").
     _import_phase(IMPORT_PHASE_CANONICALIZE)
     # Guarded, for the same reason as in `_refacet_clean`: a sewn mesh can be
     # invalid (two interpenetrating solids in one file is enough to produce one,
     # measured), and UnifySameDomain segfaults on invalid input rather than
-    # raising. Skipping the merge leaves more faces, so such a file lands as
-    # reference geometry via the MAX_IMPORT_FACES check below instead of killing
-    # the worker — which is the right outcome anyway: an invalid solid should not
-    # become an "editable" model.
-    shape = _unify_if_valid(shape)
-    if too_detailed_to_fit:
-        # Skip the FIT, not the import, and not the gates below. Nothing the
-        # fitter could recognise would bring a body with this many facet
-        # directions under the editable ceiling, and it is the expensive half of
-        # the pipeline — but the face counts still have to be judged and still
-        # have to reach the user, so this falls through rather than returning.
-        _note_reference(report, "tooManyFacetDirections", directions=nn)
-        # ...but the directions are counted over the whole FILE, and a plain
-        # body beside a textured one is cheap to fit. Measured on the four-body
-        # textured field export: its three plain bodies fit from 230, 1,495 and
-        # 52 faces to 30, 553 and 3 in 3.5 s, while the textured one (82,494
-        # faces) is the expensive one and lands as reference geometry anyway.
-        shape = _fit_or_refacet(shape, report=report, max_faces=MAX_IMPORT_FACES)
+    # raising.
+    unified = _unify_if_valid(raw)
+    _import_phase(IMPORT_PHASE_RECOGNISE)
+    # Recognise curved surfaces FIRST, while the vertices are still exactly on
+    # them: `_refacet_clean` snaps mesh vertices onto PLANES, which inflates a
+    # bore's rim and destroys the evidence a fit needs. Both are best-effort and
+    # return their input unchanged on any doubt, and the choice between them is
+    # made PER BODY. With `too_detailed_to_fit` the directions are counted over
+    # the whole FILE, and a plain body beside a textured one is still cheap to
+    # fit, so bodies over MAX_IMPORT_FACES are left alone instead. tol=None is
+    # b_v per part with the least-squares refacet (design 3.5): the 0.12 snap
+    # was 8 of the 11 measured drift cases.
+    sub = note({})
+    alts = {}
+    refacets = {}       # R2:plain reuses R2:fit's refacets of `unified` (same bodies, same tol)
+    fitted = _fit_or_refacet(unified, tol=None, plane_fit="lsq", report=sub, max_faces=cap, alts=alts,
+                             refacets=refacets, profiles=mesh,
+                             deadline=_recog_deadline(len(mesh.F), start=t_start))
+    curved = _has_curved_face(fitted) and fitted is not unified
+    # A composed pick (the fit of the refacet) replaced what used to be the
+    # gated refacet itself, so ANY refusal of it, and of its fitNoProfile,
+    # goes on to R2:plain with that refacet, not only a G4-G7 one.
+    composed = alts.pop("composed", False)
+    fit_sub = {k: v for k, v in sub.items() if k not in ("profiles", "profileArcs")}
+    if lad.accept("R2", "fit", fitted, sub, fit_attempt=curved):
+        return lad.shape
+    nop = alts.pop("noProfile", None)
+    if nop is not None:
+        # The profile pass changed the pick and the gate refused the result:
+        # the pick as it was before the pass is the next attempt (recognition
+        # design S1), and the rest of the ladder carries on from IT, so a
+        # refused planar refacet is not taken down the curved path.
+        del fitted
+        fitted = nop
+        del nop
+        curved = _has_curved_face(fitted) and fitted is not unified
+        if lad.accept("R2", "fitNoProfile", fitted, dict(fit_sub), fit_attempt=curved):
+            return lad.shape
+    alt = alts.get("fit")
+    if alt is not None and not curved and lad.last_item in _FIT_REFUSAL_ITEMS:
+        # The chooser picked the refacet (fewer faces) over a fit that found
+        # surfaces, and the gate refused the refacet: the fit is still on
+        # the table (thingi-40585: 51 exact cylinders, d_vert 3.8e-6, lost to
+        # a 215-face refacet refused by 1.3e-4 mm on 2 of 20,000 samples).
+        # The refacet itself was refused, so R2:plain would only repeat it.
+        del fitted
+        if lad.accept("R2", "fitAlt", alt, fit_sub, fit_attempt=_has_curved_face(alt)):
+            return lad.shape
+        del alt
+    elif curved and (composed or lad.last_item in _FIT_REFUSAL_ITEMS):
+        del fitted
+        _import_phase(IMPORT_PHASE_RECOGNISE)
+        sub = note({})
+        # After a refused COMPOSED pick the refacet goes through the profile
+        # pass first (crit 3): on the phone case that is S1's editable 1,734
+        # faces, where the plain refacet is 3,686 (reference geometry). Its
+        # unprofiled form is the next attempt, as R2:fitNoProfile is for a fit.
+        palts = {} if composed else None
+        plain = _fit_or_refacet(unified, tol=None, plane_fit="lsq", report=sub, max_faces=cap, fit=False,
+                                refacets=refacets, alts=palts, profiles=mesh if composed else None,
+                                deadline=_recog_deadline(len(mesh.F), start=t_start) if composed else None,
+                                profile_plain=composed)
+        if lad.last_code in _DISTANCE_CODES:
+            # keyed on the CODE: only a distance refusal is "the fit was off your mesh"
+            sub["skipped"] = "offMesh"
+            d = (lad.last_metrics or {}).get(_DEVIATION_METRIC[lad.last_code])
+            if d is not None and math.isfinite(d) and d > 0:
+                sub["fitOffMm"] = float(d)
+        # (No A-G2 here: the design's "gate the direct fit after a refused
+        # composed pick, when it is editable" cannot happen, because the
+        # chooser composes only when the direct fit recognised nothing.)
+        if lad.accept("R2", "plain", plain, sub):
+            return lad.shape
+        del plain
+        pnop = palts.pop("noProfile", None) if palts else None
+        if pnop is not None:
+            psub = {k: v for k, v in sub.items() if k not in ("profiles", "profileArcs")}
+            if lad.accept("R2", "plainNoProfile", pnop, psub):
+                return lad.shape
+        del pnop
     else:
-        # Recognise curved surfaces FIRST, while the vertices are still exactly
-        # on them: `_refacet_clean` snaps mesh vertices onto PLANES, which
-        # inflates a bore's rim (judge 1 measured +1.7% at the default tol) and
-        # destroys the evidence a fit needs. Both are best-effort and return
-        # their input unchanged on any doubt, and the choice between them is
-        # made PER BODY.
-        shape = _fit_or_refacet(shape, report=report)
-    return _judge_import_faces(shape, report)
+        del fitted
+    alts.clear()
+    refacets.clear()
+    usub = note({})
+    if any(a.get("fitAttempt") and not a["pass"] for a in lad.attempts):
+        # A fit WAS tried and refused: say so ("I found curved surfaces here,
+        # but the rebuilt body did not pass its checks"), and a reference
+        # over the face limit then gets the flat wording, not "I recognised
+        # the curved surfaces I could here".
+        usub["skipped"] = "checks"
+    if lad.accept("R2", "unified", unified, usub):
+        return lad.shape
+    del unified
+    if lad.accept("R3", "raw", raw, note({}), unmerged=True):
+        return lad.shape
+    raise ImportCheckRefused(lad.record())
 
 
 def _read_obj_triangles(path):
@@ -4661,7 +8346,7 @@ def _read_obj_triangles(path):
     return pos, tris
 
 
-def _sew_triangles(pos, idx, report=None):
+def _sew_triangles(pos, idx, report=None, recognise=True):
     """Sew a raw triangle soup into an editable B-rep body.
 
     Round-trips through a temporary binary STL so it lands in _sew_mesh_file:
@@ -4674,7 +8359,7 @@ def _sew_triangles(pos, idx, report=None):
     os.close(fd)
     try:
         mesh_writers.write_stl(pos, idx, tmp)
-        return _sew_mesh_file(tmp, report=report)
+        return _sew_mesh_file(tmp, report=report, recognise=recognise)
     finally:
         try:
             os.unlink(tmp)
@@ -4682,13 +8367,13 @@ def _sew_triangles(pos, idx, report=None):
             pass
 
 
-def _sew_obj_file(path, report=None):
+def _sew_obj_file(path, report=None, recognise=True):
     """Read an OBJ into a sewn, editable B-rep body via the shared mesh path."""
     pos, idx = _read_obj_triangles(path)
     ntri = len(idx) // 3
     if ntri > MAX_IMPORT_TRIANGLES:
         raise _too_dense_error(ntri)
-    return _sew_triangles(pos, idx, report=report)
+    return _sew_triangles(pos, idx, report=report, recognise=recognise)
 
 
 def _is_ascii_stl(path):
@@ -5118,8 +8803,25 @@ def _fit_census(shape):
     checked on three fixtures (0/0, 114/114, 914/914).
 
     Both are zero on a body with nothing curved in it, which is what keeps the
-    toast quiet on the path that has not changed. Fails open (0, 0)."""
+    toast quiet on the path that has not changed. Fails open (0, 0).
+
+    Per (face, orientation) the surface, its `BRepGProp_Face` and its type are
+    built ONCE. The per-edge `Face.normal_at` / `Face.geom_type` this replaced
+    built a restricted `BRepAdaptor_Surface` (UV bounds over every edge of the
+    face) for both owners of every edge, which is quadratic on a big merged
+    plane: 24 s of Thomas's 96 s case import, 1.0 s now. A
+    plane's normal is read once: `BRepGProp_Face.Normal` of a plane is
+    D1U ^ D1V of its frame, the same bits at every (u, v), so the projection of
+    the edge midpoint is only needed for a curved owner. Same arithmetic as
+    `normal_at` otherwise (project onto `BRep_Tool.Surface`, then
+    `BRepGProp_Face.Normal`), so the census is identical; pinned by
+    test_import_speed."""
+    from OCP.BRep import BRep_Tool
     from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepGProp import BRepGProp_Face
+    from OCP.GeomAbs import GeomAbs_SurfaceType
+    from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
+    from OCP.gp import gp_Pnt, gp_Vec
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
     from OCP.TopExp import TopExp
     from OCP.TopoDS import TopoDS
@@ -5140,6 +8842,25 @@ def _fit_census(shape):
         TopExp.MapShapes_s(shape.wrapped, TopAbs_FACE, fmap)
         emap = TopTools_IndexedDataMapOfShapeListOfShape()
         TopExp.MapShapesAndAncestors_s(shape.wrapped, TopAbs_EDGE, TopAbs_FACE, emap)
+        plane_t = GeomAbs_SurfaceType.GeomAbs_Plane
+        cache = {}
+
+        def owner(o):
+            # (face index, (BRepGProp_Face, surface, is plane, plane normal))
+            k = (fmap.FindIndex(o), o.Orientation())
+            r = cache.get(k)
+            if r is None:
+                f = TopoDS.Face_s(o)
+                gf = BRepGProp_Face(f)
+                plane = BRepAdaptor_Surface(f, False).GetType() == plane_t
+                n = None
+                if plane:
+                    p, v = gp_Pnt(), gp_Vec()
+                    gf.Normal(0.0, 0.0, p, v)
+                    n = Vector(v).normalized()
+                r = cache[k] = (gf, BRep_Tool.Surface_s(f), plane, n)
+            return k[0], r
+
         facets = set()
         for i in range(1, emap.Extent() + 1):
             # Same reason every other loop on this path ticks: 314 ms on the
@@ -5150,27 +8871,37 @@ def _fit_census(shape):
             owners = _list_shapes(emap.FindFromIndex(i))
             if len(owners) < 2:
                 continue
+            recs = [owner(o) for o in owners]
             # At the MIDPOINT of the shared edge, for the same reason the guard
             # reads it there: the centre of a full cylindrical face lies on its
             # axis, where the normal is ambiguous.
-            mid = Edge(TopoDS.Edge_s(emap.FindKey(i))).position_at(0.5)
-            faces = [Face(TopoDS.Face_s(o)) for o in owners]
-            normals = [f.normal_at(mid) for f in faces]
-            for a in range(len(faces)):
-                for b in range(a + 1, len(faces)):
+            mid = None
+            normals = []
+            for _, (gf, surf, _plane, n0) in recs:
+                if n0 is not None:
+                    normals.append(n0)
+                    continue
+                if mid is None:
+                    mid = Edge(TopoDS.Edge_s(emap.FindKey(i))).position_at(0.5)
+                u, v = GeomAPI_ProjectPointOnSurf(mid.to_pnt(), surf).LowerDistanceParameters()
+                p, n = gp_Pnt(), gp_Vec()
+                gf.Normal(u, v, p, n)
+                normals.append(Vector(n).normalized())
+            for a in range(len(recs)):
+                for b in range(a + 1, len(recs)):
                     na, nb = normals[a], normals[b]
                     cosd = max(-1.0, min(1.0, na.X * nb.X + na.Y * nb.Y + na.Z * nb.Z))
                     if not (flat < math.acos(cosd) < sharp):
                         continue
                     for k in (a, b):
-                        if faces[k].geom_type == GeomType.PLANE:
-                            facets.add(fmap.FindIndex(owners[k]))
+                        if recs[k][1][2]:
+                            facets.add(recs[k][0])
         return fitted, len(facets)
     except Exception:
         return 0, 0
 
 
-def _import_mesh_reference(path, fmt, why="tooManyTriangles"):
+def _import_mesh_reference(path, fmt, why="tooManyTriangles", check=None):
     """The `import` payload for a mesh that is not becoming a B-rep.
 
     Read with numpy, stored as a mesh blob (meshblob.py) and never handed to
@@ -5189,7 +8920,11 @@ def _import_mesh_reference(path, fmt, why="tooManyTriangles"):
     `why="workerCrashed"` is `import_as_reference_scan` below: the solid build
     took the WORKER PROCESS down outright (a native OCCT crash with no Python
     exception to catch), and this is the retry forced onto this numpy-only path
-    on the fresh worker the server already spun back up."""
+    on the fresh worker the server already spun back up.
+    `why="failedCheck"` is R4 of the import ladder (M2): the solid build
+    succeeded, but the import gate refused every rung. `check` is the ladder's
+    record; the last refusing attempt's item and code go into `reference` so the
+    app can say which check refused it, and the record rides as `importCheck`."""
     import meshblob
 
     _import_phase(IMPORT_PHASE_READ)
@@ -5199,19 +8934,41 @@ def _import_mesh_reference(path, fmt, why="tooManyTriangles"):
     # the ceiling is judged again on what was actually read.
     if ntri > MAX_MESH_REFERENCE_TRIANGLES:
         raise _too_dense_error(ntri)
-    _import_phase(IMPORT_PHASE_ENCODE)
-    reference = {"why": "tooManyTriangles", "triangles": ntri, "limit": MAX_IMPORT_TRIANGLES}
+    return _mesh_reference_payload(verts, idx, os.path.splitext(os.path.basename(path))[0] or "Imported",
+                                   _reference_reason(why, ntri, check), check)
+
+
+def _reference_reason(why, ntri, check=None):
+    """The `reference` dict of a mesh-only import."""
     if why in ("failedToBuildSolid", "workerCrashed"):
-        reference = {"why": why, "triangles": ntri}
-    return {
+        return {"why": why, "triangles": ntri}
+    if why == "failedCheck":
+        c = check or {}
+        out = {"why": why, "triangles": ntri, "item": c.get("item"), "code": c.get("code")}
+        if c.get("dVertMax") is not None:
+            out["dVertMax"] = c["dVertMax"]
+        return out
+    return {"why": "tooManyTriangles", "triangles": ntri, "limit": MAX_IMPORT_TRIANGLES}
+
+
+def _mesh_reference_payload(verts, idx, name, reference, check=None):
+    """The meshOnly payload from triangles already in hand (the glTF R4 has
+    them tessellated; meshblob cannot read a glb)."""
+    import meshblob
+
+    _import_phase(IMPORT_PHASE_ENCODE)
+    out = {
         "geom": meshblob.store(verts, idx),
         "meshOnly": True,
         "solid": False,
         "faces": 0,
-        "triangles": ntri,
-        "name": os.path.splitext(os.path.basename(path))[0] or "Imported",
+        "triangles": len(idx),
+        "name": name,
         "reference": reference,
     }
+    if check is not None:
+        out["importCheck"] = check
+    return out
 
 
 def import_as_reference_scan(path, fmt):
@@ -5227,13 +8984,16 @@ def import_as_reference_scan(path, fmt):
     return _import_mesh_reference(path, fmt, why="workerCrashed")
 
 
-def import_geometry(path, fmt, canonicalize=True):
+def import_geometry(path, fmt, canonicalize=True, recognise=True):
     """`_read_import`, with the cavity-keeping body split (_KEEP_CAVITIES) for
     the whole read, and `keepCavities` on the payload so the feature it becomes
-    rebuilds with the same split."""
+    rebuilds with the same split.
+
+    `recognise=False` is the server's crash retry for a mesh (`_import_safe_job`):
+    the import ladder's R3 only, with no unify, no fit and the light gate."""
     token = _KEEP_CAVITIES.set(True)
     try:
-        out = _read_import(path, fmt, canonicalize)
+        out = _read_import(path, fmt, canonicalize, recognise=recognise)
     finally:
         _KEEP_CAVITIES.reset(token)
     if not out.get("meshOnly"):
@@ -5241,7 +9001,7 @@ def import_geometry(path, fmt, canonicalize=True):
     return out
 
 
-def _read_import(path, fmt, canonicalize=True):
+def _read_import(path, fmt, canonicalize=True, recognise=True):
     """Read an external geometry file and return the document payload for an
     `import` feature: {brep, solid, faces, name}. STL/3MF/OBJ are read as a
     (watertight) mesh solid; STEP/BREP come in as native B-rep.
@@ -5321,16 +9081,18 @@ def _read_import(path, fmt, canonicalize=True):
                 # triangles through a temporary STL, exactly as the glTF branch below
                 # does, so OBJ inherits the same sew + unify + refacet recovery
                 # instead of a second copy of it.
-                shape = _sew_obj_file(path, report=fit_report)
+                shape = _sew_obj_file(path, report=fit_report, recognise=recognise)
             elif fmt == "stl" and _is_ascii_stl(path):
                 # lib3mf (build123d's Mesher) cannot read ASCII STL, so this used to
                 # fail 100% of the time. Read it with OCCT and round-trip the
                 # triangles through the shared recovery path.
                 pos, idx = _read_stl_triangles(path)
-                shape = _sew_triangles(pos, idx, report=fit_report)
+                shape = _sew_triangles(pos, idx, report=fit_report, recognise=recognise)
             else:
                 try:
-                    shape = _sew_mesh_file(path, report=fit_report)
+                    shape = _sew_mesh_file(path, report=fit_report, recognise=recognise)
+                except ImportCheckRefused:
+                    raise
                 except Exception as e:
                     # lib3mf refuses a 3MF that carries the material extension, which
                     # is every coloured 3MF a slicer or `project3mf.py` writes. Read
@@ -5344,7 +9106,10 @@ def _read_import(path, fmt, canonicalize=True):
                     os.close(fd)
                     try:
                         _3mf_without_colour(path, tmp)
-                        shape = _sew_mesh_file(tmp, report=fit_report)
+                        shape = _sew_mesh_file(tmp, report=fit_report, recognise=recognise)
+                    except ImportCheckRefused:
+                        # the gate's verdict on the colourless copy IS the verdict
+                        raise
                     except Exception:
                         # The fallback is a RECOVERY, so its own failure must not
                         # become the story: a file that is not a zip at all reached
@@ -5358,6 +9123,13 @@ def _read_import(path, fmt, canonicalize=True):
                         except OSError:
                             pass
                     mesh_colour = _3mf_material_colour(path)
+        except ImportCheckRefused as e:
+            # The solid build worked and the import gate refused every rung
+            # (R4): a reference scan that says which check refused it. Caught
+            # BEFORE the blanket handler below, which would call it
+            # failedToBuildSolid; a gate that raises never gets here (it is a
+            # refused attempt, `checkError`, inside the ladder).
+            return _import_mesh_reference(path, fmt, why="failedCheck", check=e.record)
         except Exception:
             # The mesh is UNDER the triangle screen above but still defeated the
             # solid build: a real scan (degenerate/self-intersecting triangles,
@@ -5386,7 +9158,15 @@ def _read_import(path, fmt, canonicalize=True):
                 f"STEP / clean CAD mesh."
             )
         fit_report = {}
-        shape = _sew_triangles(pos, idx, report=fit_report)
+        try:
+            shape = _sew_triangles(pos, idx, report=fit_report, recognise=recognise)
+        except ImportCheckRefused as e:
+            import numpy as np
+
+            v = np.asarray(pos, np.float32).reshape(-1, 3)
+            t = np.asarray(idx, np.int64).reshape(-1, 3)
+            return _mesh_reference_payload(v, t, os.path.splitext(os.path.basename(path))[0] or "Imported",
+                                           _reference_reason("failedCheck", len(t), e.record), e.record)
     else:
         # Coded, not just worded: this is the one refusal on the import path that
         # is purely about the REQUEST (an unknown format string), so a caller has
@@ -5442,6 +9222,16 @@ def _read_import(path, fmt, canonicalize=True):
         # wording and it can be localised like every other user-facing string.
         if fit_report.get("reference"):
             out["reference"] = fit_report["reference"]
+        # The import ladder's record (M2): which rung shipped, what the gate
+        # measured, and every refused attempt. Import-time only; `noUnify` is
+        # the one field the feature keeps, because it decides the geometry on
+        # every rebuild (`_handle_import`).
+        if fit_report.get("check"):
+            out["importCheck"] = fit_report["check"]
+        if fit_report.get("fitOffMm") is not None:
+            out["fitOffMm"] = fit_report["fitOffMm"]
+        if fit_report.get("noUnify"):
+            out["noUnify"] = True
     return out
 
 
@@ -5559,9 +9349,17 @@ on_feature_tick = None
 # calling Start() segfaults), every Message_ProgressRange reports IsActive()
 # False, and a watchdog thread gets zero wakeups because of the GIL. Phase
 # codes are what is left.
-IMPORT_PHASE_READ = 0        # reading + converting the file (build123d import_step)
-IMPORT_PHASE_CANONICALIZE = 1  # _canonicalize: the LARGEST phase on a big assembly
-IMPORT_PHASE_ENCODE = 2      # serialising the B-rep for the wire
+IMPORT_PHASE_READ = 0        # reading + converting the file (build123d import_step, Mesher().read)
+IMPORT_PHASE_CANONICALIZE = 1  # _canonicalize (STEP) / the exact coplanar merge (mesh): the LARGEST on a big assembly
+IMPORT_PHASE_RECOGNISE = 2   # mesh only: replane, surface fit, refacet
+IMPORT_PHASE_CHECK = 3       # mesh only: the import gate (import_gate.check_result)
+IMPORT_PHASE_ENCODE = 4      # serialising the B-rep for the wire
+
+# The phase names SINDRI_TEST_FAULT accepts (the fault drill: the eval's crash
+# retry legs abort the worker the moment that phase is published).
+_IMPORT_PHASE_NAMES = {IMPORT_PHASE_READ: "READ", IMPORT_PHASE_CANONICALIZE: "CANONICALIZE",
+                       IMPORT_PHASE_RECOGNISE: "RECOGNISE", IMPORT_PHASE_CHECK: "CHECK",
+                       IMPORT_PHASE_ENCODE: "ENCODE"}
 
 
 def _import_phase(code):
@@ -5574,6 +9372,12 @@ def _import_phase(code):
             cb(code)
         except Exception:
             pass  # a dropped progress frame must never fail an import
+    fault = os.environ.get("SINDRI_TEST_FAULT")
+    if fault and fault == _IMPORT_PHASE_NAMES.get(code):
+        # The fault drill (M2 design 7): a native crash in exactly this phase,
+        # AFTER it was published, which is what the server's crash retry reads
+        # from the heartbeat. Honoured only when the variable is set.
+        os.abort()
 
 
 # The index a LIVENESS-ONLY tick publishes. The worker's hook honours it by
@@ -6221,18 +10025,58 @@ def _sequential_blend(shape, edges, apply_one, blend_size, diag_part):
     while pending and progressed:
         progressed = False
         still = []
-        for orig, fp in pending:
+        consumed = set()  # indexes into `pending` the kernel already blended
+        for i, (orig, fp) in enumerate(pending):
+            if i in consumed:
+                continue
             target = _rematch_edge(current, fp, max_mid_dist, tol_pos)
             if target is None:
                 still.append((orig, fp))
                 continue
+            before = current
             try:
                 current = apply_one(current, target)
                 progressed = True
             except Exception:
                 still.append((orig, fp))
+                continue
+            # The kernel blends the whole tangent chain of the edge it is
+            # given, so the other picks on that chain are DONE. Left pending,
+            # each was re-found on the blend's own new boundary (the nearest
+            # edge within the drift gate) and blended again: measured on
+            # Thomas's phone case, a 0.5 mm rim chamfer chamfered its own
+            # lower edge, then the next, then the kernel segfaulted.
+            chain = _blend_chain(before, target)
+
+            def on_chain(item):
+                hit = _rematch_edge(before, item[1], max_mid_dist, tol_pos)
+                return hit is not None and any(hit.wrapped.IsSame(c) for c in chain)
+
+            consumed.update(j for j in range(i + 1, len(pending))
+                            if j not in consumed and on_chain(pending[j]))
+            still = [s for s in still if not on_chain(s)]
         pending = still
     return current, [orig for orig, _ in pending]
+
+
+def _blend_chain(shape, edge):
+    """The edges of `shape` a fillet or chamfer of `edge` blends: the kernel
+    carries a blend on along every edge that meets it TANGENTIALLY, so one
+    edge of a rounded rim blends the whole rim. Read off the kernel's own
+    propagation (ChFi3d builds the chain the same way for a fillet and a
+    chamfer; `Add` builds only the chain, nothing is computed), so this is the
+    set the blend really took, not a guess at it. Just `edge` when the kernel
+    will not say."""
+    from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
+
+    try:
+        mk = BRepFilletAPI_MakeFillet(shape.wrapped)
+        mk.Add(1.0, edge.wrapped)
+        if mk.NbContours() == 1:
+            return [mk.Edge(1, j) for j in range(1, mk.NbEdges(1) + 1)]
+    except Exception:
+        pass
+    return [edge.wrapped]
 
 
 def _group_sels_by_body(sel, ctx, label):
@@ -6287,6 +10131,10 @@ _BLEND_PROBE_TICK = 1.0  # how long the wait below goes between liveness ticks
 # (brep, edge indices, kind) -> [largest size that COMPLETED, {sizes that timed
 # out}]. Deliberately not keyed on the size — see _probe_blend.
 _BLEND_PROBE_CACHE = {}
+# (brep, edge indices, kind, size) of blends that CRASHED the probe's process
+# twice, the second time a fresh one (`_blend_probe_ask`): refused for good, so
+# a rebuild does not pay two more crashes to learn it again.
+_BLEND_PROBE_CRASHED = set()
 # The process that answers the probes. Starting one is a cold import of build123d
 # (~1.9 s here, ~16 s on the Windows laptop of field report 5be73f3d) against a
 # 2-10 ms kernel call, and a fresh one per question made every preview value of a
@@ -6326,7 +10174,7 @@ def _blend_needs_probing(body_shape, edges):
     two signals together cover every case measured on the user's part.
     """
     try:
-        if len(body_shape.edges()) > 60:
+        if _more_edges_than(body_shape, 60):
             return True
         for e in edges:
             if str(e.geom_type) not in ("GeomType.LINE", "GeomType.CIRCLE"):
@@ -6334,6 +10182,29 @@ def _blend_needs_probing(body_shape, edges):
         return False
     except Exception:
         return True  # cannot tell => probe, the safe direction
+
+
+def _more_edges_than(shape, n):
+    """len(shape.edges()) > n, without building the list: the same edges
+    (distinct by IsSame, degenerate ones left out) counted until the answer is
+    known. On a 29,000-edge import the list alone cost 0.3 s per blend."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_MapOfShape
+
+    seen = TopTools_MapOfShape()
+    k = 0
+    exp = TopExp_Explorer(shape.wrapped, TopAbs_EDGE)
+    while exp.More():
+        e = exp.Current()
+        if seen.Add(e) and not BRep_Tool.Degenerated_s(TopoDS.Edge_s(e)):
+            k += 1
+            if k > n:
+                return True
+        exp.Next()
+    return False
 
 
 def _probe_blend(body_shape, edges, kind, size):
@@ -6358,24 +10229,27 @@ def _probe_blend(body_shape, edges, kind, size):
     evidence of a hang, and refusing it would break working documents.
     """
     try:
-        brep = _shape_to_brep_b64(body_shape)
+        brep, digest, emap, pos = _probe_body(body_shape)
         # Identify the edges by INDEX into the body's own edge list, not by
         # midpoint: a BREP round-trip preserves edge ORDER (asserted in
         # test_smoke), and a nearest-midpoint re-match in the child would be
         # both O(n*m) and — much worse — free to pick DIFFERENT edges, so the
         # probe would be testing an operation the worker is not about to run.
         # A probe that answers a different question can refuse a valid blend.
-        all_edges = list(body_shape.edges())
         idxs = []
         for e in edges:
-            hit = next((i for i, c in enumerate(all_edges) if c.wrapped.IsSame(e.wrapped)), None)
+            hit = pos[emap.FindIndex(e.wrapped)]
             if hit is None:
                 return True  # cannot name it faithfully; do not block the build
             idxs.append(hit)
     except Exception:
         return True  # cannot probe it; let the real build decide
-    key = (brep, tuple(idxs), kind)
+    # The digest stands for the bytes: keyed on the 24 MB string itself, every
+    # body ever probed stayed in this dict for the life of the worker.
+    key = (digest, tuple(idxs), kind)
     size_f = round(float(size), 6)
+    if key + (size_f,) in _BLEND_PROBE_CRASHED:
+        return "crashed"
     passed, refused = _BLEND_PROBE_CACHE.get(key, (None, ()))
     if passed is not None and size_f <= passed:
         return True
@@ -6387,9 +10261,12 @@ def _probe_blend(body_shape, edges, kind, size):
     # through and report properly. The probe exists to catch the hang, not to
     # pre-empt an honest failure.
     try:
-        ok = _blend_probe_ask({"brep": brep, "idxs": idxs, "kind": kind, "size": size_f})
+        ok = _blend_probe_ask({"key": digest, "idxs": idxs, "kind": kind, "size": size_f}, brep)
     except Exception:
         ok = None
+    if ok == "crashed":
+        _BLEND_PROBE_CRASHED.add(key + (size_f,))
+        return ok
     if ok is None:
         # No answer at all: the probe machinery failed, which is not evidence of
         # a hang. Do not block a real build, and remember nothing.
@@ -6403,6 +10280,71 @@ def _probe_blend(body_shape, edges, kind, size):
     return ok
 
 
+# The last body _probe_body described: (its TopoDS_Shape, the binary BREP file
+# the child reads it from, digest, edge map, build123d edge index per map
+# index). Typing a new blend size probes the SAME body again, and on a
+# 14,800-face import its BREP alone took 0.4-0.5 s to write. Holding the shape
+# keeps its TShape alive, so the identity test below can never match a
+# different body that reused the address.
+_BLEND_PROBE_BODY = None
+_BLEND_PROBE_DIR = None  # private temp dir for those files, made on first use
+
+
+def _probe_body(body_shape):
+    """(path, digest, edge map, positions) for this body: `positions[k]` is the
+    index in `body_shape.edges()` of the edge at map index k, None for a
+    degenerate edge (which edges() leaves out). Both enumerate the edges in the
+    same order, first occurrence by IsSame (asserted in test_blend_probe_warm),
+    so this names exactly the edges the child's own edges() list will hold.
+
+    The body goes to the child as a BINARY BREP file it reads by path, without
+    triangulations: on the 14,800-face phone case 0.12 s to write against 0.36 s
+    for the base64 ASCII text, which also had to go through JSON, a 24 MB pipe
+    line, base64 again and a temp file on the child's side. The file is this
+    worker's own output, read by its own child, so it is not the untrusted
+    document payload `_brep_b64_to_shape` screens. It is replaced (and the old
+    one deleted) when a different body is probed."""
+    global _BLEND_PROBE_BODY, _BLEND_PROBE_DIR
+    from OCP.BinTools import BinTools, BinTools_FormatVersion_CURRENT
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    w = body_shape.wrapped
+    held = _BLEND_PROBE_BODY
+    if held is not None and held[0].IsEqual(w):
+        return held[1:]
+    if _BLEND_PROBE_DIR is None or not os.path.isdir(_BLEND_PROBE_DIR):
+        import atexit
+        import shutil
+
+        _BLEND_PROBE_DIR = tempfile.mkdtemp(prefix="sindri-blend-probe-")
+        atexit.register(shutil.rmtree, _BLEND_PROBE_DIR, True)
+    fd, path = tempfile.mkstemp(suffix=".bbrep", dir=_BLEND_PROBE_DIR)
+    os.close(fd)
+    BinTools.Write_s(w, path, False, False, BinTools_FormatVersion_CURRENT)
+    with open(path, "rb") as fh:
+        digest = hashlib.sha256(fh.read()).hexdigest()
+    if held is not None:
+        try:
+            os.unlink(held[1])
+        except OSError:
+            pass
+    brep = path
+    emap = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(w, TopAbs_EDGE, emap)
+    pos = [None] * (emap.Extent() + 1)  # FindIndex says 0 for an edge not in the body
+    j = 0
+    for i in range(1, emap.Extent() + 1):
+        if not BRep_Tool.Degenerated_s(TopoDS.Edge_s(emap.FindKey(i))):
+            pos[i] = j
+            j += 1
+    _BLEND_PROBE_BODY = (w, brep, digest, emap, pos)
+    return brep, digest, emap, pos
+
+
 class _BlendProbeChild:
     """The warm probe process. A thread drains its stdout into a queue, so the
     asker can wait in slices and keep publishing liveness between them."""
@@ -6414,6 +10356,9 @@ class _BlendProbeChild:
         self.replies = queue.Queue()
         self.ready = False  # build123d is imported and it is reading recipes
         self.served = 0
+        self.held = None  # digest of the body this child last answered on (it keeps it loaded)
+        self.built = None  # its last answer: the blend built (True) or raised (False)
+        self.crashed = False  # it died by a signal (SIGSEGV...) inside a kernel call
         threading.Thread(target=self._drain, daemon=True).start()
 
     def _drain(self):
@@ -6460,27 +10405,61 @@ def _blend_probe_child():
     return child
 
 
-def _blend_probe_ask(recipe):
+def _blend_probe_ask(recipe, brep=None):
     """Does this blend complete inside _BLEND_PROBE_TIMEOUT in the warm child?
 
     True: it completed, raised or not, so it is not a hang. False: it ran past
     the deadline and the child was killed. None: no answer at all (the child
     could not start in time, or died), which the caller treats as "do not
     block". A child that died before it was READY never saw the recipe, so it
-    gets one fresh start; one that died answering would only die again."""
+    gets one fresh start. One that CRASHED answering (died by a signal) gets
+    one fresh start too, and "crashed" comes back when that one crashes on it
+    as well: the blend itself kills the kernel, and run in the worker it would
+    take the session down (Thomas, 2026-11-23: refuse it). Any other death
+    answering (a clean exit) is the machinery, and fails open as before.
+
+    The body travels only when the child does not already hold it
+    (`recipe["key"]` is its digest): a 14,800-face import is a 24 MB line, and
+    shipping and re-reading it was most of every probe while the user typed
+    new sizes for one edge. A child that answers "need" is sent it."""
     with _BLEND_PROBE_LOCK:
         try:
-            verdict, retry = _blend_probe_exchange(_blend_probe_child(), recipe)
+            child = _blend_probe_child()
+            verdict, retry = _blend_probe_exchange(child, _probe_recipe(child, recipe, brep))
             if retry:
-                verdict, _retry = _blend_probe_exchange(_blend_probe_child(), recipe)
+                child = _blend_probe_child()
+                verdict, _retry = _blend_probe_exchange(child, _probe_recipe(child, recipe, brep))
+            if verdict == "need":
+                child.held = None
+                verdict, _retry = _blend_probe_exchange(child, _probe_recipe(child, recipe, brep))
+                verdict = None if verdict == "need" else verdict
+            if verdict is None and child.crashed and brep is not None:
+                # Once proves nothing: a blend that RAISED in this process can
+                # leave it to segfault on the NEXT recipe (fuzz chain c045), so
+                # the next feature would be blamed. A fresh one decides.
+                child = _blend_probe_child()
+                verdict, _retry = _blend_probe_exchange(child, _probe_recipe(child, recipe, brep))
+                verdict = None if verdict == "need" else verdict
+                if verdict is None and child.crashed:
+                    return "crashed"
+            if verdict is True:
+                child.held = recipe.get("key")
             return verdict
         finally:
             _blend_probe_arm_idle()
 
 
+def _probe_recipe(child, recipe, brep):
+    """The recipe as sent to this child: with the body unless it holds it."""
+    if brep is None or (recipe.get("key") is not None and child.held == recipe.get("key")):
+        return recipe
+    return dict(recipe, path=brep)  # `brep` is _probe_body's file path
+
+
 def _blend_probe_exchange(child, recipe):
     """Send one recipe, wait for its reply. Returns (verdict as for
-    _blend_probe_ask, whether the child died before it was ready)."""
+    _blend_probe_ask, whether the child died before it was ready). The verdict
+    is "need" when the child does not hold the body the recipe names."""
     global _BLEND_PROBE_SEQ
     import queue
 
@@ -6523,13 +10502,30 @@ def _blend_probe_exchange(child, recipe):
             progress_tick(keep_index=True)
             continue
         if rec is None:
+            child.crashed = child.ready and _died_by_signal(child.proc)
             _blend_probe_discard(kill=True)
             return None, not child.ready
         if rec.get("ready") and not child.ready:
             child.ready = True
             deadline = time.monotonic() + _BLEND_PROBE_TIMEOUT
+        elif rec.get("id") == n and rec.get("need"):
+            return "need", False
         elif rec.get("id") == n and "blend" in rec:
+            child.built = bool(rec["blend"])  # True built, False raised (_blend_probe_built)
             return True, False
+
+
+def _died_by_signal(proc):
+    """Did the probe's process end by a CRASH: killed by a signal (SIGSEGV,
+    SIGABRT...) on POSIX, an access violation or stack overflow on Windows? A
+    clean exit, or one still running, is not."""
+    try:
+        rc = proc.wait(timeout=2.0)
+    except Exception:
+        return False
+    if rc is None:
+        return False
+    return rc < 0 or rc in (0xC0000005, 0xC00000FD, 0xC0000409)
 
 
 def _blend_probe_discard(kill):
@@ -6584,22 +10580,74 @@ def _blend_probe_expire():
         _BLEND_PROBE_LOCK.release()
 
 
+_BLEND_PROBE_HELD = None  # CHILD side: (digest, shape, its edges()) of the body last shipped
+
+
+def _probe_read_body(path):
+    """CHILD side: the binary BREP `_probe_body` wrote, as import_brep would
+    hand back an ASCII one (a Compound cast)."""
+    from OCP.BinTools import BinTools
+    from OCP.TopoDS import TopoDS_Shape
+
+    shape = TopoDS_Shape()
+    BinTools.Read_s(shape, path)
+    if shape.IsNull():
+        raise ValueError("the probe body could not be read")
+    return Compound.cast(shape)
+
+
 def _blend_probe_run(rec):
-    """Run the SAME kernel call the worker is about to. True if it returned."""
+    """Run the SAME kernel call the worker is about to. True if it returned,
+    None if the recipe names a body this child does not hold (the asker then
+    sends it). The body stays loaded for the next recipe."""
+    global _BLEND_PROBE_HELD
     try:
-        shape = _brep_b64_to_shape(rec["brep"])
-        all_edges = list(shape.edges())
+        if "path" in rec or "brep" in rec:
+            _BLEND_PROBE_HELD = None  # a body that fails to load must not leave the last one standing in
+            if "path" in rec:
+                shape = _probe_read_body(rec["path"])
+            else:
+                shape = _brep_b64_to_shape(rec["brep"])
+            _BLEND_PROBE_HELD = (rec.get("key"), shape, list(shape.edges()))
+        held = _BLEND_PROBE_HELD
+        if held is None or held[0] != rec.get("key"):
+            return None
+        all_edges = held[2]
         idxs = rec["idxs"]
         picked = [all_edges[i] for i in idxs if 0 <= i < len(all_edges)]
         if len(picked) == len(idxs):
-            if rec["kind"] == "fillet":
-                fillet(picked, radius=rec["size"])
-            else:
-                chamfer(picked, length=rec["size"])
+            with _blend_result_unchecked():
+                if rec["kind"] == "fillet":
+                    fillet(picked, radius=rec["size"])
+                else:
+                    chamfer(picked, length=rec["size"])
             return True
     except Exception:
         pass
     return False
+
+
+class _blend_result_unchecked:
+    """CHILD only: run build123d's fillet()/chamfer() without the whole-body
+    BRepCheck it ends with. The probe asks whether the KERNEL returns, and its
+    verdict is the same whether the result then checks valid or raises, so the
+    check answers nothing here; the worker still runs it on its own result. It
+    was 2.9 s of a 3.5 s probe on a 14,800-face import, against a 0.6 s blend.
+    The kernel call itself runs exactly as before, and that is where the hang
+    this guard exists for lives: b735dc5 bisected Shroud.sindri to f33, a
+    16-edge fillet at r=1.6 that never returns, with five of its edges hanging
+    individually, i.e. inside the fillet call. The probe refuses only on a
+    TIMEOUT, so the child's result check never decided a verdict."""
+
+    def __enter__(self):
+        from build123d.topology.shape_core import Shape as _Shape
+
+        self._cls, self._saved = _Shape, _Shape.__dict__["is_valid"]
+        _Shape.is_valid = property(lambda self: True)
+
+    def __exit__(self, *exc):
+        self._cls.is_valid = self._saved
+        return False
 
 
 def _blend_probe_serve():
@@ -6615,7 +10663,9 @@ def _blend_probe_serve():
             rec = json.loads(line)
         except Exception:
             continue
-        print("\n" + json.dumps({"id": rec.get("id"), "blend": _blend_probe_run(rec)}), flush=True)
+        ans = _blend_probe_run(rec)
+        reply = {"id": rec.get("id"), "need": True} if ans is None else {"id": rec.get("id"), "blend": ans}
+        print("\n" + json.dumps(reply), flush=True)
 
 
 def _die_with_worker():
@@ -6677,8 +10727,16 @@ def _blend_edges(f, ctx, label, combined, one_edge, blend_size):
         # or "it never returns", which is the case this exists for and the only
         # one an in-worker guard cannot catch. Refusing costs the user this
         # feature; not refusing costs them the session.
-        if _blend_needs_probing(body["shape"], edges) \
-                and not _probe_blend(body["shape"], edges, label.lower(), blend_size):
+        probed = (_probe_blend(body["shape"], edges, label.lower(), blend_size)
+                  if _blend_needs_probing(body["shape"], edges) else True)
+        if probed == "crashed":
+            raise GeomError(
+                f"{label} failed on {BODY_SLOT}: I could not make this {label.lower()}: the "
+                "geometry kernel crashed trying it twice, and running it here would crash "
+                "the session. A smaller size or fewer edges may work.",
+                body_id=body["id"], subject=body.get("name"),
+            )
+        if not probed:
             # Deliberately does NOT promise that a smaller value helps. That is
             # the same lie OCCT tells with "try a smaller length value(s)", and
             # it is measurably wrong here: on the part this guard was written
@@ -6724,6 +10782,16 @@ def _blend_edges(f, ctx, label, combined, one_edge, blend_size):
                         f"{label.lower()} before it in the timeline. A smaller size may also build.",
                         code=errors_mod.BLEND_CORNER_TAKEN, body_id=body["id"],
                         subject=body.get("name"), feature_ref=earlier,
+                    ) from combined_err
+                try:
+                    fits = _blend_sizes_that_fit(body["shape"], unresolved, label.lower(),
+                                                 blend_size)
+                except Exception:
+                    fits = None  # cannot tell: the kernel's own message stands
+                if fits:
+                    raise GeomError(
+                        f"{label} failed on {BODY_SLOT}: " + _blend_fit_prose(fits, label, blend_size),
+                        body_id=body["id"], subject=body.get("name"),
                     ) from combined_err
                 raise GeomError(f"{label} failed on {BODY_SLOT}: {combined_err}",
                                 body_id=body["id"],
@@ -6784,6 +10852,130 @@ def _handle_fillet(f, ctx):
 def _handle_chamfer(f, ctx):
     d = ctx.val(f["distance"])
     _blend_edges(f, ctx, "Chamfer", lambda es: chamfer(es, length=d), lambda e: chamfer([e], length=d), d)
+
+
+# The failure message's size search (`_blend_sizes_that_fit`): at most this
+# many failing chains are measured, this many tries each, inside this many
+# seconds in all. Paid only by a blend that already failed.
+_BLEND_FIT_CHAINS = 3
+_BLEND_FIT_TRIES = 7
+_BLEND_FIT_BUDGET_S = 6.0
+
+
+def _blend_sizes_that_fit(body_shape, edges, kind, size):
+    """For a fillet or chamfer that failed: the largest size each failing run
+    of edges takes ON ITS OWN, as [(edge, largest, smallest that failed)], or
+    None when that cannot be said. `largest` 0 means none built, all the way
+    down (the bisection ran to its end).
+
+    OCCT says "try a smaller length value(s)" whether or not a smaller one
+    builds. On Thomas's phone case a 1 mm rim chamfer failed because the back
+    rim runs 0.95 mm from the camera opening; that edge builds alone at 0.94
+    and fails at 0.96. Telling the user which edge and how far it goes is the
+    only sentence that gets them to a working size.
+
+    Every try runs in the blend probe's process (`_blend_probe_built`), NEVER in
+    the worker. A smaller blend cannot invent a hang, but it can crash: on fuzz
+    chain c045 a 0.5 mm chamfer raised cleanly, and every smaller size raised
+    too and left the process to segfault on its next kernel call. Run here, the
+    first version of this search took the worker down every time. A try with
+    no answer (the child died, or ran out of time) ends the search; a size is
+    only ever reported if the child BUILT it, and the child is discarded after
+    the search so no damage carries into the next probe.
+
+    One edge per tangent chain (`_blend_chain`): the kernel blends the chain as
+    a whole, so its members share one answer. Bisection between 0 and `size`.
+    An edge that builds at `size` on its own (the COMBINATION failed) gives no
+    number; a search the sandbox or the time budget cut short gives none
+    either, and then nothing is said beyond what the kernel said."""
+    import time as _time
+
+    t0 = _time.monotonic()
+    out, seen = [], []
+    try:
+        for e in edges:
+            if len(out) >= _BLEND_FIT_CHAINS or _time.monotonic() - t0 > _BLEND_FIT_BUDGET_S:
+                break
+            if any(e.wrapped.IsSame(c) for chain in seen for c in chain):
+                continue
+            seen.append(_blend_chain(body_shape, e))
+            whole = _blend_probe_built(body_shape, e, kind, float(size))
+            if whole is None:
+                return None  # no answer from the sandbox: say nothing new
+            if whole:
+                continue  # builds alone: the combination failed, not this run
+            lo, hi, built = 0.0, float(size), False
+            for _ in range(_BLEND_FIT_TRIES):
+                if _time.monotonic() - t0 > _BLEND_FIT_BUDGET_S:
+                    break
+                mid = 0.5 * (lo + hi)
+                built = _blend_probe_built(body_shape, e, kind, mid)
+                if built is None:
+                    break  # keep what already built, try nothing more
+                if built:
+                    lo = mid
+                else:
+                    hi = mid
+            if math.floor(lo * 100.0) <= 0 and hi > float(size) / 16.0:
+                return None  # the search was cut short: nothing it can stand behind
+            out.append((e, lo, hi))  # lo 0: nothing built, down to `hi`
+            if built is None:
+                break
+    finally:
+        with _BLEND_PROBE_LOCK:
+            _blend_probe_discard(kill=True)
+    return out or None
+
+
+def _blend_probe_built(body_shape, edge, kind, size):
+    """Does a `kind` blend of `edge` at `size` BUILD, asked of the blend probe's
+    process: True built, False raised, None no answer (it crashed, hung, or the
+    probe could not run)."""
+    try:
+        brep, digest, emap, pos = _probe_body(body_shape)
+        idx = pos[emap.FindIndex(edge.wrapped)]
+        if idx is None:
+            return None
+        verdict = _blend_probe_ask({"key": digest, "idxs": [idx], "kind": kind,
+                                    "size": round(float(size), 6)}, brep)
+        child = _BLEND_PROBE_CHILD
+        if verdict is not True or child is None:
+            return None
+        return child.built
+    except Exception:
+        return None
+
+
+def _blend_fit_prose(fits, label, size):
+    """The refusal for `fits` ([(edge, largest, smallest that failed)] from
+    `_blend_sizes_that_fit`):
+    which edges cannot take `size` and the largest each takes on its own,
+    rounded DOWN so the number given really builds. For example: "I can't fit a
+    1 mm chamfer along the edge at (-39.20, 3.20, 83.10), which takes up to
+    0.94 mm on its own." The largest that fits them all is the smallest of
+    those, said only as "at most": edges that each build alone can still fail
+    together at a corner."""
+    def at(e):
+        c = e.center()
+        return f"the edge at ({c.X:.2f}, {c.Y:.2f}, {c.Z:.2f})"
+
+    def mm(lo):
+        return f"{math.floor(lo * 100.0) / 100.0:g} mm"
+
+    def takes(lo, hi):
+        return (f"up to {mm(lo)} on its own" if math.floor(lo * 100.0) > 0
+                else f"no {kind} at all on its own: none down to {hi:.3g} mm built")
+
+    kind = label.lower()
+    first, rest = fits[0], fits[1:]
+    out = (f"I can't fit a {size:g} mm {kind} along {at(first[0])}, which takes "
+           f"{takes(first[1], first[2])}")
+    for e, lo, hi in rest:
+        out += f", nor along {at(e)}, {takes(lo, hi)}"
+    best = min(lo for _, lo, _ in fits)
+    if rest and math.floor(best * 100.0) > 0:
+        out += f". The largest size these edges can take is at most {mm(best)}"
+    return out + "."
 
 
 def _bad_up_to_plane(up_plane, f, ctx, label="Press/Pull"):
@@ -7325,7 +11517,8 @@ def _handle_press_pull(f, ctx):
             d = dist
         # up-to distances are exact by construction — the inward
         # clamp would silently stop short of the chosen target
-        act["shape"] = _press_pull(act["shape"], src, d, clamp=(not up_any), trim=trim)
+        act["shape"] = _press_pull(act["shape"], src, d, clamp=(not up_any), trim=trim,
+                                   keep=frozenset(act.get("_faceSlots") or ()))
 
 
 def _handle_delete_face(f, ctx):
@@ -7401,6 +11594,20 @@ def _handle_clean_up(f, ctx):
             _skip_feature(ctx.diagnostics, f, "cleanUp", "target body already consumed or missing")
 
 
+# Said when the join of a body with its own mirrored or patterned copies came
+# back invalid on a sound body (`_tidied_bool`'s refuse_broken).
+_MIRROR_BROKEN = (
+    "Mirror came back broken: the geometry kernel could not join the mirrored "
+    "copy to the body, so I left the body as it was. Moving the mirror plane a "
+    "little, so the halves overlap or stand apart, may work."
+)
+_PATTERN_BROKEN = (
+    "Pattern came back broken: the geometry kernel could not join the copies "
+    "into one body, so I left the body as it was. A spacing where the copies "
+    "overlap more, or stand apart, may work."
+)
+
+
 def _handle_mirror(f, ctx):
     act = ctx.require_active("Mirror")
     ref = f.get("plane")
@@ -7413,7 +11620,22 @@ def _handle_mirror(f, ctx):
             "the timeline. Move the mirror after that plane, or delete it and "
             "mirror again.",
             errors_mod.MIRROR_NO_PLANE)
-    act["shape"] = act["shape"] + mirror(act["shape"], about=_plane_of(ref, ctx.datums))
+    shape = act["shape"]
+    image = mirror(shape, about=_plane_of(ref, ctx.datums))
+    # A face with a colour of its own (a flat text's glyph) is not merged back
+    # into the face it was printed on, on either half: the mirrored copy lists
+    # its faces in the body's order, so each painted face's image keeps its
+    # colour too.
+    slots = dict(act.get("_faceSlots") or {})
+    if slots:
+        for a, b in zip(shape.faces(), image.faces()):
+            slot = slots.get(_face_fp(a))
+            if slot is not None:
+                slots.setdefault(_face_fp(b), slot)
+    act["shape"] = _tidied_bool(shape, image, "fuse", frozenset(slots), copies=True,
+                                refuse_broken=_MIRROR_BROKEN)
+    if slots:
+        act["_faceSlots"] = slots
 
 
 def _handle_revolve(f, ctx):
@@ -8044,7 +12266,7 @@ def _helix_reaches(prof, turns, centre, axis, pitch, bodies, eps):
             continue
         try:
             before = _try_vol(b["shape"])
-            after = _try_vol(_serial_bool(_as_compound(b["shape"]), tube, "cut"))
+            after = _try_vol(_serial_bool(_as_compound(b["shape"]), tube, "cut", tidy=False))
         except Exception:
             return True
         if before is None or after is None:
@@ -8503,11 +12725,12 @@ def _handle_thread(f, ctx):
         tube = _thread_bore_fill_tube(ax3, v0, v1, minor_r, face_r)
         if tube is None:
             raise ValueError("Thread: could not fill the hole back to the tap drill diameter")
-        body["shape"] = _serial_bool(body["shape"], tube, "fuse")
+        body["shape"] = _serial_bool(body["shape"], tube, "fuse",
+                                     keep=frozenset(body.get("_faceSlots") or ()))
 
     before_solids = max(1, len(body["shape"].solids()))
     before_volume = body["shape"].volume
-    result = _serial_bool(body["shape"], tools, "cut")
+    result = _serial_bool(body["shape"], tools, "cut", keep=frozenset(body.get("_faceSlots") or ()))
     if result.volume >= before_volume - 1e-6:
         raise ValueError(
             "Thread: this cut removed nothing. The hole or shaft may no longer "
@@ -8751,7 +12974,11 @@ def _handle_import(f, ctx):
     # keeps those documents rebuilding exactly as they did.
     if nodes and parts and _bind_assembly(f, ctx, shape, nodes, parts):
         return
-    parts = _explode_solids(shape, keep_cavities=f.get("keepCavities") is True)
+    # validate=True: the merge is kept only where it leaves a valid body, as the
+    # import gate judged it; noUnify (the crash retry's import) skips it, since
+    # the merge may be what crashed the worker.
+    parts = _explode_solids(shape, keep_cavities=f.get("keepCavities") is True, validate=True,
+                            unify=not f.get("noUnify"))
     if len(parts) == 1:
         ctx.new_body(parts[0], base)
     else:
@@ -8835,7 +13062,7 @@ def _handle_shell(f, ctx):
         raise ValueError("Shell: thickness must not be 0")
     if not f.get("faces"):
         act = ctx.require_active("Shell")
-        act["shape"] = _shell(act["shape"], t, [])
+        act["shape"] = _shell(act["shape"], t, [], keep=frozenset(act.get("_faceSlots") or ()))
         return
     staged = []
     for body, sels in _group_sels_by_body(f["faces"], ctx, "Shell"):
@@ -8877,7 +13104,7 @@ def _handle_offset_face(f, ctx):
         (fc, _clamp_cylinder(fc, d) if fc.geom_type == GeomType.CYLINDER else _clamp_planar(act["shape"], fc, d))
         for fc in faces
     ]
-    act["shape"] = _offset_faces(act["shape"], pairs)
+    act["shape"] = _offset_faces(act["shape"], pairs, keep=frozenset(act.get("_faceSlots") or ()))
 
 
 def _handle_thicken(f, ctx):
@@ -8900,6 +13127,13 @@ def _handle_thicken(f, ctx):
     t = ctx.val(f["thickness"])
     if abs(t) < 1e-9:
         raise ValueError("Thicken: the thickness is zero")
+    # Offset a copy (one copy of them all, so faces that meet still share
+    # their edges): OCCT's offset rewrites the tolerances of the faces it is
+    # handed, which are the body's own, in place (an imported enclosure kept
+    # two vertices at 9.02 mm, in every cached snapshot of the body too).
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+
+    faces = list(Compound(BRepBuilderAPI_Copy(Compound(faces).wrapped).Shape()).faces())
     solid = thicken(faces, amount=t, both=bool(f.get("symmetric")))
     # Default "new": a thickened surface body is its own body. "join" merges it
     # into the solids it touches (thickening a face of an existing part).
@@ -9382,7 +13616,8 @@ def _handle_text_on_face(f, ctx):
         tools = _bevel_glyph_prisms(tools, glyphs, rim_dir, bevel, f, ctx)
 
     before = max(1, len(body["shape"].solids()))
-    result = _serial_bool(body["shape"], tools, "fuse" if op == "emboss" else "cut")
+    result = _serial_bool(body["shape"], tools, "fuse" if op == "emboss" else "cut",
+                          keep=frozenset(body.get("_faceSlots") or ()))
     if len(result.solids()) > before:
         raise ValueError(
             "Text: the text isn't sitting on the face — it ended up as loose "
@@ -10254,6 +14489,233 @@ def _make_val(params):
     return val
 
 
+# A feature's result may need a looser tolerance than its inputs, but not this
+# much looser: above both, the kernel joined the result up with gaps it then
+# papered over (BRepCheck still says valid). Edit-chain fuzz, 2026-11-23: a
+# Press/Pull took a 3.6e-5 mm imported enclosure to 3.70 mm, a Thicken a 1e-5
+# body to 9.02 mm, a native filleted box went to 0.284 mm. Thomas's 18 golden
+# documents never go above max(10x, 0.01 mm) at any feature.
+_TOL_GROWTH = 10.0
+_TOL_FLOOR = 0.01  # mm
+# Import brings outside geometry with its own tolerance; Clean Up and Simplify Mesh
+# re-recognise faceted geometry (`_fit_or_refacet`, `_simplify_mesh`), so their
+# tolerance is the fit's, not their input's (Clean Up on a mesh body: 1e-7 -> 0.032,
+# test_surface_fit). The only handlers that call the fitter.
+_TOL_EXEMPT = frozenset(("import", "cleanUp", "simplifyMesh"))
+_TOL_MEMO = {}  # TShape -> tolerance when a feature made it (`_refuse_a_loosened_result`)
+_TOL_LABEL = {"press-pull": "Press/Pull", "offsetFace": "Offset face", "deleteFace": "Delete face",
+              "cleanUp": "Clean Up", "patternRect": "Pattern", "patternCircular": "Pattern",
+              "textOnFace": "Text", "mergeSolids": "Merge solids", "removeBody": "Remove body"}
+
+
+def _refuse_a_loosened_result(f, bodies, pre_shape, pre_bodies):
+    """Raise (a GeomError, in words) when a body feature `f` made or changed
+    needs a tolerance far looser than the bodies it was made from
+    (`_TOL_GROWTH`, `_TOL_FLOOR`). `pre_shape` maps id(body dict) to the
+    shape before the feature, `pre_bodies` is the body list before it (the
+    same dicts).
+
+    One C++ pass over each changed body (0.1 to 0.8 ms on a native body, about
+    12 ms on a 14,800-face import), remembered; the bodies it was made from are
+    looked up (or measured) only when a result is above the floor. The bodies it was made from: a
+    changed body's own shape before, every body the feature removed (Combine
+    takes the tolerance of the body it absorbs), and for a new body every body
+    there was (Thicken reads the faces of a body it does not change)."""
+    from OCP.ShapeAnalysis import ShapeAnalysis_ShapeTolerance
+    from OCP.TopAbs import TopAbs_SHAPE
+
+    if f.get("type") in _TOL_EXEMPT:
+        return None
+    sat = ShapeAnalysis_ShapeTolerance()
+
+    def tol(shape, fresh=False):
+        # Memoised by TShape when a feature makes the shape: an operation
+        # that writes into its inputs (OCCT's offset shares vertices with the
+        # body it offsets) keeps the TShape, so a body's tolerance BEFORE the
+        # feature is read as it was, not as the feature left it.
+        w = _wrapped_or_none(shape)
+        if w is None and shape is not None:
+            try:
+                w = Compound(list(shape)).wrapped
+            except Exception:
+                return 0.0
+        if w is None:
+            return 0.0
+        key = w.TShape()
+        if not fresh and key in _TOL_MEMO:
+            return _TOL_MEMO[key]
+        if len(_TOL_MEMO) > 100_000:
+            _TOL_MEMO.clear()  # only a cache
+        _TOL_MEMO[key] = out = sat.Tolerance(w, 1, TopAbs_SHAPE)
+        return out
+
+    # Shapes from `pre_shape`, never `b["shape"]`: a handler rewrites the
+    # dicts in place (a Split leaves its first piece in the body it cut).
+    now = {id(b) for b in bodies}
+    removed = [pre_shape.get(id(b)) for b in pre_bodies if id(b) not in now]
+    for b in bodies:
+        shape = b.get("shape")
+        before = pre_shape.get(id(b), False)  # False: a new body
+        if shape is None or shape is before:
+            continue
+        t = tol(shape, fresh=True)
+        if t <= _TOL_FLOOR:
+            continue
+        inputs = [before] + removed if before is not False else [pre_shape.get(id(p)) for p in pre_bodies]
+        base = max([tol(s) for s in inputs if s is not None] or [0.0])
+        if t > max(_TOL_GROWTH * base, _TOL_FLOOR):
+            honest = _retightened(shape, base)
+            if honest is not None and tol(honest, fresh=True) <= max(_TOL_GROWTH * base, _TOL_FLOOR):
+                b["shape"] = honest  # the gaps were the body's own: only the claim was loose
+                continue
+            label = _TOL_LABEL.get(f.get("type"), str(f.get("type") or "feature").capitalize())
+            raise GeomError(
+                f"{label} came back with a tolerance of {t:.2g} mm where the body it was made from "
+                f"needs {base:.1g} mm: the kernel could only join the result up with gaps that "
+                "loose, and the next edits on it would go wrong. I kept the bodies as they were.",
+                body_id=b.get("id"), subject=b.get("name"))
+
+
+
+def _retightened(shape, cap):
+    """`shape` with every tolerance cut back to `cap` (its inputs' loosest) and
+    then regrown by OCCT to what its geometry really needs, on a copy; None
+    unless that copy checks valid. A boolean can CLAIM far more than it needs:
+    enclosure-0002 imported, Press/Pull -0.5 / +1, claimed 3.44 / 1.96 mm over
+    real gaps of 0.00234 (the body's own); retightened it is 0.00234, valid,
+    the volume the push asked for, in 0.2 s (`_heal_true_tolerance` does the
+    same for Delete Face). Paid only on a result the guard would refuse."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.BRepLib import BRepLib
+    from OCP.ShapeFix import ShapeFix_ShapeTolerance
+
+    try:
+        w = _wrapped_or_none(shape)
+        if w is None:
+            return None
+        copier = BRepBuilderAPI_Copy(w, True, True)
+        copy = copier.Shape()
+        ShapeFix_ShapeTolerance().LimitTolerance(copy, 0.0, max(cap, 1e-7))
+        BRepLib.UpdateInnerTolerances_s(copy)
+        BRepLib.UpdateTolerances_s(copy, False)
+        if not _note_valid(copy, _parallel_analyzer(copy).IsValid()):
+            return None
+        _carry_face_memos(w, copier, copy)
+        return _wrap_topods(copy)
+    except Exception:
+        return None
+
+# Features whose handler hands a body's own shape to an OCCT operation that writes
+# into its arguments (tolerances, pcurves): fillet and chamfer (BRepFilletAPI,
+# 1e-7 -> 1e-4 on the body), Offset Face, Shell (a REFUSED Shell changed the body),
+# Press/Pull (both halves of a split filleted box to 0.284 mm), Clean Up and Delete
+# Face (UnifySameDomain and the heal rewrite the edges they are given), Mirror,
+# Draft, Pattern, Thicken. Measured with tools/mesh_eval/chain_fuzz.py (its
+# input_mutated / refused_changed flags). The bodies they name run on a private
+# copy (`_swap_in_private_copies`); the rest either build from sketches or copy
+# already (`_serial_bool`, Split's non-destructive splitter, `_merge_fuse`).
+_COPY_FIRST = frozenset(("fillet", "chamfer", "offsetFace", "shell", "press-pull", "cleanUp",
+                         "deleteFace", "mirror", "draft", "patternRect", "patternCircular",
+                         "thicken"))
+
+
+def _feature_body_ids(f):
+    """Every body id feature `f` names: a "body"/"target" string or a
+    "bodies"/"tools" list, at any depth (selectors carry their body too)."""
+    out = set()
+    stack = [f]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if k in ("body", "target") and isinstance(v, str):
+                    out.add(v)
+                elif k in ("bodies", "tools") and isinstance(v, list):
+                    out.update(i for i in v if isinstance(i, str))
+                elif isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(x, list):
+            stack.extend(i for i in x if isinstance(i, (dict, list)))
+    return out
+
+
+def _swap_in_private_copies(f, bodies, active):
+    """Before feature `f` runs: put a `_private_copy` of each body it names (or
+    of the active one, when it names none) into that body's dict, and return
+    (dict, original, copy) for `_put_back_unchanged`. One copy of them all, so
+    bodies that share sub-shapes (the halves of a Split) still share them.
+
+    The rebuild cache's snapshots share their shapes with the bodies, so an
+    operation writing into its input changed every snapshot holding it: warm
+    and cold rebuilds then started from different bodies, and a refused edit
+    still changed the body (a Shell, a Press/Pull)."""
+    ids = _feature_body_ids(f)
+    targets = [b for b in bodies if b.get("id") in ids]
+    if not targets and not ids:
+        a = active()
+        targets = [a] if a is not None else []
+    targets = [b for b in targets if _wrapped_or_none(b.get("shape")) is not None]
+    if not targets:
+        return ()
+    copies, _copier = _private_copy([b["shape"] for b in targets])
+    swapped = []
+    for b, c in zip(targets, copies):
+        swapped.append((b, b["shape"], c))
+        b["shape"] = c
+    return swapped
+
+
+def _put_back_unchanged(swapped):
+    """A body the feature left as it was gets its own shape back (its identity
+    is what the owner map, the face memos and the viewport mesh key on)."""
+    for b, orig, c in swapped:
+        if b.get("shape") is c:
+            b["shape"] = orig
+
+
+# BRepCheck verdicts on whole shapes, by TShape, ONLY where a whole check runs
+# anyway (`_tidy_and_check`): checking every feature's result would cost 2.65 s of
+# a 16 s native document (5-cleanf, 157 changed bodies).
+_VALID_MEMO = {}
+
+
+def _note_valid(shape, ok):
+    """Remember `ok`, a whole-shape BRepCheck verdict on the TopoDS `shape`."""
+    try:
+        if len(_VALID_MEMO) > 100_000:
+            _VALID_MEMO.clear()  # only a cache
+        _VALID_MEMO[shape.TShape()] = bool(ok)
+    except Exception:
+        pass
+    return ok
+
+
+def _flag_invalidated(f, bodies, pre_shape, diagnostics):
+    """An amber note on feature `f` when it turned a body that a whole check
+    had found valid into one a whole check found invalid (both verdicts from
+    `_VALID_MEMO`, so nothing new is checked). Not a refusal: in Thomas's
+    documents a honeycomb cut leaves the body invalid and his next Clean Up
+    makes it valid again; refusing it would take the honeycomb away."""
+    if diagnostics is None:
+        return
+    for b in bodies:
+        shape, before = b.get("shape"), pre_shape.get(id(b), False)
+        if shape is None or before is False or before is None or shape is before:
+            continue
+        w, w0 = _wrapped_or_none(shape), _wrapped_or_none(before)
+        if w is None or w0 is None:
+            continue
+        if _VALID_MEMO.get(w0.TShape()) is True and _VALID_MEMO.get(w.TShape()) is False:
+            diagnostics.append({
+                "feature_id": f.get("id"), "kind": "bodyInvalidated", "resolved": 0,
+                "confidence": 0.0, "lossy": False, "body_id": b.get("id"),
+                "subject": untrusted.clean(b.get("name") or "", untrusted.MAX_SUBJECT),
+                "reason": f"This left {BODY_SLOT} damaged (the kernel's check fails on it), so the "
+                          "next fillet, chamfer or Split on it may be refused. Clean Up can often "
+                          "mend it.",
+            })
+
+
 def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist=None,
             projections=None, planes=None, datums_out=None):
     """Return (part, errors, bodies).
@@ -10513,12 +14975,29 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
             pre_shape = {id(b): b.get("shape") for b in bodies}
             pre_owners_by_id = {id(b): (b.get("_owners") or {}) for b in bodies}
             pre_owners_all = ChainMap(*reversed(list(pre_owners_by_id.values())))
+            pre_bodies, pre_copy, pre_n = list(bodies), [dict(b) for b in bodies], counter["n"]
         try:
             t = f["type"]
             handler = _FEATURE_HANDLERS.get(t)
             if handler is None:
                 raise ValueError(f"unknown feature type: {t}")
-            handler(f, ctx)
+            # The bodies it names run on private copies: what OCCT writes into
+            # its arguments never reaches a shape a snapshot holds.
+            swapped = _swap_in_private_copies(f, bodies, active) if t in _COPY_FIRST else ()
+            try:
+                handler(f, ctx)
+            finally:
+                _put_back_unchanged(swapped)
+            if prov:
+                try:
+                    _refuse_a_loosened_result(f, bodies, pre_shape, pre_bodies)
+                except ValueError:
+                    # Refused after the handler ran: put the bodies back as
+                    # they were (their shapes untouched: the copies above).
+                    bodies[:] = pre_copy
+                    counter["n"] = pre_n
+                    raise
+                _flag_invalidated(f, bodies, pre_shape, diagnostics)
 
         except ValueError as ex:  # name the feature so the timeline can flag it red
             # MCAD-style: a failed feature is a recorded NO-OP and the build
@@ -10763,8 +15242,13 @@ def _env_sig(_dir=None):
             # .notdef-box geometry from disk, green, while the same file opened
             # cold was refused. The guard only reaches a user whose checkpoints
             # its own bytes invalidate.
+            #
+            # import_gate.py: the import gate decides which rung an import ships
+            # and `_orient_shells` / `_explode_solids` reach it for b_v, so its
+            # bars shape what geometry exists (M2 design 2.1).
             for name in ("builder.py", "geom_select.py", "tessellate.py",
-                         "untrusted.py", "font_coverage.py", "selector_tuning.json"):
+                         "untrusted.py", "font_coverage.py", "import_gate.py",
+                         "selector_tuning.json"):
                 try:
                     with open(os.path.join(here, name), "rb") as fh:
                         h.update(fh.read())
@@ -11561,7 +16045,56 @@ def _remove_features(shape, faces):
     after = sum(len(s.faces()) for s in solids)
     if after >= before:
         return None, alerts
-    return (solids[0] if len(solids) == 1 else Compound(solids)), alerts
+    healed = solids[0] if len(solids) == 1 else Compound(solids)
+    return _heal_true_tolerance(shape, healed), alerts
+
+
+# A heal claiming a tolerance above this (mm), and above twice the body's own,
+# has its tolerances re-derived from its geometry (`_heal_true_tolerance`). A
+# native heal stays under it (exact surfaces meet within 1e-7 to 1e-5), so it
+# is never touched.
+_HEAL_TOL_FLOOR = 1e-3
+
+
+def _heal_true_tolerance(before, healed):
+    """`healed`, with the tolerance BOPAlgo_RemoveFeatures CLAIMED for it cut
+    back to what its geometry needs.
+
+    Where the extended faces do not quite meet, the heal does not fail: it
+    hands back a solid BRepCheck calls valid, with the gap inside a vertex
+    tolerance much bigger than the gap. Measured on Thomas's phone case
+    (Delete Face on the left end of the front lip; its mirror twin on the
+    right heals cleanly): vertices of 0.84 and 0.91 mm over a real gap of
+    0.31 mm, on a body whose own loosest was 0.089. Every later boolean reads
+    those spheres as geometry. A +1.5 mm Press/Pull above it merged both ends
+    of a 1.5 mm side edge into ONE 1.8 mm vertex (0.835 + 0.835 > 1.5): a
+    face of area 0, a face turned inside out, 266 mm3 of the prism gone with
+    no error, the tidy-up unsound so all 382 side faces stayed apart, and a
+    rim chamfer that failed at every size.
+
+    So the heal's tolerances are capped at the body's own and OCCT regrows
+    each one to what its edges and their ends really need (0.31 mm there).
+    Taken only when the result checks valid; otherwise the heal as it came.
+    Works on a copy: the heal shares untouched sub-shapes with `before`."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.BRepLib import BRepLib
+    from OCP.ShapeAnalysis import ShapeAnalysis_ShapeTolerance
+    from OCP.ShapeFix import ShapeFix_ShapeTolerance
+    from OCP.TopAbs import TopAbs_SHAPE
+
+    try:
+        tol = ShapeAnalysis_ShapeTolerance()
+        t_in = tol.Tolerance(_as_compound(before).wrapped, 1, TopAbs_SHAPE)
+        if tol.Tolerance(healed.wrapped, 1, TopAbs_SHAPE) <= max(2.0 * t_in, _HEAL_TOL_FLOOR):
+            return healed
+        copy = BRepBuilderAPI_Copy(healed.wrapped, True, False).Shape()
+        ShapeFix_ShapeTolerance().LimitTolerance(copy, 0.0, t_in)
+        BRepLib.UpdateTolerances_s(copy, False)
+        if not _parallel_analyzer(copy).IsValid():
+            return healed
+        return _wrap_topods(copy)
+    except Exception:
+        return healed
 
 
 def _face_width(f):
@@ -12518,8 +17051,815 @@ def _validated_boolean_cleanup(raw, cleaned, analyzer):
     return raw if analyzer(raw).IsValid() else cleaned
 
 
-def _serial_bool(base, tool, kind):
+def _bool_provenance(op, raw, bases, tools, copier=None, copies=False):
+    """(touched, old) for the tidy-up after the boolean `op` whose result is
+    `raw`: `touched` holds the result faces that came from a face of `tools`
+    (unchanged or split, by the op's own history), `old` the result faces that
+    are UNCHANGED faces of `bases`. Both name faces of `copier.Shape()` instead
+    when the tidy-up runs on a BRepBuilderAPI_Copy of `raw` (`_serial_bool`).
+
+    `copies=True` is for a tool that is a moved copy of the body itself (a
+    Mirror, a pattern's cells): its faces were tidied with the body's, so only
+    faces the boolean SPLIT or rebuilt, on either side, are touched, and every
+    unchanged face on either side is the body's own. A mirrored imported case
+    kept every facet of its mirrored half mergeable otherwise, and the merge
+    came out invalid twice before the untidied result was taken (17 s)."""
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopTools import TopTools_MapOfShape
+
+    def faces_of(shapes, with_images, originals=True):
+        out = TopTools_MapOfShape()
+        for s in shapes:
+            ex = TopExp_Explorer(s, TopAbs_FACE)
+            while ex.More():
+                f = ex.Current()
+                if originals:
+                    out.Add(f)
+                if with_images:
+                    for m in _list_shapes(op.Modified(f)):
+                        out.Add(m)
+                ex.Next()
+        return out
+
+    if copies:
+        both = list(bases) + list(tools)
+        from_tool = faces_of(both, True, originals=False)
+        from_base = faces_of(both, False)
+    else:
+        from_tool = faces_of(tools, True)
+        from_base = faces_of(bases, False)
+    touched, old = TopTools_MapOfShape(), TopTools_MapOfShape()
+    ex = TopExp_Explorer(raw, TopAbs_FACE)
+    while ex.More():
+        f = ex.Current()
+        g = copier.ModifiedShape(f) if copier is not None else f
+        if from_tool.Contains(f):
+            touched.Add(g)
+        elif from_base.Contains(f):
+            old.Add(g)
+        ex.Next()
+    return touched, old
+
+
+# Above this many faces the tidy-up after a boolean leaves curved edge chains
+# in pieces rather than pay OCCT's whole-shell orientation check (see step 3
+# of _tidy_boolean_local). The import's own editable limit is MAX_IMPORT_FACES.
+_TIDY_EDGE_PASS_MAX_FACES = 4000
+
+
+def _tidy_boolean_local(raw, touched, old, merge_old=True, kept=None, report=None):
+    """The tidy-up after a boolean (what build123d's `+`/`-` run as
+    UnifySameDomain over the WHOLE result), with the expensive part kept local.
+
+    FACES merge as the whole-body pass merged them (OCCT's face merge, 0.3 s on
+    14,000 faces), except across the edges of the faces in `kept` (a
+    TopTools_MapOfShape: a flat text's glyphs, painted faces), and, with
+    `merge_old=False`, across an edge whose two faces both come from the body
+    before the boolean (neither is `touched`, an image of a tool face). That
+    second form is the fallback `_tidy_and_check` takes when the first comes
+    out invalid: an imported mesh body carries coplanar facets its import kept
+    apart because merged they make an invalid face (`_unify_if_valid`; on
+    Thomas's phone case, 717 facets of its back wall), and the whole-body pass
+    merged them again on EVERY edit and handed on an invalid body the next
+    fillet, chamfer or Split refused. On a native body the two forms are the
+    same: the tidy-up after the edit that made two faces already merged them,
+    and a boolean never makes two faces of the same argument meet along a new
+    edge (18 of 18 native booleans identical to the whole-body pass: faces,
+    edges, validity, volume).
+
+    EDGES are what made the edit slow. When OCCT's pass merges any edge it
+    re-checks face orientation over the whole shell: 46 to 151 s on the case.
+    Here straight edges between two planes are joined by hand, at vertices of
+    faces new to the body only, and OCCT's edge merge runs only when a curved
+    chain is left (on small native bodies, where it is cheap). The case's
+    press/pull tidy-up: 73.6 s before, about 1 s now.
+
+    Returns the tidied shape UNCHECKED: callers validate it. When `report` is
+    a dict it is filled with what the check needs: "merged_old", whether a
+    face merge crossed an edge between two of the body's own faces (never on
+    a body made in SindriCAD, see above), and "changed", the faces of the
+    result that are not faces of `raw` (the merged faces, and the faces whose
+    edges were joined), and "around", a function listing the faces reported
+    unchanged that the merge may have broken in place
+    (`_faces_the_merge_may_have_rewritten`). Everything else is `raw`'s own
+    topology."""
+    from OCP.BRep import BRep_Builder, BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.BRepTools import BRepTools_ReShape
+    from OCP.GeomAbs import GeomAbs_Line, GeomAbs_Plane
+    from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_FORWARD, TopAbs_REVERSED, TopAbs_VERTEX
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopoDS import TopoDS, TopoDS_Compound
+    from OCP.TopTools import (TopTools_IndexedDataMapOfShapeListOfShape,
+                              TopTools_IndexedMapOfShape, TopTools_MapOfShape)
+
+    def explore(shape, kind, into):
+        ex = TopExp_Explorer(shape, kind)
+        while ex.More():
+            into.Add(ex.Current())
+            ex.Next()
+        return into
+
+    def indexed(shape, kind):
+        m = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(shape, kind, m)
+        return m
+
+    if report is not None:
+        report["merged_old"], report["changed"] = False, []
+    if touched.Extent() == 0:
+        return raw
+
+    # 1. Faces: never across an edge of a kept face; with merge_old=False only
+    # across an edge with a touched face on one side.
+    near = TopTools_MapOfShape()  # edges and vertices of the touched faces
+    fixed = TopTools_MapOfShape()  # edges of the kept faces
+    faces = indexed(raw, TopAbs_FACE)
+    for i in range(1, faces.Extent() + 1):
+        f = faces.FindKey(i)
+        if touched.Contains(f):
+            explore(f, TopAbs_EDGE, near)
+            explore(f, TopAbs_VERTEX, near)
+        if kept is not None and kept.Contains(f):
+            explore(f, TopAbs_EDGE, fixed)
+    e2f = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndUniqueAncestors_s(raw, TopAbs_EDGE, TopAbs_FACE, e2f)
+    raw_e2f = e2f  # (step 2 maps the merged shape under the same name)
+    keep = TopTools_MapOfShape()
+    # (with every face mergeable and none kept there is no edge to keep)
+    for i in range(1, e2f.Extent() + 1 if (kept is not None or not merge_old) else 1):
+        e = e2f.FindKey(i)
+        # A seam (one face on both sides) is part of its face, not a border:
+        # keeping it stops a cylinder wall merging with its own extension.
+        if fixed.Contains(e) or (not merge_old and not near.Contains(e)
+                                 and e2f.FindFromIndex(i).Extent() > 1):
+            keep.Add(e)
+    verts = indexed(raw, TopAbs_VERTEX)
+    for i in range(1, verts.Extent() + 1):
+        v = verts.FindKey(i)
+        if not near.Contains(v):
+            keep.Add(v)
+    # B-spline concatenation only when every face may merge, as the whole-body
+    # pass did it: it joins the curved edges of a merged face's holes THROUGH
+    # kept vertices, and with faces kept those edges are shared with faces that
+    # must not change (a flat text's glyphs lost 0.016 mm3 of outline).
+    concat = merge_old and kept is None
+    up = ShapeUpgrade_UnifySameDomain(raw, False, True, concat)
+    up.AllowInternalEdges(False)
+    up.KeepShapes(keep)
+    up.Build()
+    shape = up.Shape()
+    if report is not None and merge_old:
+        # An edge between two of the body's own faces that the merge removed.
+        # The merge leaves every edge it does not dissolve in place, so a
+        # missing one is a merge across it (or, conservatively, a rewrite).
+        # Both its faces are then gone from the result and neither is touched,
+        # so only those faces' edges need looking at.
+        left_faces = indexed(shape, TopAbs_FACE)
+        left = None
+        for i in range(1, faces.Extent() + 1):
+            f = faces.FindKey(i)
+            if touched.Contains(f) or left_faces.Contains(f):
+                continue
+            if left is None:
+                left = indexed(shape, TopAbs_EDGE)
+            ex = TopExp_Explorer(f, TopAbs_EDGE)
+            while ex.More():
+                e = ex.Current()
+                if (not near.Contains(e) and not fixed.Contains(e) and not left.Contains(e)
+                        and e2f.FindFromKey(e).Extent() > 1):
+                    report["merged_old"] = True
+                    break
+                ex.Next()
+            if report["merged_old"]:
+                break
+
+    def free_vertices(shape):
+        """Vertices an edge merge may remove: on a face new to the body, and on
+        no face the boolean left unchanged (a glyph beside the merged face).
+        The faces are sorted into two compounds and OCCT lists their vertices
+        (a vertex per call from Python was most of this on a native body)."""
+        fm = indexed(shape, TopAbs_FACE)
+        bld, olds, news = BRep_Builder(), TopoDS_Compound(), TopoDS_Compound()
+        bld.MakeCompound(olds)
+        bld.MakeCompound(news)
+        for i in range(1, fm.Extent() + 1):
+            f = fm.FindKey(i)
+            bld.Add(olds if old.Contains(f) else news, f)
+        new, fixed = indexed(news, TopAbs_VERTEX), indexed(olds, TopAbs_VERTEX)
+        out = TopTools_IndexedMapOfShape()
+        for i in range(1, new.Extent() + 1):
+            if not fixed.Contains(new.FindKey(i)):
+                out.Add(new.FindKey(i))
+        return fm, out
+
+    # 2. Edges: a chain of collinear lines between the same two planes, through
+    # free vertices, becomes one line. A line on a curved face would need a
+    # pcurve, so those are left to step 3.
+    after, region = free_vertices(shape)
+    v2e = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndUniqueAncestors_s(shape, TopAbs_VERTEX, TopAbs_EDGE, v2e)
+    e2f = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndUniqueAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, e2f)
+    planar = {}
+
+    def is_plane(f):
+        k = after.FindIndex(f)
+        hit = planar.get(k)
+        if hit is None:
+            hit = BRepAdaptor_Surface(TopoDS.Face_s(f), False).GetType() == GeomAbs_Plane
+            planar[k] = hit
+        return hit
+
+    # Each edge has two vertices, so what the loop below reads of an edge (its
+    # faces; whether it is a line, and which way) is read once, by its index.
+    edge_faces, edge_line = {}, {}
+
+    def faces_of_edge(e):
+        k = e2f.FindIndex(e)
+        hit = edge_faces.get(k)
+        if hit is None:
+            hit = edge_faces[k] = _list_shapes(e2f.FindFromIndex(k))
+        return k, hit
+
+    def line_of_edge(k, e):
+        if k not in edge_line:
+            c = BRepAdaptor_Curve(TopoDS.Edge_s(e))
+            edge_line[k] = c.Line().Direction() if c.GetType() == GeomAbs_Line else None
+        return edge_line[k]
+
+    removable = TopTools_MapOfShape()
+    leftover = 0
+    for i in range(1, region.Extent() + 1):
+        v = region.FindKey(i)
+        if not v2e.Contains(v):
+            continue
+        # Count first: most of these vertices are corners of three or more
+        # edges, and listing those drains an iterator (~0.1 ms each,
+        # `_list_shapes`), most of this loop's time on a native document.
+        lst = v2e.FindFromKey(v)
+        if lst.Extent() != 2:
+            continue
+        es = (lst.First(), lst.Last())
+        if es[0].IsSame(es[1]):
+            continue
+        ka, fa = faces_of_edge(es[0])
+        kb, fb = faces_of_edge(es[1])
+        # OCCT joins two edges only when the same faces carry both, and a
+        # non-manifold edge (more than two faces) is left as it is: each such
+        # vertex sent a pass over the whole shell (29.7 s on the case's second
+        # press/pull, for two vertices whose edges carried four faces each).
+        if (len(fa) != len(fb) or len(fa) > 2
+                or not all(any(x.IsSame(y) for y in fb) for x in fa)):
+            continue
+        d0, d1 = line_of_edge(ka, es[0]), line_of_edge(kb, es[1])
+        if (d0 is not None and d1 is not None
+                and len(fa) == 2 and is_plane(fa[0]) and is_plane(fa[1])
+                and d0.IsParallel(d1, 1e-9)):
+            removable.Add(v)
+        else:
+            leftover += 1
+    if removable.Extent():
+        rs = BRepTools_ReShape()
+        seen = TopTools_MapOfShape()
+        for i in range(1, region.Extent() + 1):
+            v0 = region.FindKey(i)
+            if not removable.Contains(v0):
+                continue
+            start = _list_shapes(v2e.FindFromKey(v0))[0]
+            if seen.Contains(start):
+                continue
+            seen.Add(start)
+            chain, ends = [start], []
+            for first in (True, False):
+                e = start
+                v = (TopExp.FirstVertex_s(TopoDS.Edge_s(e), True) if first
+                     else TopExp.LastVertex_s(TopoDS.Edge_s(e), True))
+                while removable.Contains(v):
+                    nxt = [x for x in _list_shapes(v2e.FindFromKey(v)) if not x.IsSame(e)]
+                    if not nxt or seen.Contains(nxt[0]):
+                        break
+                    e = nxt[0]
+                    seen.Add(e)
+                    chain.append(e)
+                    a = TopExp.FirstVertex_s(TopoDS.Edge_s(e), True)
+                    b = TopExp.LastVertex_s(TopoDS.Edge_s(e), True)
+                    v = b if a.IsSame(v) else a
+                ends.append(v)
+            if len(chain) < 2:
+                continue
+            va, vb = TopoDS.Vertex_s(ends[0]), TopoDS.Vertex_s(ends[1])
+            if va.IsSame(vb):
+                continue
+            mk = BRepBuilderAPI_MakeEdge(TopoDS.Vertex_s(va.Oriented(TopAbs_FORWARD)),
+                                         TopoDS.Vertex_s(vb.Oriented(TopAbs_FORWARD)))
+            if not mk.IsDone():
+                continue
+            new = mk.Edge()
+            BRep_Builder().UpdateEdge(
+                new, max(BRep_Tool.Tolerance_s(TopoDS.Edge_s(x)) for x in chain))
+            # The new edge runs the way `start` runs as found; ReShape wants the
+            # replacement of its FORWARD self.
+            s0 = TopoDS.Edge_s(start)
+            if s0.Orientation() == TopAbs_REVERSED:
+                new = TopoDS.Edge_s(new.Reversed())
+            rs.Replace(s0.Oriented(TopAbs_FORWARD), new)
+            for x in chain[1:]:
+                rs.Remove(x)
+        shape = rs.Apply(shape)
+
+    # 3. Curved chains (arcs, seams): OCCT's edge merge, every vertex but the
+    # free ones kept. Not on a big shell: any merge there re-checks the
+    # orientation of every face, 30 s on the phone case for a handful of
+    # vertices, and an edge left in two pieces changes nothing a user sees or
+    # edits. Bodies made in SindriCAD sit far under the bar.
+    if leftover and after.Extent() <= _TIDY_EDGE_PASS_MAX_FACES:
+        _after, inside = free_vertices(shape)
+        verts = indexed(shape, TopAbs_VERTEX)
+        keep = TopTools_MapOfShape()
+        for i in range(1, verts.Extent() + 1):
+            if not inside.Contains(verts.FindKey(i)):
+                keep.Add(verts.FindKey(i))
+        up = ShapeUpgrade_UnifySameDomain(shape, True, False, True)
+        up.AllowInternalEdges(False)
+        up.KeepShapes(keep)
+        up.Build()
+        shape = up.Shape()
+    if report is not None:
+        left = TopTools_MapOfShape()  # faces of `raw` still in the result
+        ex = TopExp_Explorer(shape, TopAbs_FACE)
+        while ex.More():
+            if not faces.Contains(ex.Current()):
+                report["changed"].append(ex.Current())
+            else:
+                left.Add(ex.Current())
+            ex.Next()
+        # On demand: where a whole-body check runs anyway it is needed only
+        # when that check fails (0.1 s of a 15.6 s native document otherwise).
+        report["around"] = lambda: _faces_the_merge_may_have_rewritten(
+            faces, raw_e2f, touched, left, report["changed"])
+    return shape
+
+
+def _faces_the_merge_may_have_rewritten(faces, e2f, touched, left, changed):
+    """Faces `_tidy_boolean_local` hands back as `raw`'s own, unchanged, that
+    its merge may have damaged anyway: a face of `left` (raw's faces still in
+    the result) across an edge from a face the boolean made (`touched`) or one
+    the merge dissolved, on the same surface (same type; a plane only when
+    coplanar; a touched face that is left counts too). `faces` indexes raw's
+    faces, `e2f` maps raw's edges to them, `changed` lists the result's new
+    faces: a dissolved face is found across their edges, so the scan covers
+    the edit's faces only, never the whole body (a loop over every face cost
+    0.19 s of a 15.6 s native document).
+
+    UnifySameDomain writes into the edges it is handed, and when it tries a
+    merge and gives it up it can leave the face it gave up on broken in place.
+    Edit-chain fuzz, 2026-11-23: on the battery's native plate, the third
+    Press/Pull's merge tried to join the wall of the 2.92 mm hole with its new
+    1 mm extension, kept them apart, and left the arc between them with a
+    second pcurve on the wall (BRepCheck_UnorientableShape); the raw fuse was
+    valid, the tidied body was not, and the wall was reported unchanged."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Plane
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_MapOfShape
+
+    kinds = {}
+
+    def surface(f):
+        k = faces.FindIndex(f)
+        if k not in kinds:
+            kinds[k] = BRepAdaptor_Surface(TopoDS.Face_s(f), False)
+        return kinds[k]
+
+    def same(f, g):
+        a, b = surface(f), surface(g)
+        if a.GetType() != b.GetType():
+            return False
+        if a.GetType() != GeomAbs_Plane:
+            return True
+        pa, pb = a.Plane(), b.Plane()
+        return pa.Axis().IsParallel(pb.Axis(), 1e-6) and pa.Distance(pb.Location()) < 1e-3
+
+    out, seen = [], TopTools_MapOfShape()
+
+    def beside(g, seeds):
+        if left.Contains(g) and not seen.Contains(g) and any(same(d, g) for d in seeds):
+            seen.Add(g)
+            out.append(g)
+
+    def faces_on(e):
+        fs = e2f.FindFromKey(e)
+        # Extent/First/Last: draining a two-face list costs ~0.1 ms
+        return [fs.First(), fs.Last()] if fs.Extent() <= 2 else _list_shapes(fs)
+
+    for f in touched:
+        ex = TopExp_Explorer(f, TopAbs_EDGE)
+        while ex.More():
+            for g in faces_on(ex.Current()):
+                if not g.IsSame(f):
+                    beside(g, (f,))
+            ex.Next()
+    for c in changed:
+        ex = TopExp_Explorer(c, TopAbs_EDGE)
+        while ex.More():
+            if e2f.Contains(ex.Current()):  # an edge of raw's still on a merged face
+                fs = faces_on(ex.Current())
+                gone = [d for d in fs if not left.Contains(d)]
+                if gone:
+                    for g in fs:
+                        beside(g, gone)
+            ex.Next()
+    return out
+
+
+def _private_copy(shapes):
+    """`shapes` (build123d shapes; None stays None) as shallow build123d copies
+    of ONE BRepBuilderAPI_Copy of them all, and the copier: what they share
+    stays shared (a Press/Pull's prism grows from a face of the body), and
+    the face memos (`_carry_face_memos`) travel to the copies.
+
+    OCCT's booleans and offsets write into the shapes they are handed
+    (tolerances, pcurves), and the rebuild cache's snapshots share their shapes
+    with the bodies: a Press/Pull, refused even, took both halves of a split
+    filleted box from 1.5e-7 to 0.284 mm in every snapshot holding them, and a
+    cold rebuild no longer started from the same bodies as a warm one.
+    `SetNonDestructive` keeps the inputs too, but it changes the boolean's
+    result: a +1 mm push on an imported box came back at 0.41 mm instead of
+    1.5e-6. On a copy the boolean is the same one, on a body it may spoil."""
+    from build123d.topology.shape_core import downcast
+    from OCP.BRep import BRep_Builder
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.TopoDS import TopoDS_Compound
+
+    bld, comp = BRep_Builder(), TopoDS_Compound()
+    bld.MakeCompound(comp)
+    free = []
+    for s in shapes:
+        if s is not None and s.wrapped is not None:
+            free.append((s.wrapped, s.wrapped.Free()))
+            bld.Add(comp, s.wrapped)
+    copier = BRepBuilderAPI_Copy(comp, True, True)
+    for w, was in free:
+        w.Free(was)  # BRep_Builder.Add clears it: not even that flag may change
+    _carry_face_memos(comp, copier, copier.Shape())
+    out = []
+    for s in shapes:
+        if s is None or s.wrapped is None:
+            out.append(s)
+            continue
+        # A shallow copy by hand: build123d's own `copy.copy` is a deepcopy
+        # (6 ms on a 309-face body, more than the OCCT copy itself).
+        c = type(s).__new__(type(s))
+        c.__dict__.update(s.__dict__)
+        if "_NodeMixin__children" in c.__dict__:
+            c.__dict__["_NodeMixin__children"] = []  # never share an assembly tree
+        # The copy stands alone. build123d's fillet and chamfer act on the
+        # edges' `topo_parent` ROOT: on the original that is the compound the
+        # body was cut from, so a 0.1 mm fillet on one solid of five (Thomas's
+        # 5-cleanf, body25, 1,358 mm3) handed back all five (9,901 mm3), with no
+        # error; on a copy still pointing there it found no such edge at all.
+        c.__dict__["topo_parent"] = None
+        c.wrapped = downcast(copier.ModifiedShape(s.wrapped).Oriented(s.wrapped.Orientation()))
+        out.append(c)
+    return out, copier
+
+
+def _tidied_bool(base, tool, kind, keep=frozenset(), copies=False, refuse_broken=None,
+                 private=False):
+    """build123d's own `base + tool` (kind "fuse") or `base - tool` ("cut"),
+    operator and all (a Part's `+` is a FUZZY fuse, a Solid's is not), with
+    the whole-body tidy-up replaced by `_tidy_and_check`: a tidy-up that
+    breaks a valid boolean is not taken. `keep` holds fingerprints
+    (_face_fp) of faces no merge may touch (`_merge_kept_faces`); `copies`
+    says `tool` is a moved copy of the body (`_bool_provenance`).
+    `refuse_broken`, a sentence, is raised when the checks the tidy-up ran
+    found the boolean itself invalid on a valid `base`. The boolean runs on a
+    `_private_copy` of `base` and `tool` (`private=True`: they are one already).
+
+    The boolean's history comes from the operation build123d builds, caught on
+    its way into `base._bool_op` (an attribute on this one shape, removed
+    again); build123d's own tidy-up is switched off around the call with its
+    `SkipClean`."""
+    from build123d import SkipClean
+    from build123d.topology.shape_core import downcast
+    from OCP.BRepCheck import BRepCheck_Analyzer
+
+    given = base
+    if not private:
+        many = isinstance(tool, (list, tuple))
+        (base, *tcs), _c = _private_copy([base] + (list(tool) if many else [tool]))
+        tool = tcs if many else tcs[0]
+    ops = []
+    real = type(base)._bool_op
+
+    def recording(args, tools, operation):
+        ops.append(operation)
+        return real(base, args, tools, operation)
+
+    def plain():
+        return (base + tool) if kind == "fuse" else (base - tool)
+
+    try:
+        base._bool_op = recording
+    except AttributeError:
+        return plain()
+    try:
+        with SkipClean():
+            out = plain()
+    finally:
+        del base._bool_op
+    if out is base:
+        return given  # nothing was booleaned (an empty tool)
+    if len(ops) != 1:
+        return plain()  # the boolean ran on some other shape: build123d's own way
+    tools = tool if isinstance(tool, (list, tuple)) else [tool]
+    added = [t.wrapped for t in tools if t is not None]
+    outcome = {}
+    try:
+        raw = out.wrapped
+        out.wrapped = downcast(_tidy_and_check(
+            raw, lambda c: _bool_provenance(ops[0], raw, [base.wrapped], added, c, copies),
+            _parallel_analyzer, keep, whole=False, merge_old=not copies, outcome=outcome,
+            check_changed=copies and _carries_import_tolerance(base)))
+    except Exception:
+        pass  # keep the un-tidied boolean rather than fail it
+    if refuse_broken and outcome.get("broken") and BRepCheck_Analyzer(base.wrapped).IsValid():
+        # The boolean itself came back invalid on a sound body, and was only
+        # ever found out because the tidy-up checked it (an imported body):
+        # on Thomas's phone case a +1 mm push of the back came back with no
+        # volume at all. One whole-body check, paid only on this path.
+        raise ValueError(refuse_broken)
+    return out
+
+
+# An edge tolerance above this marks a body as imported for the Mirror /
+# pattern check and the Shell sandbox (`_carries_import_tolerance`). Measured:
+# the native corpus truth bodies top out at 1.5e-7, every imported battery body
+# is at 1.05e-6 (thingi-447330) or above, up to 5e-2. NOT every native body is
+# under it (review 2026-11-22, remeasured): a fillet on a curved intersection
+# carries 2e-5 to 4.7e-5 (cylinder on cylinder r1: 4.66e-5) and a modelled
+# M6x1 thread 5e-6, so those read as imported. The residual, stated: their
+# Mirror / pattern pays the per-face check (milliseconds), and their Shell past
+# `_SHELL_SANDBOX_MAX_FACES` faces runs sandboxed (+0.3 to 0.5 s), where one
+# that needs more than `_SHELL_SANDBOX_TIMEOUT` would be refused. Box fillets,
+# lofts, revolves, helix sweeps, text and plain booleans read 1e-7 to 1.2e-7.
+# Real provenance (an import flag on the body record) is the fix that removes it.
+_IMPORT_EDGE_TOL = 1e-6
+
+
+def _carries_import_tolerance(shape):
+    """Does `shape` carry an edge looser than `_IMPORT_EDGE_TOL`? One C++ pass
+    over its edges (0.1 to 0.8 ms on the native corpus bodies, 12 ms on the
+    phone case): the cheap stand-in for "imported" where no provenance
+    survives a Join. A stand-in only: see `_IMPORT_EDGE_TOL` for the native
+    bodies it calls imported."""
+    from OCP.ShapeAnalysis import ShapeAnalysis_ShapeTolerance
+    from OCP.TopAbs import TopAbs_EDGE
+
+    try:
+        return ShapeAnalysis_ShapeTolerance().Tolerance(
+            getattr(shape, "wrapped", shape), 1, TopAbs_EDGE) > _IMPORT_EDGE_TOL
+    except Exception:
+        return True  # cannot tell => check, the safe direction
+
+
+def _faces_by_fp(shape, fps):
+    """The faces of the TopoDS `shape` whose fingerprint (_face_fp) is in
+    `fps`, as a TopTools_MapOfShape; None when `fps` is empty."""
+    if not fps:
+        return None
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_MapOfShape
+
+    out = TopTools_MapOfShape()
+    ex = TopExp_Explorer(shape, TopAbs_FACE)
+    while ex.More():
+        if _face_fp(Face(TopoDS.Face_s(ex.Current()))) in fps:
+            out.Add(ex.Current())
+        ex.Next()
+    return out
+
+
+def _parallel_analyzer(shape):
+    """BRepCheck_Analyzer(shape) with its sub-shapes checked across OCCT's
+    thread pool: the same checks and the same verdict (713 corpus bodies, 9 of
+    them invalid, none differ), 2.7 s -> 2.0 s on the 14,800-face phone case,
+    where one 3,825-edge face is a second on its own."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+
+    return BRepCheck_Analyzer(shape, True, True)
+
+
+def _tidy_and_check(raw, provenance, analyzer, keep=frozenset(), whole=True, merge_old=True,
+                    outcome=None, check_changed=False):
+    """`_tidy_boolean_local` of the boolean result `raw`, validated.
+
+    Each attempt tidies its OWN BRepBuilderAPI_Copy of `raw`: the raw result
+    shares edges with the bodies that went in, and UnifySameDomain rewrites
+    edges it is handed, even when it then throws ("Courbes non jointives",
+    field report 995a4717: the body BEFORE the cut was damaged too). A fresh
+    copy per attempt also keeps the second attempt off edges the first one
+    rewrote. `provenance(copier)` gives (touched, old) as faces of
+    `copier.Shape()` (`_bool_provenance`); `keep` holds fingerprints
+    (`_face_fp`) of faces no merge may touch.
+
+    The whole-body face merge first; when that is not sound, the one that
+    leaves the body's own faces apart (merge_old=False), skipped when the
+    first merged none of them (it would build the same shape); when neither
+    is sound, the untidied `raw` if it is valid. On Thomas's phone case the
+    first is invalid (its 717 kept-apart back-wall facets) and the second
+    valid.
+
+    Sound means: when this boolean's merge crossed an edge between two of
+    the body's own faces (only ever on an imported body), every face the
+    tidy-up made is valid (BRepCheck face by face: it finds the case's bad
+    merge for a fraction of a whole-body check) and so is the whole body;
+    the second attempt then needs its faces valid. `whole=True` also checks
+    the whole body every time: `_serial_bool` keeps the check it always had.
+    build123d's `+`/`-`, which `_tidied_bool` replaces, never checked
+    anything, so a Press/Pull on a body made in SindriCAD pays no check at
+    all (the first local tidy-up's whole-body checks cost 2.8 s of a 16 s
+    document).
+
+    `merge_old=False` starts at the second form: for a tool that is a copy of
+    the body (`_bool_provenance(copies=True)`), where two unchanged faces were
+    tidied together already and only a face the boolean rebuilt has anything
+    to merge with (9 of 9 native mirrors and overlapping cells identical to
+    the whole-body pass). It also keeps a flat text on BOTH halves."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp
+    from OCP.TopTools import TopTools_IndexedMapOfShape, TopTools_MapOfShape
+
+    copiers = []
+
+    def attempt(merge_old, walls=()):
+        # The copy takes the faces' triangulations along: the viewport mesh
+        # is stored on the face, and a copy without it re-meshed every face of
+        # the body after every edit.
+        copier = BRepBuilderAPI_Copy(raw, True, True)
+        copiers.append(copier)
+        touched, old = provenance(copier)
+        report = {}
+        kept = _faces_by_fp(copier.Shape(), keep)
+        if walls:
+            # `walls`: indices (TopExp.MapShapes order, the same in every copy
+            # of `raw`) of faces an earlier attempt's merge broke in place.
+            # Kept out of the merge, the rest of the tidy-up still happens.
+            kept = TopTools_MapOfShape() if kept is None else kept
+            fm = TopTools_IndexedMapOfShape()
+            TopExp.MapShapes_s(copier.Shape(), TopAbs_FACE, fm)
+            for i in walls:
+                kept.Add(fm.FindKey(i))
+        out = _tidy_boolean_local(copier.Shape(), touched, old, merge_old, kept, report)
+        report["touched"], report["merge_old"] = touched, merge_old
+        return out, report
+
+    risky = [False]  # this boolean merged the body's own faces (an import)
+
+    def sound(shape, report):
+        # A copy of the body (merge_old=False: Mirror, pattern cells) never
+        # merges two of its own faces, so it never tripped this check, and
+        # nothing at all looked at a Mirror or pattern result. `check_changed`
+        # (an imported body, see `_tidied_bool`) checks the faces the tidy-up
+        # made and the faces the boolean rebuilt, one by one; only a bad one
+        # pays the whole-body check on `raw`.
+        if report["merged_old"] or risky[0] or check_changed:
+            if not all(analyzer(f).IsValid() for f in report["changed"]):
+                return False
+        # Every boolean, a native one too: the faces beside the edit that its
+        # merge may have broken in place while reporting them unchanged
+        # (`_faces_the_merge_may_have_rewritten`; a native plate's third
+        # Press/Pull came back invalid with a green chip). A handful of faces,
+        # face by face (6 checks in a 15.6 s native document; checking every
+        # face the merge made too was 810 checks and 0.6 s, for the measured
+        # failure none). Where a whole-body check runs anyway (`_serial_bool`
+        # on a native body) it comes first, and these only when it fails.
+        screen = not whole or report["merged_old"] or risky[0] or check_changed
+        if screen and broke_a_wall(report):
+            return False
+        if check_changed:
+            from OCP.TopExp import TopExp_Explorer
+
+            ex = TopExp_Explorer(shape, TopAbs_FACE)
+            while ex.More():
+                f = ex.Current()
+                if report["touched"].Contains(f) and not analyzer(f).IsValid():
+                    return False
+                ex.Next()
+        if whole or report["merged_old"]:
+            if _note_valid(shape, analyzer(shape).IsValid()):
+                return True
+            if not screen:
+                broke_a_wall(report)  # names the faces a retry keeps out
+            return False
+        return True
+
+    def broke_a_wall(report):
+        """Did the merge break a face it reported unchanged (one of `raw`'s)?
+        Remembered by index (`broken_walls`) for an attempt that keeps it out
+        of the merge."""
+        around = report.get("around")
+        bad = [f for f in (around() if around else ()) if not analyzer(f).IsValid()]
+        if not bad:
+            return False
+        fm, rm = TopTools_IndexedMapOfShape(), TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(copiers[-1].Shape(), TopAbs_FACE, fm)
+        TopExp.MapShapes_s(raw, TopAbs_FACE, rm)
+        # Only what the tidy-up broke: an imported body can bring a bad face
+        # of its own along, and keeping `raw` would not mend it.
+        idx = [i for i in (fm.FindIndex(f) for f in bad) if analyzer(rm.FindKey(i)).IsValid()]
+        if idx and not broken_walls:
+            broken_walls.append((report["merge_old"], idx))
+        return bool(idx)
+
+    last = None
+    retry = True
+    broken_walls = []  # (merge_old, face indices) of the first merge that broke a face in place
+    if merge_old:
+        try:
+            cleaned, report = attempt(True)
+            last = (cleaned, copiers[-1])
+            risky[0] = report["merged_old"]
+            if sound(cleaned, report):
+                return _carry_face_memos(raw, copiers[-1], cleaned)
+            retry = report["merged_old"]
+        except Exception:
+            risky[0] = True
+    if retry:
+        try:
+            local, report = attempt(False)
+            last = (local, copiers[-1])
+            if sound(local, report):
+                return _carry_face_memos(raw, copiers[-1], local)
+        except Exception:
+            pass
+    if broken_walls:
+        # The same merge with the faces it broke kept out of it: on the native
+        # plate, 19 valid faces (one seam left around the hole's wall) instead
+        # of the 29 of the untidied boolean.
+        try:
+            walled, report = attempt(*broken_walls[0])
+            last = (walled, copiers[-1])
+            if sound(walled, report):
+                return _carry_face_memos(raw, copiers[-1], walled)
+        except Exception:
+            pass
+    if last is None or _note_valid(raw, analyzer(raw).IsValid()):
+        return raw
+    if outcome is not None:
+        outcome["broken"] = True  # neither tidy-up sound, and the boolean itself invalid
+    return _carry_face_memos(raw, last[1], last[0])
+
+
+def _carry_face_memos(raw, copier, shape):
+    """`shape`, after handing the faces of `copier`'s copy what the per-face
+    memos (`_face_fp`, `_face_width`, keyed by TShape) already know about the
+    faces of `raw` they are copies of. Without it every face of the body
+    was a stranger after every edit: each fingerprint is a surface
+    integration (~137 us), 0.6 s of a 15 s native document and seconds on a
+    14,000-face import."""
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+
+    try:
+        if len(_FP_MEMO) > 200_000 or len(_WIDTH_MEMO) > 200_000:
+            return shape  # the memos are about to be cleared anyway
+        ex = TopExp_Explorer(raw, TopAbs_FACE)
+        while ex.More():
+            f = ex.Current()
+            k = f.TShape()
+            fp, width = _FP_MEMO.get(k), _WIDTH_MEMO.get(k)
+            if fp is not None or width is not None:
+                c = copier.ModifiedShape(f).TShape()
+                if fp is not None:
+                    _FP_MEMO[c] = fp
+                if width is not None:
+                    _WIDTH_MEMO[c] = width
+            ex.Next()
+    except Exception:
+        pass  # only a cache
+    return shape
+
+
+def _serial_bool(base, tool, kind, new="tool", keep=frozenset(), tidy=True):
     """A boolean (kind = "fuse" | "cut" | "common") forced SERIAL.
+
+    `tidy=False` skips the tidy-up and its validity checks: for a trial whose
+    only use is the volume it reads (a tidy-up never moves a volume).
+
+    `new` names the side that is the NEW geometry, the side whose faces the
+    tidy-up may merge into the other's (`_tidy_boolean_local`): "tool" when
+    `base` is the body, "base" when the body is the tool (a join fuses the
+    body INTO the extruded solid).
 
     build123d's `+`/`-`/`&` hardcode `SetRunParallel(True)`, but OCCT's parallel BOP is
     pathologically slow — ~5-6x — when the tool is MANY small disjoint solids, e.g.
@@ -12545,18 +17885,25 @@ def _serial_bool(base, tool, kind):
     op.Build()
     raw = op.Shape()
     shape = raw
+    if not tidy:
+        return Compound(shape)
     # UnifySameDomain works on a COPY. When it throws ("Courbes non jointives")
     # it has already rewritten some of the edges it was handed, and the raw
     # result shares those edges with the input bodies: field report 995a4717's
     # cut came back with two wall faces spanning 8.38 rad and invalid, and the
     # body BEFORE the cut was damaged with it. The copy costs about two thirds
     # of the unify itself (6 ms against 9 ms on a 406-face body).
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
-    up = ShapeUpgrade_UnifySameDomain(BRepBuilderAPI_Copy(raw, True, False).Shape(), True, True, True)
-    up.AllowInternalEdges(False)
+    #
+    # The tidy-up merges only what the boolean touched (`_tidy_boolean_local`,
+    # identical to the whole-body pass on native bodies). The whole-body pass
+    # re-merged an imported body's deliberately unmerged facets on every join,
+    # came out invalid, and so cost two full validity checks to end on the
+    # untidied result: 5.6 s of an 8.3 s sketch join on Thomas's phone case.
     try:
-        up.Build()
-        cleaned = up.Shape()
+        bodies = [base.wrapped]
+        added = [t.wrapped for t in (tool if isinstance(tool, (list, tuple)) else [tool])]
+        if new == "base":
+            bodies, added = added, bodies
         # UnifySameDomain is a TIDY-UP, and it is not allowed to cost us a valid
         # solid. It can RETURN SUCCESSFULLY and hand back a broken shape: on a
         # user's part (Shroud.sindri, feature f12 — a 360-degree revolve cut) it
@@ -12572,7 +17919,8 @@ def _serial_bool(base, tool, kind):
         # cleanup there would change results for no reason. Validate CLEANED
         # first: when it is valid the old truth table always selected it, so the
         # expensive raw check is needed only when cleanup actually looks broken.
-        shape = _validated_boolean_cleanup(raw, cleaned, BRepCheck_Analyzer)
+        shape = _tidy_and_check(
+            raw, lambda c: _bool_provenance(op, raw, bodies, added, c), _parallel_analyzer, keep)
     except Exception:
         pass  # keep the un-cleaned result rather than fail the whole boolean
     return Compound(shape)
@@ -12730,8 +18078,14 @@ def _boolean_into_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_
         # in a body stays out, since this join keeps every piece it is given.
         parts = [seen[id(b)] if touching_only else b["shape"] for b in hits]
         merged = solid
+        # A face with a colour of its own (a flat text's glyph) is not merged
+        # back into the face it was printed on.
+        keep_faces = frozenset(k for b in hits for k in (b.get("_faceSlots") or ()))
         for sh in parts:
-            merged = _serial_bool(merged, _as_compound(sh), "fuse")  # serial: parallel BOP is ~5x slower for many-glyph tools
+            # serial: parallel BOP is ~5x slower for many-glyph tools. The body
+            # is the TOOL here, so the extruded side is the new geometry.
+            merged = _serial_bool(merged, _as_compound(sh), "fuse", new="base",
+                                  keep=keep_faces)
         # No-op guard: the fused volume should exceed what was already there. If it
         # doesn't, the prism sat entirely inside the body and added no material.
         merged_vol, hit_vol = _try_vol(merged), _sum_hit_vol(parts)
@@ -12761,12 +18115,23 @@ def _boolean_into_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_
         # walls, coincident skins, visible seams at every contact); unify right
         # here so a join yields ONE true solid. Fast no-op on clean results
         # (single right-side-out solid), hard-gated otherwise.
+        # Face colours (a flat text's glyphs, painted faces) are keyed by face
+        # and travel into the joined body, as they do through Split and
+        # Separate: the faces the join did not touch keep their keys. They used
+        # to be dropped here, so a join anywhere on a body uncoloured its text.
+        slots = {}
+        for b in hits:
+            slots.update(b.get("_faceSlots") or {})
         if touching_only:
             joined = new_body(_unify_body(merged, drop_debris=False), name)
+            if slots:
+                joined["_faceSlots"] = slots
             _keep_join_pieces(diag, feature_id, joined, parts, any(b.get("_intact") for b in hits))
             return
         left_out = []
         joined = new_body(_unify_body(merged, dropped=left_out), name)
+        if slots:
+            joined["_faceSlots"] = slots
         # The prism is new geometry, so every solid of it is the user's. A hit
         # body can go whole: its box overlapping the prism's is enough to be
         # fused in, touching it is not.
@@ -12786,7 +18151,8 @@ def _boolean_into_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_
             # face; the gate is there so a caller that discards diagnostics
             # (previews, exports) pays nothing at all.
             voids_before = _void_count(b["shape"]) if diag is not None else None
-            newshape = _serial_bool(_as_compound(b["shape"]), solid, "cut")
+            newshape = _serial_bool(_as_compound(b["shape"]), solid, "cut",
+                                    keep=frozenset(b.get("_faceSlots") or ()))
             after = _try_vol(newshape)
             results.append((b, newshape))
             if before is not None and after is not None:
@@ -12846,7 +18212,8 @@ def _boolean_into_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_
             )
         results = []
         for b in hits:
-            newshape = _serial_bool(_as_compound(b["shape"]), solid, "common")
+            newshape = _serial_bool(_as_compound(b["shape"]), solid, "common",
+                                    keep=frozenset(b.get("_faceSlots") or ()))
             v = _try_vol(newshape)
             if v is not None and v < eps(_try_vol(b["shape"])):
                 raise ValueError(
@@ -12880,7 +18247,7 @@ def _cut_only_hidden(bodies, solid, hidden, eps, diag, feature_id):
                 or not _bbox_overlap(b["shape"], solid)):
             continue
         before = _try_vol(b["shape"])
-        after = _try_vol(_serial_bool(_as_compound(b["shape"]), solid, "cut"))
+        after = _try_vol(_serial_bool(_as_compound(b["shape"]), solid, "cut", tidy=False))
         if before is not None and after is not None and before - after >= eps:
             reached.append(b)
     if not reached:
@@ -13275,6 +18642,60 @@ _SPLIT_SLIVER = 1e-3  # mm
 # screen that stops that one before the kernel ever sees it.
 _SPLIT_VOLUME_REL_TOL = 1e-4
 
+# ...but an imported part is only as exact as its tolerance, and cutting it
+# moves its volume by up to about tolerance x cut area: the cut re-resolves the
+# loose edges it crosses. 1e-4 alone refused 23 of the 112 mesh-eval cases as
+# "damaged" (2026-11-21), a rotated 40 mm plate with one hole among them, all
+# valid parts the splitter had cut cleanly, off by 0.01% to 0.2%. Over every
+# case, those came to at most 7.4 x tolerance x cut area; the real failures
+# (a piece lost, material doubled) to 2,500 x or more, because they lose half
+# the part or have no cut face at all. 10x sits between, and the cap keeps a
+# part whose tolerance is huge from waving a doubled half through.
+_SPLIT_VOLUME_TOL_FACTOR = 10.0
+_SPLIT_VOLUME_TOL_CAP = 0.01
+
+
+def _split_volume_slack(w, v_in, pieces):
+    """How far the pieces' volumes may sum from the part's `v_in` and still be
+    a cut (_SPLIT_VOLUME_TOL_FACTOR)."""
+    floor = max(1e-6, _SPLIT_VOLUME_REL_TOL * v_in)
+    if len(pieces) < 2:
+        return floor
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    from OCP.ShapeAnalysis import ShapeAnalysis_ShapeTolerance
+
+    def area(s):
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(s, props)
+        return props.Mass()
+
+    # The cut adds its section twice, once to each side.
+    section = (sum(area(p) for p in pieces) - area(w)) / 2
+    tol = ShapeAnalysis_ShapeTolerance().Tolerance(w, 1)
+    if section <= 0 or tol <= 0:
+        return floor
+    return max(floor, min(_SPLIT_VOLUME_TOL_FACTOR * tol * section,
+                          _SPLIT_VOLUME_TOL_CAP * v_in))
+
+
+def _flat_piece(p):
+    """A solid piece of a cut that is thinner than _SPLIT_SLIVER all over: no
+    material, just a face lying in the plane twice.
+
+    Field case, 2026-11-22: a split on the plane of an imported case's back
+    panel top face returned the real piece plus a solid of volume 1e-19 whose
+    180 faces were that top face, both ways round. Kept, it sat in the body on
+    top of the real face, and a Press/Pull on the panel then refused as an
+    ambiguous face reference (two faces, same place, same area)."""
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    props = GProp_GProps()
+    BRepGProp.SurfaceProperties_s(p, props)
+    # A slab of thickness t has volume ~ t x half its surface area.
+    return abs(_solid_volume(p)) <= _SPLIT_SLIVER * props.Mass() / 2
+
 
 def _split_is_legacy(f):
     """A split saved before the Split Body panel, which always writes `offset`
@@ -13667,6 +19088,8 @@ def _split_body(shape, plane, tool):
             up, down = _shell_sides(res, frame)
         elif w.ShapeType() == TopAbs_SOLID:
             for p in _split_parts(res):
+                if p.ShapeType() == TopAbs_SOLID and _flat_piece(p):
+                    continue  # no material: a face lying in the plane (_flat_piece)
                 # Centre of mass, the rule build123d's split() used, so a body
                 # that split cleanly before sorts its pieces exactly as it did.
                 c = _wrap_topods(p).center()
@@ -13685,7 +19108,7 @@ def _split_body(shape, plane, tool):
         if w.ShapeType() == TopAbs_SOLID:
             v_in = abs(_solid_volume(w))
             v_out = sum(abs(_solid_volume(p)) for p in up + down)
-            if abs(v_in - v_out) > max(1e-6, _SPLIT_VOLUME_REL_TOL * v_in):
+            if abs(v_in - v_out) > _split_volume_slack(w, v_in, up + down):
                 out["damaged"] += 1
                 put(w, lo, hi, whole=True)
                 continue
@@ -14380,9 +19803,13 @@ def _do_combine(f, bodies, find_body, diag=None):
     # exactly the shape class where OCCT's parallel BOP is ~5x slower than
     # serial (see _serial_bool). Same UnifySameDomain clean, same result.
     kind = {"join": "fuse", "cut": "cut", "intersect": "common"}[op]
+    # A face with a colour of its own (a flat text's glyph) is not merged back
+    # into the face it was printed on.
+    slots = frozenset(k for b in [target] + (tools if op == "join" else [])
+                      for k in (b.get("_faceSlots") or ()))
     for t in tools:
         tool = _as_seen(t) if keep else t["shape"]
-        shape = _serial_bool(_as_compound(shape), _as_compound(tool), kind)
+        shape = _serial_bool(_as_compound(shape), _as_compound(tool), kind, keep=slots)
     # No-op / destructive guards, same volume-eps convention as
     # _boolean_into_bodies. Only the SILENT failure modes raise: a Cut that
     # removed nothing still consumes the tools (the user loses bodies and gains
@@ -14468,40 +19895,255 @@ def _simplify_mesh(shape, tol_deg):
     (OCCT UnifySameDomain with a widened angular tolerance). Recovers planar faces
     from imperfect/dense meshes and tames facet count. NOTE: this COARSENS curved
     regions (a faceted cylinder becomes coarser planar strips) — it does not
-    reconstruct true smooth surfaces; that's RANSAC surface fitting (deferred)."""
+    reconstruct true smooth surfaces; that's RANSAC surface fitting (deferred).
+
+    Guarded the `_unify_if_valid` way (M2, D9): UnifySameDomain segfaults on an
+    invalid input rather than raising, and can return SUCCESS with an invalid
+    solid, so an invalid input is returned as it is and so is the input when
+    the merge leaves an invalid result."""
     import math
+    from OCP.BRepCheck import BRepCheck_Analyzer
     from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 
+    if not BRepCheck_Analyzer(shape.wrapped).IsValid():
+        return shape
     up = ShapeUpgrade_UnifySameDomain(shape.wrapped, True, True, True)
     if tol_deg and tol_deg > 0:
         up.SetAngularTolerance(math.radians(tol_deg))
     up.Build()
-    return _wrap_topods(up.Shape()) or shape
+    out = _wrap_topods(up.Shape())
+    if out is None or not BRepCheck_Analyzer(out.wrapped).IsValid():
+        return shape
+    return out
 
 
-def _shell(shape, thickness, openings):
+# A Shell on an IMPORTED body past this many faces runs its kernel offset in a
+# throwaway process (`_shell_offset`). Every Shell that took the worker down or
+# hung in the edit batteries was on a faceted import far past it (segfaults at
+# 729, 1,304 and 1,557 faces; hangs of 300 to 450 s at 761 to 13,022), and the
+# fork costs a cold interpreter: at 60 faces it put that on a 0.1 s Shell of an
+# imported 78-face part whose surfaces were all recognised. A body made here
+# (`_carries_import_tolerance` false) keeps the in-process call at any size:
+# review 2026-11-22 measured a native 1,206-face plate whose 0.3 mm Shell
+# builds in 29.5 s in-process refused at the 20 s deadline, and a native
+# 306-face one paying 1.8 s for the fork.
+# A HEURISTIC: a smaller import that crashes BRepOffset still takes the worker
+# down, as before; server.py's out-of-process worker is the backstop.
+_SHELL_SANDBOX_MAX_FACES = 300
+_SHELL_SANDBOX_TIMEOUT = 20.0
+_SHELL_SANDBOX_CACHE = {}
+_SHELL_SANDBOX_CACHE_MAX = 8
+# Kernel codes that say the SHAPE defeats the offset, not the wall: Thomas's
+# phone case, thingi-972830 and thingi-1437919 all fail with this one at a 1 mm
+# and at a 0.2 mm wall, where a wall really too thick (a 10 mm box at 6 mm)
+# reads BRepOffset_UnknownError.
+_SHELL_SHAPE_ERRORS = frozenset({"BRepOffset_CannotFuseVertices"})
+
+
+class _ShellUnsafe(ValueError):
+    """The sandboxed Shell crashed or ran out of time: said as it is, never
+    re-worded as "the wall is too thick"."""
+
+
+def _shell_kernel(shape, amt, openings):
+    """The one kernel call of a Shell: build123d's offset, the opening faces
+    removed (none = the inward core of a closed hollow)."""
+    if openings:
+        return offset(shape, amount=amt, openings=list(openings), kind=Kind.INTERSECTION)
+    return offset(shape, amount=amt, kind=Kind.INTERSECTION)
+
+
+def _shell_offset(shape, amt, openings, thickness):
+    """`_shell_kernel`, with its kernel call in a throwaway process when the
+    body is an import (`_carries_import_tolerance`) past
+    `_SHELL_SANDBOX_MAX_FACES` faces. BRepOffset on faceted import bodies
+    SEGFAULTS (edit battery 1: enclosure-0002, mixed-0001, thingi-153948, the
+    worker gone) or runs for minutes (Thomas's phone case > 400 s, thingi-447330
+    > 300 s) where the user waits on a frozen app.
+
+    Only the kernel call moves: build123d's own `offset()` runs here as it
+    always does, with `Solid.offset_3d` swapped for one whose
+    BRepOffsetAPI_MakeThickSolid runs in `shell_sandbox` (OCP only, a 0.3 s
+    start where `import builder` was 1.65 s) and comes back as binary BREP
+    (exact). So the fix-up, the compound and the result type are the worker's
+    own, and a Shell that works costs one light start, not two runs. Crash or
+    deadline: `_ShellUnsafe`, in words, the body untouched. A raise in the
+    child raises here (RuntimeError carrying the kernel's code). Results are
+    cached by exact input, so a rebuild does not fork again."""
+    try:
+        n_faces = len(shape.faces())
+    except Exception:
+        n_faces = 0
+    if n_faces <= _SHELL_SANDBOX_MAX_FACES or not _carries_import_tolerance(shape):
+        return _shell_kernel(shape, amt, openings)
+    from build123d import Solid as _Solid
+
+    unsafe = _ShellUnsafe(
+        f"Shell with a wall of {abs(thickness):g}mm did not finish: I tried it in a "
+        "sandbox first and the geometry kernel crashed or was still running after "
+        f"{_SHELL_SANDBOX_TIMEOUT:g}s, so it was never run on your model. A thinner "
+        "wall or another face to open may work.")
+    joins = {Kind.ARC: "GeomAbs_Arc", Kind.INTERSECTION: "GeomAbs_Intersection"}
+
+    def remote(self, openings, thickness, tolerance=0.0001, kind=Kind.ARC):
+        # Mixin3D.offset_3d with its kernel call in the sandbox; the rest as is.
+        if kind not in joins:
+            raise ValueError("Kind.TANGENT not supported")
+        raw = _shell_sandbox_solid(self, list(openings) if openings else [], thickness,
+                                   tolerance, joins[kind], unsafe)
+        out = self.__class__.cast(raw)
+        if out.volume < 0:
+            out.wrapped.Reverse()
+        return out
+
+    had = "offset_3d" in _Solid.__dict__
+    saved = _Solid.__dict__.get("offset_3d")
+    _Solid.offset_3d = remote
+    try:
+        return _shell_kernel(shape, amt, openings)
+    finally:
+        if had:
+            _Solid.offset_3d = saved
+        else:
+            del _Solid.offset_3d
+
+
+def _shell_sandbox_solid(solid, openings, amt, tol, join, unsafe):
+    """One solid's kernel offset from `shell_sandbox`, as a TopoDS_Shape; the
+    child's own raise as RuntimeError(kernel code); `unsafe` raised when it
+    crashed, hung or could not be asked."""
+    import geomstore
+
+    try:
+        data = geomstore.serialize_shape(solid)
+        faces = list(solid.faces())
+        idxs = []
+        for o in openings:
+            k = next((i for i, c in enumerate(faces) if c.wrapped.IsSame(o.wrapped)), None)
+            if k is None:
+                raise unsafe
+            idxs.append(k)
+    except _ShellUnsafe:
+        raise
+    except Exception:
+        raise unsafe from None
+    digest = hashlib.sha1(data).hexdigest()
+    key = (digest, tuple(idxs), round(float(amt), 9), float(tol), join)
+    hit = _SHELL_SANDBOX_CACHE.get(key)
+    if hit is None:
+        hit = _shell_sandbox_run(data, idxs, amt, tol, join)
+        if len(_SHELL_SANDBOX_CACHE) >= _SHELL_SANDBOX_CACHE_MAX:
+            _SHELL_SANDBOX_CACHE.clear()
+        _SHELL_SANDBOX_CACHE[key] = hit
+    verdict, payload = hit
+    if verdict == "pass":
+        return geomstore.deserialize_shape(payload)
+    if verdict == "raise":
+        raise RuntimeError(payload or "offset")
+    raise unsafe
+
+
+def _shell_sandbox_run(data, idxs, amt, tol, join):
+    """("pass", BREP bytes) | ("raise", kind) | ("unsafe", None), from one child
+    run under `_SHELL_SANDBOX_TIMEOUT`, ticking the worker's heartbeat while it
+    waits (the `_probe_offsets` protocol: feed and drain from threads)."""
+    import subprocess
+    import threading
+
+    recipe = json.dumps({"brep": base64.b64encode(data).decode("ascii"),
+                         "openings": idxs, "amt": float(amt), "tol": float(tol), "join": join})
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import shell_sandbox; shell_sandbox.main()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, cwd=os.path.dirname(os.path.abspath(__file__)),
+        )
+    except Exception:
+        return ("unsafe", None)
+    lines = []
+
+    def _feed():
+        try:
+            proc.stdin.write(recipe)
+            proc.stdin.close()
+        except Exception:
+            pass
+
+    def _drain():
+        try:
+            for line in proc.stdout:
+                lines.append(line)
+        except Exception:
+            pass
+
+    threading.Thread(target=_feed, daemon=True).start()
+    reader = threading.Thread(target=_drain, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + _SHELL_SANDBOX_TIMEOUT
+    try:
+        while True:
+            try:
+                proc.wait(timeout=_OFFSET_PROBE_TICK)
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    proc.kill()
+                    proc.wait()
+                    break
+                progress_tick(keep_index=True)
+    except Exception:
+        pass
+    reader.join(timeout=5.0)
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if "done" in rec:
+            if rec.get("ok") and rec.get("brep"):
+                try:
+                    return ("pass", base64.b64decode(rec["brep"]))
+                except Exception:
+                    return ("unsafe", None)
+            if rec.get("raised"):
+                return ("raise", rec.get("kind"))
+    return ("unsafe", None)
+
+
+def _shell(shape, thickness, openings, keep=frozenset()):
     """Hollow a solid to a wall `thickness`, removing `openings` faces (empty =
-    a fully closed hollow). Sharp corners use the Intersection join."""
+    a fully closed hollow). Sharp corners use the Intersection join. `keep`:
+    fingerprints of faces the closed hollow's tidy-up leaves as they are."""
     amt = -abs(thickness)  # negative = hollow inward
     try:
         if openings:
-            out = offset(shape, amount=amt, openings=list(openings), kind=Kind.INTERSECTION)
+            out = _shell_offset(shape, amt, openings, thickness)
         else:
             # With no opening the kernel's offset is the inward-offset CORE, a
             # shrunken copy of the body. The closed hollow is the body minus
             # that core: one solid per input solid, each with an inner shell
             # bounding the sealed cavity.
-            core = offset(shape, amount=amt, kind=Kind.INTERSECTION)
+            core = _shell_offset(shape, amt, [], thickness)
             if core.volume <= 1e-9 * max(1.0, abs(shape.volume)):
                 # walls that meet in the middle leave no cavity at all
                 raise ValueError("no cavity left inside the walls")
-            out = shape - core
+            out = _tidied_bool(shape, core, "cut", keep)
+    except _ShellUnsafe:
+        raise
     except Exception as ex:
+        if str(ex) in _SHELL_SHAPE_ERRORS:
+            # The sandbox read the kernel's own code: not the wall's fault.
+            raise ValueError(
+                f"Shell with a wall of {abs(thickness):g}mm failed on this shape: the "
+                "geometry kernel could not join its inner walls where they meet. On "
+                "the bodies measured this fails at every thickness (0.2 mm too), so "
+                "a thinner wall is unlikely to help; opening a different face may."
+            ) from None
         # A wall thicker than the solid's own narrowest span has nowhere to go;
         # OCCT surfaces that as a bare RuntimeError, which told the user nothing
         # about the one number they need to change.
         raise ValueError(
-            f"Shell failed with a wall of {abs(thickness):g}mm — this is usually "
+            f"Shell failed with a wall of {abs(thickness):g}mm: this is usually "
             "thicker than the body's narrowest span; try a smaller thickness. "
             f"[{type(ex).__name__}]"
         )
@@ -14516,6 +20158,31 @@ def _shell(shape, thickness, openings):
             "rim blends smoothly into the faces around it (a fillet, a rounded "
             "sketch corner, the flat side of a slot). Shell first and round the "
             "edges afterwards, or open a face with sharp edges."
+        )
+    # The offset can also hand back walls that are not a solid at all (an
+    # imported box, edit battery 2026-11-22: 19 faces, no solid, volume 0) or a
+    # solid BRepCheck calls broken, with no error, so the feature went green
+    # and the next edit failed on it. Refused only when the body going in was
+    # sound: an already-broken body is a different problem.
+    from OCP.BRepCheck import BRepCheck_Analyzer
+
+    broken = not out.solids() or not BRepCheck_Analyzer(out.wrapped).IsValid()
+    # ...or a valid solid with almost nothing in it (recognition check 3: an
+    # imported mixed-0001 shelled at 1 mm kept 0.28 mm3 of 12,769, where the
+    # native part keeps 4,984). The walls hold about the kept surface times
+    # the wall; under 1% of that (or of the body) is not a shell.
+    if not broken and openings:
+        try:
+            kept = abs(shape.area) - sum(abs(f.area) for f in openings)
+            floor = 0.01 * min(abs(shape.volume), max(kept, 0.0) * abs(thickness))
+            broken = abs(out.volume) < floor
+        except Exception:
+            pass
+    if broken and BRepCheck_Analyzer(shape.wrapped).IsValid():
+        raise ValueError(
+            f"Shell with a wall of {abs(thickness):g}mm came back broken: the kernel "
+            "could not build closed walls around this shape. Try a smaller "
+            "thickness or open a different face."
         )
     return out
 
@@ -14553,7 +20220,8 @@ def _fuse_pattern_cells(cells):
         return _as_compound(cells)
     result = cells[0]
     for cell in cells[1:]:
-        result = result + cell
+        # Every cell is a moved copy of the same tidied shape.
+        result = _tidied_bool(result, cell, "fuse", copies=True, refuse_broken=_PATTERN_BROKEN)
     return result
 
 
@@ -14663,6 +20331,243 @@ _FACETED_CURVE_REFUSAL = (
 )
 
 
+# Said when the kernel's own boolean came back invalid on a sound body (see
+# `_tidied_bool`'s refuse_broken).
+_PP_BROKEN_BOOLEAN = (
+    "Press/Pull came back broken: the geometry kernel could not apply this push "
+    "to the body, so I left the body as it was. A smaller distance or another "
+    "face may work."
+)
+
+
+# (the TopoDS shape a Press/Pull returned, its volume): a chain of Press/Pulls
+# on one body measures each result once, not twice.
+_PP_LAST_VOLUME = None
+
+
+def _refuse_more_than_the_prisms(part, out, prisms, plain=False, pushed=None):
+    """Refuse a Press/Pull whose boolean changed the volume by more than its
+    prisms hold. Adding a prism adds at most its volume and cutting one
+    removes at most its volume, so anything above that is a broken result,
+    whatever the kernel said: on Thomas's phone case a -0.5 mm push of the
+    back panel (at most 4,486 mm³) came back with no error, an invalid body
+    and the WHOLE volume gone (-20,666 mm³), and the feature went green. One
+    volume per shape, no validity check: 0.1 s on a 14,000-face body, and
+    the body's own volume is usually the one the previous Press/Pull on it
+    measured (`_PP_LAST_VOLUME`)."""
+    global _PP_LAST_VOLUME
+    try:
+        last = _PP_LAST_VOLUME
+        if last is not None and last[0].IsEqual(part.wrapped):
+            before = last[1]
+        else:
+            before = part.volume
+        after = out.volume
+        cap = sum(abs(p.volume) for p in prisms if p is not None)
+    except Exception:
+        return
+    _PP_LAST_VOLUME = (out.wrapped, after)
+    moved = abs(after - before)
+    why = _prism_volume_verdict(moved, cap, before, plain)
+    # GProp's refusal of a plain push on an IMPORT (`pushed`: (face, distance))
+    # is re-judged before it stands (`_prism_push_holds_up`); the pass path
+    # pays nothing.
+    if why is not None and pushed is not None and _prism_push_holds_up(part, out, prisms[0], *pushed):
+        return
+    if why == "much":
+        raise ValueError(
+            f"Press/Pull came back broken: the result changed the volume by "
+            f"{_mm3(moved)} mm³, more than the {_mm3(cap)} mm³ this push can add or "
+            f"remove, so I left the body as it was. A smaller distance or another "
+            f"face may work."
+        )
+    # ...and one that moved almost NOTHING (recognition check 1: the phone
+    # case's back after the Split, -0.05 mm3 of the -4,462 asked, a valid body
+    # and a green chip). Only for a plain push (`plain`: one prism; an up-to
+    # pair can cancel). A prism starts at the face, on the material's own side
+    # for a cut and outside it for a join, so a real push moves a real share of
+    # it; a push that runs out of material moves less (a 1 mm lid pushed 4 mm
+    # into its cavity: a third), never a thousandth.
+    if why == "little":
+        raise ValueError(
+            f"Press/Pull came back with almost nothing changed: the result moved "
+            f"{moved:.3g} mm³ of the {_mm3(cap)} mm³ this push asked for, so I left "
+            f"the body as it was. A smaller distance or another face may work."
+        )
+
+
+def _mm3(v):
+    """A volume for a refusal sentence: 3 significant figures, so a small
+    push does not read "0 mm³" (review 2026-11-23), whole numbers from
+    1,000 up (no "4.46e+03")."""
+    return f"{v:.0f}" if abs(v) >= 1000 else f"{v:.3g}"
+
+
+def _prism_volume_verdict(moved, cap, before, plain):
+    """None when a boolean that moved `moved` mm3 passes the two prism bars
+    (at most the prisms' `cap` mm3, 1% + 1e-6 of the body `before` slack;
+    for a `plain` push at least `_PP_MIN_SHARE` of it), else "much" or
+    "little". The bars of `_refuse_more_than_the_prisms` and
+    `_offset_plane_by_prism`."""
+    if moved > cap * 1.01 + 1e-6 * max(1.0, abs(before)) + 1e-6:
+        return "much"
+    if plain and cap > 1e-6 and moved < _PP_MIN_SHARE * cap:
+        return "little"
+    return None
+
+
+# Linear deflection (mm) of the closed volume measure: the edit battery's
+# volume oracle (tools/mesh_eval/edit_battery.py TESS_DEFLECTION) and G10's.
+_CLOSED_VOLUME_DEFLECTION = 0.002
+
+
+def _closed_volume(shape):
+    """Volume of a tessellation of a COPY of `shape` (linear deflection
+    `_CLOSED_VOLUME_DEFLECTION`, 0.05 rad). BRepMesh meshes each edge once
+    along its 3D curve and both faces share those nodes, so the triangles
+    close where an import's curved patches meet along a chord and BRepGProp's
+    surface integrals do not."""
+    import numpy as np
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+
+    s = BRepBuilderAPI_Copy(getattr(shape, "wrapped", shape)).Shape()
+    BRepMesh_IncrementalMesh(s, _CLOSED_VOLUME_DEFLECTION, False, 0.05, True)
+    vol = 0.0
+    ex = TopExp_Explorer(s, TopAbs_FACE)
+    while ex.More():
+        f = TopoDS.Face_s(ex.Current())
+        ex.Next()
+        loc = TopLoc_Location()
+        tri = BRep_Tool.Triangulation_s(f, loc)
+        if tri is None:
+            raise ValueError("a face did not mesh")  # no closed measure
+        tr = loc.Transformation()
+        pts = np.array([(lambda q: (q.X(), q.Y(), q.Z()))(tri.Node(i).Transformed(tr))
+                        for i in range(1, tri.NbNodes() + 1)])
+        ids = np.array([tri.Triangle(i).Get() for i in range(1, tri.NbTriangles() + 1)]) - 1
+        if f.Orientation() == TopAbs_REVERSED:
+            ids = ids[:, ::-1]
+        q = pts[ids]
+        vol += float(np.einsum("ij,ij->i", q[:, 0], np.cross(q[:, 1], q[:, 2])).sum()) / 6.0
+    return vol
+
+
+def _prism_push_holds_up(part, out, prism, face, d):
+    """Re-judge a prism-bar refusal of a plain push of the planar `face` by
+    `d` (its `prism`): True only when all three hold, so a refusal stands
+    whenever one fails or cannot be measured:
+    - the closed volume (`_closed_volume`) moved what the prism holds, within
+      1% either way (stricter than the bars' 1% + 1e-6 of the body above);
+    - the prism's far cap lies on a face of `out` (the face really went to
+      its new place);
+    - `out` is valid.
+
+    Review 2026-11-23 (major): on an imported body BRepGProp's volume is off
+    where two curved patches meet along a chord, and a boolean that re-trims
+    the faces round the pushed face moves that error by 0.01 to 0.03 mm3
+    (phone case, 868 faces: a +0.02 push of a 9.27 mm2 face read 0.211 mm3
+    against a bar of 0.208; the tessellation moved 0.185474, exactly the
+    prism, and the body was valid). The far cap test is not optional: on the
+    same body a -0.02 push of a 2.96 mm2 face came back with every face where
+    it was (GProp moved 8e-6, rightly "almost nothing") while the
+    tessellation of the rebuilt body moved 0.068 mm3, inside the bars. Only
+    bodies that carry import tolerance (`_carries_import_tolerance`): a
+    native body's GProp is exact, so its refusals stay instant. About 2 s per
+    volume on the phone case."""
+    try:
+        if not _carries_import_tolerance(part):
+            return False
+        cap = abs(prism.volume)
+        if cap <= 1e-9 or not _prism_far_cap_on(out, prism, face, d):
+            return False
+        moved = abs(_closed_volume(out) - _closed_volume(part))
+        if abs(moved - cap) > 0.01 * cap:
+            return False
+        return bool(out.is_valid)
+    except Exception:
+        return False
+
+
+def _prism_far_cap_on(out, prism, face, d):
+    """Does a point well inside the far cap of `prism` (the planar `face`
+    extruded by `d`) lie IN or ON a coplanar face of `out`? After a real push
+    that cap is the moved face (a join) or the new floor (a cut)."""
+    from OCP.BRepClass import BRepClass_FaceClassifier
+    from OCP.gp import gp_Pnt
+    from OCP.TopAbs import TopAbs_IN, TopAbs_ON
+    from OCP.TopoDS import TopoDS
+
+    n, o = face.normal_at(), face.center()
+    cap = next((f for f in prism.faces() if f.geom_type == GeomType.PLANE
+                and abs(abs(f.normal_at().dot(n)) - 1.0) < 1e-9
+                and abs((f.center() - o).dot(n) - d) < 1e-6), None)
+    p = _face_interior_point(cap) if cap is not None else None
+    if p is None:
+        return False
+    for g in out.faces():
+        if g.geom_type != GeomType.PLANE:
+            continue
+        gn = g.normal_at()
+        if abs(abs(gn.dot(n)) - 1.0) > 1e-9 or abs((p - g.center()).dot(gn)) > 1e-5:
+            continue
+        st = BRepClass_FaceClassifier(TopoDS.Face_s(g.wrapped), gp_Pnt(p.X, p.Y, p.Z), 1e-5).State()
+        if st in (TopAbs_IN, TopAbs_ON):
+            return True
+    return False
+
+
+# A plain Press/Pull must move at least this share of its prism's volume (see
+# `_refuse_more_than_the_prisms`).
+_PP_MIN_SHARE = 1e-3
+
+
+# A Press/Pull on a face that only rule D let through must move at least this
+# share of its prism's volume (see `_refuse_a_freed_facet_result`).
+_FACET_FREED_MIN_SHARE = 0.5
+
+
+def _refuse_a_freed_facet_result(part, out, prisms, plain):
+    """Give the old facet refusal back when a face that ONLY rule D freed
+    (the screen before it refused it) presses into a broken or empty result.
+
+    Rule D frees design faces beside unrecognised strips, and on most of them
+    the push lands on area x d (8 freed Press/Pulls on the battery cases, all
+    within 2%). On Thomas's phone case it also freed the 8,923 mm2 floor, and
+    a -0.5 push there came back as a VALID body that had moved -0.05 mm3 of
+    the -4,462 asked (after the Split), or as an invalid one with the whole
+    volume gone (as imported): a green chip on an edit that did nothing, where
+    the old screen had refused it in words. `_refuse_more_than_the_prisms`
+    catches too much change, not too little.
+
+    So for these faces only: the result must pass BRepCheck and keep a solid,
+    and a plain push (`plain`, no up-to plane: there an add and a cut can
+    cancel) must move at least _FACET_FREED_MIN_SHARE of its prisms' volume.
+    The prism of a pushed cap sits wholly outside (or inside) the material
+    beside it, so a real push moves all of it; half is wide of every freed
+    face measured and four decades above the case's 1e-5. Otherwise the old
+    refusal stands. A check that throws refuses too: the face WAS refused
+    before rule D."""
+    try:
+        from OCP.BRepCheck import BRepCheck_Analyzer
+
+        ok = bool(out.solids()) and BRepCheck_Analyzer(out.wrapped).IsValid()
+        if ok and plain:
+            last = _PP_LAST_VOLUME
+            after = last[1] if last is not None and last[0].IsEqual(out.wrapped) else out.volume
+            cap = sum(abs(p.volume) for p in prisms if p is not None)
+            ok = abs(after - part.volume) >= _FACET_FREED_MIN_SHARE * cap
+    except Exception:
+        ok = False
+    if not ok:
+        raise ValueError(_FACETED_CURVE_REFUSAL)
+
+
 # A dihedral below this reads as a TANGENT join, not as a tessellation step, and
 # the face stays editable. Measured on a box whose r=2 top fillets are tangent to
 # the cap they are picked with: the two normals at their shared edge are
@@ -14680,10 +20585,36 @@ _FACET_TANGENT_DEG = 0.05
 _FACET_STRIP_DEG = 45.0
 _FACET_STRIP_MIN = 2
 
+# Rule D (recognition design S2): two narrowings of the WINDOW test only, the
+# strip count above is unchanged. Both measured on Thomas's phone case.
+#
+# D1: a CURVED neighbour is in the window only above this. A fit's tangency
+# residual is not a tessellation step: the case's outer wall (1,253 mm2) met
+# its fitted R 11.4 corner cylinder at 0.06 degrees and refused. On that body
+# plane-to-plane edges never fall below 0.2 degrees, plane-to-curved edges put
+# 14 in 0.05 to 0.2 (all fit residuals); the real tessellation minimum is still
+# the 2.014 of the docstring.
+_FACET_CURVED_TANGENT_DEG = 0.2
 
-def _facet_of_an_unrecognised_curve(part, faces):
+# D2: an in-window neighbour counts only if its area x this is at least the
+# face's own area. A facet's shallow neighbours are its PEERS (same curve, same
+# chord length); a design face beside a faceted fillet is tens to thousands of
+# times larger (the case's floor, 8,923 mm2, against strips of 0.2 to 22 mm2).
+# 0 turns D2 off.
+_FACET_PEER_AREA = 20
+
+# Under D2, a neighbour whose area is under b_v x its own perimeter is a SLIVER
+# and does not vote either way: it neither counts as a peer nor shows that the
+# face has none (crit-reg 11: on polargraph 84914 D2 alone freed slivers whose
+# only shallow neighbours were smaller slivers). A face whose only in-window
+# neighbours are slivers keeps the old answer and refuses.
+
+
+def _facet_of_an_unrecognised_curve(part, faces, old_rule=False):
     """The first face in `faces` that is one FACET of a curve nobody recognised,
-    or None if every one of them is a real face.
+    or None if every one of them is a real face. `old_rule=True` is the screen
+    before rule D (no curved floor, no peer test): `_press_pull` asks it to
+    learn whether rule D ALONE freed a face (`_refuse_a_freed_facet_result`).
 
     The test is local and purely geometric: the face is a PLANE, and somewhere
     along its boundary it meets a neighbour at a TESSELLATION dihedral —
@@ -14731,6 +20662,14 @@ def _facet_of_an_unrecognised_curve(part, faces):
     faceted fillet the fitter did not recognise (4 walls of a box with
     unrecognised top fillets), which presses like any wall.
 
+    RULE D narrows the window, never the strip count. A curved neighbour is in
+    the window only above _FACET_CURVED_TANGENT_DEG (a fit's tangency residual
+    is not a facet step), and the in-window neighbours must include a PEER:
+    one whose area x _FACET_PEER_AREA reaches the face's own. A cap or floor
+    beside the strips of an unrecognised fillet is tens to thousands of times
+    larger than they are, so it presses; a facet's shallow neighbours are its
+    equals, so it still refuses. Slivers (area under b_v x perimeter) abstain.
+
     Fails open (returns None on any error): this is a screen in front of OCCT,
     not a correctness gate, and the facet-area check behind it is still there.
     """
@@ -14738,17 +20677,67 @@ def _facet_of_an_unrecognised_curve(part, faces):
         planar = [f for f in faces if f.geom_type == GeomType.PLANE]
         if not planar:
             return None
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.GeomAbs import GeomAbs_SurfaceType
+        from OCP.TopoDS import TopoDS
+
         flat = math.radians(_FACET_TANGENT_DEG)
+        peer_k = 0 if old_rule else _FACET_PEER_AREA
+        flat_curved = flat if old_rule else max(flat, math.radians(_FACET_CURVED_TANGENT_DEG))
         sharp = math.radians(FIT_SHARP_DEG)
         strip = math.radians(_FACET_STRIP_DEG)
         emap = _edge_face_map(part)
+        sizes = {}  # TShape hash -> [(face, area, perimeter)]
+        bv = None
+
+        def size(o):
+            for s, a, p in sizes.get(o.__hash__(), ()):
+                if s.IsSame(o):
+                    return a, p
+            from OCP.BRepGProp import BRepGProp
+            from OCP.GProp import GProp_GProps
+
+            g = GProp_GProps()
+            BRepGProp.SurfaceProperties_s(o, g)
+            gl = GProp_GProps()
+            BRepGProp.LinearProperties_s(o, gl)
+            sizes.setdefault(o.__hash__(), []).append((o, g.Mass(), gl.Mass()))
+            return g.Mass(), gl.Mass()
+
         for f in planar:
             in_window = False
+            peer = other_big = False   # D2 votes of the in-window neighbours
             near = []  # distinct neighbours under _FACET_STRIP_DEG
+            fa = None
             for other, angle in _neighbour_dihedrals(f, emap):
-                in_window = in_window or flat < angle < sharp
                 if angle < strip and not any(other.IsSame(o) for o in near):
                     near.append(other)
+                if not angle < sharp:
+                    continue
+                lo = flat
+                if flat_curved > flat and BRepAdaptor_Surface(TopoDS.Face_s(other)).GetType() != \
+                        GeomAbs_SurfaceType.GeomAbs_Plane:
+                    lo = flat_curved
+                if not angle > lo:
+                    continue
+                in_window = True
+                if not peer_k or peer:
+                    continue
+                if fa is None:
+                    fa = size(f.wrapped)[0]
+                    if bv is None:
+                        import import_gate
+
+                        bv = import_gate.bv_of(_bbox_diagonal(part))
+                a, p = size(other)
+                if a < bv * p:
+                    continue   # a sliver abstains
+                if a * peer_k >= fa:
+                    peer = True
+                else:
+                    other_big = True
+            if peer_k and in_window and not peer and other_big:
+                in_window = False   # D2: only non-peer neighbours (slivers abstain)
             if in_window and len(near) >= _FACET_STRIP_MIN:
                 return f
         return None
@@ -14771,29 +20760,49 @@ def _neighbour_dihedrals(f, emap):
     """(neighbour TopoDS_Face, dihedral in radians) across every edge of face
     `f`, both normals read at the MIDPOINT OF THE SHARED EDGE (see
     _facet_of_an_unrecognised_curve for why there). `emap` is _edge_face_map of
-    the body `f` belongs to."""
+    the body `f` belongs to.
+
+    A PLANE's normal is read once, not once per edge: it is the same at every
+    point, bit for bit, and each read re-loads the whole face, so on a face of
+    a mesh body with 3,696 edges the screen took 9.3 s and now takes 0.14 s
+    (every angle identical, measured on 8 faces)."""
     from OCP.TopAbs import TopAbs_EDGE
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopoDS import TopoDS
 
     out = []
+    flat_f = f.geom_type == GeomType.PLANE
+    n0 = None
+    flat = {}  # hash -> [(neighbour, its normal)], planar neighbours only
+
+    def normal_of(other, mid):
+        for shape, n in flat.get(other.__hash__(), ()):
+            if shape.IsEqual(other):  # same face, same orientation
+                return n
+        of = Face(TopoDS.Face_s(other))
+        n = of.normal_at(mid)
+        if of.geom_type == GeomType.PLANE:
+            flat.setdefault(other.__hash__(), []).append((other, n))
+        return n
+
     exp = TopExp_Explorer(f.wrapped, TopAbs_EDGE)
     while exp.More():
         e = exp.Current()
         if emap.Contains(e):
             mid = Edge(TopoDS.Edge_s(e)).position_at(0.5)
-            n0 = f.normal_at(mid)
+            if n0 is None or not flat_f:
+                n0 = f.normal_at(mid)
             for other in _list_shapes(emap.FindFromKey(e)):
                 if other.IsSame(f.wrapped):
                     continue
-                n1 = Face(TopoDS.Face_s(other)).normal_at(mid)
+                n1 = normal_of(other, mid)
                 cosd = max(-1.0, min(1.0, n0.X * n1.X + n0.Y * n1.Y + n0.Z * n1.Z))
                 out.append((other, math.acos(cosd)))
         exp.Next()
     return out
 
 
-def _press_pull(part, face, d, clamp=True, trim=None):
+def _press_pull(part, face, d, clamp=True, trim=None, keep=frozenset()):
     """Push/pull a single solid face by signed distance `d` (mm): +d grows the body
     (boss), -d cuts inward (pocket). `clamp=False` skips the inward-push safety
     cap: the up-to-surface path computes an EXACT distance to a user-chosen
@@ -14831,6 +20840,8 @@ def _press_pull(part, face, d, clamp=True, trim=None):
         # bore gives — which is the "dents instead of resizing" of GH #49.
         if _facet_of_an_unrecognised_curve(part, [face]) is not None:
             raise ValueError(_FACETED_CURVE_REFUSAL)
+        # Rule D alone freed it: its result is checked before it is kept.
+        freed = _facet_of_an_unrecognised_curve(part, [face], old_rule=True) is not None
         # A lone mesh facet (a tiny planar triangle on a dense imported body):
         # reject cleanly rather than extrude a degenerate sliver.
         #
@@ -14852,21 +20863,41 @@ def _press_pull(part, face, d, clamp=True, trim=None):
         dd = _clamp_planar(part, face, d) if clamp else d  # cap an inward push so it can't go through
         if trim is None and abs(dd) < _PP_NO_MOVE:
             return part
+        # `part` is the rebuild's private copy of the body (`_COPY_FIRST`): the
+        # prisms grow from its own face (shared, as the boolean wants: a prism
+        # from a loose copy of the face added nothing on a faceted import), and
+        # the boolean runs on it as it is (private=True). MakePrism writes
+        # pcurves into the face's edges and the boolean raises tolerances, in
+        # place (both halves of a split filleted box, 1.5e-7 -> 0.284 mm).
+        mine, base = part, face
         if trim is None:
-            prism = extrude(face, dd)  # +dd outward (boss), -dd inward (pocket)
-            return (part + prism) if dd > 0 else (part - prism)
+            prism = extrude(base, dd)  # +dd outward (boss), -dd inward (pocket)
+            out = _tidied_bool(mine, prism, "fuse" if dd > 0 else "cut", keep, private=True,
+                               refuse_broken=None if freed else _PP_BROKEN_BOOLEAN)
+            # A face rule D freed has its own, stricter too-little test below,
+            # which gives the facet refusal back.
+            _refuse_more_than_the_prisms(part, out, [prism], plain=not freed,
+                                         pushed=(base, dd))
+            if freed:
+                _refuse_a_freed_facet_result(part, out, [prism], plain=True)
+            return out
         # Up-to: two prisms, one per side of the face. `add` is the material
         # OUTSIDE the body between the face and the target, `cut` the material
         # INSIDE it — a target that crosses the face has both, and the sign of
         # `dd` (measured at one point, the centre) cannot pick between them.
-        add, cut = _prism_to_plane(face, dd, trim[0], trim[1], part)
+        add, cut = _prism_to_plane(base, dd, trim[0], trim[1], part)
         if cut is not None:
-            _refuse_if_cut_deletes_a_solid(part, cut)
-        out = part
+            _refuse_if_cut_deletes_a_solid(mine, cut)
+        out = mine
         if add is not None:
-            out = out + add
+            out = _tidied_bool(out, add, "fuse", keep, private=True,
+                               refuse_broken=None if freed else _PP_BROKEN_BOOLEAN)
         if cut is not None:
-            out = out - cut
+            out = _tidied_bool(out, cut, "cut", keep, private=True,
+                               refuse_broken=None if freed else _PP_BROKEN_BOOLEAN)
+        _refuse_more_than_the_prisms(part, out, [add, cut])
+        if freed:
+            _refuse_a_freed_facet_result(part, out, [add, cut], plain=False)
         return out
     if gt == GeomType.CYLINDER:
         return _offset_face(part, face, _clamp_cylinder(face, d))
@@ -14935,7 +20966,11 @@ def _refuse_if_cut_deletes_a_solid(part, cut, what=None):
         try:
             if not _bbox_overlap(s, cut):
                 continue
-            rem = s - cut
+            # Only its solids and volumes are read, which no tidy-up changes:
+            # skipping it skips a whole-body unify per solid.
+            from build123d import SkipClean
+            with SkipClean():
+                rem = s - cut
         except Exception:
             continue  # a boolean that won't run is not evidence the solid died
         rem_solids = rem.solids()
@@ -17426,7 +23461,7 @@ _OFFSET_PROBE_TIMEOUT = 20.0
 # and 29 s to protect, so the deadline sits where it costs the least.
 _OFFSET_PROBE_TICK = 1.0  # how long the wait below goes between liveness ticks
 # (sha256 of the BREP, ((face index, rounded distance), ...))
-#   -> "pass" | "raise" | "unsafe"
+#   -> "pass" | "raise" | "kernel" | "null" | "unsafe"
 # A DIGEST and not the BREP itself: the value is six bytes and the key was 319.7
 # KiB for a 161-face body, so sixty probes of one face during a drag retained
 # 18.7 MiB of dead string. BOUNDED, because nothing evicted it: one entry per
@@ -17446,9 +23481,9 @@ _OFFSET_PROBE_MAX_FACES = 60
 # What IS stable is that the surrounding surfaces put a face in this class at
 # all, so the sentence says that and no longer claims the amount is irrelevant.
 _OFFSET_PROBE_REFUSAL = (
-    "can't offset this face — tried in a sandbox first, it crashed the geometry "
-    "kernel or was still running after {t:g}s, so it was never run on your "
-    "model. What puts a face in that class is the surfaces AROUND it: a rim "
+    "can't offset this face: I tried it in a sandbox first and it crashed the "
+    "geometry kernel or was still running after {t:g}s, so it was never run on "
+    "your model. What puts a face in that class is the surfaces AROUND it: a rim "
     "chamfer or fillet, a neighbour at a shallow angle such as a draft, or a "
     "wall of an imported solid. A plain straight bore "
     "or boss offsets fine; otherwise move the wall with a sketched cut or join "
@@ -17458,41 +23493,28 @@ _OFFSET_PROBE_REFUSAL = (
 
 def _brep_offset_pass(part, pairs):
     """The BRepOffset Skin-mode pass itself — rung 4's actual work, factored out
-    so `_offset_probe_main` runs the SAME call the worker is about to run.
+    so the probe child (`shell_sandbox.offset_probe_main`) runs the SAME call
+    the worker is about to run.
 
     That sharing is the point: `_probe_blend` records the failure mode where a
     probe answers a slightly different question and refuses a valid operation.
-    Here the child cannot drift, because there is one implementation."""
-    import OCP.BRepOffset as _bro
-    from OCP.GeomAbs import GeomAbs_JoinType
-    from OCP.TopAbs import TopAbs_ShapeEnum
-    from OCP.TopoDS import TopoDS
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeSolid
+    Here the child cannot drift, because there is one implementation: the
+    kernel call itself is `shell_sandbox.offset_faces_kernel` (OCP only), which
+    the probe child (`shell_sandbox.offset_probe_main`) runs too."""
+    import shell_sandbox
 
-    mk = _bro.BRepOffset_MakeOffset()
-    # GeomAbs_Intersection join is what makes a local single-face offset close up
-    # cleanly against the neighbouring faces (the Arc join fails here).
-    mk.Initialize(
-        part.wrapped,
-        0.0,
-        1e-4,
-        _bro.BRepOffset_Mode.BRepOffset_Skin,
-        False,
-        False,
-        GeomAbs_JoinType.GeomAbs_Intersection,
-        False,
-        False,
-    )
-    for face, d in pairs:
-        mk.SetOffsetOnFace(face.wrapped, d)
-    mk.MakeOffsetShape()
-    if not mk.IsDone():
-        raise ValueError("can't offset this face by that amount")
-    sh = mk.Shape()
-    # the offset yields a Shell; wrap it back into a Solid so downstream booleans,
+    try:
+        sh = shell_sandbox.offset_faces_kernel(part.wrapped, [(f.wrapped, d) for f, d in pairs])
+    except shell_sandbox.OffsetNotDone:
+        raise ValueError("can't offset this face by that amount") from None
+    except shell_sandbox.OffsetNull:
+        # IsDone() with NO error and a NULL shape: measured on every face of the
+        # corpus plates prismatic-0000 and -0003 (native and imported). Its own
+        # class, so the probe child can report it and the worker never runs it
+        # again.
+        raise _OffsetNull(_OFFSET_NULL_REFUSAL) from None
+    # the offset yields a Shell, made a Solid there, so downstream booleans,
     # tessellation and export all see a uniform solid.
-    if sh.ShapeType() == TopAbs_ShapeEnum.TopAbs_SHELL:
-        sh = BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(sh)).Solid()
     return Solid(sh)
 
 
@@ -17507,11 +23529,26 @@ def _brep_offset_pass(part, pairs):
 # has been measured to say a different number helps, and builder.py:4240 is the
 # standing rule against telling that particular lie.
 _OFFSET_KERNEL_REFUSAL = (
-    "can't offset this face — the geometry kernel gave up part way through "
+    "can't offset this face: the geometry kernel gave up part way through "
     "and did not say why. What decides that is the surfaces AROUND the face, "
     "not the amount: a rim chamfer or fillet, or a wall of an imported solid, "
     "is the usual reason. Move the wall with a sketched cut or join instead."
 )
+# BRepOffset said it was not done: `_brep_offset_pass`'s literal, word for word
+# (test_smoke pins it there), for a probe that saw it (the amount can help).
+_OFFSET_AMOUNT_REFUSAL = "can't offset this face by that amount"
+# BRepOffset said it was done and handed back NO shape (`_brep_offset_pass`):
+# the whole class that used to segfault the worker.
+_OFFSET_NULL_REFUSAL = (
+    "can't offset this face: the geometry kernel gave up and returned no shape, "
+    "so I left the body as it was. What decides that is the surfaces AROUND the "
+    "face, not the amount: a rim chamfer or fillet, or a wall of an imported "
+    "solid, is the usual reason. Move the wall with a sketched cut or join instead."
+)
+
+
+class _OffsetNull(ValueError):
+    """BRepOffset reported done with a NULL shape: a refusal, never retried."""
 
 
 def _offset_result_reason(part, out, pairs):
@@ -17714,55 +23751,23 @@ def _offset_needs_probing(part, pairs):
         return True  # cannot tell => probe, the safe direction
 
 
-def _offset_probe_main():
-    """Entry point of the offset probe subprocess: `python -c "import builder;
-    builder._offset_probe_main()"` with the recipe as JSON on stdin.
-
-    Prints a `try` line BEFORE the attempt and a `done` line after, the protocol
-    `_bevel_probe_main` uses, and for the same reason: when the kernel takes the
-    process down there is no exception and no traceback, so an unmatched `try` is
-    the only evidence that it died inside MakeOffsetShape rather than in the
-    reader. There is exactly ONE attempt, index 0, because rung 4 is one pass
-    over all pairs by contract — see `_offset_faces`.
-
-    SETUP IS OUTSIDE THE GUARDED BLOCK, and that is load-bearing. It used to sit
-    in the same `try` as the kernel call, so a recipe the child could not
-    deserialise, or a face index it could not resolve, set `raised = True` — the
-    ONE verdict that tells the parent "BRepOffset refused honestly, go ahead and
-    run it for real". A probe that learned nothing was handing out permission to
-    run the unprobed call on the user's body. Reproduced with a recipe naming a
-    face index the child cannot resolve: `{"done": 0, "ok": false, "raised":
-    true}` -> verdict "raise".
-
-    `_taper_probe_main` (below) has the same `except Exception` and is fine,
-    because there `ok = False` is the REFUSING direction. Here the polarity is
-    inverted, so the conflation is not cosmetic. A setup failure now reports the
-    silence-equivalent, which `_probe_offsets` already reads as "unsafe"."""
-    recipe = json.load(sys.stdin)
-    print(json.dumps({"try": 0}), flush=True)
-    try:
-        shp = _brep_b64_to_shape(recipe["brep"])
-        faces = shp.faces()
-        pairs = [(faces[i], float(d)) for i, d in recipe["pairs"]]
-    except Exception:
-        print(json.dumps({"done": 0, "ok": False, "raised": False}), flush=True)
-        return
-    ok, raised = False, False
-    try:
-        _brep_offset_pass(shp, pairs)
-        ok = True
-    except Exception:
-        raised = True
-    print(json.dumps({"done": 0, "ok": ok, "raised": raised}), flush=True)
+# The probe child is `shell_sandbox.offset_probe_main` (OCP only, 0.37 s to
+# start against 1.65 s for `import builder`, review 2026-11-23), with the
+# protocol this file's `_offset_probe_main` had: a `try` line, then one
+# `done` line, setup failures reported as the silence-equivalent.
 
 
 def _probe_offsets(part, pairs):
     """Run this exact offset in a THROWAWAY PROCESS first. Returns:
 
         "pass"    the child completed the same pass and it succeeded
-        "raise"   the child completed and BRepOffset refused it honestly — the
-                  real call is about to refuse the same way, so let it, and the
-                  user gets OCCT's own (accurate) "try a different amount"
+        "raise"   the child completed and BRepOffset refused it honestly (not
+                  IsDone): the user gets the accurate "by that amount"
+        "kernel"  the child completed and BRepOffset threw a raw Standard_*
+        "null"    the child completed and BRepOffset handed back NO shape
+    None of the three is run again in the worker: the kernel is deterministic,
+    so the real call would refuse the same way, and the second run cost
+    thingi-972830 a further 15 s (35 to 38 s where the probe alone is 20 s).
         "unsafe"  nothing came back: it cored, or it ran past the deadline
 
     FAILS CLOSED. Anything unreported is "unsafe", copying `_probe_tapers` /
@@ -17816,7 +23821,9 @@ def _probe_offsets(part, pairs):
     import threading
 
     try:
-        brep = _shape_to_brep_b64(part)
+        import geomstore
+
+        data = geomstore.serialize_shape(part.wrapped)
         # Identify faces by INDEX into the body's own face list, the same
         # discipline `_probe_blend` uses for edges: a BREP round-trip preserves
         # order, while a nearest-centre re-match in the child would be free to
@@ -17841,15 +23848,16 @@ def _probe_offsets(part, pairs):
     except Exception:
         return "unsafe"
 
-    key = (hashlib.sha256(brep.encode("ascii")).hexdigest(), tuple(idxs))
+    key = (hashlib.sha256(data).hexdigest(), tuple(idxs))
     cached = _OFFSET_PROBE_CACHE.get(key)
     if cached is not None:
         return cached
-    recipe = json.dumps({"brep": brep, "pairs": [[i, d] for i, d in idxs]})
+    recipe = json.dumps({"brep": base64.b64encode(data).decode("ascii"),
+                         "pairs": [[i, d] for i, d in idxs]})
 
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-c", "import builder; builder._offset_probe_main()"],
+            [sys.executable, "-c", "import shell_sandbox; shell_sandbox.offset_probe_main()"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, cwd=os.path.dirname(os.path.abspath(__file__)),
         )
@@ -17860,7 +23868,7 @@ def _probe_offsets(part, pairs):
     # this thread for the full timeout without publishing anything, and the
     # supervisor reaps a worker whose heartbeat has not moved for 60 s — so a
     # slow probe would be reported to the user as a stall. The child also
-    # imports build123d BEFORE it reads stdin, and a BREP is routinely larger
+    # starts Python BEFORE it reads stdin, and a BREP is routinely larger
     # than a pipe buffer, so a synchronous write here would deadlock.
     # keep_index=True: the feature that owns this probe has already announced
     # itself and must keep its name.
@@ -17906,7 +23914,9 @@ def _probe_offsets(part, pairs):
         except Exception:
             continue  # kernel/font chatter on stdout, not our protocol
         if "done" in rec:
-            verdict = "pass" if rec.get("ok") else ("raise" if rec.get("raised") else "unsafe")
+            verdict = "pass" if rec.get("ok") else (
+                "null" if rec.get("null") else "kernel" if rec.get("kernel")
+                else "raise" if rec.get("raised") else "unsafe")
     if len(_OFFSET_PROBE_CACHE) >= _OFFSET_PROBE_CACHE_MAX:
         # Crude, deliberately: a drag makes one entry per keystroke and nothing
         # ever evicted them. Dropping the whole map at the bound costs at most
@@ -17917,12 +23927,108 @@ def _probe_offsets(part, pairs):
     return verdict
 
 
+# How far a planar face's moved plane may miss a neighbour's extension, in mm,
+# for the prism rung below to stand in for BRepOffset: |d| x sin(lean). OCCT's
+# own Precision::Confusion, so the prism's side wall IS the neighbour's plane
+# as far as the kernel and the tidy-up are concerned. An edge whose own
+# tolerance is larger allows that much instead, up to a lean of
+# _OFFSET_PRISM_MAX_LEAN (sine; 1e-4 is 21 arc seconds, no draft anybody draws).
+_OFFSET_PRISM_MISS = 1e-7
+_OFFSET_PRISM_MAX_LEAN = 1e-4
+
+_OFFSET_PRISM_BROKEN = (
+    "that offset came back as a broken solid, so I did not apply it. A smaller "
+    "distance or another face may work, or move the wall with a sketched cut or "
+    "join instead."
+)
+
+
+def _offset_plane_by_prism(part, face, d, keep=frozenset(), planes_only=False):
+    """The offset ladder's PRISM RUNG: a planar face whose every neighbour runs
+    along its normal (a plane square to it, a cylinder whose axis is its
+    normal), moved by `d`, or None when the face is not in that class.
+    `planes_only`: None as well when any neighbour is a cylinder (see
+    `_offset_faces` on why the prism goes first only then).
+
+    Moving such a face by d and extending its neighbours to meet it is exactly
+    the face's prism of height d fused on (d > 0) or cut away (d < 0): the
+    prism's side walls lie on the neighbours' own surfaces, so the tidy-up
+    merges them back and the face count stays. It is the boolean Press/Pull
+    already runs on every planar face, unprobed, and it never reaches
+    BRepOffset, which on the corpus plates prismatic-0000 and -0003 (pocketed,
+    counterbored, all planes and vertical bores) returns IsDone() with a NULL
+    shape for every face, native and imported: the worker segfaulted on it.
+
+    A neighbour that LEANS (a draft, a chamfer, a fillet, a facet of a curve)
+    has to grow sideways as the face moves, which a prism cannot do, so those
+    keep BRepOffset (the rungs below, probed where they can crash)."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Cylinder, GeomAbs_Plane
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.BRep import BRep_Tool
+    from OCP.TopoDS import TopoDS
+
+    try:
+        if face.geom_type != GeomType.PLANE or abs(d) < _PP_NO_MOVE:
+            return None
+        n = face.normal_at()
+        emap = _edge_face_map(part)
+        leans = {}  # neighbour hash -> [(neighbour, sin of its lean)]
+        for e in _retune_explore(face.wrapped, TopAbs_EDGE):
+            if not emap.Contains(e):
+                return None
+            others = [o for o in _list_shapes(emap.FindFromKey(e)) if not o.IsSame(face.wrapped)]
+            if not others:
+                return None  # a free edge: an open shell, not a solid's face
+            # The miss allowed on this edge: Precision::Confusion, or the
+            # tolerance the body itself carries there (an import's fitted
+            # walls lean by 4e-8 to 1.4e-6 on enclosure-0002, far inside their
+            # edges' tolerance), and never a lean a design could mean.
+            miss = max(_OFFSET_PRISM_MISS, BRep_Tool.Tolerance_s(TopoDS.Edge_s(e)))
+            lean_max = min(miss / abs(d), _OFFSET_PRISM_MAX_LEAN)
+            for o in others:
+                lean = next((v for x, v in leans.get(o.__hash__(), ()) if x.IsSame(o)), None)
+                if lean is None:
+                    s = BRepAdaptor_Surface(TopoDS.Face_s(o))
+                    t = s.GetType()
+                    if t == GeomAbs_Plane:
+                        a = s.Plane().Axis().Direction()
+                        lean = abs(a.X() * n.X + a.Y() * n.Y + a.Z() * n.Z)
+                    elif t == GeomAbs_Cylinder and not planes_only:
+                        a = s.Cylinder().Axis().Direction()
+                        c = a.X() * n.X + a.Y() * n.Y + a.Z() * n.Z
+                        lean = math.sqrt(max(0.0, 1.0 - c * c))
+                    else:
+                        return None
+                    leans.setdefault(o.__hash__(), []).append((o, lean))
+                if lean > lean_max:
+                    return None
+        prism = extrude(face, d)
+    except Exception:
+        return None
+    out = _tidied_bool(part, prism, "fuse" if d > 0 else "cut", keep,
+                       refuse_broken=_OFFSET_PRISM_BROKEN)
+    # A boolean that moved more than its prism holds, or almost none of it, is
+    # broken whatever the kernel said (the two Press/Pull guards in
+    # `_refuse_more_than_the_prisms`, same bars, the same closed re-judge of
+    # an import's GProp noise).
+    try:
+        before = part.volume
+        moved, cap = abs(out.volume - before), abs(prism.volume)
+    except Exception:
+        raise ValueError(_OFFSET_PRISM_BROKEN) from None
+    if (_prism_volume_verdict(moved, cap, before, True) is not None
+            and not _prism_push_holds_up(part, out, prism, face, d)):
+        raise ValueError(_OFFSET_PRISM_BROKEN)
+    return out
+
+
 def _offset_face(part, face, d):
     """Single-face convenience wrapper over _offset_faces (curved Press/Pull)."""
     return _offset_faces(part, [(face, d)])
 
 
-def _offset_faces(part, pairs):
+def _offset_faces(part, pairs, keep=frozenset()):
     """Local surface offset. `pairs` is [(face, signed_distance_mm), ...].
     Returns a Solid (or a Compound, on a multi-solid body).
 
@@ -17934,6 +24040,13 @@ def _offset_faces(part, pairs):
       1. more than one face  -> straight to rung 4, which is today's behaviour
       2. `_offset_cylinder_by_boolean`  straight bore/boss as an annulus
       3. `_retune_radially`             bump the radial constant (STAGE 2)
+      3b. `_offset_plane_by_prism`      a plane whose neighbours run along its
+                                        normal: its prism, fused or cut (`keep`
+                                        = fingerprints the tidy-up leaves alone);
+                                        before rung 4 on a body rung 4 would
+                                        probe when every neighbour is a plane,
+                                        rung 4's fallback otherwise (also after
+                                        an unsafe or null probe)
       4. `_brep_offset_pass`            BRepOffset, behind a fail-closed fork
 
     RUNG 1 IS A REFUSAL BY STRUCTURE, NOT BY A FLAG. Rungs 2 and 3 are both
@@ -17981,19 +24094,67 @@ def _offset_faces(part, pairs):
         if out is not None:
             return out
 
-    if _offset_needs_probing(part, pairs):
+    # Rung 3b, the prism, goes BEFORE BRepOffset on a body the probe would
+    # fork for (no fork, and the kernel class that crashes never runs) and
+    # AFTER it everywhere else, as its fallback: where BRepOffset works on a
+    # small body its result is kept face for face (it moves the neighbour's own
+    # face; a prism beside a cylinder leaves a band the tidy-up cannot merge,
+    # its axis runs the other way: 13 -> 14 faces on the native mixed-0001).
+    #
+    # On a probed body the prism goes first only where EVERY neighbour is a
+    # plane (review 2026-11-22): beside a cylinder it leaves a band the tidy-up
+    # cannot merge, on native bores (a 70-face perforated plate came back with
+    # 134) and worse on an import, whose fitted cylinder meets the face along a
+    # POLYLINE, so the prism's walls are one plane per segment (mixed-0000 as
+    # shipped: 78 -> 371 faces, where BRepOffset keeps 78). Beside a cylinder
+    # the prism is the fallback after BRepOffset on every body, also when the
+    # probe says BRepOffset crashes or hands back nothing. A first prism that
+    # still adds faces is held back the same way.
+    probe = _offset_needs_probing(part, pairs)
+    prism_ok = len(pairs) == 1
+    spare = []  # a first prism that added faces, kept for when BRepOffset fails
+
+    def prism(planes_only=False):
+        if spare:
+            return spare[0]
+        got = (_offset_plane_by_prism(part, pairs[0][0], pairs[0][1], keep,
+                                      planes_only=planes_only) if prism_ok else None)
+        if got is not None:
+            why = _offset_result_reason(part, got, pairs)
+            if why:
+                raise ValueError(why)
+        return got
+
+    if probe:
+        out = prism(planes_only=True)
+        if out is not None:
+            if len(out.faces()) <= len(part.faces()):
+                return out
+            spare.append(out)
         verdict = _probe_offsets(part, pairs)
-        if verdict == "unsafe":
-            raise ValueError(_OFFSET_PROBE_REFUSAL.format(t=_OFFSET_PROBE_TIMEOUT))
+        if verdict != "pass":
+            # Refused in the child: never run again here (`_probe_offsets`).
+            out = prism()
+            if out is not None:
+                return out
+            raise ValueError({"raise": _OFFSET_AMOUNT_REFUSAL, "kernel": _OFFSET_KERNEL_REFUSAL,
+                              "null": _OFFSET_NULL_REFUSAL}.get(verdict)
+                             or _OFFSET_PROBE_REFUSAL.format(t=_OFFSET_PROBE_TIMEOUT))
     try:
-        out = _brep_offset_pass(part, pairs)
+        try:
+            out = _brep_offset_pass(part, pairs)
+        except ValueError:
+            raise          # the hand-authored "by that amount" sentence
+        except Exception:
+            raise ValueError(_OFFSET_KERNEL_REFUSAL) from None
+        reason = _offset_result_reason(part, out, pairs)
+        if reason:
+            raise ValueError(reason)
     except ValueError:
-        raise          # the hand-authored "by that amount" sentence
-    except Exception:
-        raise ValueError(_OFFSET_KERNEL_REFUSAL) from None
-    reason = _offset_result_reason(part, out, pairs)
-    if reason:
-        raise ValueError(reason)
+        fallback = prism()
+        if fallback is None:
+            raise
+        return fallback
     return out
 
 

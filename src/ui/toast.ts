@@ -8,6 +8,9 @@
 export interface ToastOptions {
   kind?: "error" | "warning" | "info";
   action?: { label: string; onClick: () => void };
+  /** A second button after `action`, for a question with two answers ("Wait
+   *  5 more minutes" or "Stop" on a stalled import). Dismisses like `action`. */
+  secondaryAction?: { label: string; onClick: () => void };
   timeout?: number; // ms; default from toastTimeout. 0 = STICKY, never auto-dismissed.
   /** Leave the toast up after its action runs. For an action that SHOWS
    *  something (Show: the failing feature) rather than one that settles it:
@@ -86,16 +89,18 @@ export function toast(message: string, opts: ToastOptions = {}): () => void {
     window.setTimeout(() => el.remove(), 180);
   };
 
-  if (opts.action) {
+  const button = (a: { label: string; onClick: () => void }, secondary: boolean) => {
     const btn = document.createElement("button");
-    btn.className = "toast-action";
-    btn.textContent = opts.action.label;
+    btn.className = secondary ? "toast-action toast-action-secondary" : "toast-action";
+    btn.textContent = a.label;
     btn.addEventListener("click", () => {
-      opts.action!.onClick();
+      a.onClick();
       if (!opts.keepOnAction) dismiss();
     });
     el.appendChild(btn);
-  }
+  };
+  if (opts.action) button(opts.action, false);
+  if (opts.secondaryAction) button(opts.secondaryAction, true);
   // A copy icon on error/warning only: those are the toasts with substantial
   // text worth pasting into a bug report or Discord (9a902591). An info toast
   // is a 3.5 s glance ("Saved") with nothing worth copying.

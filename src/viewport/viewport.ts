@@ -2737,6 +2737,48 @@ export class Viewport {
     this.requestRender();
   }
 
+  // --- Import preview (mesh first, then swap): the bare triangles of a file
+  // being imported, drawn the moment the sidecar has read them, while its
+  // surfaces are still being recognised. Read-only and outside the model: it is
+  // never picked, measured or exported, and store.importPreview takes it down
+  // once the import's own body is built. Framed only when there is no model to
+  // keep the camera on, so it never yanks the view away from the user's work.
+  private importPreviewMesh: THREE.Mesh | null = null;
+  showImportPreview(positions: Float32Array, indices: Uint32Array) {
+    this.clearImportPreview();
+    if (positions.length < 9 || indices.length < 3) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    geo.computeVertexNormals();
+    geo.computeBoundingBox();
+    const mat = new THREE.MeshStandardMaterial({
+      color: C.IMPORT_PREVIEW,
+      roughness: 0.85,
+      metalness: 0,
+      transparent: true,
+      opacity: 0.75,
+      side: THREE.DoubleSide,
+    });
+    this.importPreviewMesh = new THREE.Mesh(geo, mat);
+    this.importPreviewMesh.renderOrder = 997;
+    this.importPreviewMesh.raycast = () => {}; // never picked
+    this.addToScene(this.importPreviewMesh);
+    const empty = !this.model || this.model.bodies.length === 0;
+    if (empty && geo.boundingBox && !geo.boundingBox.isEmpty() && !this.cameraDriven) {
+      this.rig.fit(geo.boundingBox.clone(), true);
+    }
+    this.requestRender();
+  }
+  clearImportPreview() {
+    if (!this.importPreviewMesh) return;
+    this.removeFromScene(this.importPreviewMesh);
+    this.importPreviewMesh.geometry.dispose();
+    (this.importPreviewMesh.material as THREE.Material).dispose();
+    this.importPreviewMesh = null;
+    this.requestRender();
+  }
+
   // --- Press/Pull ghost: an instant frontend-only preview of the extrude so the
   // drag feels immediate (the real OCCT result needs a full rebuild and only lands
   // on commit). For each selected face we offset its triangles by distance·normal

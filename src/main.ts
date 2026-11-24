@@ -46,7 +46,7 @@ import { currentAccount } from "./tinkeratlas/client";
 import { Menubar, dismissContextMenu } from "./ui/menu";
 import { choose, isChoiceOpen, type ChoiceOption } from "./ui/choice";
 import { toast } from "./ui/toast";
-import { StallNotice } from "./ui/stallNotice";
+import { StallNotice, wireImportStallNotice } from "./ui/stallNotice";
 import { hiddenBodiesCue } from "./ui/hiddenBodiesCue";
 import { LoadDebts } from "./viewport/loadDebts";
 import { FEATURE_META } from "./ui/featureMeta";
@@ -897,6 +897,9 @@ const menus = createContextMenus({
   offsetPlaneFromFace: starters.offsetPlaneFromFace,
   copySketchToPlane: starters.copySketchToPlane,
   moveSketchPlane: starters.moveSketchPlane,
+  updateImport: (id) => {
+    void import("./io/importUpdate").then(({ updateImportFromSource }) => updateImportFromSource(store, geometry, id));
+  },
 });
 
 // ---------------------------------------------------------------------------
@@ -1228,6 +1231,12 @@ store.onReplace(() => {
   for (const dismiss of failureToasts.values()) dismiss();
   failureToasts.clear();
 });
+// Mesh first, then swap: the bare mesh of a file being imported, drawn while
+// its surfaces are recognised (store.importPreview, set by io/files.ts).
+store.onImportPreview((p) => {
+  if (p) viewport.showImportPreview(p.positions, p.indices);
+  else viewport.clearImportPreview();
+});
 // The split, merge and separate warnings, and a join's pieces left out, already
 // toasted (toastsWarnings in splitWarnings.ts), by what they are about (feature,
 // and per note its code, body and count; SplitWarning.key), so each is said once
@@ -1282,6 +1291,9 @@ store.onBuildAbort(() => viewport.abortProgressiveModel());
 // "Still working on the Mirror at step 86: wait, or Stop?" when one step runs
 // past the sidecar's stall limit (see stallNotice.ts).
 const stallNotice = new StallNotice(toast, () => void store.cancelBusy());
+// The same question for an import gone quiet past its budget, with Wait as
+// the second answer: the sidecar asks instead of stopping it.
+wireImportStallNotice(store, toast);
 
 store.onBuild((s) => {
   // Every state, even one this handler otherwise ignores: the owing build is
