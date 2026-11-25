@@ -123,6 +123,13 @@ jobs:
           # Offset Face on a pocketed plate segfaulted the worker (BRepOffset's
           # NULL result); a flat face with square walls is moved as its prism.
           uv run python test_offset_face_prismatic.py
+          # Offset Face beside leaning neighbours (chamfers, corner cones): the
+          # wedge between the face and its moved copy, exact volumes; a round
+          # it runs into is refused in words at once.
+          uv run python test_offset_face_wedge.py
+          # A refused Shell names what the part measures (no room for the wall,
+          # or a face narrower than it), and the words are no screen.
+          uv run python test_shell_room.py
           # Press/Pull that moved almost nothing, and Mirror of an imported
           # body that came back broken, are refused instead of going green.
           uv run python test_press_pull_too_little.py
@@ -180,6 +187,8 @@ jobs:
           # raised a body's tolerance to 0.28 mm in every cached snapshot),
           # and a result far looser than its inputs is refused.
           uv run python test_edit_inputs_untouched.py
+          # A Join or Cut never writes into the bodies it reaches (fuzz c046).
+          uv run python test_join_inputs_untouched.py
           uv run python test_split.py
           uv run python test_mirror_plane.py
           # The edit-chain fuzz's own self-test (2 chains of 3 edits on a box, ~25 s):
@@ -312,6 +321,12 @@ jobs:
           # trim facet joins its cone, the edge beside them takes a fillet,
           # and a retry reuses the regions its first attempt found.
           uv run python test_import_cones.py
+          # Recognition round 3: the import's whole-body checks run in
+          # parallel with not one byte changed, the axis snap for floors
+          # (shipped off, its tests switch it on) keeps a drafted wall, and
+          # small fillets along straight walls come back as cylinders while
+          # text outlines, torus rows, polygons and short walls do not.
+          uv run python test_import_round3.py
           # A closed Shell is one solid with an inward cavity shell, and its
           # export reaches a slicer that way: the shell orientation the import
           # gate relies on (cavities face in, D10).

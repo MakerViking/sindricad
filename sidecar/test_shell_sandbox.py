@@ -204,6 +204,22 @@ def test_a_shape_the_kernel_cannot_shell_is_not_blamed_on_the_wall():
     print(f"{PASS} a shape the kernel cannot shell is said so: {r['err'][0][:70]}...")
 
 
+def test_a_sandbox_deadline_is_never_called_no_room():
+    """Review 2026-11-24: a sandbox that ran out of time was re-worded with the
+    measured "no room" sentence (thingi-447330 at 1 mm, 20.6 s: "failed on this
+    part, which has no room for it"), as if the kernel had refused. It never
+    finished. The 1.4 mm plate has no room for 1 mm walls, so the measure has
+    something to say here. RED before: "no room"."""
+    thin = ("PLATE[0]['height'] = 1.4\n"
+            "PLATE[1]['plane']['origin'] = [0, 0, 0.7]\n")
+    py = _fake_python("sleep 600")
+    r = _child(thin + IMPORTED, CRASH_IN_WORKER + f"sys.executable = {py!r}\n"
+               "builder._SHELL_SANDBOX_TIMEOUT = 3.0\n", [_shell([30, 0.3, 0.1], 1.0)])
+    assert r["err"] and "did not finish" in r["err"][0], r
+    assert "no room" not in r["err"][0] and "failed on this part" not in r["err"][0], r["err"][0]
+    print(f"{PASS} a Shell at its sandbox deadline says it did not finish: {r['err'][0][:70]}...")
+
+
 def test_a_small_shell_stays_in_the_worker():
     """Guard: a native box (6 faces) pays no fork, and builds as before."""
     feats = [{"id": "b", "type": "box", "length": 40, "width": 30, "height": 10},
@@ -331,6 +347,7 @@ if __name__ == "__main__":
     test_a_sandbox_that_crashes_is_refused_in_words()
     test_a_sandbox_that_hangs_is_refused_within_its_deadline()
     test_a_shape_the_kernel_cannot_shell_is_not_blamed_on_the_wall()
+    test_a_sandbox_deadline_is_never_called_no_room()
     test_the_shell_sandbox_dies_with_its_worker()
     test_the_offset_probe_dies_with_its_worker()
     test_the_offset_probe_child_never_imports_build123d()

@@ -939,7 +939,9 @@ def test_recognition_stops_at_its_deadline():
         r_none = import_geometry(p, "stl")
     ic_ok, ic_late = r_ok.get("importCheck") or {}, r_late.get("importCheck") or {}
     assert ic_ok.get("profiles") == 3 and "recogSkipped" not in ic_ok, ic_ok
-    assert ic_late.get("recogSkipped") == ["profiles"] and "profiles" not in ic_late, ic_late
+    # recog3: the leftover-arcs stage (S3-A0's hook) is past the cap as well and says so
+    assert [s for s in ic_late.get("recogSkipped") or [] if s != "leftover"] == ["profiles"], ic_late
+    assert "profiles" not in ic_late, ic_late
     assert r_late["faces"] == r_none["faces"] == 6 + 3 * 26, (r_late["faces"], r_none["faces"])
     assert r_late["geom"] == r_none["geom"], "the skipped path must equal the path without the stage"
     print(f"{PASS} past its deadline the profile pass is skipped and recorded: {r_late['faces']} faces, "

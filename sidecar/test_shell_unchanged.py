@@ -77,6 +77,25 @@ def test_the_preview_path_refuses_it_too():
     print(f"{PASS} the cached rebuild refuses it on every pass")
 
 
+def test_a_filleted_rim_is_never_blamed_on_a_narrow_face():
+    """Review 2026-11-24: with the rim fillet narrower than the wall, the
+    fillet itself measured as a "face only 1.508mm wide (often a strip left
+    over from a mesh import) ... A wall thinner than that face may work", on a
+    native box, where the rim is refused at every wall because it blends.
+    RED before: that sentence for r1 / 2 mm and r2 / 3 mm."""
+    for radius, wall in ((1, 2), (2, 3)):
+        edges = [{"kind": "edge", "by": "nearest",
+                  "point": [p[0], p[1], p[2]], "body": "body1"} for p in
+                 ([0, 20, 10], [0, -20, 10], [20, 0, 10], [-20, 0, 10])]
+        errors, bodies = build(BOX, {"id": "fl", "type": "fillet", "radius": radius, "edges": edges},
+                               shell(TOP, wall))
+        assert len(errors) == 1 and errors[0]["feature_id"] == "sh1", errors
+        msg = errors[0]["message"]
+        assert "unchanged" in msg and "blends smoothly" in msg, (radius, wall, msg)
+        assert "mesh import" not in msg and "may work" not in msg, (radius, wall, msg)
+    print(f"{PASS} a filleted rim narrower than the wall is still said to blend, never a narrow face")
+
+
 # --- controls: shells that work today must stay green, with the same numbers
 
 def test_a_chamfered_rim_still_shells():
@@ -117,6 +136,7 @@ def main():
     test_a_filleted_rim_is_refused_not_ignored()
     test_a_slot_side_with_no_fillet_is_refused_too()
     test_the_preview_path_refuses_it_too()
+    test_a_filleted_rim_is_never_blamed_on_a_narrow_face()
     test_a_chamfered_rim_still_shells()
     test_a_plain_and_a_closed_shell_still_work()
     test_a_multi_solid_body_still_shells()

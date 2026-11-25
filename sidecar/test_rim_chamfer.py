@@ -274,34 +274,32 @@ def test_the_field_document():
             assert not bad, f"faces with no area or inside out: {bad}"
             assert len(pulled.faces()) < 1000, len(pulled.faces())
 
-            # The chamfer at 0.5 on the rim, all 15 saved picks. Pick 14 was a
-            # 0.00004 mm edge of the broken corner, which the sound tidy-up now
-            # merges into picks 8 and 9: it is left out with a note, never
-            # rebound to the upright edge at that corner.
-            # RED before: every rim edge through that corner failed.
-            ch = dict(feats[9])
-            ch["distance"] = 0.5
-            doc = {"parameters": {}, "features": feats[:9] + [ch]}
-            diag = []
-            _, err, bodies = builder.rebuild_cached(doc, diagnostics=diag)
-            assert not err, err
-            notes = [x for x in diag if x.get("feature_id") == ch["id"]]
-            assert len(notes) == 1 and notes[0]["resolved"] == 0, notes
-            body = bodies[0]["shape"]
-            assert body.is_valid
-            before = builder.rebuild_cached({"parameters": {}, "features": feats[:9]})[2][0]["shape"]
-            removed = before.volume - body.volume
-            # about 0.125 mm2 of section along about 430 mm of rim
-            assert 40.0 < removed < 70.0, removed
-
-            # At 1 mm it cannot build: the back rim runs 0.95 mm from the camera
-            # opening. The refusal names an edge and a size that fits.
-            ch = dict(feats[9])
-            ch["distance"] = 1.0
-            _, err, _ = builder.rebuild_cached({"parameters": {}, "features": feats[:9] + [ch]})
-            assert len(err) == 1 and "up to 0.94 mm" in err[0]["message"], err
-            print(f"{PASS} the field document heals, pulls the whole prism, chamfers its rim at 0.5 "
-                  f"({removed:.1f} mm3) and says why 1 mm does not fit")
+            # The rim chamfer as saved, and at 0.5. Thomas edited the document
+            # on 2026-11-23: the chamfer is now the last feature (f14, after
+            # three more Press/Pulls), with 10 picks, saved at 1.499 mm, and it
+            # builds at 1 mm too. The 15-pick chamfer whose pick 14 was a
+            # 0.00004 mm edge of the broken corner is gone from the document;
+            # test_a_merged_pick_is_left_out_not_rebound keeps that rule.
+            # Measured 2026-11-24 on the saved document: 0.5 removes 70.6 mm3,
+            # 1.499 removes 463.0 mm3, every pick resolved, the body valid.
+            ci = next(i for i, f in enumerate(feats) if f["type"] == "chamfer")
+            before = builder.rebuild_cached({"parameters": {}, "features": feats[:ci]})[2][0]["shape"]
+            removed = []
+            for dist in (0.5, feats[ci]["distance"]):
+                ch = dict(feats[ci], distance=dist)
+                diag = []
+                _, err, bodies = builder.rebuild_cached(
+                    {"parameters": {}, "features": feats[:ci] + [ch]}, diagnostics=diag)
+                assert not err, (dist, err)
+                notes = [x for x in diag if x.get("feature_id") == ch["id"]]
+                assert not notes, (dist, notes)
+                body = bodies[0]["shape"]
+                assert body.is_valid, dist
+                removed.append(before.volume - body.volume)
+            assert 0.0 < removed[0] < removed[1], removed
+            print(f"{PASS} the field document heals, pulls the whole prism and chamfers its rim at "
+                  f"0.5 ({removed[0]:.1f} mm3) and as saved, {feats[ci]['distance']:g} mm "
+                  f"({removed[1]:.1f} mm3)")
         finally:
             blobstore._default = saved
 

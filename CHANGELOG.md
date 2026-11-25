@@ -52,6 +52,22 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Modelling
 
+- **Offset Face works on a face next to chamfers, drafts and corner cones.** I now move the
+  face and carry each face around it along its own surface: a chamfer grows or shrinks, a
+  countersink widens, the curved wall of a rib follows. On an imported phone case the back
+  face moves 0.5 mm in about 2 seconds, where before it was refused after 20 seconds. On
+  imports whose round walls met the face in short straight pieces, the walls stay one face
+  each instead of coming back as a band of flat strips. Where the face runs smoothly into a
+  rounded face, or the face beside it ends before the new position, I refuse at once and
+  say where.
+- **A refused Shell says what is in the way.** When the geometry kernel refuses a Shell I
+  measure the part and name the place: walls too thin for the wall you asked for (a 1.4 mm
+  phone case wall cannot hold two 1 mm walls), or a face narrower than the wall, which the
+  kernel cannot drop. An opening whose rim runs smoothly into a fillet is still said as that,
+  and a Shell that ran out of time in its sandbox still says it did not finish.
+- **A Join, Cut or Combine no longer changes the bodies it reads.** Building the boolean
+  raised the tolerance of the body it joined, in place, so an earlier step of the timeline no
+  longer started from the same body. Thread and Text on a face now work on a copy too.
 - **A Press/Pull on a part made in SindriCAD no longer leaves a broken body behind a green
   feature.** After a Press/Pull, Mirror, Shell or Pattern I merge the faces that now lie on
   one surface. On a plate with counterbored holes, three Press/Pulls in a row came back
@@ -226,6 +242,15 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Import
 
+- **Mesh imports check their bodies on every core.** The whole-body checks during an import
+  now run in parallel and give exactly the same body, byte for byte. The reported phone case
+  imports in about 46 seconds instead of 53 on a quiet machine.
+- **A dense architectural STL skips a plane rebuild that cannot help.** When I rebuild a
+  dirty mesh from its planes and too many regions would stay triangles (47,569 faces on a
+  reported house model), I now go straight to the plain import instead of joining them all
+  first. That house still comes in as a view-only mesh, not an editable body, but in about
+  3.5 minutes where it ran for more than 12 before. The choice depends on the file only,
+  never on how busy the computer is.
 - **An import remembers where it came from.** Every import now records which file it was
   read from (a fingerprint of its bytes) and which version of my importer made it, and a
   mesh file up to 48 MB is carried inside the .sindri, so the document can be updated from

@@ -170,8 +170,8 @@ def test_the_first_retry_keeps_only_the_slivers_inside_the_bad_faces():
         return g.Mass() > 50 and abs(g.CentreOfMass().Z() - 10) < 1e-6
 
     class Fake:
-        def __init__(self, s):
-            self._s, self._r = s, real(s)
+        def __init__(self, s, *flags):   # flags: `_parallel_analyzer`'s (recog3 S1)
+            self._s, self._r = s, real(s, *flags)
 
         def IsValid(self, sub=None):
             if sub is None:
