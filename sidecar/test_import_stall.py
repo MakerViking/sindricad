@@ -25,7 +25,7 @@ shape of one long OCCT call that cannot tick, done in the worker by wrapping
 `builder._import_phase`), and a 2 s budget with a 4 s extension so the test
 runs in seconds instead of the product's minutes.
 
-Run: `.venv/bin/python test_import_stall.py` from sidecar/ (port 8799 unless
+Run: `.venv/bin/python test_import_stall.py` from sidecar/ (a free ephemeral port unless
 SINDRI_SIDECAR_PORT says otherwise).
 """
 import asyncio
@@ -37,7 +37,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-os.environ.setdefault("SINDRI_SIDECAR_PORT", "8799")
+import _testport  # noqa: E402,F401  (free port, never the live 8765)
 
 PASS = "PASS"
 BUDGET = 2.0

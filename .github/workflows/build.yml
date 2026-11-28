@@ -106,6 +106,7 @@ jobs:
           uv run python test_smoke.py
           uv run python test_geomstore.py
           uv run python test_selector_v2.py
+          uv run python test_selector_upgrades.py
           uv run python test_ws.py
           uv run python test_pool_init.py
           uv run python test_texture.py
@@ -158,10 +159,30 @@ jobs:
           # app's (entityDims dimRefPoints/lineOperand): a drift there still
           # builds, at the wrong height, so nothing else here would fail.
           uv run python test_extrude_ends.py
+          uv run python test_upto_resolution.py
+          # A point up-to on a face it can never reach is red WITH Re-pick (code
+          # and `at`), and a nearest tie says "equally close" without raw numbers.
+          uv run python test_upto_parallel_repick.py
+          # A press/pull that ends red (a later face ties or can never reach its
+          # up-to) leaves the body exactly as it was: volume and face count.
+          uv run python test_red_press_pull_untouched.py
+          uv run python test_author_match_end_to_end.py
+          # Timeline survival guard: after an upstream edit each feature must still
+          # bind the face the user meant, over the real server. A wrong face
+          # builds with no error, so nothing else here would fail.
+          uv run python test_timeline_survival.py
+          # A saved match reference stays on its own face or edge when it moves
+          # (boss grows, plate thickens, body moves further), and a point pick
+          # inside the solid is not hardened into whatever face is nearest now.
+          uv run python test_reference_follows_its_entity.py
           uv run python test_mass_properties.py
           uv run python test_query_op.py
           uv run python test_assembly.py
           uv run python test_cancel.py
+          # A worker death costs the one feature it died on, not the model.
+          uv run python test_crash_one_feature.py
+          # After a fatal crash reply the next document (File > New) is the one built.
+          uv run python test_crash_stale_doc.py
           uv run python test_blobstore.py
           uv run python test_import_blob.py
           # Insert > Part from File: the reply rebuilt as the import it lands
@@ -221,6 +242,9 @@ jobs:
           # TA 55a4cca2: a fillet into a corner an earlier fillet already
           # rounded names that fillet instead of "try a smaller value".
           uv run python test_blend_corner.py
+          # A fillet or chamfer on a four-face edge is refused, and the
+          # per-edge fallback runs in the probe child, never the worker.
+          uv run python test_blend_nonmanifold.py
           uv run python test_sysmem.py
           uv run python test_export_gates.py
           # The glyph-coverage guard: it decides whether text becomes geometry
@@ -263,6 +287,11 @@ jobs:
           # builds are volume-identical — so nothing else in this list can fail
           # when this one breaks.
           uv run python test_sketch_on_face.py
+          # Widen-timeline fix 3: an extrude whose region ids name a cell off its
+          # stored point reports an amber regionRebound, unless the ids settle it,
+          # when the reply refreshes the point and the next build shows no note;
+          # its oracle is the diagnostic plus the unchanged volume.
+          uv run python test_region_rebound.py
           # GH #49: a fitted cylinder face is wrapped in a trimmed surface, so
           # build123d's Face.radius reads None and every radius-aware selector
           # path silently skipped it. Its fixture is hand-built OCCT (the shape

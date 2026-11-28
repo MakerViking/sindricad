@@ -17,6 +17,7 @@ import type { Viewport } from "../viewport/viewport";
 import type { DocumentStore, RebuildState } from "../document/store";
 import type { Feature, RebuildResult, Selector } from "../types";
 import { midMatchTol, polylineMid, edgeSelectorFrom } from "../viewport/edgeMatch";
+import { authorMatches } from "./authorMatch";
 import { DimInput } from "../sketch/dimInput";
 import { featureErrorText } from "../geometry/featureErrorText";
 import { setPrompt } from "../ui/prompt";
@@ -58,6 +59,8 @@ export class EdgeFeatureTool {
   private quat = new THREE.Quaternion(); // Y -> axis, for orienting the handle
   private tangent: THREE.Vector3 | null = null; // edge direction (null = pre-selection fallback)
   private value = 2; // radius / distance in mm
+  private commitToken = 0; // bumped per commit; a stale reply is dropped
+  private committing = false; // a commit is waiting for its by:"match" references
   private previewId = ""; // id shared by the live preview and the committed feature
 
   // --- membership (create AND edit): every selected edge is a ghost line —
@@ -220,7 +223,7 @@ export class EdgeFeatureTool {
     if (typeof value !== "number" || this.store.isParamBound({ kind: "feature", feature: f.id, field }))
       return false; // parameter-driven value — inspector's job
     const sels = Array.isArray(f.edges) ? f.edges : [f.edges];
-    if (!sels.length || !sels.every((s) => "point" in s)) return false; // structural selectors — can't re-anchor
+    if (!sels.length || !sels.every((s) => selectorPoint(s))) return false; // structural selectors — can't re-anchor
 
     this.active = true;
     this.kind = f.type;
@@ -271,15 +274,54 @@ export class EdgeFeatureTool {
    *  no visual — the sidecar still resolves them by nearest at build time. */
   private seedGhosts(sels: Selector[]) {
     for (const sel of sels) {
-      if (!("point" in sel)) {
+      const mid = selectorPoint(sel);
+      if (!mid) {
         this.unmatchedSels.push(sel);
         continue;
       }
-      const mid = sel.point as Vec3;
-      const line = this.input?.byMid(mid);
+      const line = this.input?.byMid(mid) ?? this.byFingerprint(sel);
       if (line) this.addGhost(sel, line.points as Vec3[]);
       else this.unmatchedSels.push(sel);
     }
+  }
+
+  /** A saved by:"match" edge whose midpoint no longer lies within the matching
+   *  tolerance because an upstream dimension moved it: find it again by what
+   *  the fingerprint says it is (a parallel straight edge of the same length),
+   *  nearest first. Only a clear winner counts: with two candidates nearly as
+   *  near the edge stays unseen (still committed, the sidecar resolves it). */
+  private byFingerprint(sel: Selector): EdgeRef | null {
+    if (sel.kind !== "edge" || sel.by !== "match" || !this.input) return null;
+    const fp = sel.fp;
+    const reach = Math.max(midMatchTol(this.input.diag), Math.min(10, 0.25 * (fp.length ?? 0)));
+    const found: { ref: EdgeRef; d: number }[] = [];
+    for (const ref of this.input.refs) {
+      const pts = ref.points as Vec3[];
+      const m = polylineMid(pts);
+      const a = pts[0];
+      const b = pts[pts.length - 1];
+      if (!m || !a || !b) continue;
+      const d = Math.hypot(m[0] - fp.mid[0], m[1] - fp.mid[1], m[2] - fp.mid[2]);
+      if (d > reach) continue;
+      const chord = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+      if (fp.curve === "line") {
+        if (chord < 1e-9) continue;
+        const dot = Math.abs(
+          ((b[0] - a[0]) * fp.dir[0] + (b[1] - a[1]) * fp.dir[1] + (b[2] - a[2]) * fp.dir[2]) / chord,
+        );
+        if (dot < 0.995) continue; // not parallel
+        if (fp.length != null && Math.abs(chord - fp.length) > Math.max(1, 0.1 * fp.length)) continue;
+      } else {
+        continue; // curved edges: a midpoint shift alone cannot tell which arc it was
+      }
+      found.push({ ref, d });
+    }
+    found.sort((x, y) => x.d - y.d);
+    const first = found[0];
+    if (!first) return null;
+    const second = found[1];
+    if (second && second.d < 2 * first.d + 0.25) return null;
+    return first.ref;
   }
 
   /** Freeze the model's visible edges as this blend's input and draw them as
@@ -573,6 +615,7 @@ export class EdgeFeatureTool {
   }
 
   private onMove(e: PointerEvent) {
+    if (this.committing) return; // the confirmed inputs are frozen while the references are read
     if (this.phase === "pick") {
       const hit = this.pickInput(e.clientX, e.clientY);
       this.hoverInput(hit?.edge ?? null);
@@ -608,6 +651,11 @@ export class EdgeFeatureTool {
 
   private onDown(e: PointerEvent) {
     if (e.button !== 0) return;
+    if (this.committing) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
     if (this.phase === "pick") {
       const hit = this.pickInput(e.clientX, e.clientY);
       if (!hit) return; // missed an edge — let the click orbit
@@ -665,7 +713,7 @@ export class EdgeFeatureTool {
   }
 
   private onUp(e: PointerEvent) {
-    if (e.button !== 0 || this.phase !== "drag") return;
+    if (e.button !== 0 || this.phase !== "drag" || this.committing) return;
     if (this.grabbing) {
       this.grabbing = false;
       this.viewport.domElement.style.cursor = this.hovering ? "grab" : "default";
@@ -739,7 +787,7 @@ export class EdgeFeatureTool {
       this.gizmoMat?.color.set(this.hovering || this.grabbing ? HANDLE_HOT : HANDLE_IDLE);
       const s = this.viewport.projectToScreen(this.anchor);
       this.dim.position(s.x, s.y);
-      if (!this.grabbing && this.dim.isUserDriven(this.field.name)) {
+      if (!this.committing && !this.grabbing && this.dim.isUserDriven(this.field.name)) {
         const v = this.dim.getValue(this.field.name);
         // Clamp FIRST and compare against the clamped figure. The guard used to
         // test the raw typed number and store a clamped one, so any entry below
@@ -814,11 +862,10 @@ export class EdgeFeatureTool {
     }
   }
 
-  private buildFeature(): Feature {
+  private buildFeature(sels: Selector[] = this.currentSelectors(), value: number = this.value): Feature {
     // 1 um rounding drops drag noise; an edit that left the value alone keeps
     // the saved number (a 1/32" radius re-opened in inches came back 0.794)
-    const v = this.value === this.editValue ? this.value : Math.round(this.value * 1000) / 1000;
-    const sels = this.currentSelectors();
+    const v = value === this.editValue ? value : Math.round(value * 1000) / 1000;
     const edges = sels.length === 1 && sels[0] ? sels[0] : sels;
     return this.kind === "fillet"
       ? { id: this.previewId, type: "fillet", edges, radius: v }
@@ -827,6 +874,9 @@ export class EdgeFeatureTool {
 
   private commit() {
     if (this.phase !== "drag") return this.cancel();
+    // a second confirm while the references are being read must not re-read the
+    // box: the feature is the inputs the user confirmed the first time
+    if (this.committing) return;
     const v = this.dim.getValue(this.field.name);
     if (v != null) this.value = v;
     if (this.value < 1e-3) return this.cancel(); // ignore zero
@@ -834,7 +884,32 @@ export class EdgeFeatureTool {
       this.prompt(t("feature.edge.noEdges"));
       return; // deleting is an explicit timeline action, not an implicit empty commit
     }
-    const feature = this.buildFeature();
+    // Store the edges as by:"match" fingerprints authored by the sidecar off
+    // the model as it is now, not as the raw click points: a point re-binds to
+    // a different edge in silence after an upstream edit. The point stays the
+    // fallback when nothing can be authored (authorMatches is fail-open).
+    const sels = this.currentSelectors();
+    const confirmed = this.value; // snapshot: later input is ignored while the read is out
+    const ask = authorMatches(
+      this.store,
+      sels.map((sel) => ({ kind: "edge" as const, body: sel.body, sel })),
+      this.editId,
+    );
+    if (!ask) {
+      this.finishCommit(this.buildFeature(sels, confirmed));
+      return;
+    }
+    this.committing = true;
+    const token = ++this.commitToken;
+    this.prompt(t("feature.extrude.panel.reading"));
+    void ask.then((authored) => {
+      if (!this.committing || token !== this.commitToken) return; // cancelled while reading
+      this.committing = false;
+      this.finishCommit(this.buildFeature(authored, confirmed));
+    });
+  }
+
+  private finishCommit(feature: Feature) {
     if (this.editId) {
       const id = this.editId;
       this.store.endEditPreview(false); // replaceFeature triggers the rebuild
@@ -877,6 +952,7 @@ export class EdgeFeatureTool {
     this.viewport.clearHover();
     this.viewport.suspendPicking = false;
     this.active = false;
+    this.committing = false;
     this.grabbing = false;
     this.hovering = false;
     setPrompt(null);
@@ -899,8 +975,9 @@ export class EdgeFeatureTool {
     const acc = new THREE.Vector3();
     let n = 0;
     for (const s of sels) {
-      if ("point" in s) {
-        acc.add(new THREE.Vector3(s.point[0], s.point[1], s.point[2]));
+      const p = selectorPoint(s);
+      if (p) {
+        acc.add(new THREE.Vector3(p[0], p[1], p[2]));
         n++;
       }
     }
@@ -940,6 +1017,14 @@ export class EdgeFeatureTool {
     }
     return acc.lengthSq() > 1e-6 ? acc.normalize() : null;
   }
+}
+
+/** Where a saved edge selector sits, for re-opening it: a point pick's point,
+ *  or a by:"match" fingerprint's midpoint. Null for the structural forms. */
+function selectorPoint(sel: Selector): Vec3 | null {
+  if ("point" in sel) return sel.point as Vec3;
+  if (sel.kind === "edge" && sel.by === "match") return sel.fp.mid;
+  return null;
 }
 
 /** distance from (x,y) to the nearest point on segment a-b, in screen px */

@@ -26,6 +26,7 @@ on stdout once bound, which the Rust shell waits for before opening the webview.
 """
 
 import asyncio
+import collections
 import contextvars
 import ctypes
 import hashlib
@@ -1105,9 +1106,13 @@ def _body_payload(b, tolerance, profile):
 # O(changed) — at 10k features the full-doc stringify/parse/pickle tax is
 # ~1 s/edit on the webview main thread AND the event loop.
 _DOC_STATE = {"rev": None, "doc": None}
+# The PARENT's mirror of the same document, patched by the same function. A
+# worker that dies takes its _DOC_STATE with it, so a crash retry needs a full
+# document from somewhere that survives the death.
+_PARENT_DOC = {"rev": None, "doc": None}
 
 
-def _apply_doc_ops(payload):
+def _apply_doc_ops(payload, state=None):
     """Apply a client delta to the held document, or adopt a full document.
     Returns the effective document, or None when a resync is needed.
 
@@ -1127,13 +1132,15 @@ def _apply_doc_ops(payload):
     The index bound is the one check that CANNOT move up into _malformed: the
     document lives here in the worker, and the process that validates the
     request has no idea how long it is. An index past the end is a resync."""
+    if state is None:
+        state = _DOC_STATE
     if "document" in payload:
-        _DOC_STATE["doc"] = payload["document"]
-        _DOC_STATE["rev"] = payload.get("revision")
-        return _DOC_STATE["doc"]
-    if _DOC_STATE["doc"] is None or _DOC_STATE["rev"] != payload.get("baseRevision"):
+        state["doc"] = payload["document"]
+        state["rev"] = payload.get("revision")
+        return state["doc"]
+    if state["doc"] is None or state["rev"] != payload.get("baseRevision"):
         return None
-    doc = _DOC_STATE["doc"]
+    doc = state["doc"]
     ops = payload.get("ops") or {}
     if not isinstance(ops, dict):
         return None
@@ -1166,8 +1173,8 @@ def _apply_doc_ops(payload):
             if not isinstance(ops[key], dict):
                 return None
             updated[key] = ops[key]
-    _DOC_STATE["doc"] = updated
-    _DOC_STATE["rev"] = payload.get("revision")
+    state["doc"] = updated
+    state["rev"] = payload.get("revision")
     return updated
 
 
@@ -1190,8 +1197,9 @@ def _rebuild_job(document, tolerance, known=None):
     planes = {}
     known = known or {}
     t0 = time.monotonic()
+    upgrades = []
     part, errors, bodies = rebuild_cached(document, diagnostics=diag, projections=proj,
-                                          planes=planes)
+                                          planes=planes, upgrades=upgrades)
     t_rebuild = time.monotonic() - t0
     if errors and part is None and not bodies:
         # nothing built at all — the document is unusable, surface as fatal
@@ -1276,12 +1284,21 @@ def _rebuild_job(document, tolerance, known=None):
           f"bbox={t_bbox:.1f}s",
           flush=True)
     result = {"protocol": 2, "bodies": out, "bbox": doc_bbox}
-    if diag:  # only attach when a selector resolved with low confidence
-        result["diagnostics"] = diag
+    # A lossy-match note whose pick this very reply refreshes (selectorUpgrades,
+    # `refresh`) is marked `refreshed` by the builder and left out: it describes a
+    # reference the store is about to repair, and on a widen it lit a dozen amber
+    # chips on a model that built clean. The marked entries stay in `diag` itself,
+    # which the worker's RAM snapshots index by count.
+    shown = [d for d in diag if not (isinstance(d, dict) and d.get("refreshed"))]
+    if shown:  # only attach when a selector resolved with low confidence
+        result["diagnostics"] = shown
     if planes:  # only when the document has a face-anchored sketch / datum plane
         result["planes"] = planes
     if proj:  # only attach when the projection refresh found real changes
         result["projectionUpdates"] = proj
+    if upgrades:  # by:"nearest" picks that bound unambiguously, lossy match picks to
+        # refresh; only for features that built clean, before the first red one
+        result["selectorUpgrades"] = upgrades
     if errors:
         # Failing features must NOT blank the whole document: rebuild() records
         # them as no-ops and continues, so return the geometry that DID build
@@ -1302,6 +1319,133 @@ def _rebuild_delta_job(payload, tolerance, known=None):
     if doc is None:
         return {"resync": True}
     return _rebuild_job(doc, tolerance, known)
+
+
+def _rebuild_retry_job(payload, tolerance, known, crashed):
+    """Worker: the rebuild again after a worker death, with the features at the
+    indices in `crashed` marked so the builder records each as a failed feature
+    (builder._feature_crash_gate) instead of running it. The held document is the
+    UNMARKED one, so the client's next delta patches onto the real document; the
+    marked copy lives for this build only."""
+    doc = _apply_doc_ops(payload)
+    feats = list(doc.get("features") or [])
+    for i in crashed:
+        feats[i] = {**feats[i], "_crashed": True}
+    return _rebuild_job({**doc, "features": feats}, tolerance, known)
+
+
+# A worker death in one feature costs that feature, not the model. Three deaths
+# in one build is past "one unlucky shape": that is reported, not retried.
+_MAX_CRASH_RETRIES = 3
+
+# Crashed feature signatures, remembered in THIS process so a later edit of a
+# document with a crashing feature does not pay a worker death (and respawn) per
+# crash again. A signature is a content hash of the feature, every feature before
+# it (its inputs) and the parameters: the same shape in the same place crashes the
+# same way; change anything upstream or the feature itself and it is tried again.
+# Bounded, oldest forgotten first; computeAll forgets all (the "try everything
+# again" escape hatch).
+_CRASHED_SIGS = collections.OrderedDict()
+_CRASHED_SIGS_MAX = 256
+
+
+_FEAT_DIGESTS = {}  # id(feature) -> (feature, digest, identifier tokens)
+
+
+def _feat_digest(f):
+    """Digest + identifier set of one feature, memoised by object identity (a
+    delta replaces features by reference; the entry keeps the object alive so an
+    id is never reused while cached). Pruned to the current document per call."""
+    import hashlib
+    import re
+    hit = _FEAT_DIGESTS.get(id(f))
+    if hit is not None and hit[0] is f:
+        return hit[1], hit[2]
+    text = json.dumps(f, sort_keys=True, default=str)
+    d = hashlib.sha1(text.encode()).hexdigest()
+    toks = frozenset(re.findall(r"[A-Za-z_][A-Za-z_0-9]*", text))
+    _FEAT_DIGESTS[id(f)] = (f, d, toks)
+    return d, toks
+
+
+def _prefix_sig_fn(doc):
+    """A function idx -> signature of features[0..idx] plus the parameters those
+    features mention (by identifier), so an unrelated parameter drag keeps a
+    remembered crash valid. Per-feature digests are cached, so a call costs one
+    dict lookup per feature, not a re-serialisation of the document."""
+    import hashlib
+    feats = (doc or {}).get("features") or []
+    params = (doc or {}).get("parameters") or {}
+    if len(_FEAT_DIGESTS) > 2 * len(feats) + 64:
+        keep = {id(f) for f in feats}
+        for k in [k for k in _FEAT_DIGESTS if k not in keep]:
+            del _FEAT_DIGESTS[k]
+    h = hashlib.sha1()
+    seen = set()
+    sigs = []
+
+    def at(idx):
+        while len(sigs) <= idx:
+            d, toks = _feat_digest(feats[len(sigs)])
+            h.update(d.encode())
+            seen.update(toks)
+            used = {k: params[k] for k in params if k in seen} if isinstance(params, dict) else {}
+            sigs.append(hashlib.sha1(
+                (h.hexdigest() + json.dumps(used, sort_keys=True, default=str)).encode()
+            ).hexdigest())
+        return sigs[idx]
+    return at
+
+
+def _known_crashed_indices(doc):
+    """Indices of `doc`'s features whose signature already killed a worker."""
+    feats = (doc or {}).get("features") if isinstance(doc, dict) else None
+    if not _CRASHED_SIGS or not feats:
+        return []
+    at = _prefix_sig_fn(doc)
+    return [i for i in range(len(feats)) if at(i) in _CRASHED_SIGS]
+
+
+def _remember_crash(sig):
+    _CRASHED_SIGS[sig] = True
+    _CRASHED_SIGS.move_to_end(sig)
+    while len(_CRASHED_SIGS) > _CRASHED_SIGS_MAX:
+        _CRASHED_SIGS.popitem(last=False)
+
+
+async def _survive_crashes(loop, ws, req_id, res, req, tol, crashed=None, *, doc):
+    """When the worker died during a rebuild and the heartbeat named the feature
+    it died on, run the rebuild again with that feature marked crashed, up to
+    _MAX_CRASH_RETRIES times (the disk checkpoints make each run start at the
+    culprit, not at feature 0). Returns the first result that is not a crash: an
+    ok reply with those features red. Anything else (a cancel, a stall, an
+    environment failure, a death that names no feature) is returned untouched.
+    The caller still runs _crash_feature on the result.
+
+    `doc` is the effective document of THIS request (the full document, or what
+    the parent's mirror returned for the delta), None when there is none: then a
+    crash is reported, not retried. Not looked up from the mirror by revision
+    here, for the reason in _dispatch's rebuild branch."""
+    feats = (doc or {}).get("features") if isinstance(doc, dict) else None
+    crashed = list(crashed or [])
+    sig_at = _prefix_sig_fn(doc) if feats else None
+    while feats and _is_worker_crash(res) and len(crashed) < _MAX_CRASH_RETRIES:
+        idx = res["error"].get("feature_index")
+        if (not isinstance(idx, int) or isinstance(idx, bool) or not 0 <= idx < len(feats)
+                or idx in crashed):
+            break
+        crashed.append(idx)
+        _remember_crash(sig_at(idx))
+        f = feats[idx] or {}
+        print(f"[crash] worker died building feature {f.get('id')} ({f.get('type')}) at "
+              f"index {idx}; rebuilding with it marked crashed "
+              f"(retry {len(crashed)} of {_MAX_CRASH_RETRIES})", file=sys.stderr, flush=True)
+        res = await _run_stall(
+            loop, _rebuild_retry_job,
+            {"document": doc, "revision": req.get("revision")}, tol, req.get("known"),
+            list(crashed), on_progress=_building_frame(ws, req_id, doc),
+        )
+    return res
 
 
 def _compute_all_job(payload, tolerance):
@@ -3742,18 +3886,51 @@ async def _dispatch(ws, loop, req, req_id, op):
             if k in req
         }
 
-        res = await _run_stall(
-            loop, _rebuild_delta_job, payload, tol, req.get("known"),
-            on_progress=_building_frame(ws, req_id, req.get("document")),
-        )
-        res = _crash_feature(res, req.get("document"))
+        # The effective document of THIS request is what the mirror returns, never
+        # "the mirror, because its revision matches": the client reuses a revision
+        # number after a non-ok reply, so a mirror that adopted a document which
+        # then crashed fatally sits at the very revision the next delta names.
+        # Comparing numbers rebuilt that crashed document for a File > New (the
+        # field case: 0 features sent, 24 built, the old fillet's crash shown).
+        # A delta the mirror cannot take is answered "resync" HERE, without the
+        # worker: the mirror adopts every rebuild before its job runs, so it can
+        # be AHEAD of the worker (a job lost to a broken pool), and a worker that
+        # accepted what the mirror refused would leave the two out of step, the
+        # NEXT delta patched onto a document nobody sent. The worker refuses the
+        # same delta in every in-step case anyway; this only saves it the job.
+        eff = _apply_doc_ops(payload, _PARENT_DOC)
+        if eff is None and "document" not in payload:
+            res = {"resync": True}
+        else:
+            if not isinstance(eff, dict):
+                eff = None
+            # features that already killed a worker go in marked, not tried again
+            pre = _known_crashed_indices(eff)[:_MAX_CRASH_RETRIES]
+            if pre:
+                print(f"[crash] skipping {len(pre)} feature(s) that crashed a worker before",
+                      file=sys.stderr, flush=True)
+                res = await _run_stall(
+                    loop, _rebuild_retry_job, {"document": eff, "revision": req.get("revision")},
+                    tol, req.get("known"), list(pre),
+                    on_progress=_building_frame(ws, req_id, req.get("document")),
+                )
+            else:
+                res = await _run_stall(
+                    loop, _rebuild_delta_job, payload, tol, req.get("known"),
+                    on_progress=_building_frame(ws, req_id, req.get("document")),
+                )
+            res = await _survive_crashes(loop, ws, req_id, res, req, tol, pre, doc=eff)
+            res = _crash_feature(res, eff)
         await _send_reply(ws, req_id, res, bool(req.get("binary")), bool(req.get("chunked")))
 
     elif op == "computeAll":
         tol = req.get("tolerance", 0.1)
         payload = {"document": req["document"], "revision": req.get("revision")}
+        _CRASHED_SIGS.clear()
+        _apply_doc_ops(payload, _PARENT_DOC)  # keep the parent mirror at the worker's revision
         res = await _run_stall(loop, _compute_all_job, payload, tol,
                                on_progress=_building_frame(ws, req_id, req["document"]))
+        res = await _survive_crashes(loop, ws, req_id, res, req, tol, doc=req.get("document"))
         res = _crash_feature(res, req.get("document"))
         await _send_reply(ws, req_id, res, bool(req.get("binary")), bool(req.get("chunked")))
 

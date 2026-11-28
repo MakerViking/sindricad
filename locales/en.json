@@ -244,6 +244,7 @@
     "error": {
       "badRequest": "the geometry engine rejected this request (update SindriCAD)",
       "blendCornerTaken": "This edge runs into a corner that {feature} already shaped, and I can't fit this size into it. Add this edge to that one instead, or move this feature in front of it in the timeline. A smaller size may also work.",
+      "blendEdgeNotTwoFaces": "I can't round this edge: it is where more than two faces meet, for example where two parts touch along one edge. Pick edges that sit between exactly two faces, or move the parts so they only touch on a face.",
       "bodyTooLarge": "this body is too large to process",
       "budgetExhausted": "this operation ran out of its time budget",
       "cancelled": "cancelled",
@@ -272,6 +273,7 @@
         "other": "I left {count} pieces out of the join because each is under a thousandth of the joined body's size and does not touch it. Any gap counts, however small: make them overlap the body to keep them."
       },
       "kernelCrashed": "the geometry kernel crashed on this operation",
+      "upToLevel": "The face I was pushing up to is already level with the face you picked, so there was nothing to move and I left it as it is.",
       "mergeAllDamaged": {
         "one": "Merge changed nothing: the only solid part of {body} is damaged, and I leave damaged parts out rather than repair them.",
         "other": "Merge changed nothing: all {count} solid parts of {body} are damaged, and I leave damaged parts out rather than repair them."
@@ -311,6 +313,7 @@
         "one": "{count} of the bodies this split was made on does not exist at this point in the timeline, so I cut only the others.",
         "other": "{count} of the bodies this split was made on do not exist at this point in the timeline, so I cut only the others."
       },
+      "featureCrashed": "I crashed building this feature, so I left it out and built the rest. Try a slightly different value.",
       "splitCrashed": "Split crashed the geometry kernel, so nothing was split. Moving the plane slightly with an offset may help.",
       "splitDamaged": "Split changed nothing: every part of {body} that the plane crosses is damaged, and I leave damaged parts whole rather than cut them.",
       "splitDamagedAll": {
@@ -366,6 +369,7 @@
     },
     "reportHere": "click the bug button in the bottom-right corner so I get the log",
     "warning": {
+      "regionRebound": "The sketch area this extrude was made from has changed shape, so it may now cover a different area than the one you picked. Check the result, or edit the extrude and pick the area again.",
       "splitMissed": "The plane does not pass through {body}, so I left it as it was."
     },
     "wire": {
@@ -722,9 +726,11 @@
         "title": "Create primitive"
       },
       "repick": {
-        "featureGone": "That feature is gone — nothing to re-pick",
+        "featureGone": "That feature is gone, so there is nothing to re-pick",
+        "otherBody": "That face is on another body. Pick a face of the body this step changes",
         "pickFace": "Pick the face this feature should use · Esc to cancel",
-        "referenceChanged": "That reference has already changed — nothing to re-pick"
+        "reading": "Reading the face you picked",
+        "referenceChanged": "That reference has already changed, so there is nothing to re-pick"
       },
       "revolve": {
         "axisTitle": "Revolve around axis",
@@ -2203,6 +2209,7 @@
       "other": "{count} bodies selected — Move (M) to drag · Esc to clear"
     },
     "buildError": "⚠ {name} (step {index}): {message}",
+    "buildErrorKept": "{message} The screen still shows the build before this one.",
     "buildErrorNoStep": "⚠ {message}",
     "chainNothingToGrow": "Select part of a chain first — then G takes the whole contour (or double-click it)",
     "componentColorsOff": "Component colors off",

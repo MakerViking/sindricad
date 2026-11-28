@@ -4,7 +4,7 @@
 // listeners (viewport, timeline, tree).
 
 import { isDriven, TRIMMED_AWAY } from "../types";
-import type { CadDocument, DimField, Feature, ParamDef, ParamTarget, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, Selector, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
+import type { CadDocument, DimField, Feature, ParamDef, ParamTarget, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, RegionPointRefresh, Selector, SelectorUpgrade, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
 import type { BuildStall, GeometryBackend, ImportPreview, ImportStall, ProjectionRequest, ProjectionResult, QueryResult } from "../geometry/client";
 import { featureErrorText } from "../geometry/featureErrorText";
 import { migrateDocument, savedVersion } from "./migrate";
@@ -236,6 +236,49 @@ type MetaListener = () => void;
 // writes an explicit `undefined` onto a doc object (exactOptionalPropertyTypes
 // forbids it), so the `"hiddenBodies" in f` gates see identical shapes.
 const clone = (d: CadDocument): CadDocument => structuredClone(d);
+
+/** What a press/pull pushes and where to: change any of these and the "already
+ *  level" note is about a new situation. */
+const UP_TO_TARGET_KEYS = ["face", "body", "upTo", "upToPlane", "upToRef", "upToOffset"] as const;
+
+/** Re-arm the "already level" note after a USER edit (DocumentStore.mutate,
+ *  never a derived write: a selector upgrade rewrites `upTo` without changing
+ *  what it means). `upToLevelSeen` keeps a level rebuild quiet; it was stamped
+ *  for the target the user had then. A re-pick of the up-to face, a datum
+ *  swap, a new offset, or a different pushed face that is level too moved
+ *  nothing, and the note is the only thing that says so, so the stamp goes and
+ *  the next level build says it once again. `upToLevelOk` stays: the feature
+ *  was made fine, and a level target on an edit is amber, not red. */
+export function rearmUpToLevelNote(before: CadDocument, after: CadDocument) {
+  const was = new Map(before.features.map((f) => [f.id, f]));
+  after.features.forEach((f, i) => {
+    if (f.type !== "press-pull" || !f.upToLevelSeen) return;
+    const old = was.get(f.id) as Record<string, unknown> | undefined;
+    const cur = f as unknown as Record<string, unknown>;
+    if (old && UP_TO_TARGET_KEYS.every((k) => JSON.stringify(old[k]) === JSON.stringify(cur[k]))) return;
+    const next = { ...f };
+    delete next.upToLevelSeen;
+    // replace the object: the delta wire protocol diffs features by reference
+    after.features[i] = next;
+  });
+}
+
+/** Deep equality of two JSON values, key order ignored: a fingerprint the
+ *  sidecar echoes back (`old` of a refresh) may come with its keys in another
+ *  order than the saved one (a document written by another client). */
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    const bb = b as unknown[];
+    return a.length === bb.length && a.every((v, i) => sameValue(v, bb[i]));
+  }
+  const ka = Object.keys(a as object), kb = Object.keys(b as object);
+  if (ka.length !== kb.length) return false;
+  return ka.every((k) => Object.prototype.hasOwnProperty.call(b, k)
+    && sameValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+}
 
 export const EMPTY_DOCUMENT: CadDocument = { parameters: {}, features: [] };
 
@@ -906,7 +949,7 @@ export class DocumentStore {
     this.redoStack = [];
     // a user edit is the "edit the model to retry" the valve toast promises
     this.rearmProjectionValve();
-    this.applyDerived(fn, immediate);
+    this.applyDerived(fn, immediate, false, this.undoStack[this.undoStack.length - 1]);
   }
 
   // --- parameters (engine-backed; see src/params/engine.ts) ---
@@ -1070,6 +1113,173 @@ export class DocumentStore {
   private rearmProjectionValve() {
     this.projStreak = 0;
     this.projValveOpen = true;
+  }
+
+  /** A press/pull "up to" that has built clean once may later come level with
+   *  its target (the user widened the sketch the target hangs off). On a rebuild
+   *  that is the intent satisfied, so the sidecar keeps it amber; at creation
+   *  it still refuses, because the flag is not there yet. The flag is stamped
+   *  by a derived no-undo write, PER FEATURE: a press/pull that built without
+   *  an error of its own and lies before the first red feature. A red feature
+   *  elsewhere in a big document must not keep every up-to unstamped, or the
+   *  first edit that brings one level turns it red. Stamping happens once per
+   *  feature (the flag stays), so it costs one extra rebuild, not a loop.
+   *  An error that names no feature stamps nothing. Extrude up-to is not
+   *  stamped: level with its sketch it builds no body, so it stays a refusal.
+   *  The caller skips a preview build and a reply overtaken by an edit (its
+   *  "built clean" describes features the user has since replaced), and the
+   *  write leaves a clean document clean.
+   *
+   *  The amber "already level" note is said once. A reply that carries it for a
+   *  stamped feature (built clean, before the first red one) stamps
+   *  `upToLevelSeen` too, and the sidecar sends every later level rebuild's
+   *  note acknowledged, with no reason, so it lights nothing (an agent still
+   *  reads it). A user edit of the target drops the stamp again
+   *  (rearmUpToLevelNote). On Thomas's leatherman it lit the same chip on every widen of a
+   *  correct model, which teaches you to ignore amber. That write queues no
+   *  rebuild of its own (the flag changes nothing on screen, and the chip should
+   *  stay up until the next build), adds no undo step and leaves a clean
+   *  document clean. The next build, whatever starts it, carries the flag. */
+  private maybeStampUpToLevelOk(result: {
+    featureError?: unknown; featureErrors?: unknown[]; diagnostics?: { feature_id?: string; code?: string; acknowledged?: boolean }[];
+  }) {
+    if (this.hasPreview) return;
+    const errs = (result.featureErrors?.length ? result.featureErrors : result.featureError ? [result.featureError] : []) as {
+      feature_id?: string;
+    }[];
+    if (errs.some((e) => !e || typeof e.feature_id !== "string")) return;
+    const feats = this.doc.features;
+    const redIds = new Set(errs.map((e) => e.feature_id as string));
+    let firstRed = feats.findIndex((f) => redIds.has(f.id));
+    if (firstRed < 0) firstRed = feats.length;
+    const level = new Set(
+      // a note the user was shown, not one sent acknowledged for an older stamp
+      (result.diagnostics ?? []).filter((d) => d?.code === "upToLevel" && !d.acknowledged && typeof d.feature_id === "string")
+        .map((d) => d.feature_id as string),
+    );
+    const said = feats.filter(
+      (f, i) => i < firstRed && f.type === "press-pull" && f.upToLevelOk && !f.upToLevelSeen && level.has(f.id),
+    );
+    if (said.length) {
+      // dirty or clean, the document stays as it was (keepClean, like the stamp)
+      for (const f of said) {
+        const i = this.doc.features.indexOf(f);
+        // replace the object: the delta wire protocol diffs features by reference
+        if (i >= 0) this.doc.features[i] = { ...f, upToLevelSeen: true } as Feature;
+      }
+      this.emitDoc();
+    }
+    const todo = feats.filter(
+      (f, i) => i < firstRed && f.type === "press-pull" && (f.upTo || f.upToPlane) && !f.upToLevelOk,
+    );
+    if (!todo.length) return;
+    this.applyDerived((d) => {
+      for (const f of todo) {
+        const i = d.features.findIndex((x) => x.id === f.id);
+        // replace the object: the delta wire protocol diffs features by reference
+        if (i >= 0 && d.features[i] === f) d.features[i] = { ...f, upToLevelOk: true } as Feature;
+      }
+    }, true, true);
+  }
+
+  /** Identity references for documents that still hold point picks. A clean
+   *  build returns the by:"match" fingerprint of every by:"nearest" pick that
+   *  bound unambiguously; they land here through a derived, no-undo write (undo
+   *  should revert the user's edit, never this upgrade). A selector the user has
+   *  re-picked since (its point differs) or that is no longer by:"nearest" is
+   *  left alone. The sidecar offers a feature's picks only when it built clean
+   *  and lies before the first red feature; a match pick that resolved
+   *  marginally to one clear winner comes as a `refresh` of its fingerprint
+   *  (the reply that offers it leaves that pick's lossy note out). Like the
+   *  up-to stamp, the write leaves a clean document clean: opening an old
+   *  document must not mark it unsaved. An extrude region point the ids alone
+   *  decided comes as a RegionPointRefresh and is written the same way, over
+   *  the point it was built from only. */
+  private maybeApplySelectorUpgrades(all: (SelectorUpgrade | RegionPointRefresh)[] | undefined) {
+    // the caller skips a reply built before a queued edit (its fingerprints would
+    // describe the OLD geometry)
+    if (this.hasPreview || !all?.length) return;
+    const regions = all.filter((u): u is RegionPointRefresh => u.kind === "region");
+    const ups = all.filter((u): u is SelectorUpgrade => u.kind !== "region");
+    // one derived write (one rebuild) for both halves
+    const regionEdit = regions.length ? this.regionPointRefreshEdit(regions) : null;
+    const same = (a: number[], b: number[]) => a.length === b.length && a.every((v, i) => v === b[i]);
+    // a nearest upgrade needs the selector still at the built point; a refresh
+    // needs it still a match on the fingerprint it was built from
+    const stillThere = (sel: { by?: string; point?: number[]; fp?: unknown } | undefined, u: SelectorUpgrade) =>
+      !!sel && (u.refresh
+        ? sel.by === "match" && !!u.old && sameValue(sel.fp, u.old)
+        : sel.by === "nearest" && !!sel.point && !!u.point && same(sel.point, u.point));
+    const live = (u: SelectorUpgrade) => {
+      const f = this.doc.features.find((x) => x.id === u.feature) as unknown as Record<string, unknown> | undefined;
+      const v = f?.[u.field];
+      return stillThere((u.index != null ? (v as unknown[] | undefined)?.[u.index] : v) as never, u);
+    };
+    const upsLive = ups.some(live);
+    if (!upsLive && !regionEdit) return;
+    this.applyDerived((d) => {
+      regionEdit?.(d);
+      if (!upsLive) return;
+      const byFeature = new Map<string, SelectorUpgrade[]>();
+      for (const u of ups) byFeature.set(u.feature, [...(byFeature.get(u.feature) ?? []), u]);
+      for (const [id, list] of byFeature) {
+        const i = d.features.findIndex((x) => x.id === id);
+        if (i < 0) continue;
+        // replace the object: the delta wire protocol diffs features by reference
+        const nf = { ...d.features[i] } as unknown as Record<string, unknown>;
+        let changed = false;
+        for (const u of list) {
+          const v = nf[u.field];
+          const sel = (u.index != null ? (v as unknown[] | undefined)?.[u.index] : v) as
+            { by?: string; point?: number[]; body?: string; fp?: unknown } | undefined;
+          if (!stillThere(sel, u)) continue;
+          const body = u.body ?? sel!.body;
+          const next = u.refresh
+            ? { ...sel, fp: u.fp } // keeps nth and body: only the fingerprint follows the geometry
+            : { kind: u.kind, by: "match", fp: u.fp, ...(body ? { body } : {}) };
+          if (u.index != null) {
+            const arr = [...(v as unknown[])];
+            arr[u.index] = next;
+            nf[u.field] = arr;
+          } else {
+            nf[u.field] = next;
+          }
+          changed = true;
+        }
+        if (changed) d.features[i] = nf as unknown as Feature;
+      }
+    }, true, true);
+  }
+
+  /** maybeApplySelectorUpgrades' half for region points: `to` replaces the
+   *  stored point only while it is still exactly `old` (an area re-picked since
+   *  is left alone). Returns the edit for the caller's derived write, or null
+   *  when no point is still the one built. */
+  private regionPointRefreshEdit(ups: RegionPointRefresh[]): ((d: CadDocument) => void) | null {
+    const same = (a: unknown, b: number[]) =>
+      Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]);
+    const slot = (f: Record<string, unknown> | undefined, u: RegionPointRefresh): unknown =>
+      u.field === "regions" ? (f?.regions as unknown[] | undefined)?.[u.index ?? -1] : f?.region;
+    const find = (d: CadDocument, u: RegionPointRefresh) =>
+      d.features.find((x) => x.id === u.feature && x.type === "extrude") as unknown as Record<string, unknown> | undefined;
+    if (!ups.some((u) => same(slot(find(this.doc, u), u), u.old))) return null;
+    return (d) => {
+      for (const u of ups) {
+        const i = d.features.findIndex((x) => x.id === u.feature && x.type === "extrude");
+        if (i < 0 || !same(slot(d.features[i] as unknown as Record<string, unknown>, u), u.old)) continue;
+        // replace the objects: the delta wire protocol diffs features by reference
+        const nf = { ...d.features[i] } as unknown as Record<string, unknown>;
+        const to = [u.to[0], u.to[1], u.to[2]];
+        if (u.field === "regions") {
+          const arr = [...(nf.regions as unknown[])];
+          arr[u.index!] = to;
+          nf.regions = arr;
+        } else {
+          nf.region = to;
+        }
+        d.features[i] = nf as unknown as Feature;
+      }
+    };
   }
 
   /** Refresh-loop entry (rebuildNow's ok-branch). Preview/edit-preview rebuilds
@@ -1818,11 +2028,20 @@ export class DocumentStore {
    *  re-arm; a DERIVED commit (projection refresh) calls this directly because
    *  machine-derived state must never occupy an undo step, and its immediate
    *  rebuild is what closes the refresh loop (steady state: a quiet rebuild). */
-  private applyDerived(fn: (doc: CadDocument) => void, immediate = true) {
+  private applyDerived(fn: (doc: CadDocument) => void, immediate = true, keepClean = false, before?: CadDocument) {
+    // `keepClean`: a write that only re-expresses what the user already has (a
+    // selector hardened from a point to a fingerprint, a fingerprint refreshed,
+    // the up-to stamp) leaves a clean document clean. Opening an old document
+    // used to mark it unsaved before the user touched anything. Unsaved, it is
+    // simply offered again on the next open.
+    const wasClean = !this.isDirty;
     fn(this.doc);
     if (this.doc.paramDefs) this.applyRecompute(params.recompute(this.doc));
     restOnGrid(this.doc);
-    this.markDirty();
+    // a user edit (mutate passes the undo snapshot): after the recompute, so an
+    // offset driven by a parameter you changed counts as a changed target
+    if (before) rearmUpToLevelNote(before, this.doc);
+    if (!(keepClean && wasClean)) this.markDirty();
     this.emitDoc();
     this.scheduleRebuild(immediate);
   }
@@ -2735,14 +2954,17 @@ export class DocumentStore {
       };
     }
     if (!reply.ok) {
+      // The bodies of the LAST good build: a fatal reply carries none of its
+      // own, and a failure is usually about a body that was there a moment
+      // ago. `subject` covers the case where it wasn't.
+      const text = featureErrorText(reply.error, this.namedBodies(this.build.result?.bodies), this.doc.features);
       return {
         ...done,
         result: this.build.result,
         errorFeatureId: reply.error.feature_id ?? null,
-        // The bodies of the LAST good build: a fatal reply carries none of its
-        // own, and a failure is usually about a body that was there a moment
-        // ago. `subject` covers the case where it wasn't.
-        errorMessage: featureErrorText(reply.error, this.namedBodies(this.build.result?.bodies), this.doc.features),
+        // This reply carries no model, so the screen keeps the previous build:
+        // say so, or the model on screen reads as the result of this edit.
+        errorMessage: this.build.result ? t("status.buildErrorKept", { message: text }) : text,
       };
     }
     const fe = reply.result.featureError;
@@ -2777,6 +2999,12 @@ export class DocumentStore {
             this.rebuildQueued = false;
             this.emitBuildStarted();
             this.relabelBusy(this.buildLabel ?? t("status.rebuilding"));
+            // a build of a preview / edit-preview timeline describes a document that
+            // is not the saved one: it never hardens or refreshes a selector
+            const previewBuild = this.hasPreview;
+            // what this build describes: an edit while it runs replaces feature
+            // objects (the delta wire protocol diffs them by reference)
+            const sentFeatures = this.doc.features.slice();
             const reply = await this.geometry.rebuild(this.effectiveDoc());
             // A stream that was in flight but never completed has left a PARTIAL
             // model on screen. Tell the viewport to drop it before this result —
@@ -2789,7 +3017,20 @@ export class DocumentStore {
             // (a queued commit lands via paramChain and triggers its own rebuild).
             // A FAILED rebuild says nothing about projections — it must neither
             // apply nor reset the streak, so only ok results reach the valve.
-            if (reply.ok) this.maybeQueueProjectionRefresh(reply.result.projectionUpdates);
+            if (reply.ok) {
+              // read BEFORE the derived writes below, which queue rebuilds themselves
+              // A reply is stale when the document moved on while it was built: a
+              // rebuild is queued behind it, an edit's debounced rebuild is still
+              // pending (rebuildTimer), or the features are no longer the ones
+              // sent. Its "built clean" and its fingerprints describe the OLD
+              // features, so it neither stamps nor hardens anything.
+              const staleReply = this.rebuildQueued || this.rebuildTimer != null
+                || sentFeatures.length !== this.doc.features.length
+                || sentFeatures.some((f, i) => f !== this.doc.features[i]);
+              this.maybeQueueProjectionRefresh(reply.result.projectionUpdates);
+              if (!staleReply && !previewBuild) this.maybeStampUpToLevelOk(reply.result);
+              if (!staleReply && !previewBuild) this.maybeApplySelectorUpgrades(reply.result.selectorUpgrades);
+            }
           } while (this.rebuildQueued);
         } finally {
           // Release the serialization flag HERE, not in the outer finally.

@@ -81,7 +81,8 @@ def test_unbound_cross_body_selector_is_refused():
     vols, errors = build({"id": "c1", "type": "chamfer", "distance": 1.0,
                           "edges": edge_sel(B1_CORNER)})
     assert errors, "an unbound cross-body selector silently succeeded again"
-    assert "ambiguous edge reference" in errors[0]["message"], errors
+    assert errors[0].get("code") == "ambiguousReference", errors
+    assert "equally close" in errors[0]["message"], errors
     assert vols == BASE, "a refused selector still edited something"
     print(PASS, "unbound cross-body selector is refused, not silently applied")
 

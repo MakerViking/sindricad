@@ -20,13 +20,24 @@
 // a start and the next settle is that build's: the store serialises rebuilds,
 // and `building` turns true only in emitBuildStarted.
 //
-// One exception to "forgiven". When the connection to the engine drops, every
-// call in flight settles as failed, and the reconnect rebuilds the very same
-// document with nothing in between. Forgiven there, a document whose connection
-// dropped mid-load came back unframed and without its cue (measured in the
-// app, closing the socket while the opened document built). So a debt that
-// settled with NOTHING built is kept aside, and a reconnect re-arms it, unless
-// some other build started first.
+// One exception to "forgiven": a build that settles with NOTHING built. A
+// fatal first reply, a worker that died, a dropped connection or a Stop leaves
+// the document with no model at all, so its Fit and cue have nothing to be
+// paid on, and they are carried to the next build of the same document that
+// is not a tool preview: a rollback, the fixed feature, the reconnect's
+// rebuild. Forgiven there (until 2026-11-28 only a reconnect re-armed them),
+// the document's bodies came up unframed whenever they finally built, the
+// camera still on the empty origin view: Thomas, after a crashed load,
+// "sketches on the wrong axis". A tool preview neither pays nor re-arms them
+// ("the first Extrude preview yanked the camera mid-tool", above); one that
+// draws forgives them, since the user is now working on something on screen.
+//
+// That settle is also the replacing document's first frame, and an empty one:
+// `blank` tells main.ts to put the empty document on screen (buildDisplay.ts).
+// Nothing else would. The replacement nulls the store's result but leaves the
+// old model drawn, by design, until the new one draws, and main.ts renders
+// only a result, so a fatal Open left the OLD document's model on screen over
+// an empty Browser.
 //
 // The camera release is owed to the owing build's FIRST FRAME, not to the
 // replacement. The replaced document stays on screen, and navigable, until the
@@ -45,7 +56,15 @@ export interface Debts {
   release: boolean;
 }
 
-const NONE: Readonly<Debts> = { fit: false, cue: false, release: false };
+/** What one build state has to pay (LoadDebts.onBuild). */
+export interface Due extends Debts {
+  /** The owing build settled with nothing built: the viewport is to show the
+   *  empty document, whatever the replaced one left drawn, and `fit` frames
+   *  the origin view. The Fit and cue stay owed (see above). */
+  blank: boolean;
+}
+
+const NONE: Readonly<Due> = { fit: false, cue: false, release: false, blank: false };
 
 export class LoadDebts implements Debts {
   /** The running build owes the camera a Fit. Whoever frames the model early
@@ -60,8 +79,12 @@ export class LoadDebts implements Debts {
    *  the blank startup document's, which frames a 50 mm view of the origin.
    *  No release: nothing came before it, and the camera flags start clear. */
   private next: Debts | null = { fit: true, cue: false, release: false };
-  /** What the last build settled owing with no model to pay it on. */
-  private unpaid: Debts | null = null;
+  /** What the running build was armed with at its start, and whether it was
+   *  a tool preview: the settle decides from it whether anything is carried. */
+  private owing: (Debts & { preview: boolean }) | null = null;
+  /** What a build that settled with nothing built left owing, for the next
+   *  build of this document to start. Dropped by a replacement. */
+  private carried: Debts | null = null;
 
   /** The document was replaced (store.onReplace). Both kinds owe a Fit and a
    *  camera release at their first frame; only a document LOADED owes the cue.
@@ -76,39 +99,57 @@ export class LoadDebts implements Debts {
     this.fit = false;
     this.cue = false;
     this.release = false;
-    this.unpaid = null;
+    this.owing = null;
+    this.carried = null;
   }
 
-  /** The engine connection came back, and main.ts is about to rebuild. If the
-   *  last build settled with nothing built and no build has started since, it
-   *  is the same document the user was owed for: owe it again. */
-  reconnected() {
-    if (this.unpaid) this.next = this.unpaid;
-    this.unpaid = null;
-  }
-
-  /** Feed every build state, in order (store.onBuild). Returns what THIS
-   *  state has to pay: nothing while a build runs, and at its settle whatever
-   *  it still owes, exactly once. */
-  onBuild(s: { building: boolean; result?: unknown }): Debts {
+  /** Feed every build state, in order (store.onBuild), with whether a tool
+   *  preview rides on it (store.hasPreview). Returns what THIS state has to
+   *  pay: nothing while a build runs, and at its settle whatever it still
+   *  owes, exactly once. */
+  onBuild(
+    s: { building: boolean; result?: unknown; errorMessage?: string | null; cancelled?: boolean },
+    preview = false,
+  ): Due {
     if (s.building) {
       if (this.next) {
-        this.fit = this.next.fit;
-        this.cue = this.next.cue;
-        this.release = this.next.release;
+        this.arm(this.next);
+        this.owing = { ...this.next, preview: false };
         this.next = null;
+      } else if (this.carried) {
+        // A preview starts nothing it could pay: see the header.
+        if (!preview) this.arm({ ...this.carried, release: false });
+        this.owing = { ...this.carried, preview };
+        this.carried = null;
       }
-      this.unpaid = null; // a build started, so a reconnect is no longer a retry
       return NONE;
     }
-    const due = { fit: this.fit, cue: this.cue, release: this.release };
+    const due: Due = { fit: this.fit, cue: this.cue, release: this.release, blank: false };
     this.fit = false;
     this.cue = false;
     this.release = false;
-    // Nothing was built to pay these on (main.ts renders only a result): the
-    // replacement cleared the old model, so a failed load settles with none.
-    if (!s.result && (due.fit || due.cue)) this.unpaid = due;
+    const owing = this.owing;
+    this.owing = null;
+    // Nothing was built. `errorMessage` or `cancelled` tells a build that
+    // failed or was stopped from the replacement's own publish of "no model"
+    // (store.discardModelForReplacement), which comes just BEFORE replaced():
+    // treated as blank, a document opened while another was still building
+    // would wipe the one on screen before its own first frame.
+    if (!s.result && owing && (s.errorMessage != null || s.cancelled)) {
+      if (owing.fit || owing.cue) this.carried = { fit: owing.fit, cue: owing.cue, release: false };
+      if (!owing.preview) {
+        due.blank = true;
+        // a stream's first frame may have paid it on the model that never came
+        due.fit = owing.fit;
+      }
+    }
     return due;
+  }
+
+  private arm(d: Debts) {
+    this.fit = d.fit;
+    this.cue = d.cue;
+    this.release = d.release;
   }
 
   /** The running build is drawing its first frame early: a stream's begin

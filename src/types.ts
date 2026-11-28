@@ -29,6 +29,10 @@ export interface EdgeFingerprint {
   // the reference with no error anywhere.
   radius_rank?: number;
   radius_group?: number;
+  // The faces the edge bounds: a plane's outward normal, or the surface kind of
+  // anything curved. It is what tells a plate's top edge from its bottom edge
+  // once the plate gets thicker (geom_select._edge_adj).
+  adj?: (Vec3 | string)[];
 }
 export interface FaceFingerprint {
   centroid: Vec3; // area centroid, world mm
@@ -741,8 +745,10 @@ export type Feature =
   // `upToOffset` shifts where the extrude stops. It is measured ALONG THE EXTRUDE
   // DIRECTION (the source face normal), NOT along the target's normal: positive =
   // past the target, negative = stop short. It applies to a face target and a
-  // plane target alike.
-  | { id: string; type: "press-pull"; face: Selector | Selector[]; distance: Num; operation: "join" | "cut"; body?: string; upTo?: Selector; upToPlane?: string; upToOffset?: Num }
+  // plane target alike. `upToLevelOk` / `upToLevelSeen` are store stamps (no undo):
+  // built clean once (a level target is then amber, not red) / the amber "already
+  // level" note was shown once (later level rebuilds are silent).
+  | { id: string; type: "press-pull"; face: Selector | Selector[]; distance: Num; operation: "join" | "cut"; body?: string; upTo?: Selector; upToPlane?: string; upToOffset?: Num; upToLevelOk?: boolean; upToLevelSeen?: boolean }
   | { id: string; type: "deleteFace"; face: Selector | Selector[]; body?: string }
   // `plane`: a base plane, or a datumPlane feature id (GH #64), resolved where
   // the mirror runs so it follows the plane. A datum not built by then makes the
@@ -1201,6 +1207,7 @@ export type GeomErrorCode =
   | "timedOut"
   | "stalled"
   | "kernelCrashed"
+  | "featureCrashed"
   | "stoppedByOther"
   | "engineUnavailable"
   | "replyTooLarge"
@@ -1290,6 +1297,10 @@ export interface ResolveDiag {
   confidence: number; // 0..1 — margin to the runner-up candidate (1 = lone clear winner)
   lossy: boolean; // a marginal / drift-path match was taken (or a feature was skipped)
   reason?: string;
+  /** upToLevel only: the note was already said for this target (the store's
+   *  `upToLevelSeen` stamp), so the sidecar sends it without a `reason` and it
+   *  lights no chip or toast. Still in the reply so an agent sees the no-op. */
+  acknowledged?: boolean;
   /** Machine-readable classification; prefer this over matching `reason`. */
   code?: GeomErrorCode;
   /** A `{body}` slot in `reason` is filled from these, exactly as for a
@@ -1445,6 +1456,46 @@ export interface RebuildResult {
   // the store lands them via a derived, no-undo commit — see
   // DocumentStore.commitProjectionRefresh.
   projectionUpdates?: ProjectionUpdate[];
+  /** by:"nearest" picks (and up-to targets) this CLEAN build bound unambiguously,
+   *  each with the by:"match" fingerprint of what it bound. The store lands them
+   *  through a derived, no-undo commit (DocumentStore.applySelectorUpgrades).
+   *  `field` + `index` (lists only) locate the selector in feature `feature`;
+   *  `point` is the pick the sidecar built from, so a selector the user has
+   *  since re-picked is left alone. `body` is the body the fingerprint was taken
+   *  from (up-to targets only). */
+  selectorUpgrades?: (SelectorUpgrade | RegionPointRefresh)[];
+}
+
+/** An extrude's stored region point that the build replaced: the area was named
+ *  by its sketch entities alone (one cell), so the point was only a stale
+ *  tie-break, and `to` is that cell's interior now. Written over `old` (the point
+ *  as built) only, no undo step, so the regionRebound note shows on at most one
+ *  build (the reply that offers this leaves it out). */
+export interface RegionPointRefresh {
+  feature: string;
+  field: "regions" | "region";
+  /** `regions` only */
+  index?: number;
+  kind: "region";
+  refresh: true;
+  old: [number, number, number];
+  to: [number, number, number];
+}
+
+export interface SelectorUpgrade {
+  feature: string;
+  field: "face" | "faces" | "edges" | "upTo";
+  index?: number;
+  /** the pick the sidecar built from (a nearest upgrade only) */
+  point?: [number, number, number];
+  kind: "face" | "edge";
+  fp: FaceFingerprint | EdgeFingerprint;
+  body?: string;
+  /** a REFRESH: the selector is already by:"match", resolved marginally to one
+   *  clear winner; `fp` is what it bound and `old` the fingerprint it was built
+   *  from (a selector since changed is left alone). */
+  refresh?: boolean;
+  old?: FaceFingerprint | EdgeFingerprint;
 }
 
 export type RebuildReply =

@@ -23,6 +23,7 @@ import { axisDragDistance } from "./manipulator";
 import { HANDLE_IDLE, HANDLE_HOT, HANDLE_CUT } from "../viewport/colors3d";
 import { t } from "../i18n";
 import { isImeComposing } from "../ui/focus";
+import { authorMatches, type AuthorItem } from "./authorMatch";
 
 type Phase = "pick" | "drag";
 
@@ -46,6 +47,9 @@ export class PressPullTool {
   private faceIds: number[] = []; // their mesh faceIds (for the instant ghost preview)
   private upTo: Selector | null = null; // "extrude up to this surface" target (else by distance)
   private upToPlane: string | null = null; // ...or up to this DATUM plane, by feature id
+  private upToBody: string | null = null; // the body the up-to face is on (to author its reference)
+  private commitToken = 0; // bumped per commit; a stale reply is dropped
+  private committing = false; // a commit is waiting for its by:"match" references
   private pickingTarget = false; // waiting for the user to click the up-to target surface
   private bodyId: string | null = null; // the body that owns the picked face
   private anchor = new THREE.Vector3(); // gizmo origin = the clicked point on the face
@@ -109,6 +113,7 @@ export class PressPullTool {
   }
 
   private onMove(e: PointerEvent) {
+    if (this.committing) return; // the confirmed inputs are frozen while the references are read
     if (this.phase === "pick") {
       const faceId = this.viewport.hoverFaceAt(e.clientX, e.clientY);
       this.viewport.domElement.style.cursor = faceId != null ? "pointer" : "default";
@@ -154,6 +159,11 @@ export class PressPullTool {
 
   private onDown(e: PointerEvent) {
     if (e.button !== 0) return;
+    if (this.committing) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
     if (this.phase === "pick") {
       // Dispatch first: an EDGE is Fillet's job and a sketch PROFILE is
       // Extrude's. pickEntity() is the same gated pick the model view uses, so
@@ -186,7 +196,7 @@ export class PressPullTool {
       e.stopImmediatePropagation();
       const hit = this.viewport.pickFaceForPressPull(e.clientX, e.clientY);
       if (hit && !this.faceIds.includes(hit.faceId)) {
-        this.setUpTo(hit.selector);
+        this.setUpTo(hit.selector, hit.bodyId);
         this.commitUpTo();
         return;
       }
@@ -238,7 +248,7 @@ export class PressPullTool {
   }
 
   private onUp(e: PointerEvent) {
-    if (e.button !== 0 || this.phase !== "drag") return;
+    if (e.button !== 0 || this.phase !== "drag" || this.committing) return;
     if (this.pickingTarget) return; // T-mode clicks are fully handled in onDown
     if (this.grabbing) {
       this.grabbing = false;
@@ -259,7 +269,7 @@ export class PressPullTool {
     // a silent wrong commit. Naming a plane as the target needs T.
     const hit = this.viewport.pickFaceForPressPull(e.clientX, e.clientY);
     if (hit && !this.faceIds.includes(hit.faceId)) {
-      this.setUpTo(hit.selector);
+      this.setUpTo(hit.selector, hit.bodyId);
       this.commitUpTo();
       return;
     }
@@ -269,19 +279,27 @@ export class PressPullTool {
   /** `upTo` (a face) and `upToPlane` (a datum id) are mutually exclusive by
    *  contract — the sidecar REFUSES a feature carrying both rather than picking
    *  one — so every target set goes through here and clears the other. */
-  private setUpTo(target: Selector | string) {
+  private setUpTo(target: Selector | string, bodyId: string | null = null) {
     if (typeof target === "string") {
       this.upToPlane = target;
       this.upTo = null;
+      this.upToBody = null;
     } else {
       this.upTo = target;
       this.upToPlane = null;
+      this.upToBody = bodyId;
     }
   }
 
   private onKey(e: KeyboardEvent) {
     if (isImeComposing(e)) return; // Escape cancels an IME conversion, not the tool
+    if (this.committing && e.key !== "Escape") return;
     if (e.key === "Escape") {
+      // a commit is already waiting on its references: Escape cancels it, even from T mode
+      if (this.committing) {
+        this.cancel();
+        return;
+      }
       if (this.pickingTarget) {
         this.pickingTarget = false;
         // leaving T mode must take its highlights with it, or the last face and
@@ -315,6 +333,7 @@ export class PressPullTool {
     this.faceIds = faceIds;
     this.upTo = null;
     this.upToPlane = null;
+    this.upToBody = null;
     this.pickingTarget = false;
     this.bodyId = bodyId;
     this.anchor.copy(anchor);
@@ -394,16 +413,20 @@ export class PressPullTool {
     return ray.intersectObjects(this.gizmo.children, false).length > 0;
   }
 
-  private buildFeature(): Feature {
-    const v = Math.round(this.value * 1000) / 1000;
+  private buildFeature(
+    faces: Selector[] = this.faces,
+    upTo: Selector | null = this.upTo,
+    value: number = this.value,
+  ): Feature {
+    const v = Math.round(value * 1000) / 1000;
     return {
       id: this.previewId,
       type: "press-pull",
-      face: this.faces.length === 1 ? (this.faces[0] ?? this.faces) : this.faces,
+      face: faces.length === 1 ? (faces[0] ?? faces) : faces,
       distance: v,
       operation: v >= 0 ? "join" : "cut",
       ...(this.bodyId != null ? { body: this.bodyId } : {}),
-      ...(this.upTo ? { upTo: this.upTo } : {}),
+      ...(upTo ? { upTo } : {}),
       ...(this.upToPlane ? { upToPlane: this.upToPlane } : {}),
     };
   }
@@ -427,16 +450,45 @@ export class PressPullTool {
       setPrompt(t("feature.nothingToCommit"));
       return;
     }
-    const feature = this.buildFeature();
-    this.store.addFeature(feature);
-    this.cleanup();
-    this.onDone?.(feature.id);
+    this.finish();
   }
 
   /** Commit an "extrude up to a surface" — the sidecar derives each face's distance
    *  from the target, so we skip the near-zero-distance guard `commit()` applies. */
   private commitUpTo() {
-    const feature = this.buildFeature();
+    this.finish();
+  }
+
+  /** Store the picked faces (and the up-to face) as by:"match" fingerprints
+   *  authored by the sidecar off the model as it is now, not as the raw click
+   *  points: a point re-binds to a different face in silence after an upstream
+   *  edit. The point is the fallback when nothing can be authored (no backend,
+   *  no body id, a refusal), and the feature is then stored as before. */
+  private finish() {
+    if (this.committing) return;
+    const confirmed = this.value; // snapshot: later input is ignored while the read is out
+    const items: AuthorItem[] = this.faces.map((sel) => ({ kind: "face", body: this.bodyId, sel }));
+    if (this.upTo) items.push({ kind: "face", body: this.upToBody, sel: this.upTo });
+    const ask = authorMatches(this.store, items, null);
+    if (!ask) {
+      this.addAndClose(this.buildFeature(this.faces, this.upTo, confirmed));
+      return;
+    }
+    this.committing = true;
+    const token = ++this.commitToken;
+    this.dim.hide();
+    this.viewport.clearPressPullGhost();
+    setPrompt(t("feature.extrude.panel.reading"));
+    void ask.then((sels) => {
+      if (!this.committing || token !== this.commitToken) return; // cancelled while reading
+      this.committing = false;
+      const faces = sels.slice(0, this.faces.length);
+      const upTo = this.upTo ? (sels[this.faces.length] ?? this.upTo) : null;
+      this.addAndClose(this.buildFeature(faces, upTo, confirmed));
+    });
+  }
+
+  private addAndClose(feature: Feature) {
     this.store.addFeature(feature);
     this.cleanup();
     this.onDone?.(feature.id);
@@ -478,6 +530,7 @@ export class PressPullTool {
     this.viewport.hoverDatum(null);
     this.viewport.suspendPicking = false;
     this.active = false;
+    this.committing = false;
     this.grabbing = false;
     this.hovering = false;
     this.value = 0;

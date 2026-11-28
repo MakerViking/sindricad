@@ -73,6 +73,7 @@ export interface WireRebuildResult {
   // projection refresh entries ride the top-level header as plain JSON (never
   // inside per-body payloads, so "unchanged" stubs can't drop them)
   projectionUpdates?: RebuildResult["projectionUpdates"];
+  selectorUpgrades?: RebuildResult["selectorUpgrades"];
   // legacy direct-mesh shape (only when `protocol` is absent)
   mesh?: RebuildResult["mesh"];
   edges?: RebuildResult["edges"];
@@ -237,7 +238,7 @@ export class RebuildAssembly {
     const sig = manifest.length === 0 ? null : JSON.stringify([
       sizes.map((m) => [m.id, m.etag, m.name, m.nodeRef, m.pieceOf, m.meshOnly, m.faceCount]),
       head.bbox,
-      head.diagnostics, head.planes, head.featureError, head.featureErrors, head.projectionUpdates,
+      head.diagnostics, head.planes, head.featureError, head.featureErrors, head.projectionUpdates, head.selectorUpgrades,
     ]);
     if (
       sig !== null && sig === lastSig && lastAssembled !== null
@@ -295,6 +296,7 @@ export class RebuildAssembly {
     if (head.featureError) out.featureError = head.featureError;
     if (head.featureErrors) out.featureErrors = head.featureErrors;
     if (head.projectionUpdates) out.projectionUpdates = head.projectionUpdates;
+    if (head.selectorUpgrades) out.selectorUpgrades = head.selectorUpgrades;
 
     const asm = new RebuildAssembly(out, arrays, plan, sig);
     // Stubs are backed by the cache, so they can be filled right now; only full

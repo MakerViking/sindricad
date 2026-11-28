@@ -74,7 +74,10 @@ interface World {
   datum?: string | null;
 }
 
-function harness(world: World, opts: { realDrag?: boolean } = {}) {
+function harness(
+  world: World,
+  opts: { realDrag?: boolean; query?: (items: { kind: string; body: string; sel: unknown }[], editingId: string | null) => Promise<unknown[]> | null } = {},
+) {
   const handoffs: PressPullHandoff[] = [];
   const dragged: FaceHit[] = [];
   const added: Record<string, unknown>[] = [];
@@ -120,6 +123,7 @@ function harness(world: World, opts: { realDrag?: boolean } = {}) {
   const store = {
     nextId: () => `f${added.length + 1}`,
     addFeature: (f: Record<string, unknown>) => added.push(f),
+    ...(opts.query ? { queryReferences: opts.query } : {}),
   };
 
   const tool = new PressPullTool(viewport as never, store as never, overlay as never);
@@ -502,5 +506,125 @@ describe("PressPullTool T while the depth box has focus", () => {
     h.t.onMove(move());
     expect(h.lit.datum, "T was stolen from a field the user was typing in").toBeNull();
     expect(prevented.count, "the keystroke was swallowed, so the letter never arrived").toBe(0);
+  });
+});
+
+
+// Fix 7 (widen-timeline): a press/pull stores WHICH face by fingerprint, not by
+// the click point. A point re-binds to a different face once an upstream
+// dimension moves. These drive the real drag -> commit path and assert the
+// selector the store receives.
+describe("PressPullTool authors by:match references", () => {
+  const POINT = { kind: "face", by: "nearest", point: [16, 0, 5] };
+  const PICK: FaceHit = { selector: POINT, faceId: 3, anchor: {}, normal: {}, bodyId: "b1" };
+  const TARGET: FaceHit = { selector: { kind: "face", by: "nearest", point: [0, 0, 10] }, faceId: 7, anchor: {}, normal: {}, bodyId: "b2" };
+  const matchFor = (tag: string, body: string) => ({
+    index: 0, ok: true, count: 1,
+    entities: [{ body, sel: { kind: "face", by: "match", fp: { centroid: [0, 0, 0], normal: [0, 0, 1], tag } } }],
+  });
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  it("a distance press/pull stores the face as by:match with its body, not the click point", async () => {
+    const asked: { items: { kind: string; body: string; sel: unknown }[]; editingId: string | null }[] = [];
+    const h = harness({ face: PICK }, {
+      realDrag: true,
+      query: (items, editingId) => {
+        asked.push({ items, editingId });
+        return Promise.resolve([matchFor("pick", "b1")]);
+      },
+    });
+    h.t.onDown(click().e); // pick the face
+    h.t.value = 2;
+    (h.tool as unknown as { commit: () => void }).commit();
+    await flush();
+
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.items).toEqual([{ kind: "face", body: "b1", sel: POINT }]);
+    expect(h.added).toHaveLength(1);
+    const face = h.added[0]!.face as { by: string; body: string; fp: { tag: string } };
+    expect(face.by).toBe("match");
+    expect(face.body).toBe("b1");
+    expect(face.fp.tag).toBe("pick");
+    expect(h.added[0]!.distance).toBe(2);
+    expect(h.onDone).toHaveBeenCalledWith(h.added[0]!.id);
+  });
+
+  it("an up-to target is authored on ITS body, and the pressed face on its own", async () => {
+    const h = harness({ face: TARGET }, {
+      realDrag: true,
+      query: (items) =>
+        Promise.resolve(items.map((it, i) => ({ ...matchFor(i === 0 ? "pressed" : "target", it.body), index: i }))),
+    });
+    h.t.beginDrag([POINT], [3], { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 }, "b1");
+    h.t.onKey({ key: "t" } as KeyboardEvent);
+    h.t.onDown(click().e); // click the target face in T mode
+    await flush();
+
+    expect(h.added).toHaveLength(1);
+    const f = h.added[0]! as { face: { fp: { tag: string }; body: string }; upTo: { by: string; body: string; fp: { tag: string } } };
+    expect(f.face.fp.tag).toBe("pressed");
+    expect(f.face.body).toBe("b1");
+    expect(f.upTo).toMatchObject({ by: "match", body: "b2" });
+    expect(f.upTo.fp.tag).toBe("target");
+  });
+
+  it("keeps the point when the sidecar refuses or cannot be reached", async () => {
+    const h = harness({ face: PICK }, {
+      realDrag: true,
+      query: () => Promise.resolve([{ index: 0, ok: false, count: 0, entities: [], error: "ambiguous" }]),
+    });
+    h.t.onDown(click().e);
+    h.t.value = 2;
+    (h.tool as unknown as { commit: () => void }).commit();
+    await flush();
+    expect(h.added[0]!.face).toEqual(POINT);
+
+    const h2 = harness({ face: PICK }, { realDrag: true, query: () => Promise.reject(new Error("down")) });
+    h2.t.onDown(click().e);
+    h2.t.value = 2;
+    (h2.tool as unknown as { commit: () => void }).commit();
+    await flush();
+    expect(h2.added[0]!.face).toEqual(POINT);
+  });
+
+  it("a value change while the reference is being read does not reach the feature", async () => {
+    let resolve!: (v: unknown[]) => void;
+    const h = harness({ face: PICK }, { realDrag: true, query: () => new Promise((r) => { resolve = r; }) });
+    h.t.onDown(click().e);
+    h.t.value = 2;
+    (h.tool as unknown as { commit: () => void }).commit();
+    h.t.value = -9; // a drag step or the frame tick landing while the read is out
+    h.t.onMove({ clientX: 50, clientY: 50, ctrlKey: false, metaKey: false } as unknown as PointerEvent);
+    resolve([matchFor("pick", "b1")]);
+    await flush();
+    expect(h.added).toHaveLength(1);
+    expect(h.added[0]).toMatchObject({ distance: 2, operation: "join" });
+  });
+
+  it("a cancel while the reference is being read adds nothing", async () => {
+    let resolve!: (v: unknown[]) => void;
+    const h = harness({ face: PICK }, {
+      realDrag: true,
+      query: () => new Promise((r) => { resolve = r; }),
+    });
+    h.t.onDown(click().e);
+    h.t.value = 2;
+    (h.tool as unknown as { commit: () => void }).commit();
+    h.tool.cancel();
+    resolve([matchFor("late", "b1")]);
+    await flush();
+    expect(h.added).toEqual([]);
+  });
+
+  it("Escape while an up-to read is pending cancels it and adds nothing", async () => {
+    let resolve!: (v: unknown[]) => void;
+    const h = harness({ face: TARGET }, { realDrag: true, query: () => new Promise((r) => { resolve = r; }) });
+    h.t.beginDrag([POINT], [3], { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 }, "b1");
+    h.t.onKey({ key: "t" } as KeyboardEvent);
+    h.t.onDown(click().e);
+    h.t.onKey({ key: "Escape" } as KeyboardEvent);
+    resolve([matchFor("a", "b1"), { ...matchFor("b", "b2"), index: 1 }]);
+    await flush();
+    expect(h.added).toEqual([]);
   });
 });

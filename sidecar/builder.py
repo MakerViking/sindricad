@@ -96,6 +96,7 @@ from geom_select import (
     REASON_TIE_CANONICAL,
     resolve_edges,
     resolve_faces,
+    nearest_face_across,
     resolve_face_on_plane,
     edge_fingerprint,
     _edge_mid,
@@ -9962,6 +9963,26 @@ def progress_tick(keep_index=False):
             pass  # a dropped progress frame must never fail the work
 
 
+def _feature_crash_gate(f):
+    """Two hooks for a feature that kills the worker, both run before its handler.
+
+    `_crashed` is set by the SERVER on a retry copy of the document (never by the
+    app, never stored): a worker died building this feature, so it is recorded as
+    a failed feature (the build carries on past it) instead of being run again.
+    Part of the feature's sig, so no cache or checkpoint of the normal build is
+    ever reused for it, and the next unmarked rebuild runs it afresh.
+
+    SINDRI_TEST_CRASH_FEATURE (comma-separated feature ids) aborts the worker at
+    those features, for the crash tests; honoured only when the variable is set."""
+    if f.get("_crashed"):
+        raise errors_mod.GeomError(
+            "I crashed building this feature, so I left it out and built the rest. "
+            "Try a slightly different value.", code=errors_mod.FEATURE_CRASHED)
+    ids = os.environ.get("SINDRI_TEST_CRASH_FEATURE")
+    if ids and f.get("id") in ids.split(","):
+        os.abort()
+
+
 @dataclass
 class _RebuildCtx:
     """Bundle of the per-rebuild closures/containers a feature handler needs.
@@ -10106,6 +10127,7 @@ def _handle_extrude(f, ctx):
                     entry, cells, ents[i],
                     hole_ents[i] if i < len(hole_ents) else None,
                     Vector(*p), ctx.diagnostics, f.get("id"),
+                    refresh_key=p,
                 )
                 if i < len(ents)
                 else None
@@ -10191,6 +10213,12 @@ def _handle_extrude(f, ctx):
         # each way.
         parts = []
         for fc in prof_faces:
+            if _is_planar(fc):
+                _fn = fc.normal_at()
+                if abs(_fn.X * tgt_n.X + _fn.Y * tgt_n.Y + _fn.Z * tgt_n.Z) < 1e-6:
+                    # a point pick on a face the extrude runs alongside: Re-pick
+                    _refuse_stale_nearest_up_to(f, ctx, tgt_pt, tgt_n, "parallel",
+                                                "Extrude", "the extrude")
             d, trim_pt = _distance_to_target(fc, tgt_pt, tgt_n, up_off, "Extrude")
             lo, hi = _face_travel_range(fc, trim_pt, tgt_n, "Extrude")
             if max(abs(lo), abs(hi)) < _PP_NO_MOVE:
@@ -11245,6 +11273,52 @@ def _die_with_worker():
         threading.Thread(target=_watch, daemon=True).start()
 
 
+def _edges_not_between_two_faces(shape, edges):
+    """The members of `edges` that are NOT shared by exactly two faces of `shape`.
+
+    The fillet kernel dies (SIGSEGV, no exception) on an edge four faces share,
+    which is what two parts touching along one edge make: measured on a user's
+    body, and on two boxes joined at a common edge. A free edge (one face, not a
+    seam) is no fillet either. A seam (the same face twice) is left to the kernel,
+    which has always answered it. One MapShapesAndAncestors, so the check costs
+    next to nothing."""
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+
+    emap = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(shape.wrapped, TopAbs_EDGE, TopAbs_FACE, emap)
+    bad = []
+    for e in edges:
+        if not emap.Contains(e.wrapped):
+            continue  # not an edge of this body: resolve_edges' business, not ours
+        faces = []
+        n = 0
+        for fc in emap.FindFromKey(e.wrapped):
+            n += 1
+            if not any(fc.IsSame(g) for g in faces):
+                faces.append(fc)
+        if len(faces) > 2 or (len(faces) == 1 and n == 1):
+            bad.append(e)
+    return bad
+
+
+def _blend_one_guarded(kind, size, one_edge):
+    """`one_edge` for the fallback and the failure probe: the same single-edge
+    kernel call, but cleared through the probe process first. The combined call
+    is probed, yet the per-edge fallback used to run in the worker, and one edge
+    that kills the kernel took the session with it (f27 of a user's document). A
+    crash or a hang in the probe now fails THIS edge, and with it the feature."""
+    def run(shape, edge):
+        ok = _probe_blend(shape, [edge], kind, size)
+        if ok == "crashed":
+            raise RuntimeError("the geometry kernel crashed trying this edge alone")
+        if not ok:
+            raise RuntimeError("the geometry kernel did not finish this edge alone")
+        return one_edge(edge)
+    return run
+
+
 def _blend_edges(f, ctx, label, combined, one_edge, blend_size):
     """Shared fillet/chamfer body: blend every selected edge, per owning body.
 
@@ -11268,6 +11342,29 @@ def _blend_edges(f, ctx, label, combined, one_edge, blend_size):
         if not edges:
             raise GeomError(f"no edge found to {label.lower()} on {BODY_SLOT}",
                             body_id=body["id"], subject=body.get("name"))
+        bad = _edges_not_between_two_faces(body["shape"], edges)
+        if bad:
+            from geom_select import _edge_mid
+
+            def _mid3(e):
+                p = _edge_mid(e)
+                return [round(float(p.X), 3), round(float(p.Y), 3), round(float(p.Z), 3)]
+
+            if ctx.diagnostics is not None:
+                ctx.diagnostics.append({
+                    "feature_id": f.get("id"), "kind": "edgeOpFailed", "resolved": len(edges),
+                    "confidence": 0.0, "lossy": True, "reason": "non-manifold",
+                    "failed": [{"mid": _mid3(e)} for e in bad],
+                })
+            at = ", ".join("(" + ", ".join(f"{v:g}" for v in _mid3(e)) + ")" for e in bad[:3])
+            raise GeomError(
+                f"{label} failed on {BODY_SLOT}: I can't round the edge at {at}, because it is "
+                "where more than two faces meet, for example where two parts touch along one "
+                "edge. Pick edges that sit between exactly two faces, or move the parts so they "
+                "only touch on a face.",
+                code=errors_mod.BLEND_EDGE_NOT_TWO_FACES, body_id=body["id"],
+                subject=body.get("name"),
+            )
         # Clear the whole blend through the probe process FIRST. A refusal
         # here is either "it raises" (the real call below reports it properly)
         # or "it never returns", which is the case this exists for and the only
@@ -11302,14 +11399,15 @@ def _blend_edges(f, ctx, label, combined, one_edge, blend_size):
             new_shape = combined(edges)
         except Exception as combined_err:
             # Combined call failed: fall back to per-edge blending on the evolving body.
+            guarded = _blend_one_guarded(label.lower(), blend_size, one_edge)
             new_shape, unresolved = _sequential_blend(
-                body["shape"], edges, lambda s, e: one_edge(e), blend_size, body["shape"]
+                body["shape"], edges, guarded, blend_size, body["shape"]
             )
             if unresolved:
                 # Hard no-silent-degradation rule: any edge we could not blend means
                 # the feature FAILS — never a partial solid, never a smaller radius.
                 # Paint exactly the offenders red, then re-raise the original error.
-                _report_edge_failures(f, ctx, unresolved, one_edge)
+                _report_edge_failures(f, ctx, unresolved, lambda e: guarded(body["shape"], e))
                 # OCCT's "try a smaller value" is misleading when the edge runs
                 # into a corner an earlier blend already rounded: measured on a
                 # 41-degree tip under a filleted top loop, the tip edge builds only
@@ -11559,6 +11657,140 @@ def _bad_up_to_plane(up_plane, f, ctx, label="Press/Pull"):
     return GeomError(msg, subject=up_plane)
 
 
+# How far INSIDE a solid a stored up-to click may sit and still be read as a
+# click on its surface. The click lands on the display mesh. On a flat face the
+# mesh IS the face, so float noise is all there is and 0.5 mm is generous. On a
+# curved face the mesh chord lies inside the surface by up to the viewport's
+# deflection, which is RELATIVE (server._DEFAULT_RELATIVE_DEFLECTION = 0.002 of
+# the feature's size, up to 4x that for very large documents, see
+# server._VIEWPORT_SIZE_TIERS). Measured on a R 200 cylinder face: ~0.2 mm at
+# shipping quality, ~0.76 mm at the large-document tier, so a R 400 face there
+# sags ~1.5 mm. A curved face gets 1% of its own size (4 mm on that R 200
+# face), never less than the flat figure. See _up_to_buried_tol.
+_UP_TO_BURIED_TOL = 0.5
+_UP_TO_BURIED_REL = 0.01
+
+
+def _up_to_buried_tol(face):
+    """The `_UP_TO_BURIED_TOL` that applies to a click on `face`: the flat figure
+    for a plane, scaled to the face's size for a curved one (its display mesh
+    sags inside the exact surface by a fraction of that size)."""
+    try:
+        from build123d import GeomType
+        if face.geom_type == GeomType.PLANE:
+            return _UP_TO_BURIED_TOL
+        bb = face.bounding_box()
+        size = max(bb.size.X, bb.size.Y, bb.size.Z)
+    except Exception:
+        return _UP_TO_BURIED_TOL
+    return max(_UP_TO_BURIED_TOL, _UP_TO_BURIED_REL * size)
+
+
+def _refuse_buried_up_to_point(face, shapes, up, ctx, f, label):
+    """REFUSE a by:"nearest" up-to whose stored click is off the face it bound
+    and now lies in a body (inside it or on its surface, any body).
+
+    The click was made from outside, on a face. If that solid has since grown
+    past the point (tonight's field doc: a 2 mm plate made 28 mm tall), the
+    face that was clicked moved away and every face of the solid now has the
+    point behind it. The nearest one is a guess: it was a side wall (red,
+    "parallel") or the solid's own BOTTOM, which builds at the wrong height
+    with no error at all. Geometry alone cannot say which face it was: a target
+    grown past the click (right answer: the FAR face) and a target pushed 2 mm
+    toward the pressed face (right answer: the NEAR face) leave the same
+    picture, a point inside a box with a reachable face on each side, and no
+    normal is stored with a click. So this
+    is the honest answer: red, with a coded diagnostic carrying the point, so
+    the timeline offers Re-pick. A point still ON a face (a new body grown
+    around the click while the target stayed put) never reaches the test.
+    by:"match" up-tos follow the face itself and never come here.
+    """
+    from build123d import Vector
+
+    p = Vector(*[float(v) for v in up["point"]])
+    try:
+        tol = _up_to_buried_tol(face)
+        if face.distance_to(p) <= tol:
+            return
+    except Exception:
+        return  # a face we cannot measure must not change the outcome
+    import geom_select as _gsel
+    # ANY body, not only the one that owns the face: on a field document a
+    # click sat inside a different body than the one whose face it bound. A
+    # point on the surface of a body (within the tolerance) counts too: the
+    # face it was made on moved off it, and the body it now touches is not the
+    # one clicked. Same rule as a face pick (geom_select._buried_click).
+    if not _gsel._buried_click(p, tol, shapes):
+        return
+    if _gsel.UPGRADE_SINK is not None:
+        _gsel.UPGRADE_SINK.pop(id(up), None)  # a refused pick is never hardened
+    reason = ("the 'up to' face has moved since it was picked, and the point that "
+              "was clicked on it is now inside a body. Re-pick the 'up to' face.")
+    _gsel._push_diag(ctx.diagnostics, f.get("id"), "face", 0, 0.0, True, reason,
+                     at=list(up["point"]), code=errors_mod.AMBIGUOUS_REFERENCE)
+    raise GeomError(
+        f"{label}: the 'up to' face has moved since it was picked. The point that was "
+        "clicked on it is now inside a body, so I can't tell which face it was. "
+        "Re-pick the 'up to' face.",
+        errors_mod.AMBIGUOUS_REFERENCE)
+
+
+def _refuse_stale_nearest_up_to(f, ctx, tgt_pt, tgt_n, why, label="Press/Pull",
+                                pushed="the face being pushed"):
+    """A by:"nearest" up-to bound a face it cannot reach (`why` = "parallel")
+    or one already level with the pressed face ("level"), AND the stored click
+    is no longer on that face's plane. "level" is only passed when the face
+    that won IS the face being pushed: the target slid sideways and the
+    pressed face became the nearest. That is not a satisfied up-to (a target
+    that moved along its normal until level keeps the amber upToLevel note),
+    it is a wrong face, so it refuses with a coded diagnostic (Re-pick). A
+    click still ON the bound face's plane is a real pick of that face and
+    keeps the old behaviour, except for "parallel": a face the pushed face (or
+    the extrude, `pushed`) runs alongside can never be reached wherever the
+    click is, so that one always refuses with a code and `at` (Re-pick)."""
+    up = f.get("upTo")
+    if not (isinstance(up, dict) and up.get("by") == "nearest" and up.get("point") is not None):
+        return
+    try:
+        p = [float(v) for v in up["point"]]
+        off = abs((p[0] - tgt_pt.X) * tgt_n.X + (p[1] - tgt_pt.Y) * tgt_n.Y
+                  + (p[2] - tgt_pt.Z) * tgt_n.Z)
+    except Exception:
+        return
+    on_plane = off <= _UP_TO_BURIED_TOL
+    if on_plane and why != "parallel":
+        return
+    import geom_select as _gsel
+    if _gsel.UPGRADE_SINK is not None:
+        _gsel.UPGRADE_SINK.pop(id(up), None)
+    if on_plane:
+        # The click is still on the face it found, and that face runs alongside
+        # the direction of travel, so nothing can ever reach it. It used to fall
+        # through to the plain "parallel" refusal: uncoded and without `at`, so
+        # the timeline offered only Show, never Re-pick (field doc f22). A point
+        # pick says nothing else about what was meant, so it is the same repair.
+        _gsel._push_diag(
+            ctx.diagnostics, f.get("id"), "face", 0, 0.0, True,
+            f"the 'up to' face found for the saved point runs alongside {pushed}, so "
+            "it can never be reached. Re-pick the 'up to' face.",
+            at=list(up["point"]), code=errors_mod.REFERENCE_NOT_FOUND)
+        raise GeomError(
+            f"{label}: the 'up to' face runs alongside {pushed}, so it can never reach "
+            "it. Re-pick the 'up to' face.",
+            errors_mod.REFERENCE_NOT_FOUND)
+    what = (f"runs alongside {pushed}" if why == "parallel"
+            else "is the face being pushed itself")
+    reason = (f"the face found for the saved 'up to' point {what}, and the point is "
+              f"{off:.2f} mm off it: the face that was picked has moved. Re-pick the 'up to' face.")
+    _gsel._push_diag(ctx.diagnostics, f.get("id"), "face", 0, 0.0, True, reason,
+                     at=list(up["point"]), code=errors_mod.REFERENCE_NOT_FOUND)
+    raise GeomError(
+        f"{label}: the 'up to' face has moved since it was picked. The face I found "
+        f"nearest the point that was clicked {what}, so I left this feature out. "
+        "Re-pick the 'up to' face.",
+        errors_mod.REFERENCE_NOT_FOUND)
+
+
 def _up_to_target(f, ctx, sel_shape, label="Press/Pull", ref_ok=False):
     """Resolve a feature's `upTo` / `upToPlane` / `upToOffset` into
     `(target_point, target_normal, has_target, offset)`.
@@ -11618,23 +11850,53 @@ def _up_to_target(f, ctx, sel_shape, label="Press/Pull", ref_ok=False):
         # a PLANE, so "extrude until it meets that other part" is
         # legitimate — the user may aim at a face of ANY body.
         tf = None
-        pt = (
-            up.get("point")
-            if isinstance(up, dict) and up.get("by") == "nearest"
-            else None
-        )
-        if pt is not None:
-            p = Vector(*pt)
+        by = up.get("by") if isinstance(up, dict) else None
+        if by == "nearest" and up.get("point") is not None:
+            # through the SAME gate as every other nearest pick (tie refusal,
+            # `nth`, the slid-off rule), over every body. A bare min() could not
+            # refuse: it bound the wrong wall in silence when a tie appeared.
+            _shapes = [b.get("shape") for b in ctx.bodies if b.get("shape") is not None]
+            tf = [nearest_face_across(_shapes, up, diag=ctx.diagnostics, feature_id=f.get("id"))]
+            import geom_select as _gsel
+            _refuse_buried_up_to_point(tf[0], _shapes, up, ctx, f, label)
+            _sink = _gsel.UPGRADE_SINK
+            if _sink is not None and id(up) in _sink and len(_sink[id(up)]) > 3:
+                # name the body NOW: the pressed body is replaced by this very feature
+                _rec = _sink[id(up)]
+                _bid = next((b.get("id") for b in ctx.bodies if b.get("shape") is _rec[3]), None)
+                _sink[id(up)] = (_rec[0], _rec[1], _rec[2], _bid)
+        elif by == "match" and up.get("body"):
+            # a fingerprint is scored against ONE body's faces: the body it was
+            # taken from, not the body being modified.
+            ub = ctx.find_body(up["body"])
+            if ub is None or ub.get("shape") is None:
+                raise GeomError(
+                    f"{label}: the body the 'up to' face is on no longer exists. "
+                    "Re-pick the target.",
+                    errors_mod.REFERENCE_NOT_FOUND, subject=up.get("body"))
+            tf = resolve_faces(ub["shape"], up, diag=ctx.diagnostics, feature_id=f.get("id"))
+        if tf is None and by == "match" and not up.get("body") and sel_shape is not None:
+            # An older document names no body. Score the fingerprint against the
+            # body being modified AND every other body, and take the best match
+            # (an exact one beats a lossy nearest-candidate). Failed or weaker
+            # attempts leave no diagnostics behind.
             best = None
-            for b in ctx.bodies:
-                if b.get("shape") is None:
+            for rank, cand in enumerate([sel_shape] + [
+                    bb.get("shape") for bb in ctx.bodies
+                    if bb.get("shape") is not None and bb.get("shape") is not sel_shape]):
+                probe_diag = []
+                try:
+                    probe = resolve_faces(cand, up, diag=probe_diag, feature_id=f.get("id"))
+                except GeomError:
                     continue
-                for fc in _as_compound(b["shape"]).faces():
-                    dd_ = fc.distance_to(p)
-                    if best is None or dd_ < best[0]:
-                        best = (dd_, fc)
+                if not probe:
+                    continue
+                conf = min((d.get("confidence", 1.0) for d in probe_diag), default=1.0)
+                key = (bool(probe_diag), -conf, rank)
+                if best is None or key < best[0]:
+                    best = (key, cand)
             if best is not None:
-                tf = [best[1]]
+                tf = resolve_faces(best[1], up, diag=ctx.diagnostics, feature_id=f.get("id"))
         if tf is None and sel_shape is not None:
             tf = resolve_faces(sel_shape, up, diag=ctx.diagnostics, feature_id=f.get("id"))
         if not tf:
@@ -12027,8 +12289,13 @@ def _handle_press_pull(f, ctx):
     # Shared with extrude — see _up_to_target for the refusals it enforces.
     tgt_pt, tgt_n, up_any, up_off = _up_to_target(f, ctx, act["shape"], "Press/Pull")
     dist = ctx.val(f["distance"])
+    # Every face is pushed on a LOCAL shape, and the body only takes it once all
+    # of them resolved and pushed. A later face that refuses (a tie, a buried
+    # click, an unreachable up-to) used to leave the faces before it pushed in
+    # the body, so a red step still changed the model (+4562 mm3 on a field doc).
+    shape = act["shape"]
     for sel in sels:
-        found = resolve_faces(act["shape"], sel, diag=ctx.diagnostics, feature_id=f.get("id"))
+        found = resolve_faces(shape, sel, diag=ctx.diagnostics, feature_id=f.get("id"))
         if not found:
             raise ValueError("no face found to press/pull")
         src = found[0]
@@ -12036,6 +12303,10 @@ def _handle_press_pull(f, ctx):
         if up_any:
             # per source face: the offset is measured along ITS normal, so faces
             # pushed in different directions each get their own trim plane.
+            if tgt_pt is not None and _is_planar(src):
+                _sn = src.normal_at()
+                if abs(_sn.X * tgt_n.X + _sn.Y * tgt_n.Y + _sn.Z * tgt_n.Z) < 1e-6:
+                    _refuse_stale_nearest_up_to(f, ctx, tgt_pt, tgt_n, "parallel")
             d, trim_pt = _distance_to_target(src, tgt_pt, tgt_n, up_off)
             # A target COINCIDENT with the source face is one ordinary gesture away
             # (datum on a face, press T, click that datum) and used to return the
@@ -12053,6 +12324,38 @@ def _handle_press_pull(f, ctx):
             # the outcome between −1000 mm³, refused, and +1000 mm³. Refuse only
             # when the face would not move ANYWHERE.
             lo, hi = _face_travel_range(src, trim_pt, tgt_n)
+            if max(abs(lo), abs(hi)) < _PP_NO_MOVE and (tgt_pt - src.center()).length < 1e-6:
+                # The "target" a nearest pick found IS the face being pushed (its
+                # real target slid away). Not a target that came level after an
+                # edit, which keeps the amber below: you can never push a face up
+                # to itself.
+                _refuse_stale_nearest_up_to(f, ctx, tgt_pt, tgt_n, "level")
+            if max(abs(lo), abs(hi)) < _PP_NO_MOVE and f.get("upToLevelOk"):
+                # A REBUILD of a feature that was made fine: the target has since
+                # come level with the face, which is what an up-to asks for.
+                # Satisfied, so amber, not red. Creation (no `upToLevelOk`) still
+                # refuses below. The store stamps the flag per feature (built
+                # clean, before the first red one). Extrude up-to has no such
+                # branch: level with its sketch it builds NO body, so it stays red.
+                # The note is said ONCE: the store stamps `upToLevelSeen` after
+                # the reply that carried it, and from then on a level rebuild
+                # carries it ACKNOWLEDGED, with no `reason`, so it lights no chip
+                # and no toast (reasonedByFeature) but an agent reading the reply
+                # still sees the feature moved nothing. On every widen of
+                # Thomas's sketch it lit the same amber chip on a correct model,
+                # which teaches you to ignore amber. The store drops the stamp
+                # when you change the target, so a new level target says it again.
+                note = {
+                    "feature_id": f.get("id"), "kind": errors_mod.UP_TO_LEVEL,
+                    "resolved": 0, "confidence": 0.0, "lossy": False,
+                    "code": errors_mod.UP_TO_LEVEL, "body_id": act["id"],
+                }
+                if f.get("upToLevelSeen"):
+                    note["acknowledged"] = True
+                else:
+                    note["reason"] = "the up to target is already level with the face"
+                ctx.diagnostics.append(note)
+                continue
             if max(abs(lo), abs(hi)) < _PP_NO_MOVE:
                 raise ValueError(
                     "Press/Pull moved nothing — the 'up to' target is already level with "
@@ -12063,8 +12366,9 @@ def _handle_press_pull(f, ctx):
             d = dist
         # up-to distances are exact by construction — the inward
         # clamp would silently stop short of the chosen target
-        act["shape"] = _press_pull(act["shape"], src, d, clamp=(not up_any), trim=trim,
-                                   keep=frozenset(act.get("_faceSlots") or ()))
+        shape = _press_pull(shape, src, d, clamp=(not up_any), trim=trim,
+                            keep=frozenset(act.get("_faceSlots") or ()))
+    act["shape"] = shape
 
 
 def _handle_delete_face(f, ctx):
@@ -13567,8 +13871,8 @@ def _require_sketch(ctx, sid, op):
     entry = ctx.sketches.get(sid)
     if entry is None:
         raise ValueError(
-            f"the sketch this {op} depends on ({sid}) did not build — "
-            "fix that sketch first"
+            f"the sketch this {op} depends on ({sid}) did not build. "
+            "Fix that sketch first"
         )
     return entry
 
@@ -15539,15 +15843,22 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
             pre_bodies, pre_copy, pre_n = list(bodies), [dict(b) for b in bodies], counter["n"]
         try:
             t = f["type"]
+            _feature_crash_gate(f)
             handler = _FEATURE_HANDLERS.get(t)
             if handler is None:
                 raise ValueError(f"unknown feature type: {t}")
             # The bodies it names run on private copies: what OCCT writes into
             # its arguments never reaches a shape a snapshot holds.
             swapped = _swap_in_private_copies(f, bodies, active) if t in _COPY_FIRST else ()
+            # The bodies alive at this feature, for a face click that may now be
+            # buried in one of them (geom_select._refuse_buried_face_click).
+            import geom_select as _gs_live
+            _live_prev = _gs_live.LIVE_SHAPES
+            _gs_live.LIVE_SHAPES = lambda: [b.get("shape") for b in bodies]
             try:
                 handler(f, ctx)
             finally:
+                _gs_live.LIVE_SHAPES = _live_prev
                 _put_back_unchanged(swapped)
             if prov:
                 try:
@@ -16248,8 +16559,175 @@ def _restore_from_disk(store, chain_keys):
 _RAM_SNAP_WINDOW = int(os.environ.get("SINDRI_RAM_SNAP_WINDOW", "300"))
 
 
+# Which feature fields carry a selector a `by:"nearest"` pick can be upgraded in.
+# Sketch / datumPlane / split `face` are plane anchors (resolve_face_on_plane reads
+# only the plane): deliberately absent.
+_UPGRADE_FIELDS = {
+    "fillet": ("edges",), "chamfer": ("edges",),
+    "press-pull": ("face", "upTo"), "extrude": ("upTo",),
+    "deleteFace": ("face",), "shell": ("faces",), "offsetFace": ("faces",),
+    "thicken": ("faces",), "draft": ("faces",),
+}
+
+
+# Prefix hashes of features whose `by:"nearest"` picks were resolved by a completed
+# build and offered NOTHING (a tie, a red feature, a diagnostic): their resume cap
+# is lifted for good. A feature that WAS offered stays unseen, so a build that
+# resumes past it again (the store did not apply the offer: a preview build, a
+# reply overtaken by an edit, or the same document reopened unsaved in this
+# worker) is capped there once more and offers it again.
+_UPGRADE_SEEN = set()
+# The same, for `by:"match"` picks whose last build carried the lossy-match note
+# and were not offered a refresh. A resume past such a feature replays the note
+# from the checkpoint without resolving it, so nothing could refresh it.
+_REFRESH_SEEN = set()
+
+
+def _has_pick(f, by):
+    for field in _UPGRADE_FIELDS.get(f.get("type"), ()):
+        v = f.get(field)
+        for s in (v if isinstance(v, list) else [v]):
+            if isinstance(s, dict) and s.get("by") == by:
+                return True
+    return False
+
+
+def _has_nearest_pick(f):
+    return _has_pick(f, "nearest")
+
+
+def _first_unrefreshed_lossy(features, snap, upto, roll):
+    """Index of the first feature below `upto` whose resumed state carries a
+    lossy-match note on a `by:"match"` pick that no build in this worker has
+    yet resolved without offering a refresh, else None. A warm resume (reopened
+    document, worker restart) replays that note from the checkpoint, so the
+    pick must be resolved again for the refresh to be offered and the note to go."""
+    import geom_select as _gs
+    dg = snap.get("diags_ref") or []
+    fids = {d.get("feature_id") for d in dg[: snap.get("n_diags", len(dg))]
+            if isinstance(d, dict) and (d.get("reason") == _gs.REASON_MARGINAL
+                                        or d.get("code") == errors_mod.REGION_REBOUND)}
+    if not fids:
+        return None
+    for j in range(min(upto, len(features))):
+        f = features[j]
+        if f.get("id") in fids and roll[j] not in _REFRESH_SEEN and _has_refreshable(f):
+            return j
+    return None
+
+
+def _has_refreshable(f):
+    """A feature whose saved reference a build can refresh: a `by:"match"` pick,
+    or an extrude's region point (its regionRebound note replays from a
+    checkpoint just like a lossy-match note)."""
+    return _has_pick(f, "match") or (
+        f.get("type") == "extrude" and bool(f.get("regions") or f.get("region"))
+        and bool(f.get("regionEntities")))
+
+
+def _collect_selector_upgrades(document, sink, diagnostics, errors):
+    """`by:"match"` upgrades for the `by:"nearest"` picks this build bound
+    unambiguously, and fingerprint REFRESHES for `by:"match"` picks that bound one
+    clear winner but only marginally (the lossy-match note):
+    [{feature, field, index?, point, kind, fp, body?}] and, for a refresh,
+    {feature, field, index?, kind, fp, refresh: True, old}.
+
+    A feature is offered only when it built with no error and no diagnostic of its
+    own (the marginal-match note of a refreshed pick does not count; a refresh is
+    offered beside any diagnostic but an error) AND lies before the first red feature: one after a red feature is built on a possibly different
+    model, and its picks must not be cemented. An error that names no feature offers
+    nothing. Ties never enter the sink, so they stay `by:"nearest"`.
+    `point` lets the store confirm the selector is still the one that was built.
+
+    The lossy-match note of a pick that IS offered a refresh is marked
+    `refreshed: True` in place, and the server leaves marked notes out of the reply:
+    the note would describe a reference this very reply repairs, and on a widen it
+    lit a dozen amber chips on a model that built clean. A note whose pick is NOT
+    refreshed (after the first red feature, beside another diagnostic, a tie) shows
+    as before. Marking rather than removing keeps the list the RAM snapshots index
+    by count intact."""
+    if not sink:
+        return []
+    red = set()
+    for e in errors or ():
+        fid = e.get("feature_id") if isinstance(e, dict) else None
+        if not isinstance(fid, str):
+            return []
+        red.add(fid)
+    import geom_select as _gs
+    blocked = set(red)
+    for d in diagnostics or ():
+        fid = d.get("feature_id") if isinstance(d, dict) else None
+        if fid is not None and d.get("reason") != _gs.REASON_MARGINAL:
+            blocked.add(fid)
+    out = []
+    for f in document.get("features", []):
+        fid = f.get("id")
+        if fid in red:
+            break  # everything from the first red feature on is built on an unknown model
+        # A diagnostic of the feature's own (a tie on another of its picks, an
+        # extrude's region note) keeps its `nearest` picks as they are. It does not
+        # stop a REFRESH: that pick bound one clear winner on the same input model
+        # as before, and its fingerprint follows what it bound; refusing it left a
+        # lossy note per edge beside the one tie worth reading (measured: 6 on one
+        # fillet after a widen).
+        held = fid in blocked
+        for field in _UPGRADE_FIELDS.get(f.get("type"), ()):
+            v = f.get(field)
+            many = isinstance(v, list)
+            for i, s in enumerate(v if many else [v]):
+                rec = sink.get(id(s)) if isinstance(s, dict) else None
+                if rec is None or rec[0] is not s:
+                    continue
+                if s.get("by") == "nearest":
+                    if held:
+                        continue
+                    u = {"feature": fid, "field": field, "point": list(s["point"]),
+                         "kind": rec[1], "fp": rec[2]}
+                elif s.get("by") == "match":
+                    u = {"feature": fid, "field": field, "kind": rec[1], "fp": rec[2],
+                         "refresh": True, "old": s.get("fp")}
+                    for note in (rec[4] if len(rec) > 4 else ()):
+                        if isinstance(note, dict):
+                            note["refreshed"] = True
+                else:
+                    continue
+                if many:
+                    u["index"] = i
+                if len(rec) > 3 and rec[3] is not None:
+                    u["body"] = rec[3]
+                out.append(u)
+        if f.get("type") == "extrude":
+            out.extend(_region_point_refreshes(f, sink))
+    return out
+
+
+def _region_point_refreshes(f, sink):
+    """Region-point refreshes the build recorded for extrude `f`
+    (_offer_region_point_refresh): {feature, field, index?, kind: "region",
+    refresh: True, old, to}. `old` is the point as built, so the store writes
+    `to` only over that same point. Their regionRebound notes are marked
+    `refreshed` and the reply leaves them out, like a refreshed lossy match."""
+    out = []
+    many = f.get("regions")
+    slots = ([("regions", i, p) for i, p in enumerate(many)] if isinstance(many, list) and many
+             else [("region", None, f.get("region"))])
+    for field, i, p in slots:
+        rec = sink.get(id(p)) if isinstance(p, list) else None
+        if rec is None or rec[0] is not p or rec[1] != "region":
+            continue
+        u = {"feature": f.get("id"), "field": field, "kind": "region", "refresh": True,
+             "old": list(p), "to": list(rec[2])}
+        if i is not None:
+            u["index"] = i
+        for note in rec[4]:
+            note["refreshed"] = True
+        out.append(u)
+    return out
+
+
 def rebuild_cached(document, diagnostics=None, projections=None, readonly=False,
-                   planes=None, datums_out=None):
+                   planes=None, datums_out=None, upgrades=None):
     """Incremental rebuild: reuse cached per-feature state for the unchanged document
     PREFIX and re-run only from the first changed feature. Resume sources, deepest
     wins: (1) in-RAM per-feature snapshots from the previous build in this worker,
@@ -16317,37 +16795,71 @@ def rebuild_cached(document, diagnostics=None, projections=None, readonly=False,
                 proj_cap = pi
                 break
 
-    resume = None
-    from_disk = False
-    disk_mod = {}
-    if _CACHE["global_sig"] == gsig and _CACHE["snaps"]:
-        old_sigs = _CACHE["feature_sigs"]
-        k = 0
-        while k < len(new_sigs) and k < len(old_sigs) and new_sigs[k] == old_sigs[k]:
-            k += 1
-        if proj_cap is not None and not (_CACHE.get("proj_quiet") and k > proj_cap):
-            k = min(k, proj_cap)
-        # snaps below the RAM retention window are None — fall through to disk
-        if k > 0 and k - 1 < len(_CACHE["snaps"]) and _CACHE["snaps"][k - 1] is not None:
-            resume = (k, _CACHE["snaps"][k - 1])  # restore state after feature k-1
-    disk_keys = keys if proj_cap is None else keys[:proj_cap]
-    if resume is not None:
-        # keys[i] describes state AFTER feature i; resume[0] is the NEXT
-        # feature. Search only strictly deeper checkpoints, preserving RAM on
-        # ties and avoiding disk reads altogether for an unchanged warm tip.
-        disk_keys = disk_keys[resume[0]:]
-    if store is not None and disk_keys:
-        # Checkpoint restore reads every prefix body from disk — on a large
-        # document that is a long phase, and these two calls only bracket it.
-        # Bracketing is NOT what keeps it alive: the gap the stall watchdog sees
-        # is the one INSIDE, which is why _restore_from_disk ticks per body.
-        progress_tick()
-        hit = _restore_from_disk(store, disk_keys)
-        progress_tick()
-        if hit is not None:
-            start_i, snap, disk_mod = hit
-            resume = (start_i, snap)
-            from_disk = True
+    # UPGRADE CAP: a by:"nearest" pick can only be fingerprinted while it RESOLVES,
+    # and a deep resume skips the features that hold it, so an unchanged document
+    # (just reopened, checkpoint warm) would never be upgraded. Resume no deeper than
+    # the first feature with a pick this worker has not yet seen offer nothing (see
+    # _UPGRADE_SEEN). A tied pick stays nearest forever and is seen after one build,
+    # so it costs one capped rebuild, not every one.
+    up_cap = None
+    up_roll = []  # rolling prefix hash: the SAME feature under a changed upstream is unseen
+    if upgrades is not None and not readonly:
+        h = 0
+        for ui, uf in enumerate(features):
+            h = hash((h, new_sigs[ui]))
+            up_roll.append(h)
+            if up_cap is None and h not in _UPGRADE_SEEN and _has_nearest_pick(uf):
+                up_cap = ui
+
+    def _choose_resume(cap):
+        resume = None
+        from_disk = False
+        disk_mod = {}
+        if _CACHE["global_sig"] == gsig and _CACHE["snaps"]:
+            old_sigs = _CACHE["feature_sigs"]
+            k = 0
+            while k < len(new_sigs) and k < len(old_sigs) and new_sigs[k] == old_sigs[k]:
+                k += 1
+            if proj_cap is not None and not (_CACHE.get("proj_quiet") and k > proj_cap):
+                k = min(k, proj_cap)
+            if cap is not None:
+                k = min(k, cap)
+            # snaps below the RAM retention window are None — fall through to disk
+            if k > 0 and k - 1 < len(_CACHE["snaps"]) and _CACHE["snaps"][k - 1] is not None:
+                resume = (k, _CACHE["snaps"][k - 1])  # restore state after feature k-1
+        disk_keys = keys if proj_cap is None else keys[:proj_cap]
+        if cap is not None:
+            disk_keys = disk_keys[:cap]
+        if resume is not None:
+            # keys[i] describes state AFTER feature i; resume[0] is the NEXT
+            # feature. Search only strictly deeper checkpoints, preserving RAM on
+            # ties and avoiding disk reads altogether for an unchanged warm tip.
+            disk_keys = disk_keys[resume[0]:]
+        if store is not None and disk_keys:
+            # Checkpoint restore reads every prefix body from disk — on a large
+            # document that is a long phase, and these two calls only bracket it.
+            # Bracketing is NOT what keeps it alive: the gap the stall watchdog sees
+            # is the one INSIDE, which is why _restore_from_disk ticks per body.
+            progress_tick()
+            hit = _restore_from_disk(store, disk_keys)
+            progress_tick()
+            if hit is not None:
+                start_i, snap, disk_mod = hit
+                resume = (start_i, snap)
+                from_disk = True
+        return resume, from_disk, disk_mod
+
+    resume, from_disk, disk_mod = _choose_resume(up_cap)
+    # REFRESH CAP: the resumed state replays a lossy-match note for a `match` pick
+    # it never resolved (a reopened document, a worker restart, a refresh the store
+    # did not apply), so no refresh could be offered and the amber note would stay
+    # until an edit rebuilt that feature. Resume no deeper than that feature. Only
+    # checked when a resume was found, and it re-reads the checkpoint only then.
+    if upgrades is not None and not readonly and resume is not None:
+        lossy_at = _first_unrefreshed_lossy(features, resume[1], resume[0], up_roll)
+        if lossy_at is not None:
+            up_cap = lossy_at if up_cap is None else min(up_cap, lossy_at)
+            resume, from_disk, disk_mod = _choose_resume(up_cap)
 
     persist = None
     if store is not None and features and not readonly:
@@ -16389,11 +16901,34 @@ def rebuild_cached(document, diagnostics=None, projections=None, readonly=False,
             f"src={'full' if resume is None else ('disk' if from_disk else 'RAM')}",
             flush=True,
         )
-    part, errors, bodies = rebuild(
-        document, diagnostics=diagnostics, resume=resume,
-        snapshots_out=snaps_out, persist=persist, projections=projections,
-        planes=planes, datums_out=datums_out,
-    )
+    import geom_select as _gs
+    _gs.UPGRADE_SINK = {} if upgrades is not None and not readonly else None
+    try:
+        part, errors, bodies = rebuild(
+            document, diagnostics=diagnostics, resume=resume,
+            snapshots_out=snaps_out, persist=persist, projections=projections,
+            planes=planes, datums_out=datums_out,
+        )
+        if _gs.UPGRADE_SINK is not None:
+            offered = _collect_selector_upgrades(
+                document, _gs.UPGRADE_SINK, diagnostics, errors)
+            upgrades.extend(offered)
+            # "Seen" only lifts the resume cap, so it is marked after ANY completed
+            # build for every feature that was offered NOTHING: a tied pick or a
+            # red feature would otherwise cap every later rebuild at that feature
+            # and cost edit speed for good. A feature that was offered something
+            # stays unseen until the offer lands and changes its signature, so a
+            # build that resumes past it without resolving it is capped again.
+            got_up = {u["feature"] for u in offered if not u.get("refresh")}
+            got_refresh = {u["feature"] for u in offered if u.get("refresh")}
+            for ui, uf in enumerate(features):
+                fid = uf.get("id")
+                if fid not in got_up and _has_nearest_pick(uf):
+                    _UPGRADE_SEEN.add(up_roll[ui])
+                if fid not in got_refresh and _has_refreshable(uf):
+                    _REFRESH_SEEN.add(up_roll[ui])
+    finally:
+        _gs.UPGRADE_SINK = None
     elapsed = time.monotonic() - t_build
 
     # Builds WITH feature errors are cached too: failed features are recorded
@@ -18711,7 +19246,7 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
                 raise ValueError("Join added no material: the thickened face is already "
                                  "inside the body.")
             raise ValueError(
-                "Join added no material — the profile is already inside the body. "
+                "Join added no material: the profile is already inside the body. "
                 "Did you mean Cut?"
             )
         name = hits[0]["name"]
@@ -21868,7 +22403,7 @@ def _prism_to_plane(face, d, target_pt, target_n, part, label="Press/Pull"):
     if abs(denom) < 1e-6:
         # unreachable via _distance_to_target (which refuses first), but this is the
         # term the overshoot divides by — never let it become an infinite prism.
-        raise ValueError(f"{label}: the face is parallel to the 'up to' surface — can't reach it")
+        raise ValueError(f"{label}: the face is parallel to the 'up to' surface, so it can't reach it")
     if abs(denom) < _PP_MIN_SQUARENESS:
         # Checked before the size-relative cap below, which a small face on a big
         # body slips straight past. 1/|n·N| is the amplification the whole
@@ -21950,7 +22485,7 @@ def _face_travel_range(src_face, target_pt, target_n, label="Press/Pull"):
     c, n = src_face.center(), src_face.normal_at()
     denom = n.dot(target_n)
     if abs(denom) < 1e-6:
-        raise ValueError(f"{label}: the face is parallel to the 'up to' surface — can't reach it")
+        raise ValueError(f"{label}: the face is parallel to the 'up to' surface, so it can't reach it")
 
     def travel(p):
         return ((target_pt.X - p.X) * target_n.X
@@ -22007,7 +22542,7 @@ def _distance_to_target(src_face, target_pt, target_n, offset=0.0, label="Press/
     c, n = src_face.center(), src_face.normal_at()
     denom = n.X * target_n.X + n.Y * target_n.Y + n.Z * target_n.Z
     if abs(denom) < 1e-6:
-        raise ValueError(f"{label}: the face is parallel to the 'up to' surface — can't reach it")
+        raise ValueError(f"{label}: the face is parallel to the 'up to' surface, so it can't reach it")
     num = (target_pt.X - c.X) * target_n.X + (target_pt.Y - c.Y) * target_n.Y + (target_pt.Z - c.Z) * target_n.Z
     d = num / denom
     if not offset:
@@ -26548,12 +27083,17 @@ def _build_sketch(f, val, datums=None):
     # geometry that formed it (field report a20cca53) — the ids do, so they let the
     # anchor be recomputed. See _region_anchor_from_entities.
     by_ent = {}
+    # What the region picker traced for each curved entity, as plain numbers
+    # (see _region_pick_forgives): a stored region point sits on THAT polygon.
+    pick_src = {}
 
     def _own(ent, eds):
         """tag `eds` as belonging to `ent`, and hand them straight back"""
         eid = ent.get("id")
         if eid:
             by_ent.setdefault(eid, []).extend(eds)
+            if eid not in pick_src:
+                pick_src[eid] = _pick_source(ent, val)
         return eds
 
     def _own_edges(ent):
@@ -26808,11 +27348,11 @@ def _build_sketch(f, val, datums=None):
     else:
         return {"sketch": None, "faces": [], "wire": path_wire,
                 "wireDropped": path_dropped,
-                "edgesByEntity": by_ent, "plane": plane, "cellEntities": []}
+                "edgesByEntity": by_ent, "plane": plane, "cellEntities": [], "pickSource": pick_src}
 
     return {"sketch": sk, "faces": located_faces, "wire": path_wire,
             "wireDropped": path_dropped,
-            "edgesByEntity": by_ent, "plane": plane, "cellEntities": cell_eids}
+            "edgesByEntity": by_ent, "plane": plane, "cellEntities": cell_eids, "pickSource": pick_src}
 
 
 def _path_wire(edges, plane=None):
@@ -27028,7 +27568,7 @@ def _region_cells_by_entities(entry, cells, eids, hole_eids=None):
 
 
 def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
-                               diag=None, feature_id=None):
+                               diag=None, feature_id=None, refresh_key=None):
     """The arrangement cell a stored region reference means, resolved from the
     sketch ENTITIES it recorded instead of from its interior point — or None, and
     then the caller must fall back to that point.
@@ -27066,6 +27606,11 @@ def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
     has room (the plane's normal has none) before a mismatch counts."""
     cands = _region_cells_by_entities(entry, cells, eids, hole_eids)
     if len(cands) == 1:
+        # `refresh_key` (the stored point itself, from the document): the ids
+        # settled this alone, so the point may follow (_offer_region_point_refresh).
+        # Never on the anchor path below: there the point still has a say.
+        _note_region_rebound(cands[0][0], point, diag, feature_id, entry,
+                             refresh_key=refresh_key)
         return cands[0][0]
     # Ambiguous (several cells carry the same ids) or dead (the sketch changed
     # under the reference). Either way the geometry decides from here, and when
@@ -27095,7 +27640,364 @@ def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
         _cell_bbox(cells, rf), bbox
     ):
         return None  # the anchor is in a hole this document never named
+    _note_region_rebound(rf, point, diag, feature_id, entry)
     return rf
+
+
+REGION_REBOUND_EPS = 1e-6  # mm, float noise on a boundary-grazing point
+
+# The picker works on a POLYGON (src/sketch/region.ts entityPolyline and
+# slotOutline), the sidecar cell on the TRUE curve, so a stored point can lie
+# outside the true cell by as far as that polygon strays from the curve: a
+# point in the sliver between a hole's chord and its arc. How far is measured
+# per ENTITY, on a port of the polygon the frontend draws for it
+# (_pick_polyline), against the entity's own kernel edges, and only for the
+# cell edge the point is near. A constant, or the worst curve of the cell,
+# would forgive a sketch move off a STRAIGHT edge of the same cell: a gently
+# bowed r=2500 arc on a 100 mm profile measured 6.7 mm of forgiveness that
+# way, while the frontend's chords there are 0.0002 mm off the arc.
+# Worst cases, measured: circle r*(1-cos(pi/64)) = 0.0012 r; a 3-point arc
+# r*(1-cos(sweep/96)), 0.0021 r at a full turn; a slot cap 16 chords per 180
+# deg, and slotOutline also skips the first vertex of the second cap, so its
+# side runs up to 0.018 r inside the true corner there (0.092 mm on a 10 mm
+# wide slot); an as-drawn spline its own 16-chord sag; a smooth projected poly
+# the sag between its samples. A spline from before 2026-10 builds the
+# kernel's interpolation, a DIFFERENT curve from the Catmull-Rom one the
+# picker traces, so its allowance is that gap (6.7 mm on a 100 mm test curve),
+# and a sketch move smaller than that right next to such a spline stays quiet.
+REGION_CIRCLE_SEGS = 64
+REGION_ARC_SEGS = 48
+REGION_SPLINE_SEGS = 16
+REGION_SLOT_SEGS = 16
+REGION_SAG_MARGIN = 1.25
+_PICK_SAMPLES_PER_SEG = 8  # points measured along each polygon segment
+_PICK_ON_ENTITY = 1e-5  # mm, a cell edge piece lies ON its source entity
+
+
+def _pick_source(ent, val):
+    """The numbers the frontend traces `ent` from, for `_pick_polyline`, or None
+    for an entity whose polygon IS its kernel edges (lines, rectangles,
+    polygons, a faceted projected poly). Never raises: it only feeds a warning."""
+    try:
+        t = ent.get("type")
+        if t == "circle":
+            return ("circle", val(ent.get("x", 0)), val(ent.get("y", 0)), val(ent["radius"]))
+        if t == "arc":
+            return ("arc", val(ent["x1"]), val(ent["y1"]), val(ent["x2"]), val(ent["y2"]),
+                    val(ent["mx"]), val(ent["my"]))
+        if t == "slot":
+            return ("slot", val(ent["x1"]), val(ent["y1"]), val(ent["x2"]), val(ent["y2"]),
+                    val(ent["width"]))
+        if t == "spline":
+            pts = tuple((val(p["x"]), val(p["y"])) for p in ent.get("points", []))
+            return ("spline", pts, ent.get("closed") is True)
+        if t == "projected":
+            cv = ent.get("curve") or {}
+            ck = cv.get("kind")
+            if ck == "circle":
+                return ("circle", cv["x"], cv["y"], cv["r"])
+            if ck == "arc":
+                return ("arc", cv["x1"], cv["y1"], cv["x2"], cv["y2"], cv["mx"], cv["my"])
+            if ck == "poly" and cv.get("smooth"):
+                return ("poly", tuple((p[0], p[1]) for p in cv.get("pts") or []))
+    except Exception:
+        return None
+    return None
+
+
+def _pick_polyline(src):
+    """The polygon src/sketch/region.ts traces for an entity, in the sketch's
+    local frame: a port of circleLoop, arcPolyline, slotOutline, splinePolyline
+    and a poly's own samples, at the same segment counts."""
+    kind = src[0]
+    if kind == "circle":
+        _k, cx, cy, r = src
+        n = REGION_CIRCLE_SEGS
+        pts = [(cx + math.cos(i / n * 2 * math.pi) * r, cy + math.sin(i / n * 2 * math.pi) * r)
+               for i in range(n)]
+        return pts + pts[:1]
+    if kind == "arc":
+        _k, x1, y1, x2, y2, mx, my = src
+        d = 2 * (x1 * (my - y2) + mx * (y2 - y1) + x2 * (y1 - my))
+        if abs(d) < 1e-12:
+            return [(x1, y1), (x2, y2)]
+        s1, sm, s2 = x1 * x1 + y1 * y1, mx * mx + my * my, x2 * x2 + y2 * y2
+        cx = (s1 * (my - y2) + sm * (y2 - y1) + s2 * (y1 - my)) / d
+        cy = (s1 * (x2 - mx) + sm * (x1 - x2) + s2 * (mx - x1)) / d
+        r = math.hypot(x1 - cx, y1 - cy)
+        tau = 2 * math.pi
+        a0 = math.atan2(y1 - cy, x1 - cx)
+        d_through = (math.atan2(my - cy, mx - cx) - a0) % tau
+        d_end = (math.atan2(y2 - cy, x2 - cx) - a0) % tau
+        sweep = d_end if d_through <= d_end else d_end - tau
+        n = REGION_ARC_SEGS
+        return [(cx + math.cos(a0 + sweep * i / n) * r, cy + math.sin(a0 + sweep * i / n) * r)
+                for i in range(n + 1)]
+    if kind == "slot":
+        _k, x1, y1, x2, y2, w = src
+        r = w / 2
+        dx, dy = x2 - x1, y2 - y1
+        L = math.hypot(dx, dy) or 1.0
+        dx, dy = dx / L, dy / L
+        ap = math.atan2(dx, -dy)
+        n = REGION_SLOT_SEGS
+
+        def P(cx, cy, a):
+            return (cx + math.cos(a) * r, cy + math.sin(a) * r)
+
+        out = [P(x1, y1, ap)]
+        out += [P(x2, y2, ap - i / n * math.pi) for i in range(1, n + 1)]
+        out += [P(x1, y1, ap + math.pi - i / n * math.pi) for i in range(n)]
+        return out + out[:1]
+    if kind == "spline":
+        _k, pts, closed = src
+        n = len(pts)
+        if n < 2 or (n == 2 and not closed):
+            return list(pts)
+
+        def at(k):
+            return pts[k % n] if closed else pts[min(n - 1, max(0, k))]
+
+        out = []
+        for i in range(n if closed else n - 1):
+            p0, p1, p2, p3 = at(i - 1), at(i), at(i + 1), at(i + 2)
+            for s in range(REGION_SPLINE_SEGS):
+                t = s / REGION_SPLINE_SEGS
+                out.append(tuple(0.5 * (2 * p1[j] + (-p0[j] + p2[j]) * t
+                                        + (2 * p0[j] - 5 * p1[j] + 4 * p2[j] - p3[j]) * t * t
+                                        + (-p0[j] + 3 * p1[j] - 3 * p2[j] + p3[j]) * t ** 3)
+                                 for j in (0, 1)))
+        out.append(pts[0] if closed else pts[-1])
+        return out
+    if kind == "poly":
+        return list(src[1])
+    return []
+
+
+def _pick_bound(src):
+    """An upper bound on how far `_pick_polyline(src)` strays from the entity's
+    true curve, from the numbers alone, so a point that is plainly too far from
+    a circle or arc never costs a measurement: a circle's 64 chords, any 3-point
+    arc's 48 over at most a full turn, a slot's 16 per cap (its skipped first
+    vertex of the second cap stays inside the same pi/16 chord). Splines and
+    polys have no closed form: infinity, measure them."""
+    kind = src[0]
+    if kind == "circle":
+        return abs(src[3]) * (1 - math.cos(math.pi / REGION_CIRCLE_SEGS)) * 1.01
+    if kind == "arc":
+        _k, x1, y1, x2, y2, mx, my = src
+        a, b, c = math.dist((x1, y1), (mx, my)), math.dist((mx, my), (x2, y2)), math.dist((x1, y1), (x2, y2))
+        area2 = abs((mx - x1) * (y2 - y1) - (x2 - x1) * (my - y1))
+        if area2 < 1e-12:
+            return 0.0
+        r = a * b * c / (2 * area2)
+        return r * (1 - math.cos(math.pi / REGION_ARC_SEGS)) * 1.01
+    if kind == "slot":
+        return abs(src[5]) / 2 * (1 - math.cos(math.pi / REGION_SLOT_SEGS)) * 1.01
+    return float("inf")
+
+
+def _edge_projector(edge):
+    """`f(gp_Pnt) -> distance` to `edge` (its location applied), ~8 us a call."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.ShapeAnalysis import ShapeAnalysis_Curve
+    from OCP.gp import gp_Pnt
+    ad = BRepAdaptor_Curve(edge.wrapped)
+    sa = ShapeAnalysis_Curve()
+    proj = gp_Pnt()
+    return lambda p: sa.Project(ad, p, 1e-9, proj, 0.0)
+
+
+def _pick_samples(entry, eid):
+    """`(samples, located, worst)` for one entity, memoised on the sketch entry:
+    points along the picker's polygon of it (located), each with its distance
+    to the entity's kernel edges, those edges located, and the largest of the
+    distances. None when the entity has no curved pick source."""
+    memo = entry.setdefault("_pickSamples", {})
+    if eid in memo:
+        return memo[eid]
+    memo[eid] = None
+    src = (entry.get("pickSource") or {}).get(eid)
+    eds = (entry.get("edgesByEntity") or {}).get(eid)
+    plane = entry.get("plane")
+    if src is None or not eds or plane is None:
+        return None
+    from OCP.gp import gp_Pnt
+    poly = _pick_polyline(src)
+    located = [plane * e for e in eds]
+    projs = [_edge_projector(e) for e in located]
+    samples, worst = [], 0.0
+    m = _PICK_SAMPLES_PER_SEG
+    for a, b in zip(poly, poly[1:]):
+        for k in range(1, m):
+            q = k / m
+            v = plane.from_local_coords((a[0] + (b[0] - a[0]) * q, a[1] + (b[1] - a[1]) * q, 0))
+            g = gp_Pnt(v.X, v.Y, v.Z)
+            d = min(f(g) for f in projs)
+            samples.append((g, d))
+            worst = max(worst, d)
+    memo[eid] = (samples, located, worst)
+    return memo[eid]
+
+
+def _region_pick_forgives(face, point, entry):
+    """Is `point`, outside `face`, within the picker's polygon of a curved
+    boundary edge of it?
+
+    True when SOME edge of the cell has the point within its own allowance: the
+    largest distance between the frontend's polygon and that edge, measured on
+    the polygon samples of the edge's source entity that are nearest to that
+    very piece of it (_pick_samples). A straight edge of plain lines has no
+    allowance at all, so a point that moved off one is never forgiven, however
+    curved the rest of the cell is."""
+    if entry is None:
+        return False
+    pick = entry.get("pickSource") or {}
+    curved = [eid for eid, src in pick.items() if src is not None]
+    if not curved:
+        return False
+    try:
+        idx = next(i for i, fc in enumerate(entry.get("faces") or []) if fc is face)
+        label = (entry.get("cellEntities") or [])[idx]
+    except (StopIteration, IndexError):
+        label = None
+    if label is not None:
+        curved = [eid for eid in curved if eid in label]
+    try:
+        from OCP.gp import gp_Pnt
+        P = gp_Pnt(float(point.X), float(point.Y), float(point.Z))
+        cell_edges = list(face.edges())
+    except Exception:
+        return False
+    try:
+        return any(_piece_forgives(ce, P, entry, curved) for ce in cell_edges)
+    except Exception:
+        return False  # it only feeds a warning: a failed measure keeps the amber
+
+
+def _piece_forgives(ce, P, entry, curved):
+    """`_region_pick_forgives` for one cell edge `ce` and the curved entities
+    `curved` it may be a piece of. The cheap tests run first (the analytic
+    bound, the entity's box): a plate with 225 round holes measured 1.2 s per
+    check when every hole was sampled."""
+    from OCP.gp import gp_Pnt
+    to_piece = _edge_projector(ce)
+    gap = to_piece(P)
+    pick = entry.get("pickSource") or {}
+    eds_of = entry.get("edgesByEntity") or {}
+    plane = entry.get("plane")
+    boxes = entry.setdefault("_pickBoxes", {})
+    pm = ce.position_at(0.5)
+    ml = plane.to_local_coords(pm)
+    mid = gp_Pnt(pm.X, pm.Y, pm.Z)
+    for eid in curved:
+        if gap > REGION_REBOUND_EPS + REGION_SAG_MARGIN * _pick_bound(pick[eid]):
+            continue  # farther than this entity's polygon can ever stray
+        if eid not in boxes:
+            bb = [e.bounding_box() for e in eds_of.get(eid) or []]
+            boxes[eid] = (min(b.min.X for b in bb), min(b.min.Y for b in bb),
+                          max(b.max.X for b in bb), max(b.max.Y for b in bb)) if bb else None
+        box = boxes[eid]
+        if box is None or not (box[0] - 1e-3 <= ml.X <= box[2] + 1e-3
+                               and box[1] - 1e-3 <= ml.Y <= box[3] + 1e-3):
+            continue  # the piece cannot lie on that entity
+        got = _pick_samples(entry, eid)
+        if got is None:
+            continue
+        samples, located, worst = got
+        if gap > REGION_REBOUND_EPS + REGION_SAG_MARGIN * worst:
+            continue  # even this entity's worst stray cannot reach the point
+        if min(_edge_projector(e)(mid) for e in located) > _PICK_ON_ENTITY:
+            continue  # this piece of the cell is not on that entity
+        allow = 0.0
+        for g, d in samples:
+            if d > allow and to_piece(g) <= d + 1e-7:
+                allow = d  # a stray sample whose nearest curve is THIS piece
+        if gap <= REGION_REBOUND_EPS + REGION_SAG_MARGIN * allow:
+            return True
+    return False
+
+
+def _note_region_rebound(face, point, diag, feature_id, entry=None, refresh_key=None):
+    """Amber when the entity ids named a cell that does not hold the stored point.
+
+    The ids win over the point (field a20cca53), so the extrude covers the cell
+    the ids name; but a point that is NOT in that cell means the sketch changed
+    shape under the reference, and the area covered may no longer be the one
+    picked. That used to be silent (widen-timeline). It also fires on a
+    legitimate move of the sketch, which is right for a warning. Which cell is
+    chosen is not touched here. `entry` is the sketch's build entry, which knows
+    what the picker traced (_region_pick_forgives)."""
+    if diag is None or point is None or face is None:
+        return
+    stored = point
+    # Measured in the sketch plane: a sketch on a face follows that face, so a
+    # thicker plate leaves the stored point the move's distance BELOW its
+    # unchanged cell (every boss on a plate went amber when the plate grew).
+    try:
+        n = face.normal_at()
+        point = point - n * (point - face.center()).dot(n)
+    except Exception:
+        point = stored
+    if _face_contains(face, point):
+        return
+    try:
+        off = float(face.distance_to(point))
+    except Exception:
+        off = float("inf")
+    # A stored point is INSIDE its cell at pick time, so being outside it at all
+    # is a changed sketch; the kernel-drift budget (~0.5 mm) hid f2 of the widen
+    # doc, whose points sit 0.375 / 1.375 mm off. Only a boundary-grazing point
+    # (float noise) and the picker's polygon of the curve the point is next to
+    # are forgiven: a legitimate point can sit that far outside the true curve.
+    if off <= REGION_REBOUND_EPS or _region_pick_forgives(face, point, entry):
+        return
+    note = {
+        "feature_id": feature_id,
+        "kind": errors_mod.REGION_REBOUND,
+        "code": errors_mod.REGION_REBOUND,
+        "resolved": 0,
+        "confidence": 0.0,
+        "lossy": False,
+        "reason": ("The sketch area this extrude was made from has changed shape, so "
+                   "it may now cover a different area than the one you picked. "
+                   "Check the result, or edit the extrude and pick the area again."),
+        "at": [round(float(stored.X), 6), round(float(stored.Y), 6), round(float(stored.Z), 6)],
+    }
+    diag.append(note)
+    if refresh_key is not None:
+        _offer_region_point_refresh(face, refresh_key, note)
+
+
+def _offer_region_point_refresh(face, stored, note):
+    """The ids alone named this cell (one cell, no geometry consulted), so the
+    stored point is only a stale tie-break: offer the cell's interior point in
+    its place, (stored, "region", [x, y, z], None, [note]) in the upgrade sink,
+    the way a lossy match pick is offered its new fingerprint. The store writes
+    it with no undo step, and the next build finds the point inside its cell
+    and says nothing. Without it the amber `regionRebound` note stayed on every
+    widened sketch, and on opening the document, until each area was picked
+    again (nothing else ever rewrites the point).
+
+    The point is taken from a COPY of the cell: tessellating the cell itself
+    would attach a triangulation to a face the extrude is built from (see
+    _face_interior_point). It must be inside the cell by the kernel's test, or
+    nothing is offered and the note stands."""
+    import geom_select as _gs
+    if _gs.UPGRADE_SINK is None or not isinstance(stored, list):
+        return
+    try:
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+        twin = Face(BRepBuilderAPI_Copy(face.wrapped, True, False).Shape())
+        q = _face_interior_point(twin)
+        if q is None or not _face_contains(face, q):
+            return
+        to = [float(q.X), float(q.Y), float(q.Z)]
+    except Exception:
+        return
+    if not all(math.isfinite(v) for v in to):
+        return
+    _gs.UPGRADE_SINK[id(stored)] = (stored, "region", to, None, [note])
 
 
 def _cell_bbox(cells, face):
@@ -28788,7 +29690,15 @@ def query_geometry(document, items, prefix=False, strict=True):
                 # pre-filtering the edges would change a rim's group size and
                 # silently drop the match to the scale-stale absolute radius.
                 resolve = resolve_faces if kind == "face" else resolve_edges
-                cands = resolve(shape, item["sel"], diag=diag, feature_id=item.get("id"))
+                # every body, as a rebuild sees them: a stored face click buried in
+                # another body is refused here exactly as it is in the build
+                import geom_select as _gs_live
+                _live_prev = _gs_live.LIVE_SHAPES
+                _gs_live.LIVE_SHAPES = lambda: [b["shape"] for b in live]
+                try:
+                    cands = resolve(shape, item["sel"], diag=diag, feature_id=item.get("id"))
+                finally:
+                    _gs_live.LIVE_SHAPES = _live_prev
 
             # Judge the RESOLUTION, before `where` can filter the result away: a
             # caller whose stored reference now points at the wrong entity needs

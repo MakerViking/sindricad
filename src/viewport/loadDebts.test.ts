@@ -13,6 +13,7 @@ import { LoadDebts, type Debts } from "./loadDebts";
 import type { CadDocument, RebuildResult } from "../types";
 import type { GeometryBackend, RebuildChunk } from "../geometry/client";
 import mainSrc from "../main.ts?raw";
+import displaySrc from "./buildDisplay.ts?raw";
 
 const SKETCH_ONLY = "sketchonly";
 
@@ -97,10 +98,10 @@ function app(initial = EMPTY) {
     if (c.phase === "begin" && owed.firstFrame()) released.push({ at: "begin", body: nameOf(c.manifest) });
   });
   store.onBuild((s) => {
-    const due = owed.onBuild(s);
+    const due = owed.onBuild(s, store.hasPreview);
     if (s.result && !s.building) {
       if (due.release) released.push({ at: "commit", body: nameOf(s.result.bodies) });
-      commits.push({ body: nameOf(s.result.bodies), ...due });
+      commits.push({ body: nameOf(s.result.bodies), fit: due.fit, cue: due.cue, release: due.release });
     }
   });
   return { store, owed, commits, released, answer: h.answer };
@@ -164,13 +165,19 @@ describe("the build that owes a loaded document its Fit", () => {
     expect(a.commits.at(-1)!.cue).toBe(false);
   });
 
-  it("is forgiven when the opened document's first rebuild fails", async () => {
+  it("is NOT forgiven when the opened document's first rebuild fails: the build that draws pays it", async () => {
+    // Forgiven, a load whose first reply was fatal came up unframed once it
+    // built (a rollback, a fixed feature): the bodies off the empty origin view
+    // (2026-11-28). The release was paid by the empty frame (buildDisplay.ts).
     const a = app();
     void a.store.rebuildNow();
     await a.answer();
     open(a.store, doc("B"));
     await a.answer(false); // the load's own rebuild fails
     void a.store.rebuildNow(); // the user fixes something, and it builds
+    await a.answer();
+    expect(a.commits.at(-1)).toEqual({ body: "B", fit: true, cue: true, release: false });
+    void a.store.rebuildNow(); // and only that one
     await a.answer();
     expect(a.commits.at(-1)).toEqual({ body: "B", fit: false, cue: false, release: false });
   });
@@ -191,9 +198,8 @@ describe("the build that owes a loaded document its Fit", () => {
 });
 
 describe("a load whose build the engine connection dropped", () => {
-  /** main.ts's reconnect handler: re-arm, then rebuild. */
+  /** main.ts's reconnect handler: rebuild. The failed settle carried the debt. */
   const reconnect = (a: ReturnType<typeof app>) => {
-    a.owed.reconnected();
     void a.store.rebuildNow();
   };
 
@@ -209,14 +215,16 @@ describe("a load whose build the engine connection dropped", () => {
     await a.answer(false); // connection lost
     reconnect(a);
     await a.answer();
+    // The release is not owed again: the failed settle was the opened
+    // document's first frame, the empty view (buildDisplay.ts released there).
     expect(a.commits.at(-1), "the reconnect rebuild of the opened document paid nothing").toEqual({
-      body: "B", fit: true, cue: true, release: true,
+      body: "B", fit: true, cue: true, release: false,
     });
   });
 
-  it("is not owed by the reconnect once another build ran in between", async () => {
-    // Anything that starts a build (a preview, an edit) is a different piece of
-    // work, and the first rule holds: whatever the load left unpaid is forgiven.
+  it("is still owed by the reconnect when the build in between failed as well", async () => {
+    // A build that builds nothing pays nothing, whatever started it: the
+    // debt waits for the first build of this document that draws.
     const a = app();
     void a.store.rebuildNow();
     await a.answer();
@@ -226,7 +234,22 @@ describe("a load whose build the engine connection dropped", () => {
     await a.answer(false);
     reconnect(a);
     await a.answer();
-    expect(a.commits.at(-1)).toEqual({ body: "B", fit: false, cue: false, release: false });
+    expect(a.commits.at(-1)).toEqual({ body: "B", fit: true, cue: true, release: false });
+  });
+
+  it("is forgiven, not paid, by a tool preview that draws", async () => {
+    // The user is mid-tool on something on screen: a Fit then is a yank.
+    const a = app();
+    void a.store.rebuildNow();
+    await a.answer();
+    open(a.store, doc("B"));
+    await a.answer(false);
+    a.store.setPreview({ id: "p1", type: "extrude" } as unknown as Parameters<DocumentStore["setPreview"]>[0]);
+    await a.answer();
+    expect(a.commits.at(-1), "a tool preview was handed the load's fit").toMatchObject({ fit: false, cue: false });
+    a.store.setPreview(null);
+    await a.answer();
+    expect(a.commits.at(-1), "the commit after the tool was handed the load's fit").toMatchObject({ fit: false, cue: false });
   });
 
   it("owes nothing on a reconnect after an ordinary build", async () => {
@@ -251,7 +274,7 @@ describe("a fit paid early", () => {
     expect(owed.fit).toBe(true);
     expect(owed.firstFrame(), "the stream's first frame did not release the camera").toBe(true);
     owed.fit = false; // main.ts, when beginProgressiveModel fitted
-    expect(owed.onBuild({ building: false })).toEqual({ fit: false, cue: true, release: false });
+    expect(owed.onBuild({ building: false })).toEqual({ fit: false, cue: true, release: false, blank: false });
   });
 });
 
@@ -317,7 +340,7 @@ describe("the camera release an opened document is owed", () => {
 
 describe("main.ts pays the debts to the viewport", () => {
   // main.ts has more than one onBuild handler: take the one that pays the debts
-  const onBuildAt = mainSrc.lastIndexOf("store.onBuild((s) => {", mainSrc.indexOf("owed.onBuild(s)"));
+  const onBuildAt = mainSrc.lastIndexOf("store.onBuild((s) => {", mainSrc.indexOf("owed.onBuild(s"));
   const onBuildBody = mainSrc.slice(onBuildAt, mainSrc.indexOf("syncDatumPlanes();", onBuildAt));
 
   it("tells LoadDebts about every replacement and drops the old cue, but leaves the camera to the first frame", () => {
@@ -336,24 +359,27 @@ describe("main.ts pays the debts to the viewport", () => {
     ).toContain("hiddenCue?.dismiss()");
   });
 
-  it("re-arms the debts on a reconnect, before the reconnect's rebuild", () => {
+  it("rebuilds on a reconnect, which pays what the failed build carried", () => {
     const at = mainSrc.indexOf("geometry.onStatus((connected)");
     expect(at, "this test's slice is stale").toBeGreaterThan(-1);
     const body = mainSrc.slice(at, mainSrc.indexOf("\n});", at));
-    const rearm = body.indexOf("owed.reconnected()");
-    expect(rearm, "a load failed by a dropped connection is never framed after the reconnect").toBeGreaterThan(-1);
-    expect(rearm).toBeLessThan(body.indexOf("store.rebuildNow()"));
+    expect(body).toContain("store.rebuildNow()");
   });
 
   it("feeds every build state to LoadDebts before anything can return early", () => {
     expect(onBuildAt, "this test's slice is stale").toBeGreaterThan(-1);
     const first = onBuildBody.split("\n").find((l) => /^\s+[a-z]/.test(l) && !/^\s+\/\//.test(l));
-    expect(first?.trim()).toBe("const due = owed.onBuild(s);");
+    expect(first?.trim(), "LoadDebts cannot tell a tool preview from a build it may pay").toBe(
+      "const due = owed.onBuild(s, store.hasPreview);",
+    );
   });
 
   it("hands the owed fit to the commit, with or without a solid, and the cue to the toast", () => {
-    expect(onBuildBody).toContain("viewport.setModel(s.result, due.fit, hidden)");
-    expect(onBuildBody).toContain("viewport.clearModel(due.fit)");
+    expect(onBuildBody, "the settled build no longer reaches the viewport").toContain(
+      "showSettledBuild(viewport, s, due, (id) => store.isBodyVisible(id))",
+    );
+    expect(displaySrc).toContain("vp.setModel(s.result, due.fit, hiddenOf(s.result.bodies, isVisible))");
+    expect(displaySrc).toContain("vp.clearModel(due.fit)");
     expect(onBuildBody).toContain("hiddenBodiesCue(bodyIds,");
     expect(onBuildBody).toMatch(/due\.cue && bodyIds\.length \? hiddenNow\(\)/);
   });
@@ -364,22 +390,22 @@ describe("main.ts pays the debts to the viewport", () => {
   });
 
   it("lets a stream's first frame pay the fit", () => {
-    expect(mainSrc).toMatch(/beginProgressiveModel\([^)]*owed\.fit\)\)\s*\{\s*owed\.fit = false;/);
+    expect(mainSrc, "the chunk channel no longer reaches showChunk").toMatch(/store\.onBuildChunk\(\(c\) =>\s*showChunk\(viewport, owed, c,/);
+    expect(displaySrc).toMatch(/beginProgressiveModel\([^)]*owed\.fit\)\)\s*\{\s*owed\.fit = false;/);
   });
 
   it("releases the camera at the first frame, before that frame's fit", () => {
-    const begin = mainSrc.slice(mainSrc.indexOf("store.onBuildChunk((c) => {"), mainSrc.indexOf("viewport.appendProgressiveBodies("));
-    const release = begin.indexOf("if (owed.firstFrame()) viewport.releaseCamera();");
+    const begin = displaySrc.slice(displaySrc.indexOf("export function showChunk("), displaySrc.indexOf("vp.appendProgressiveBodies("));
+    const release = begin.indexOf("if (owed.firstFrame()) vp.releaseCamera();");
     expect(release, "a stream's first frame no longer releases the camera").toBeGreaterThan(-1);
     expect(release, "released after the begin's fit, which a move over the OLD document has already vetoed").toBeLessThan(
-      begin.indexOf("viewport.beginProgressiveModel("),
+      begin.indexOf("vp.beginProgressiveModel("),
     );
-    const commit = onBuildBody.indexOf("if (due.release) viewport.releaseCamera();");
+    const settled = displaySrc.slice(displaySrc.indexOf("export function showSettledBuild("));
+    const drawn = settled.slice(settled.indexOf("// A reply that did not stream"));
+    const commit = drawn.indexOf("if (due.release) vp.releaseCamera();");
     expect(commit, "a reply that does not stream never releases the camera").toBeGreaterThan(-1);
-    expect(commit).toBeLessThan(onBuildBody.indexOf("viewport.setModel(s.result, due.fit, hidden)"));
-    expect(commit).toBeLessThan(onBuildBody.indexOf("viewport.clearModel(due.fit)"));
-    expect(commit, "released outside the commit, where no frame is drawn").toBeGreaterThan(
-      onBuildBody.indexOf("if (s.result && !s.building) {"),
-    );
+    expect(commit).toBeLessThan(drawn.indexOf("vp.setModel("));
+    expect(commit).toBeLessThan(drawn.indexOf("vp.clearModel(due.fit)"));
   });
 });

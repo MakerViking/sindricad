@@ -1,0 +1,179 @@
+// A clean build's selectorUpgrades land in the document through a derived,
+// no-undo write, then the rebuild after it carries match selectors. Entered
+// through the real rebuild loop and DocumentStore.
+import { describe, it, expect } from "vitest";
+import { DocumentStore } from "./store";
+import type { CadDocument, Feature, RebuildReply, RebuildResult, SelectorUpgrade } from "../types";
+import type { GeometryBackend } from "../geometry/client";
+
+const FP = { area: 1, centre: [0, 0, 5], normal: { dir: [0, 0, 1], tol: 0.9 } };
+const ups: SelectorUpgrade[] = [
+  { feature: "pp", field: "face", point: [0, 0, 5], kind: "face", fp: FP as never },
+  { feature: "pp", field: "upTo", point: [0, 0, 10], kind: "face", fp: FP as never, body: "body2" },
+  { feature: "fl", field: "edges", index: 1, point: [0, -10, 5], kind: "edge", fp: { curve: "line" } as never },
+];
+
+function make(withErrors = false) {
+  const seen: Feature[][] = [];
+  let n = 0;
+  const be = {
+    async rebuild(doc: CadDocument): Promise<RebuildReply> {
+      seen.push(JSON.parse(JSON.stringify(doc.features)));
+      n++;
+      // the sidecar offers upgrades on the first build only, and only a clean one
+      const r = {
+        mesh: { positions: [0, 0, 0], indices: [0], faceIds: [0] }, edges: [],
+        bbox: { min: [0, 0, 0], max: [1, 1, 1] }, bodies: [],
+        ...(n === 1 && !withErrors ? { selectorUpgrades: ups } : {}),
+      } as unknown as RebuildResult;
+      return { ok: true, result: r };
+    },
+    async init() {}, onStatus() { return () => {}; }, connected: true,
+  } as unknown as GeometryBackend;
+  const doc = {
+    parameters: {},
+    features: [
+      { id: "pp", type: "press-pull", operation: "join", distance: 0, body: "body1",
+        face: { kind: "face", by: "nearest", point: [0, 0, 5], body: "body1" },
+        upTo: { kind: "face", by: "nearest", point: [0, 0, 10] } },
+      { id: "fl", type: "fillet", radius: 1, edges: [
+        { kind: "edge", by: "match", fp: { curve: "line" } },
+        { kind: "edge", by: "nearest", point: [0, -10, 5] }] },
+    ],
+  } as unknown as CadDocument;
+  return { store: new DocumentStore(be, doc), seen };
+}
+const feat = (s: DocumentStore, id: string) => s.document.features.find((f) => f.id === id) as never as Record<string, any>;
+
+describe("selector upgrades", () => {
+  it("writes match selectors, keeps the body, and adds no undo step", async () => {
+    const { store, seen } = make();
+    await store.rebuildNow();
+    await store.rebuildNow();
+    expect(feat(store, "pp").face).toMatchObject({ kind: "face", by: "match", body: "body1" });
+    expect(feat(store, "pp").upTo).toMatchObject({ by: "match", body: "body2" });
+    expect(feat(store, "fl").edges[1]).toMatchObject({ kind: "edge", by: "match" });
+    expect(feat(store, "fl").edges[0].by).toBe("match");
+    expect(feat(store, "pp").face.point).toBeUndefined();
+    // the rebuild AFTER the upgrade is sent match selectors
+    const last = seen[seen.length - 1] as unknown as Record<string, any>[];
+    expect(last[0]!.upTo.by).toBe("match");
+    // undo has nothing to revert: the upgrade is not a history step
+    expect(store.canUndo).toBe(false);
+  });
+
+  it("leaves a selector the user has re-picked since", async () => {
+    const { store } = make();
+    const f = feat(store, "pp");
+    f.face.point = [1, 1, 5]; // re-picked before the reply lands
+    await store.rebuildNow();
+    await store.rebuildNow();
+    expect(feat(store, "pp").face.by).toBe("nearest");
+    expect(feat(store, "pp").upTo.by).toBe("match");
+  });
+
+  it("drops a reply that was built before a queued edit", async () => {
+    const { store } = make();
+    const orig = store["geometry"].rebuild.bind(store["geometry"]);
+    let first = true;
+    (store["geometry"] as any).rebuild = async (d: CadDocument) => {
+      if (first) { first = false; void store.rebuildNow(); } // user edit lands mid-build
+      return orig(d);
+    };
+    await store.rebuildNow();
+    expect(feat(store, "pp").face.by).toBe("nearest");
+    expect(feat(store, "fl").edges[1].by).toBe("nearest");
+  });
+
+  it("opening an old document hardens its picks without marking it unsaved", async () => {
+    const { store } = make();
+    const text = JSON.stringify({ parameters: {}, features: store.document.features });
+    store.load(text);
+    store.markSaved("/tmp/old.sindri"); // what openDocument does right after load
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(feat(store, "pp").face.by).toBe("match");
+    expect(feat(store, "fl").edges[1].by).toBe("match");
+    expect(store.dirty).toBe(false);
+    expect(store.canUndo).toBe(false);
+  });
+
+  it("an upgrade landing after an edit keeps the document unsaved", async () => {
+    const { store } = make();
+    store.replaceFeature("fl", { ...feat(store, "fl"), radius: 2 } as never); // the user's edit: unsaved
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(feat(store, "pp").face.by).toBe("match");
+    expect(store.dirty).toBe(true);
+  });
+
+  describe("fingerprint refresh of a lossy match pick", () => {
+    const OLD = { curve: "line", length: 20 };
+    const NEW = { curve: "line", length: 30 };
+    const refresh: SelectorUpgrade[] = [
+      { feature: "fl", field: "edges", index: 0, kind: "edge", fp: NEW as never, refresh: true, old: OLD as never },
+    ];
+    function build(preview: boolean, edit?: (d: Record<string, any>) => void) {
+      let n = 0;
+      const be = {
+        async rebuild(): Promise<RebuildReply> {
+          n++;
+          return { ok: true, result: {
+            mesh: { positions: [0, 0, 0], indices: [0], faceIds: [0] }, edges: [],
+            bbox: { min: [0, 0, 0], max: [1, 1, 1] }, bodies: [],
+            ...(n === 1 ? { selectorUpgrades: refresh } : {}),
+          } as unknown as RebuildResult };
+        },
+        async init() {}, onStatus() { return () => {}; }, connected: true,
+      } as unknown as GeometryBackend;
+      const doc = { parameters: {}, features: [
+        { id: "fl", type: "fillet", radius: 1, edges: [{ kind: "edge", by: "match", fp: OLD, nth: 1, body: "body1" }] },
+      ] } as unknown as CadDocument;
+      const store = new DocumentStore(be, doc);
+      if (preview) store.setPreview({ id: "pv", type: "fillet", radius: 1, edges: [] } as unknown as Feature);
+      if (edit) edit(feat(store, "fl"));
+      return store;
+    }
+
+    it("replaces only the fingerprint, keeps nth and body, adds no undo step", async () => {
+      const store = build(false);
+      await store.rebuildNow();
+      await store.rebuildNow();
+      expect(feat(store, "fl").edges[0]).toMatchObject({ by: "match", fp: NEW, nth: 1, body: "body1" });
+      expect(store.canUndo).toBe(false);
+    });
+
+    it("lands when the echoed fingerprint lists its keys in another order", async () => {
+      const store = build(false, (f) => { f.edges[0].fp = { length: 20, curve: "line" }; });
+      await store.rebuildNow();
+      await store.rebuildNow();
+      expect(feat(store, "fl").edges[0].fp).toEqual(NEW);
+    });
+
+    it("leaves a match the user has re-picked since", async () => {
+      const store = build(false, (f) => { f.edges[0].fp = { curve: "line", length: 99 }; });
+      await store.rebuildNow();
+      await store.rebuildNow();
+      expect(feat(store, "fl").edges[0].fp).toEqual({ curve: "line", length: 99 });
+    });
+
+    it("never lands from a preview build", async () => {
+      const store = build(true);
+      await store.rebuildNow();
+      store.setPreview(null);
+      await store.rebuildNow();
+      expect(feat(store, "fl").edges[0].fp).toEqual(OLD);
+    });
+
+    it("never lands from a build that was sent with a preview, even if it ended mid-build", async () => {
+      const store = build(false);
+      const orig = store["geometry"].rebuild.bind(store["geometry"]);
+      (store["geometry"] as any).rebuild = async (d: CadDocument) => {
+        const r = await orig(d);
+        (store as any).preview = null; // the tool closes while the build is in flight
+        return r;
+      };
+      store.setPreview({ id: "pv", type: "fillet", radius: 1, edges: [] } as unknown as Feature);
+      await new Promise((r) => setTimeout(r, 30)); // the rebuild setPreview started drains
+      expect(feat(store, "fl").edges[0].fp).toEqual(OLD);
+    });
+  });
+});

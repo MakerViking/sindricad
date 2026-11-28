@@ -26,6 +26,7 @@ import { toast } from "../ui/toast";
 import { DimInput } from "../sketch/dimInput";
 import type { Feature, PlaneDef, PlaneSpec, Selector } from "../types";
 import { findSelectorAt, picksByPosition, replaceSelectorAt } from "./repickReference";
+import { authorMatches } from "./authorMatch";
 import { datumPlaneDef, planeDefOf, planeOf } from "../document/planeOf";
 import { moveSketchPlaneBlocker } from "../document/sketchPlaneEdits";
 import { resolveEntities, resolveNum } from "../sketch/resolve";
@@ -1048,14 +1049,45 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     pickFaceInteractive(t("feature.starters.repick.pickFace"), (sel) => {
       // Re-read the feature: the pick is async, and the doc may have moved under
       // us (undo, another edit). Re-locating also re-validates the site.
-      const cur = store.document.features.find((f) => f.id === featureId);
-      if (!cur) return;
-      const site2 = findSelectorAt(cur, at);
-      if (!site2) {
-        setStatus(t("feature.starters.repick.referenceChanged"), "");
+      const commit = (next: Selector) => {
+        const cur = store.document.features.find((f) => f.id === featureId);
+        if (!cur) {
+          setStatus(t("feature.starters.repick.featureGone"), "");
+          return;
+        }
+        const site2 = findSelectorAt(cur, at);
+        if (!site2) {
+          setStatus(t("feature.starters.repick.referenceChanged"), "");
+          return;
+        }
+        store.updateFeature(featureId, replaceSelectorAt(cur, site2, next));
+      };
+      // A feature that names its `body` (press/pull, offset face, ...) only
+      // ever changes that body, and its own faces are looked for on it. A face
+      // picked on ANOTHER body cannot be one of them: stored, the build pushed
+      // whatever face of its own body looked most like it. An up-to target may
+      // sit on any body.
+      const own = (feature as { body?: unknown }).body;
+      if (site.field !== "upTo" && typeof own === "string" && sel.body && sel.body !== own) {
+        setStatus(t("feature.starters.repick.otherBody"), "");
         return;
       }
-      store.updateFeature(featureId, replaceSelectorAt(cur, site2, sel));
+      // Store the face ITSELF (a by:"match" fingerprint the sidecar takes off
+      // the model this feature sees, everything before it), the same authoring
+      // the tools use (authorMatch.ts). The click point is only the fallback:
+      // stored as a point, the repair re-bound to whatever face sat nearest it
+      // after the next upstream edit, and a pick after a red step is never
+      // upgraded later. One document edit either way.
+      const ask = authorMatches(store, [{ kind: "face", body: sel.body, sel }], featureId);
+      if (!ask) {
+        commit(sel);
+        return;
+      }
+      setStatus(t("feature.starters.repick.reading"), "");
+      void ask.then((sels) => {
+        setStatus("", "");
+        commit(sels[0] ?? sel);
+      });
     });
   }
 

@@ -140,9 +140,9 @@ except FileNotFoundError:
 # REASON_TIE_CANONICAL is also a KEY: builder._judge_match tests for it to call a
 # match implausible, so it is a named constant rather than a literal at both
 # ends, and rewording it cannot silently unhook that check.
-REASON_TIE_CANONICAL = "Several saved references matched equally well — the first was used."
-REASON_TIE_NTH = "Several saved references matched equally well — the one this feature names was used."
-REASON_MARGINAL = "The saved reference is no longer a close match — the nearest candidate was used."
+REASON_TIE_CANONICAL = "Several saved references matched equally well, so I used the first one."
+REASON_TIE_NTH = "Several saved references matched equally well, so I used the one this feature names."
+REASON_MARGINAL = "The saved reference is no longer a close match, so I used the nearest one."
 REASON_SLID_OUT = ("This face moved out from under the saved pick point. The face still "
                    "in line with it was used; re-pick the face if that is the wrong one.")
 
@@ -384,6 +384,109 @@ def _face_radius(f):
     return None
 
 
+# --- edge adjacency (which side of the body an edge is on) -------------------
+#
+# A fingerprint made of midpoint, direction and length cannot tell a plate's top
+# edge from its bottom edge: both run the same way and are the same length, and
+# once the plate gets thicker the stored midpoint is NEARER the bottom one, so a
+# fillet moved to the bottom in silence (and the refresh then saved that). What
+# does tell them apart is what the edge bounds: the top edge lies between the +z
+# face and a side face, the bottom edge between the -z face and that side face.
+# `adj` stores that, per adjacent face: the outward normal of a plane, or the
+# surface kind of anything curved (a curved face's normal along the edge is not
+# one number). Stored only on newly authored and refreshed fingerprints; an old
+# fingerprint without it resolves exactly as before.
+
+_ADJ_CACHE = [None, None, None, None]  # [part's TopoDS shape, edge -> faces, face index, face index -> sig]
+
+
+def _edge_faces(e, part):
+    """Indices (into the part's face map) of the faces `e` bounds, a seam edge's
+    one face once, and the cache they are looked up in."""
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
+
+    w = part.wrapped
+    if _ADJ_CACHE[0] is not w:
+        m = TopTools_IndexedDataMapOfShapeListOfShape()
+        TopExp.MapShapesAndAncestors_s(w, TopAbs_EDGE, TopAbs_FACE, m)
+        fm = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(w, TopAbs_FACE, fm)
+        _ADJ_CACHE[:] = [w, m, fm, {}]
+    m, fm = _ADJ_CACHE[1], _ADJ_CACHE[2]
+    idx = m.FindIndex(e.wrapped)
+    if idx == 0:
+        return []
+    lst = m.FindFromIndex(idx)
+    n = lst.Extent()
+    # First()/Last() rather than iterating: an exhausted OCP iterator costs ~0.1 ms
+    shapes = [] if n == 0 else [lst.First(), lst.Last()] if n <= 2 else list(lst)
+    out = []
+    for sh in shapes[:n]:
+        fi = fm.FindIndex(sh)
+        if fi and fi not in out:
+            out.append(fi)
+    return out
+
+
+def _edge_adj(e, part):
+    """The `adj` signature of `e` on `part`: sorted, one entry per adjacent face.
+    Each face's entry is computed once per part (a body has far fewer faces than
+    edges, and every match pick on it scores every edge)."""
+    from OCP.TopoDS import TopoDS
+    from build123d import Face
+
+    sig = []
+    try:
+        for fi in _edge_faces(e, part):
+            got = _ADJ_CACHE[3].get(fi)
+            if got is None:
+                f = Face(TopoDS.Face_s(_ADJ_CACHE[2].FindKey(fi)))
+                if _face_surface(f) == "plane":
+                    n = _face_normal(f)
+                    got = [round(n.X, 6) + 0.0, round(n.Y, 6) + 0.0, round(n.Z, 6) + 0.0]
+                else:
+                    got = _face_surface(f)
+                _ADJ_CACHE[3][fi] = got
+            sig.append(got)
+    except Exception:
+        return None
+    return sorted(sig, key=lambda s: (isinstance(s, str), str(s)))
+
+
+def _adj_ok(want, got):
+    """Does the live signature `got` have the stored adjacency `want`? Each stored
+    entry must pair with its own live entry: a plane by normal, within ANG_TOL,
+    anything else by surface kind. None when `want` is not a usable signature
+    (it comes from the document), so the caller ignores it."""
+    if not isinstance(want, list) or not want or len(want) > 8:
+        return None
+    if got is None:
+        return False
+    if len(want) != len(got):
+        return False
+    left = list(got)
+    for w in want:
+        if not isinstance(w, str):
+            w = _finite3(w, want=3)
+            if w is None:
+                return None
+        hit = None
+        for k, g in enumerate(left):
+            if isinstance(w, str) or isinstance(g, str):
+                ok = w == g
+            else:
+                ok = 1.0 - sum(a * b for a, b in zip(w, g)) <= ANG_TOL
+            if ok:
+                hit = k
+                break
+        if hit is None:
+            return False
+        del left[hit]
+    return True
+
+
 # --- concentric rank (scale-invariant rim discriminator) ---------------------
 
 
@@ -442,6 +545,9 @@ def edge_fingerprint(e, part):
         rank, gsize = _rank_in_center_group(e, part, POS_DRIFT + REL_DRIFT * _bbox_diag(part))
         if gsize is not None:
             fp["radius_rank"], fp["radius_group"] = rank, gsize
+    adj = _edge_adj(e, part) if part is not None else None
+    if adj:
+        fp["adj"] = adj
     return fp
 
 
@@ -477,7 +583,7 @@ def face_fingerprint(f, part):
 # --- scoring -----------------------------------------------------------------
 
 
-def _edge_cost(e, fp, tol_pos, rank_info=None):
+def _edge_cost(e, fp, tol_pos, rank_info=None, pos=True):
     # Concentric rim (radius_group >= 2): under a uniform scale mutation the midpoint
     # (a CIRCUMFERENCE point, not the center), length, and absolute radius all go stale
     # and favor the wrong rim. Score only the scale-stable signals — center (locates the
@@ -485,7 +591,7 @@ def _edge_cost(e, fp, tol_pos, rank_info=None):
     # is (rank, group_size) for THIS edge in the current part, or None.
     if _edge_curve(e) == "circle" and fp.get("radius_group", 1) >= 2 and "radius_rank" in fp:
         c = _edge_center(e)
-        cost = W_POS * _dist(c, _v(fp["center"])) / tol_pos if (c is not None and "center" in fp) else 0.0
+        cost = W_POS * _dist(c, _v(fp["center"])) / tol_pos if (pos and c is not None and "center" in fp) else 0.0
         if fp.get("curve") and _edge_curve(e) != fp["curve"]:
             cost += W_TYPE
         if rank_info is not None and rank_info[1] == fp["radius_group"]:
@@ -497,7 +603,7 @@ def _edge_cost(e, fp, tol_pos, rank_info=None):
                 cost += W_RAD * _rel_err(r, fp["radius"]) / LEN_REL_TOL
         return cost
 
-    cost = W_POS * _dist(_edge_mid(e), _v(fp["mid"])) / tol_pos
+    cost = W_POS * _dist(_edge_mid(e), _v(fp["mid"])) / tol_pos if pos else 0.0
     if "dir" in fp:
         dot = abs(_edge_dir(e).dot(_unit(_v(fp["dir"]))))
         cost += W_DIR * (1.0 - dot) / ANG_TOL
@@ -510,13 +616,13 @@ def _edge_cost(e, fp, tol_pos, rank_info=None):
         if "radius" in fp and r is not None:
             cost += W_RAD * _rel_err(r, fp["radius"]) / LEN_REL_TOL
         c = _edge_center(e)
-        if "center" in fp and c is not None:
+        if pos and "center" in fp and c is not None:
             cost += W_POS * _dist(c, _v(fp["center"])) / tol_pos  # kills concentrics
     return cost
 
 
-def _face_cost(f, fp, tol_pos):
-    cost = W_POS * _dist(_face_centroid(f), _v(fp["centroid"])) / tol_pos
+def _face_cost(f, fp, tol_pos, pos=True):
+    cost = W_POS * _dist(_face_centroid(f), _v(fp["centroid"])) / tol_pos if pos else 0.0
     if "normal" in fp:
         dot = _face_normal(f).dot(_unit(_v(fp["normal"])))  # signed: an inward twin is rejected
         cost += W_DIR * (1.0 - dot) / ANG_TOL
@@ -549,11 +655,31 @@ def _canonical_key_face(f):
     return (round(p.X, 3), round(p.Y, 3), round(p.Z, 3), round(ar, 3))
 
 
-def _resolve_one(cands, cost_fn, key_fn, nth):
+# How unlike the reference the nearest candidate must be before the one that
+# still has its shape may win from further away (_resolve_one). 10 is an area
+# off by half, a flipped normal, or another surface kind. Below it the nearest
+# keeps winning: on a real 24-feature document a +3 mm join changed a picked
+# wall's area by 13% (shape cost 2.61), and a lookalike 100 mm away whose area
+# was 11% off (2.23) would have taken the press/pull.
+RESCUE_SHAPE_MIN = 10.0
+
+
+def _resolve_one(cands, cost_fn, key_fn, nth, shape_cost_fn=None):
     """Score `cands`, return (best_entity_or_None, confidence, lossy, reason).
 
-    Best-effort: always returns the lowest-cost candidate (never raises on a poor
-    match). A near-tie is broken by `nth` over a rebuild-stable canonical order.
+    Best-effort: returns the lowest-cost candidate. A near-tie is broken by `nth`
+    over a rebuild-stable canonical order.
+
+    `shape_cost_fn` scores everything BUT position. When nothing is a close match
+    (the reference moved), position alone must not pick the answer: a boss top
+    raised 28 mm lost to the plate top 2 mm from where it used to be, a face 15x
+    its area, and the refresh then saved the plate top over the reference. So
+    when the nearest is far from the reference's shape (RESCUE_SHAPE_MIN) and
+    exactly ONE candidate still has that shape, it wins wherever it went. Several (pattern copies, twin holes) or none (it changed shape as
+    well as place): the plain lowest cost, as before. Refusing or not refreshing
+    those was measured on a real 24-feature document: every +3 mm distance edit
+    then lit 3 to 11 amber chips, or refused 5 features, on builds whose result
+    was identical to the old one.
     """
     if not cands:
         return None, 0.0, True, "no candidates on this body"
@@ -561,6 +687,12 @@ def _resolve_one(cands, cost_fn, key_fn, nth):
     best_cost, best = scored[0]
     runner = scored[1][0] if len(scored) > 1 else math.inf
     margin = (runner - best_cost) / (runner + 1e-9) if math.isfinite(runner) else 1.0
+
+    if (best_cost > ACCEPT_MAX and shape_cost_fn is not None and nth is None
+            and shape_cost_fn(best) > RESCUE_SHAPE_MIN):
+        same = [x for _c, x in scored if shape_cost_fn(x) <= ACCEPT_MAX]
+        if len(same) == 1:
+            return same[0], 0.0, True, REASON_MARGINAL
 
     if margin < TIE_BAND:
         tied = [x for c, x in scored if (c - best_cost) / (runner + 1e-9) < TIE_BAND]
@@ -621,6 +753,7 @@ def _push_diag(diag, feature_id, kind, resolved, confidence, lossy, reason, at=N
     if code:
         entry["code"] = code
     diag.append(entry)
+    return entry  # a lossy match pick links its note to a refresh (see _note_refresh)
 
 
 # --- public API --------------------------------------------------------------
@@ -734,8 +867,165 @@ def _slid_out_winner(tied, point):
     return best, margin
 
 
+# When a dict, every clean `by:"nearest"` pick records id(selector) -> (selector, kind,
+# fingerprint[, owning shape]) here, and every lossy-but-clear `by:"match"` pick
+# (selector, kind, fingerprint, None, [its notes]) (see _note_refresh). Set and
+# cleared by builder.rebuild_cached; None = off (no cost).
+UPGRADE_SINK = None
+
+
+# How far off the face it binds a `by:"nearest"` face point may lie and still be
+# hardened into a fingerprint of it. A pick is a raycast onto the model as it
+# was, so it sits on the entity to within the display mesh's sag (0.1 mm at the
+# rebuild tolerance). A point further off was picked on a model that has since
+# changed, and the nearest entity to it now can be another one: on a field
+# document a top-face pick 6.75 mm from the side face it bound, inside another
+# body, was hardened into that side face, and the same inputs then built a
+# different solid. Such a pick stays a point, which is what it was. Edge picks
+# are not gated: they are stored at the edge's display midpoint, not a click.
+UPGRADE_ON_ENTITY_TOL = 0.5
+
+
+def _pick_lies_on(ent, sel):
+    try:
+        p = _finite3(sel.get("point"), want=3)
+        return p is not None and ent.distance_to(_v(p)) <= UPGRADE_ON_ENTITY_TOL
+    except Exception:
+        return False
+
+
+# The bodies alive at the feature being built: a callable returning their shapes,
+# set by builder.rebuild around each feature's handler, None outside a build. A
+# `by:"nearest"` face pick consults it to tell whether its stored click is now
+# buried inside a body (see _buried_click). Outside a build only the part being
+# resolved is checked.
+LIVE_SHAPES = None
+
+# How far off the face it binds a stored face click may sit and still be a click
+# ON it, and how close to a body a click off its face must be to count as lying
+# in that body (_buried_click). The click
+# lands on the display mesh: on a plane that is the face (float noise only), on a
+# curved face the chord sags inside the surface by a fraction of its size, up to
+# ~1.5 mm on a R 400 face at the large-document tier. Same figures as
+# builder._up_to_buried_tol, which applies the rule to up-to targets.
+_CLICK_TOL = 0.5
+_CLICK_TOL_REL = 0.01
+
+
+def _click_tol(face):
+    try:
+        if face.geom_type == GeomType.PLANE:
+            return _CLICK_TOL
+        bb = face.bounding_box()
+        size = max(bb.size.X, bb.size.Y, bb.size.Z)
+    except Exception:
+        return _CLICK_TOL
+    return max(_CLICK_TOL, _CLICK_TOL_REL * size)
+
+
+def _buried_click(p, tol, shapes):
+    """Does point `p` lie in the material of a solid of `shapes`: inside it, or
+    within `tol` of its boundary? Only asked once the face a click bound is
+    more than `tol` off it, so the face it was made on has moved: a point then
+    still touching a body (inside it, or on the face of a body that sat against
+    the one clicked) was made on a model that is not there any more. bbox first
+    (cheap, from the triangulation), then the kernel's classifier, then the
+    distance to the solid for a point outside it."""
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+    from OCP.TopAbs import TopAbs_IN, TopAbs_SOLID
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.gp import gp_Pnt
+
+    pnt = gp_Pnt(float(p.X), float(p.Y), float(p.Z))
+    vtx = None
+    seen = set()
+    for shape in shapes:
+        w = getattr(shape, "wrapped", None)
+        if w is None or id(w) in seen:
+            continue
+        seen.add(id(w))
+        try:
+            bb = Bnd_Box()
+            BRepBndLib.Add_s(w, bb, True)
+            if bb.IsVoid():
+                continue
+            bb.Enlarge(tol)
+            if bb.IsOut(pnt):
+                continue
+            ex = TopExp_Explorer(w, TopAbs_SOLID)
+            while ex.More():
+                so = ex.Current()
+                ex.Next()
+                if BRepClass3d_SolidClassifier(so, pnt, 1e-7).State() == TopAbs_IN:
+                    return True
+                if vtx is None:
+                    vtx = BRepBuilderAPI_MakeVertex(pnt).Vertex()
+                d = BRepExtrema_DistShapeShape(vtx, so)
+                if d.IsDone() and d.Value() <= tol:
+                    return True
+        except Exception:
+            continue  # a body we cannot classify must not change the outcome
+    return False
+
+
+REASON_BURIED_CLICK = ("the face that was picked has moved since, and the point that was "
+                       "clicked on it is now inside or on a body. Re-pick the face.")
+
+
+def _refuse_buried_face_click(best, best_d, sel, diag, feature_id, parts=()):
+    """REFUSE a clear-winner `by:"nearest"` face pick whose stored click is OFF
+    the face it bound AND lies in a live body (any body, not only the one the
+    face is on): inside it, or on its surface (see _buried_click).
+
+    The click was made from outside, on a face. A point now deep inside a body
+    means the face that was clicked moved away, and the nearest face to the
+    point is a guess: on a field document after a Re-pick upstream, two face
+    picks 6.75 mm off the side walls they bound, inside another body, joined
+    and cut 2 mm on those walls with no warning. Geometry alone cannot say
+    which face it was (grown past the click: the far face; pushed toward it:
+    the near one), so this is red with a coded diagnostic carrying the point,
+    and the timeline offers Re-pick. The same rule the builder applies to
+    up-to targets (_refuse_buried_up_to_point, which words it for an up-to,
+    so nearest_face_across leaves it to that). A click still ON the face it
+    binds (a body grown around it while the face stayed) never gets here, and
+    neither does a winner off a click that is outside every body (a top face
+    that moved along its normal and is still the clear nearest)."""
+    try:
+        p = _finite3(sel.get("point"), want=3)
+        if p is None:
+            return
+        tol = _click_tol(best)
+        # the TRUE distance, never the caller's score: when distance_to fails on
+        # some face, _nearest_one is scored on face centres, and a click on its
+        # face would then read as far off it
+        if not (best.distance_to(_v(p)) > tol):
+            return
+        shapes = list(parts)
+        if LIVE_SHAPES is not None:
+            try:
+                shapes.extend(s for s in LIVE_SHAPES() if s is not None)
+            except Exception:
+                pass
+        if not _buried_click(_v(p), tol, shapes):
+            return
+    except Exception:
+        return
+    _push_diag(diag, feature_id, "face", 0, 0.0, True, REASON_BURIED_CLICK,
+               at=list(p), code=errors.AMBIGUOUS_REFERENCE)
+    raise errors.GeomError(
+        "the face this feature was made on has moved since it was picked. The point "
+        "that was clicked on it is now inside or on a body, so I can't tell which face it "
+        'was. Re-pick the face (right-click the feature in the timeline, "Re-pick face…")',
+        errors.AMBIGUOUS_REFERENCE,
+    )
+
+
 def _nearest_one(cands, dist_of, key_fn, describe, kind, sel, diag, feature_id,
-                 fp_of=None, tie_breaker=None):
+                 fp_of=None, tie_breaker=None, parts=(), refuse_buried=True):
     """Resolve a `by:"nearest"` selector — or REFUSE, when the pick is ambiguous.
 
     A bare `min()` over the candidates cannot fail. It returns the closest entity
@@ -770,6 +1060,17 @@ def _nearest_one(cands, dist_of, key_fn, describe, kind, sel, diag, feature_id,
     margin = (runner - best_d) / (runner + 1e-9) if math.isfinite(runner) else 1.0
 
     if margin >= NEAREST_TIE_BAND:
+        if kind == "face" and refuse_buried and isinstance(sel, dict):
+            _refuse_buried_face_click(best, best_d, sel, diag, feature_id, parts)
+        if (UPGRADE_SINK is not None and fp_of is not None and isinstance(sel, dict)
+                and (kind != "face" or _pick_lies_on(best, sel))):
+            # An unambiguous pick: remember its identity fingerprint so the app
+            # can rewrite the point as a `match` (see builder._collect_selector_upgrades).
+            # Ties, `nth` and slid-off recoveries never reach this line.
+            try:
+                UPGRADE_SINK[id(sel)] = (sel, kind, fp_of(best))
+            except Exception:
+                pass
         # Record NOTHING: this pick is unambiguous by the gate's own rule two lines
         # up, so there is nothing for a consumer to act on. It used to push an
         # informational entry carrying `margin` as `confidence`, which broke two
@@ -809,7 +1110,6 @@ def _nearest_one(cands, dist_of, key_fn, describe, kind, sel, diag, feature_id,
                        at=pt, code=errors.AMBIGUOUS_REFERENCE)
             return won
 
-    where = ", ".join(f"{float(v):.2f}" for v in pt)
     described = [describe(c) for c in tied[:3]]
     # Structured twin of `described`, same tied[:3] bound. The cap is not
     # cosmetic: `tied` scales the band by the RUNNER-UP DISTANCE, so a stale
@@ -833,11 +1133,14 @@ def _nearest_one(cands, dist_of, key_fn, describe, kind, sel, diag, feature_id,
     # read as the feature having come untied from its up-to plane.
     where_to_fix = (' (right-click the feature in the timeline, "Re-pick face…")'
                     if kind == "face" else "")
+    # Plain words for the user. The coordinates, areas and distances that used
+    # to sit in this sentence ("a face at (...) area 2550.0 ... 7.040mm vs
+    # 7.040mm") are for tools and agents, and they stay in the diagnostic
+    # pushed above: `at`, `candidates` and `candidateFps` (each with `dist`).
+    many = "Two" if len(tied) == 2 else "Several"
     raise errors.GeomError(
-        f"ambiguous {kind} reference at ({where}): "
-        + " and ".join(described)
-        + f" are equally close ({best_d:.3f}mm vs {runner:.3f}mm), the saved "
-        f"reference no longer identifies one. Re-pick the {kind}{where_to_fix}",
+        f"{many} {kind}s are equally close to the point where this {kind} was picked, "
+        f"so I can't tell which one you meant. Re-pick the {kind}{where_to_fix}.",
         errors.AMBIGUOUS_REFERENCE,
     )
 
@@ -978,10 +1281,28 @@ def resolve_edges(part, sel, diag=None, feature_id=None):
                 edges = same
         tol_pos = POS_DRIFT + REL_DRIFT * _bbox_diag(part)
         rank_of = _circle_center_groups(edges, tol_pos)
+        # Same side of the body: an edge bounds the faces its fingerprint says.
+        # After the concentric groups, which are counted over every rim.
+        # Unless that side kept only PIECES of it: a joined cylinder that overhangs
+        # a shrunk plate splits its top edge, and the whole bottom edge is then
+        # the only one with the reference's shape (field 66d7eb71, test_refresh).
+        if _adj_ok(fp.get("adj"), []) is not None:
+            same = [e for e in edges if _adj_ok(fp["adj"], _edge_adj(e, part))]
+            if same and len(same) < len(edges):
+                def _shape(e):
+                    return _edge_cost(e, fp, tol_pos, rank_of.get(id(e)), pos=False)
+                if (min(_shape(e) for e in same) > ACCEPT_MAX
+                        and min(_shape(e) for e in edges) <= ACCEPT_MAX):
+                    same = []
+            if same:
+                edges = same
         best, conf, lossy, reason = _resolve_one(
-            edges, lambda e: _edge_cost(e, fp, tol_pos, rank_of.get(id(e))), _canonical_key_edge, sel.get("nth")
+            edges, lambda e: _edge_cost(e, fp, tol_pos, rank_of.get(id(e))), _canonical_key_edge, sel.get("nth"),
+            shape_cost_fn=lambda e: _edge_cost(e, fp, tol_pos, rank_of.get(id(e)), pos=False),
         )
-        _push_diag(diag, feature_id, "edge", 1 if best else 0, conf, lossy, reason)
+        note = _push_diag(diag, feature_id, "edge", 1 if best else 0, conf, lossy, reason)
+        _note_refresh(sel, "edge", best, reason, lambda e: edge_fingerprint(e, part), note,
+                      enrich=reason is None and "adj" not in fp)
         return [best] if best is not None else []
     if by == "ofFace":
         faces = _faces_matching(part, sel["face"], diag, feature_id)
@@ -1051,20 +1372,94 @@ def resolve_faces(part, sel, diag=None, feature_id=None):
         return [_nearest_one(faces, dist_of, _canonical_key_face, _describe_face,
                              "face", sel, diag, feature_id,
                              fp_of=lambda f: face_fingerprint(f, part),
-                             tie_breaker=lambda tied: _slid_out_winner(tied, p))]
+                             tie_breaker=lambda tied: _slid_out_winner(tied, p),
+                             parts=(part,))]
     if by == "all":
         return list(part.faces())
     if by == "match":
-        return _faces_matching(part, sel["fp"], diag, feature_id, nth=sel.get("nth"))
+        return _faces_matching(part, sel["fp"], diag, feature_id, nth=sel.get("nth"), sel=sel)
     raise errors.GeomError(f"unknown face selector: {by}", errors.BAD_REQUEST)
 
 
-def _faces_matching(part, fp, diag, feature_id, nth=None):
+def nearest_face_across(parts, sel, diag=None, feature_id=None):
+    """A `by:"nearest"` face pick resolved over the faces of SEVERAL parts at
+    once (an up-to target may sit on any body), through the same gate every
+    other nearest pick uses: tie refusal, `nth`, the slid-off rule. Returns the
+    one winning face. `parts` is a list of shapes; refuses when none has a face."""
+    p = _v(sel["point"])
+    owned = []  # (face, owning part)
+    for part in parts:
+        if part is None:
+            continue
+        owned.extend((f, part) for f in part.faces())
+    if not owned:
+        raise errors.GeomError("no face to select from", errors.REFERENCE_NOT_FOUND)
+    owner = {id(f): part for f, part in owned}
+    faces = [f for f, _ in owned]
+    try:
+        for f in faces:
+            f.distance_to(p)
+        dist_of = lambda f: f.distance_to(p)
+    except Exception:
+        dist_of = lambda f: _dist(f.center(), p)
+    won = _nearest_one(faces, dist_of, _canonical_key_face, _describe_face,
+                       "face", sel, diag, feature_id,
+                       fp_of=lambda f: face_fingerprint(f, owner[id(f)]),
+                       tie_breaker=lambda tied: _slid_out_winner(tied, p),
+                       refuse_buried=False)  # builder._refuse_buried_up_to_point, worded for an up-to
+    if UPGRADE_SINK is not None:
+        rec = UPGRADE_SINK.get(id(sel))
+        if rec is not None and rec[0] is sel:
+            # which body the fingerprint was taken from (the builder maps it to an id)
+            UPGRADE_SINK[id(sel)] = (rec[0], rec[1], rec[2], owner[id(won)])
+    return won
+
+
+def _note_refresh(sel, kind, best, reason, fp_of, note=None, enrich=False):
+    """A `by:"match"` pick that bound ONE clear winner but only marginally (the
+    amber "no longer a close match" note) offers the fingerprint of what it bound,
+    so the saved reference follows the geometry: (sel, kind, fp, None, [notes]).
+    `notes` are the diagnostic entries this pick pushed, so the builder can mark
+    them `refreshed` when it offers the refresh and the reply does not show them.
+
+    Ties, `no candidates` and a close match (nothing to refresh) record nothing,
+    and they DROP a record an earlier resolution of the same selector left: an
+    old up-to with no body is probed against several bodies (each on a throwaway
+    diagnostics list) before the real resolution, and a marginal probe on the
+    wrong body must not survive into a refresh of the face that actually bound.
+
+    `enrich`: a close match on an edge fingerprint saved before `adj` existed is
+    offered its full fingerprint too, so the side of the body it is on is known
+    BEFORE an edit moves it (see _edge_adj). Only when the new one has `adj`:
+    offering the same fingerprint again would rebuild forever."""
+    if UPGRADE_SINK is None or not isinstance(sel, dict):
+        return
+    if best is None or (reason != REASON_MARGINAL and not enrich):
+        rec = UPGRADE_SINK.get(id(sel))
+        if rec is not None and rec[0] is sel:
+            del UPGRADE_SINK[id(sel)]
+        return
+    try:
+        fp = fp_of(best)
+        if reason != REASON_MARGINAL and "adj" not in fp:
+            return
+        rec = UPGRADE_SINK.get(id(sel))
+        notes = list(rec[4]) if rec is not None and rec[0] is sel and len(rec) > 4 else []
+        if note is not None:
+            notes.append(note)
+        UPGRADE_SINK[id(sel)] = (sel, kind, fp, None, notes)
+    except Exception:
+        pass
+
+
+def _faces_matching(part, fp, diag, feature_id, nth=None, sel=None):
     tol_pos = POS_DRIFT + REL_DRIFT * _bbox_diag(part)
     best, conf, lossy, reason = _resolve_one(
-        list(part.faces()), lambda f: _face_cost(f, fp, tol_pos), _canonical_key_face, nth
+        list(part.faces()), lambda f: _face_cost(f, fp, tol_pos), _canonical_key_face, nth,
+        shape_cost_fn=lambda f: _face_cost(f, fp, tol_pos, pos=False),
     )
-    _push_diag(diag, feature_id, "face", 1 if best else 0, conf, lossy, reason)
+    note = _push_diag(diag, feature_id, "face", 1 if best else 0, conf, lossy, reason)
+    _note_refresh(sel, "face", best, reason, lambda f: face_fingerprint(f, part), note)
     return [best] if best is not None else []
 
 

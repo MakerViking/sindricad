@@ -1025,6 +1025,14 @@ def main(argv=None):
     if not a.out:
         ap.error("--out is required")
     a.out = os.path.abspath(a.out)
+    # Each chain runs under `prlimit --as=<mem-gb>`. A process may LOWER its address-space
+    # limit but never raise the hard limit, so when this tool itself already runs under a
+    # smaller cap (e.g. `prlimit --as=7500000000`) a larger --mem-gb made every worker fail to
+    # start ("failed to set the AS resource limit") and the run reported steps=0. Clamp.
+    import resource
+    hard = resource.getrlimit(resource.RLIMIT_AS)[1]
+    if hard != resource.RLIM_INFINITY and a.mem_gb * 1e9 > hard:
+        a.mem_gb = hard / 1e9
     a.families = [f for f in a.families.split(",") if f]
     bad = [f for f in a.families if f not in ALL_FAMILIES]
     if bad:

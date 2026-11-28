@@ -17,6 +17,7 @@ import sys
 import numpy as np
 import websockets
 
+import _testport  # noqa: F401  (free port, never the live 8765)
 import server
 from server import handle, HOST, PORT
 from test_smoke import EXAMPLE
