@@ -221,8 +221,8 @@ describe("a line drawn between two snapped endpoints is CONSTRAINED to both", ()
     const [n] = d.drawn() as Line[];
     expect(n, "the second click committed nothing").toBeDefined();
     expect(coincidents(d.h.constraints)).toEqual([
-      { type: "coincident", e1: "a", p1: 1, e2: n!.id, p2: 0 },
-      { type: "coincident", e1: "b", p1: 0, e2: n!.id, p2: 1 },
+      { type: "coincident", e1: "a", p1: 1, e2: n!.id, p2: 0, snap: true },
+      { type: "coincident", e1: "b", p1: 0, e2: n!.id, p2: 1, snap: true },
     ]);
 
     // pull the new line half a millimetre off both joins, then solve
@@ -264,7 +264,7 @@ describe("a TYPED length is not constrained onto the point the cursor hovers", (
     d.hover(20, 0);
     d.enter();
     const [n] = d.drawn() as Line[];
-    expect(coincidents(d.h.constraints)).toEqual([{ type: "coincident", e1: "a", p1: 0, e2: n!.id, p2: 1 }]);
+    expect(coincidents(d.h.constraints)).toEqual([{ type: "coincident", e1: "a", p1: 0, e2: n!.id, p2: 1, snap: true }]);
   });
 });
 
@@ -281,8 +281,8 @@ describe("a snapped join does not read as over-defined", () => {
     const [l, arc] = d.drawn();
     expect(arc?.type, "the third click committed no arc").toBe("arc");
     expect(coincidents(d.h.constraints)).toEqual([
-      { type: "coincident", e1: "a", p1: 1, e2: l!.id, p2: 0 },
-      { type: "coincident", e1: l!.id, p1: 1, e2: arc!.id, p2: 0 },
+      { type: "coincident", e1: "a", p1: 1, e2: l!.id, p2: 0, snap: true },
+      { type: "coincident", e1: l!.id, p1: 1, e2: arc!.id, p2: 0, snap: true },
     ]);
 
     const quiet = console.log;
@@ -316,7 +316,7 @@ describe("centres and projected endpoints are joined, not just copied", () => {
     d.click(5, 5);
     d.click(20, 17);
     const [n] = d.drawn() as Line[];
-    expect(coincidents(d.h.constraints)).toEqual([{ type: "coincident", e1: "c", p1: 0, e2: n!.id, p2: 0 }]);
+    expect(coincidents(d.h.constraints)).toEqual([{ type: "coincident", e1: "c", p1: 0, e2: n!.id, p2: 0, snap: true }]);
 
     const r = await displaced(d.h.entities, d.h.constraints, "c", { x: 6, y: 5.5 });
     const centre = (es: ResolvedEntity[]) => byId<Extract<ResolvedEntity, { type: "circle" }>>(es, "c");
@@ -333,7 +333,7 @@ describe("centres and projected endpoints are joined, not just copied", () => {
     d.click(10, 0);
     d.click(20, 7);
     const [n] = d.drawn() as Line[];
-    expect(coincidents(d.h.constraints)).toEqual([{ type: "coincident", e1: "p", p1: 1, e2: n!.id, p2: 0 }]);
+    expect(coincidents(d.h.constraints)).toEqual([{ type: "coincident", e1: "p", p1: 1, e2: n!.id, p2: 0, snap: true }]);
 
     const r = await displaced(d.h.entities, d.h.constraints, n!.id, { x1: 10.5, y1: 0.5 });
     expect(gap(start(byId<Line>(r.fixed.entities, n!.id)), { x: 10, y: 0 })).toBeLessThan(1e-6);
@@ -368,10 +368,10 @@ describe("Fillet and Chamfer on a corner a snap joined", () => {
   it("every corner of a line-tool profile is joined, so the cases below are the everyday ones", () => {
     const { d, bottom, right, top, left } = closedSquare({});
     expect(coincidents(d.h.constraints)).toEqual([
-      { type: "coincident", e1: bottom.id, p1: 1, e2: right.id, p2: 0 },
-      { type: "coincident", e1: right.id, p1: 1, e2: top.id, p2: 0 },
-      { type: "coincident", e1: top.id, p1: 1, e2: left.id, p2: 0 },
-      { type: "coincident", e1: bottom.id, p1: 0, e2: left.id, p2: 1 },
+      { type: "coincident", e1: bottom.id, p1: 1, e2: right.id, p2: 0, snap: true },
+      { type: "coincident", e1: right.id, p1: 1, e2: top.id, p2: 0, snap: true },
+      { type: "coincident", e1: top.id, p1: 1, e2: left.id, p2: 0, snap: true },
+      { type: "coincident", e1: bottom.id, p1: 0, e2: left.id, p2: 1, snap: true },
     ]);
   });
 
@@ -507,7 +507,7 @@ describe("a rectangle with a line snapped onto its corner", () => {
     d.click(20, 10); // R's corner 2
     d.click(40, 30.5);
     const [n] = d.drawn() as Line[];
-    expect(coincidents(d.h.constraints)).toEqual([{ type: "coincident", e1: "R", p1: 2, e2: n!.id, p2: 0 }]);
+    expect(coincidents(d.h.constraints)).toEqual([{ type: "coincident", e1: "R", p1: 2, e2: n!.id, p2: 0, snap: true }]);
 
     const settle = solving(d.h);
     d.h.base = null;
@@ -544,7 +544,7 @@ describe("a rectangle is joined at the corners its clicks snapped onto", () => {
     d.click(-40, -25);
     const [r] = d.drawn() as Rect[];
     expect(r?.type, "the second click committed no rectangle").toBe("rectangle");
-    expect(coincidents(d.h.constraints)).toEqual([{ type: "coincident", e1: "__origin__", p1: 0, e2: r!.id, p2: 2 }]);
+    expect(coincidents(d.h.constraints)).toEqual([{ type: "coincident", e1: "__origin__", p1: 0, e2: r!.id, p2: 2, snap: true }]);
 
     // as drawn, the join solves clean: no conflict, and no amber
     const quiet = console.log;
@@ -568,8 +568,8 @@ describe("a rectangle is joined at the corners its clicks snapped onto", () => {
     d.click(0, 20); // b's start: the top-left corner (3)
     const [r] = d.drawn() as Rect[];
     expect(coincidents(d.h.constraints)).toEqual([
-      { type: "coincident", e1: "a", p1: 1, e2: r!.id, p2: 1 },
-      { type: "coincident", e1: "b", p1: 0, e2: r!.id, p2: 3 },
+      { type: "coincident", e1: "a", p1: 1, e2: r!.id, p2: 1, snap: true },
+      { type: "coincident", e1: "b", p1: 0, e2: r!.id, p2: 3, snap: true },
     ]);
 
     const res = await displaced(d.h.entities, d.h.constraints, r!.id, { x: r!.x + 3, y: r!.y - 2 });
@@ -588,7 +588,7 @@ describe("a rectangle is joined at the corners its clicks snapped onto", () => {
     expect(r, "Enter in the dim box committed nothing").toBeDefined();
     expect(cornerOf(r!, 2)).toEqual(new THREE.Vector2(30, 20));
     expect(coincidents(d.h.constraints), "a corner was joined to a point it never reached")
-      .toEqual([{ type: "coincident", e1: "__origin__", p1: 0, e2: r!.id, p2: 0 }]);
+      .toEqual([{ type: "coincident", e1: "__origin__", p1: 0, e2: r!.id, p2: 0, snap: true }]);
   });
 
   it("a CENTRE rectangle joins the corner its second click snapped onto", async () => {
@@ -597,7 +597,7 @@ describe("a rectangle is joined at the corners its clicks snapped onto", () => {
     d.click(20, 10); // a's start: the top-right corner (2)
     const [r] = d.drawn() as Rect[];
     expect(r?.type, "the corner click committed no rectangle").toBe("rectangle");
-    expect(coincidents(d.h.constraints)).toEqual([{ type: "coincident", e1: "a", p1: 0, e2: r!.id, p2: 2 }]);
+    expect(coincidents(d.h.constraints)).toEqual([{ type: "coincident", e1: "a", p1: 0, e2: r!.id, p2: 2, snap: true }]);
 
     const res = await displaced(d.h.entities, d.h.constraints, r!.id, { x: r!.x - 4, y: r!.y + 3 });
     expect(gap(cornerOf(byId<Rect>(res.fixed.entities, r!.id), 2), start(byId<Line>(res.fixed.entities, "a"))))
@@ -627,9 +627,9 @@ describe("a centre-point arc is joined to what its clicks snapped onto", () => {
     const [arc] = d.drawn() as Arc[];
     expect(arc?.type, "the third click committed no arc").toBe("arc");
     expect(coincidents(d.h.constraints)).toEqual([
-      { type: "coincident", e1: "a", p1: 1, e2: arc!.id, p2: 0 },
-      { type: "coincident", e1: "b", p1: 1, e2: arc!.id, p2: 1 },
-      { type: "coincident", e1: "__origin__", p1: 0, e2: arc!.id, p2: 2 },
+      { type: "coincident", e1: "a", p1: 1, e2: arc!.id, p2: 0, snap: true },
+      { type: "coincident", e1: "b", p1: 1, e2: arc!.id, p2: 1, snap: true },
+      { type: "coincident", e1: "__origin__", p1: 0, e2: arc!.id, p2: 2, snap: true },
     ]);
 
     const quiet = console.log;
@@ -720,7 +720,7 @@ describe("a line drawn onto the MIDDLE of another line is constrained to it (mid
     expect(n, "the second click committed nothing").toBeDefined();
     expect(coincidents(d.h.constraints), "a midpoint snap is not an endpoint snap").toEqual([]);
     expect(d.h.constraints.filter((c) => c.type === "midpoint")).toEqual([
-      { type: "midpoint", e: n!.id, p: 1, line: "a" },
+      { type: "midpoint", e: n!.id, p: 1, line: "a", snap: true },
     ]);
 
     // pull the new line's end off the midpoint, then solve: the midpoint puts it
@@ -776,7 +776,7 @@ describe("a 3-point arc's start snapped onto a midpoint gets midpoint too", () =
     const [n] = d.drawn() as { type: "arc"; id: string }[];
     expect(n, "the third click committed no arc").toBeDefined();
     expect(d.h.constraints.filter((c) => c.type === "midpoint")).toEqual([
-      { type: "midpoint", e: n!.id, p: 0, line: "a" },
+      { type: "midpoint", e: n!.id, p: 0, line: "a", snap: true },
     ]);
   });
 });
@@ -817,7 +817,7 @@ describe("a point drawn onto a line's MIDPOINT snap is held at the middle (a0dc7
     d.click(-72.93685459136945, -222.4132662575314);
     const [n] = d.drawn() as Line[];
     expect(n, "the second click committed nothing").toBeDefined();
-    expect(midpoints(d.h.constraints)).toEqual([{ type: "midpoint", e: n!.id, p: 0, line: "e247~0" }]);
+    expect(midpoints(d.h.constraints)).toEqual([{ type: "midpoint", e: n!.id, p: 0, line: "e247~0", snap: true }]);
     expect(pointOns(d.h.constraints), "the midpoint already puts it on the edge").toEqual([]);
     // widen the rectangle about its left side: the edge's middle moves 5 mm
     const r = await displaced(d.h.entities, d.h.constraints, "e247", { x: R.x + 5, width: 40 });
@@ -834,7 +834,7 @@ describe("a point drawn onto a line's MIDPOINT snap is held at the middle (a0dc7
     d.click(5, 20);
     d.click(5, 0);
     const [n] = d.drawn() as Line[];
-    expect(midpoints(d.h.constraints)).toEqual([{ type: "midpoint", e: n!.id, p: 1, line: "a" }]);
+    expect(midpoints(d.h.constraints)).toEqual([{ type: "midpoint", e: n!.id, p: 1, line: "a", snap: true }]);
     expect(pointOns(d.h.constraints)).toEqual([]);
     await followsTheMiddle(d, n!.id, 1);
   });
@@ -847,8 +847,8 @@ describe("a point drawn onto a line's MIDPOINT snap is held at the middle (a0dc7
     const [arc] = d.drawn() as Arc[];
     expect(arc?.type, "the third click committed no arc").toBe("arc");
     expect(midpoints(d.h.constraints)).toEqual([
-      { type: "midpoint", e: arc!.id, p: 0, line: "a" },
-      { type: "midpoint", e: arc!.id, p: 1, line: "b" },
+      { type: "midpoint", e: arc!.id, p: 0, line: "a", snap: true },
+      { type: "midpoint", e: arc!.id, p: 1, line: "b", snap: true },
     ]);
     await followsTheMiddle(d, arc!.id, 0);
   });
@@ -860,7 +860,7 @@ describe("a point drawn onto a line's MIDPOINT snap is held at the middle (a0dc7
     d.click(-7, 0);
     const [arc] = d.drawn() as Arc[];
     expect(arc?.type, "the third click committed no arc").toBe("arc");
-    expect(midpoints(d.h.constraints)).toEqual([{ type: "midpoint", e: arc!.id, p: 2, line: "a" }]);
+    expect(midpoints(d.h.constraints)).toEqual([{ type: "midpoint", e: arc!.id, p: 2, line: "a", snap: true }]);
     await followsTheMiddle(d, arc!.id, 2);
   });
 
@@ -869,7 +869,7 @@ describe("a point drawn onto a line's MIDPOINT snap is held at the middle (a0dc7
     d.click(5, 0);
     d.click(25, 12);
     const [r] = d.drawn() as Rect[];
-    expect(midpoints(d.h.constraints)).toEqual([{ type: "midpoint", e: r!.id, p: 0, line: "a" }]);
+    expect(midpoints(d.h.constraints)).toEqual([{ type: "midpoint", e: r!.id, p: 0, line: "a", snap: true }]);
     await followsTheMiddle(d, r!.id, 0);
   });
 
@@ -878,7 +878,7 @@ describe("a point drawn onto a line's MIDPOINT snap is held at the middle (a0dc7
     d.click(-15, -12);
     d.click(5, 0);
     const [r] = d.drawn() as Rect[];
-    expect(midpoints(d.h.constraints)).toEqual([{ type: "midpoint", e: r!.id, p: 2, line: "a" }]);
+    expect(midpoints(d.h.constraints)).toEqual([{ type: "midpoint", e: r!.id, p: 2, line: "a", snap: true }]);
     await followsTheMiddle(d, r!.id, 2);
   });
 
@@ -889,8 +889,8 @@ describe("a point drawn onto a line's MIDPOINT snap is held at the middle (a0dc7
     const [r] = d.drawn() as Rect[];
     expect(r?.type, "the corner click committed no rectangle").toBe("rectangle");
     expect(midpoints(d.h.constraints)).toEqual([
-      { type: "midpoint", e: r!.id, p: 2, line: "b" },
-      { type: "midpoint", e: r!.id, p: RECT_CENTRE, line: "a" },
+      { type: "midpoint", e: r!.id, p: 2, line: "b", snap: true },
+      { type: "midpoint", e: r!.id, p: RECT_CENTRE, line: "a", snap: true },
     ]);
     await followsTheMiddle(d, r!.id, RECT_CENTRE);
   });
@@ -902,7 +902,7 @@ describe("a point drawn onto a line's MIDPOINT snap is held at the middle (a0dc7
     d.click(0, 10); // the arc's through-point
     const [n] = d.drawn() as Line[];
     expect(midpoints(d.h.constraints)).toEqual([]);
-    expect(pointOns(d.h.constraints)).toEqual([{ type: "pointOn", e: n!.id, p: 1, curve: "c" }]);
+    expect(pointOns(d.h.constraints)).toEqual([{ type: "pointOn", e: n!.id, p: 1, curve: "c", snap: true }]);
   });
 });
 
@@ -930,7 +930,7 @@ describe("a point placed with the Point tool is joined to what it snapped onto",
     const d = drawing("point", [line("a", 0, 0, 10, 0)]);
     d.click(5, 0);
     const pt = placed(d);
-    expect(d.h.constraints).toEqual([{ type: "midpoint", e: pt.id, p: 0, line: "a" }]);
+    expect(d.h.constraints).toEqual([{ type: "midpoint", e: pt.id, p: 0, line: "a", snap: true }]);
     const r = await displaced(d.h.entities, d.h.constraints, "a", { x2: 30 });
     expect(r.fixed.ok && r.fixed.conflicts.length === 0).toBe(true);
     const a = byId<Line>(r.fixed.entities, "a");
@@ -945,7 +945,7 @@ describe("a point placed with the Point tool is joined to what it snapped onto",
     const d = drawing("point", [line("a", 0, 0, 10, 0)]);
     d.click(10, 0);
     const pt = placed(d);
-    expect(d.h.constraints).toEqual([{ type: "coincident", e1: "a", p1: 1, e2: pt.id, p2: 0 }]);
+    expect(d.h.constraints).toEqual([{ type: "coincident", e1: "a", p1: 1, e2: pt.id, p2: 0, snap: true }]);
     const r = await displaced(d.h.entities, d.h.constraints, "a", { x2: 30, y2: 7 });
     expect(gap(at(r.fixed.entities, pt), end(byId<Line>(r.fixed.entities, "a")))).toBeLessThan(1e-6);
     expect(gap(at(r.control.entities, pt), end(byId<Line>(r.control.entities, "a")))).toBeGreaterThan(5);
@@ -987,7 +987,7 @@ describe("a point placed with the Point tool is joined to what it snapped onto",
     const d = drawing("point", [q]);
     d.click(70, 0);
     const pt = placed(d);
-    expect(d.h.constraints).toEqual([{ type: "coincident", e1: "q", p1: 0, e2: pt.id, p2: 0 }]);
+    expect(d.h.constraints).toEqual([{ type: "coincident", e1: "q", p1: 0, e2: pt.id, p2: 0, snap: true }]);
     const quiet = console.log;
     console.log = () => {};
     try {
@@ -1020,7 +1020,7 @@ describe("a point placed with the Point tool is joined to what it snapped onto",
     const d = drawing("point", [arc]);
     d.click(0, 10);
     const pt = placed(d);
-    expect(d.h.constraints).toEqual([{ type: "pointOn", e: pt.id, p: 0, curve: "c" }]);
+    expect(d.h.constraints).toEqual([{ type: "pointOn", e: pt.id, p: 0, curve: "c", snap: true }]);
   });
 
   it("CONTROL: a click on nothing, and a Ctrl-click (no snap) on a line's end, join nothing", () => {
@@ -1052,7 +1052,7 @@ describe("a point placed with the Point tool is joined to what it snapped onto",
     s.redoEdit();
     await wait();
     expect(pts()).toHaveLength(1);
-    expect(ofType(d.h.constraints, "midpoint")).toEqual([{ type: "midpoint", e: pts()[0]!.id, p: 0, line: "a" }]);
+    expect(ofType(d.h.constraints, "midpoint")).toEqual([{ type: "midpoint", e: pts()[0]!.id, p: 0, line: "a", snap: true }]);
     expect(s.lastDof).toBe(4);
   });
 });

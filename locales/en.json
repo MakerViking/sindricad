@@ -1802,10 +1802,15 @@
     "dimConflict": {
       "addConflicts": "I could not add this {what}: the new value conflicts with the constraints already on this sketch.",
       "addHeld": "I could not add this {what}: {reasons}, so it cannot take the new value.",
+      "alreadyRed": "I did not apply that edit and nothing moved. This sketch already had conflicting constraints before it, so no new value can be solved until they are fixed.",
+      "alreadyRedHeld": "I did not apply that edit and nothing moved. This sketch already conflicted before it, held by {list}. Remove or fix those first.",
+      "alreadyRedHeldOffer": "I did not apply that edit and nothing moved. This sketch already conflicted before it, held by {list}.",
+      "alreadyRedOffer": "I did not apply that edit and nothing moved. This sketch already had conflicting constraints before it.",
       "centreFixed": "its centre is fixed",
       "changeConflicts": "I could not change this {what}: the new value conflicts with the constraints already on this sketch.",
       "changeHeld": "I could not change this {what}: {reasons}, so it cannot take the new value.",
       "heldBy": "it is held by {list}",
+      "heldByMembers": "{list} hold it",
       "heldItem": {
         "one": "a {name} constraint",
         "other": "{count} {name} constraints"
@@ -1817,6 +1822,7 @@
         "diameter": "diameter",
         "dimension": "dimension",
         "distance": "length",
+        "height": "height",
         "offset": "offset",
         "p2cDistance": "point-to-rim distance",
         "p2lDistance": "distance to line",
@@ -1824,10 +1830,35 @@
         "p2pDistanceX": "horizontal distance",
         "p2pDistanceY": "vertical distance",
         "radialGap": "radial gap",
-        "radius": "radius"
+        "radius": "radius",
+        "width": "width"
       },
       "leftAt": "The dimension was left at {value}.",
-      "pointFixed": "one of its points is fixed"
+      "member": {
+        "atMiddle": "{a} held at the middle of {b}",
+        "diameter": "{name}'s diameter",
+        "fixed": "{name} fixed in place",
+        "generic": "the {name} constraint",
+        "height": "{name}'s height",
+        "joined": "{a} joined to {b}",
+        "length": "{name}'s length",
+        "offset": "the offset of {b} as {a}",
+        "origin": "the origin",
+        "radius": "{name}'s radius",
+        "straight": "{name}'s straight sides",
+        "width": "{name}'s width"
+      },
+      "pointFixed": "one of its points is fixed",
+      "snap": {
+        "anyOf": "Any one of these snaps made while drawing is in the way on its own: {list}. Delete the one you do not need, then type the value again.",
+        "either": "Either of these snaps made while drawing is in the way on its own: {list}. Pick the one to remove and I will apply the new value.",
+        "many": "Snaps made while drawing are in the way together: {list}. I can remove them and apply the new value.",
+        "one": "A snap made while drawing is in the way: {member}. I can remove it and apply the new value.",
+        "removeMany": "Remove those snaps and apply",
+        "removeOne": "Remove that snap and apply",
+        "removeThis": "Remove snap: {member}",
+        "stale": "The sketch changed since that message, so I did not remove anything. Type the value again to see what is in the way now."
+      }
     },
     "dimension": {
       "appliedDirectly": "Without the constraint solver, a length or diameter is applied to the shape directly and is not kept as a live dimension. It will drive the geometry properly once the solver runs.",
@@ -1940,6 +1971,11 @@
       "originFixed": "The sketch origin is fixed reference geometry — snap and constrain to it, but it can't be edited",
       "pointFixed": "That point is fixed — delete its Fix constraint to move it",
       "projectedFixed": "Projected geometry is fixed — Break Link to edit it"
+    },
+    "health": {
+      "conflict": "The constraints in this sketch conflict with each other ({list}). I kept the drawing as it is, so changing a dimension here may not move what you expect.",
+      "conflictBare": "The constraints in this sketch conflict with each other. I kept the drawing as it is, so changing a dimension here may not move what you expect.",
+      "drift": "This sketch does not match its own constraints (off by {gap}). The next change to it may make the shape jump."
     },
     "history": {
       "nothingToRedo": "Nothing to redo in this sketch",

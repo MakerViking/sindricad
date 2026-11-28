@@ -18,8 +18,23 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ## Unreleased
 
+### Documents
+
+- **A parameter that resizes a closed sketch no longer shifts a corner you pinned to the origin.** I now solve a sketch you are not editing with the origin in it, the same way the open sketch does, so a corner coincident with the origin stays at 0,0.
+
 ### Sketch
 
+- **A dimension edit the sketch refuses now changes nothing.** Widening a rectangle in a sketch that could not take it used to move the geometry anyway while the message said I could not, and a refused number typed into the inspector was kept as an unsatisfiable dimension. Both are rolled back whole. When the sketch was already in conflict before the edit, the message says so and names what was holding it the way the sketch shows it ("Rectangle 4's width", "Rectangle 4 joined to Rectangle 2"), instead of blaming the new length. That includes an edit that has nothing to do with the old conflict: a red sketch cannot move, so a new number would have changed with nothing moving, and I refuse it instead.
+- **A dimension refused because of a snap now offers to remove that snap.** A corner dropped on a corner or a point dropped on the middle of an edge while drawing ties the shapes together, and a width typed later could be refused with no way forward but finding and deleting the right constraint. The message now names the snap the way the sketch shows it ("Rectangle 2 held at the middle of Rectangle 1") and has a button that removes it and applies the number, as one undo step. When two snaps could each free it, you get a button for each and pick; with more, I list them. Only snaps made while drawing in this version are offered: a join you added with a constraint tool, or one saved in an older file, is named but never removed for you, and a dimension you typed is never touched. It is offered for a shape's own width, height, length or diameter, and for any dimension of a closed sketch in the parameters panel. Refusals from the inspector name shapes the same way as the sketch does, where they used to show internal ids.
+- **A sketch that disagrees with its own constraints now shows an amber chip on the timeline.** A sketch whose constraints conflict, or whose drawing no longer matches them, used to look fine while every dimension edit in it was a plain coordinate write. The chip's hover text names the shapes the way the sketch shows them ("Rectangle 4 held at the middle of Rectangle 2"), not constraint types, so you can find the problem before it spreads to the steps after it.
+- **A sketch left showing under a body no longer steals clicks from its faces.** With the
+  sketch a body was extruded from still visible, a click on a face above or beside it
+  often selected the hidden sketch area behind the solid instead, and the face did not
+  even light up on hover. Which faces failed changed with the camera angle, so it came
+  and went. On the reported file 16 of 21 faces failed from at least one angle; now a
+  sketch area only takes the click where you can see it, as on the face it lies on.
+  Press/Pull had the same fault and handed those clicks to Extrude. A face that lost
+  the hover to a sketch area also stayed lit; it goes dark now.
 - **A sketch with a thin curved band opens in a second, not minutes.** Two splines drawn
   close together, for example 0.1 mm apart, made a band that the sketch filed as a hole in
   the area beside it, although it sits outside that area. Shading that area then took tens

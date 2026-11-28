@@ -24,6 +24,7 @@ import type { Feature, Params, SketchEntity } from "../types";
 import { compileAndSolve, constraintIndexOf, type BoundFields } from "./sketchSolve";
 import { resolveRealEntities, toSketchEntity } from "./resolve";
 import { SolverUnavailable } from "./solver";
+import { isOriginGeometry, originGeometry } from "./origin";
 
 /** planegcs conflict ids decoded to indices into the constraint list that was
  *  solved; implicit ids (rect edges, the drag pin) decode to null and are
@@ -45,13 +46,15 @@ export async function solveSketchFeature(
   onConflict?: (blamed: Set<number>) => void,
 ): Promise<{ entities: SketchEntity[] } | null> {
   try {
-    const entities = resolveRealEntities(sketch, params);
+    // The origin goes in exactly as SketchMode.enter does, so a Coincident to
+    // __origin__ anchors here too; it is stripped again below, never saved.
+    const entities = [...originGeometry(), ...resolveRealEntities(sketch, params)];
     const r = await compileAndSolve(entities, sketch.constraints ?? [], undefined, undefined, undefined, bound);
     if (!r.ok || r.conflicts.length > 0) {
       onConflict?.(parseConflictIdx(r.conflicts));
       return null;
     }
-    return { entities: r.entities.map(toSketchEntity) };
+    return { entities: r.entities.filter((e) => !isOriginGeometry(e.id)).map(toSketchEntity) };
   } catch (err) {
     if (err instanceof SolverUnavailable) throw err; // no solver at all — the caller decides
     return null; // solver crashed — keep old coordinates

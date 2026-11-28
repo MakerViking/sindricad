@@ -92,6 +92,8 @@ function harness(world: World, opts: { realDrag?: boolean } = {}) {
     pickEntity: () => world.entity ?? null,
     // `.ray` feeds the region pick; `.intersectObjects` feeds the gizmo hit-test
     rayFrom: () => ({ ray: {}, intersectObjects: () => [] }),
+    // nothing is behind the body in these worlds: `world` already says what is on top
+    behindSurfaceAt: () => () => false,
     pickFaceForPressPull: () => world.face ?? null,
     pickDatumAt: () => world.datum ?? null,
     selectedFacesForPressPull: () => null, // no pre-selection: start() arms the pick phase

@@ -176,3 +176,16 @@ export function toast(message: string, opts: ToastOptions = {}): () => void {
   run();
   return dismiss;
 }
+
+/** The store's warnings as the user sees them (main.ts wires
+ *  DocumentStore.onWarning here): a warning toast, with the buttons the store
+ *  handed along. A refused sketch dimension offers to remove the snap in the
+ *  way with them, and dropping one here would leave that sentence pointing at
+ *  a button that is not there. */
+export function warningToast(
+  msg: string,
+  action?: { label: string; onClick: () => void },
+  secondaryAction?: { label: string; onClick: () => void },
+): () => void {
+  return toast(msg, { kind: "warning", ...(action ? { action } : {}), ...(secondaryAction ? { secondaryAction } : {}) });
+}

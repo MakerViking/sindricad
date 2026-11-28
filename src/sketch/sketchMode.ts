@@ -45,7 +45,7 @@ import { p2lSideFlipped, refreshStep, refreshSteps } from "../document/projectio
 import { resolveRealEntities, toSketchEntity } from "./resolve";
 import { applyDrivingDimsDirect, dimBindingFor, governingDimAt, lockDimFor, measuredLocks, planDimEdit } from "./directDims";
 import { constraintDimKey, rowConstraintAt, rowSign, sketchDimRows, type SketchDimRow } from "./dimRows";
-import { dimConflictMsg, withdrawTrial, type SketchTrial } from "./dimConflict";
+import { alreadyRedMsg, dimConflictMsg, snapOffer, snapsInTheWay, withdrawTrial, type SketchTrial } from "./dimConflict";
 import { expandPattern, translated, rotated, scaled } from "./pattern";
 import { candidatesFromEntities, curveRefOf, snap, snapCoincidences, snapPointOns, JOIN_TOL, SNAP_PX, type SnapKind, type SnapCandidate, type PointRef, type CurveRef } from "./snap";
 import type { ResolvedEntity } from "./snap";
@@ -661,6 +661,9 @@ export class SketchMode {
   // input frame — so a click can't carry a stale index. (No per-constraint UID.)
   private conflictIdx = new Set<number>(); // constraint indices the solver flagged conflicting
   private overIdx = new Set<number>(); // indices flagged redundant / over-defining (removable)
+  /** the solver's raw conflicting ids with no constraint object (a rectangle's
+   *  own ties, `e75~v1`), kept only so a refusal can name their owners */
+  private conflictImplicit: string[] = [];
   private readonly textPanel = new TextPanel();
   // Project tool: filter chips (edges&faces / sketch curves) + a one-at-a-time
   // in-flight gate so a double-click can't race two projectGeometry calls.
@@ -1386,6 +1389,7 @@ export class SketchMode {
     this.constraints.splice(cIndex, 1);
     this.conflictIdx.clear(); // indices shift; the next solve repopulates
     this.overIdx.clear();
+    this.conflictImplicit = [];
     this.requestSolve();
     this.refreshActive();
     this.onState?.();
@@ -1409,10 +1413,20 @@ export class SketchMode {
    *  (an unlocked rectangle W/H, line angle) edits coordinates directly.
    *  planDimEdit owns that fork — a direct write to a governed field looks like
    *  it worked and is undone by the next solve. */
-  private editDimension(index: number, field: DimField, mm: number) {
+  private editDimension(index: number, field: DimField, mm: number, keepOnRefusal?: SketchConstraint[]) {
     const e = this.entities[index];
     if (!e) return;
     const plan = planDimEdit(this.constraints, e, field, mm);
+    // What the sketch looked like BEFORE this edit: a refusal rolls all of it
+    // back (never half applied), and in a sketch that was already red the
+    // reason is the sketch, not the number just typed.
+    const entitiesBefore = this.entities;
+    const heldBefore = this.conflict
+      ? [...this.conflictIdx, ...this.overIdx].map((i) => this.constraints[i]).filter((k): k is SketchConstraint => !!k)
+      : [];
+    const already = this.conflict ? alreadyRedMsg(heldBefore, entitiesBefore, this.conflictImplicit) : null;
+    // the same, for when a snap offer follows it: no "fix those first" above the button that does
+    const alreadyOffered = this.conflict ? alreadyRedMsg(heldBefore, entitiesBefore, this.conflictImplicit, true) : undefined;
     if (plan.kind === "upsert") {
       if (plan.writeFirst) {
         // This field was a direct write until just now (71b9955e/75d4e294/
@@ -1421,25 +1435,117 @@ export class SketchMode {
         // (shapeFieldWrite), refusing exactly as a direct edit would if that
         // would collapse the offset. Only once that holds does the new lock
         // go on trial, so retyping a free rectangle badge still follows its
-        // offsets the same as it always did.
+        // offsets the same as it always did. The trial hands the geometry
+        // back with the lock if it is withdrawn.
         const written = this.shapeFieldWrite(index, field, mm);
         if (typeof written === "string") { toast(written); return; }
         this.entities = written;
         this.refreshActive();
       }
-      this.setDrivingDimension(plan.c, plan.moves);
+      this.setDrivingDimension(plan.c, plan.moves, plan.writeFirst ? entitiesBefore : undefined, already);
+      this.armSnapOffer(e.id, field, mm, keepOnRefusal, alreadyOffered);
       return;
     }
     if (plan.kind === "retype") {
       const c = this.constraints[plan.at];
+      if (!c || !isDimConstraint(c)) return;
+      // On trial like any other dimension edit: an unsatisfiable value used to
+      // stay in the constraint (and a red sketch changed nothing, silently).
+      const was = { ...c };
+      const restore = this.constraints.map((k) => (k === c ? (was as SketchConstraint) : k));
+      this.trial = {
+        cons: [c],
+        restore,
+        msg: (blamed, cons) => (already ?? dimConflictMsg(c, blamed, cons, was.value, this.entities)),
+      };
+      this.armSnapOffer(e.id, field, mm, keepOnRefusal, alreadyOffered);
       // plan.value, not mm: a signed X/Y dim keeps the sign it already had
-      if (c && isDimConstraint(c)) this.writeDimValue(c, plan.value);
+      this.writeDimValue(c, plan.value);
       return;
     }
     const written = this.shapeFieldWrite(index, field, mm);
     if (typeof written === "string") toast(written);
     else this.entities = written;
     this.refreshActive();
+  }
+
+  /** Give the dimension edit just put on trial its "remove the snap in the
+   *  way" offer (snapsInTheWay). `keepOnRefusal` is set
+   *  on the offer's own retry: the list WITH the snaps it removed, so a retry
+   *  that is refused after all gives them back too (never half applied). Must
+   *  run before the trial's solve lands, which is never synchronous. */
+  private armSnapOffer(entityId: string, field: DimField, mm: number, keepOnRefusal: SketchConstraint[] | undefined, alreadyOffered?: string) {
+    const trial = this.trial;
+    if (!trial) return;
+    if (keepOnRefusal && trial.restore) {
+      const filtered = trial.restore;
+      // the trial's restore is positional over the list it was armed on (the
+      // filtered one, a retype's old value at its index): carry it onto the full list
+      trial.restore = keepOnRefusal.map((k) => {
+        const j = this.constraintsAtRetry?.indexOf(k) ?? -1;
+        return j >= 0 && j < filtered.length ? filtered[j]! : k;
+      });
+      this.constraintsAtRetry = null;
+    }
+    // One offer per typed value: a retry that still fails just says why. A
+    // sketch that was red before the edit gets one too: a snap that alone is
+    // in the way of the sketch and the typed value is what turns it green.
+    if (keepOnRefusal) return;
+    const edited = trial.cons[0];
+    if (!edited) return;
+    trial.snapOffer = {
+      edited,
+      retry: (drop) => this.removeSnapsAndRetry(drop, entityId, field, mm),
+      ...(alreadyOffered ? { alreadyOffered } : {}),
+    };
+  }
+
+  /** snapsInTheWay against the real solver, on the list and entities a refused
+   *  edit was solved on. Only called from inside pump(). */
+  private async findSnapOffer(solved: SketchConstraint[], blamed: Set<number>, edited: SketchConstraint, entities: ResolvedEntity[]): Promise<SketchConstraint[][] | null> {
+    try {
+      const drop = await snapsInTheWay(solved, blamed, edited, async (list) => {
+        const r = await compileAndSolve(entities, list, undefined, undefined, undefined, this.boundShapeFields());
+        return r.ok && r.conflicts.length === 0;
+      });
+      return drop.length ? drop : null;
+    } catch {
+      return null; // an offer is a help, never a reason for the refusal not to be said
+    }
+  }
+
+  /** The list a retry filtered the snaps out of, for armSnapOffer's restore. */
+  private constraintsAtRetry: SketchConstraint[] | null = null;
+
+  /** The offer's one action: remove `drop` and make the same dimension edit
+   *  again. One undo step: nothing between here and the edit's requestSolve
+   *  banks, so the step is the state before both. Does nothing when the sketch
+   *  has moved on since the offer (the snap is gone, the shape is gone). */
+  private removeSnapsAndRetry(drop: SketchConstraint[], entityId: string, field: DimField, mm: number) {
+    if (!this.active) return;
+    const index = this.entities.findIndex((e) => e.id === entityId);
+    if (index < 0 || !drop.length || !drop.every((c) => this.constraints.includes(c))) {
+      toast(t("sketch.dimConflict.snap.stale"));
+      return;
+    }
+    const full = this.constraints;
+    this.constraints = full.filter((k) => !drop.includes(k));
+    this.constraintsAtRetry = this.constraints;
+    this.conflictIdx.clear(); // indices shift; the next solve repopulates
+    this.overIdx.clear();
+    this.conflictImplicit = [];
+    const entitiesBefore = this.entities;
+    const armed = this.trial;
+    this.editDimension(index, field, mm, full);
+    this.constraintsAtRetry = null;
+    if (!this.trial || this.trial === armed) {
+      // the edit took no trial (it refused up front, or became a plain write):
+      // nothing is applied, so the snaps stay
+      this.constraints = full;
+      this.entities = entitiesBefore;
+      this.refreshActive();
+    }
+    this.onState?.();
   }
 
   /** The entities with a rectangle's, polygon's or slot's own number written
@@ -1906,7 +2012,7 @@ export class SketchMode {
    *  The new dimension goes ON TRIAL like any constraint a tool adds (886da4e5):
    *  a value the sketch cannot satisfy used to be committed anyway, and the only
    *  feedback was every curve painted CONFLICT red. */
-  private setDrivingDimension(c: SketchConstraint, moves?: string) {
+  private setDrivingDimension(c: SketchConstraint, moves?: string, restoreEntities?: ResolvedEntity[], already?: string | null) {
     // Snapshot BEFORE the sameTarget filter: a withdrawn dimension edit has to
     // restore the WHOLE pre-edit list, not just splice the new dim out. The
     // dimension it replaces has already been dropped by then, so splicing would
@@ -1981,7 +2087,8 @@ export class SketchMode {
     this.trial = {
       cons: [c],
       restore: before,
-      msg: (blamed, cons) => dimConflictMsg(c, blamed, cons, replacedValue),
+      ...(restoreEntities ? { restoreEntities } : {}),
+      msg: (blamed, cons) => (already ?? dimConflictMsg(c, blamed, cons, replacedValue, this.entities)),
     };
     if (moves) this.pendingBias = biasOnto([moves], [c]); // BEFORE requestSolve: pump reads it synchronously
     this.requestSolve();
@@ -5235,15 +5342,19 @@ export class SketchMode {
     endCurve: CurveRef | null = null,
     centerCurve: CurveRef | null = null,
   ) {
+    // Marked `snap: true` (types.ts): the user did not add these one by one, so
+    // a typed dimension they turn out to pin may offer to remove them
+    // (dimConflict.snapsInTheWay). A join from the constraint tool never is.
+    const drawn = (c: SketchConstraint): SketchConstraint => ({ ...c, snap: true }) as SketchConstraint;
     this.constraints.push(
-      ...snapCoincidences(entity, startRef, endRef, this.entities, this.constraints, centerRef),
+      ...snapCoincidences(entity, startRef, endRef, this.entities, this.constraints, centerRef).map(drawn),
     );
     // on-curve snaps (placed on the MIDDLE of a line/arc, not an endpoint) get
     // the same treatment, GH #17: the join is a pointOn rather than a
     // coincident, but it is just as silently lost without it. Not gated by
     // Auto Constrain — see autoConstrainOff: a join is not inference.
     this.constraints.push(
-      ...snapPointOns(entity, startCurve, endCurve, this.constraints, centerCurve),
+      ...snapPointOns(entity, startCurve, endCurve, this.constraints, centerCurve).map(drawn),
     );
   }
 
@@ -7364,6 +7475,9 @@ export class SketchMode {
   private pruneConstraints() {
     const ids = (pred: (e: ResolvedEntity) => boolean) =>
       new Set(this.entities.filter(pred).map((e) => e.id));
+    // a deleted shape's own ties are not in the way of anything any more
+    const alive = new Set(this.entities.map((e) => e.id));
+    this.conflictImplicit = (this.conflictImplicit ?? []).filter((id) => alive.has(id.split("~")[0]!));
     const lineIds = ids((e) => curveKind(e) === "line");
     const circleIds = ids((e) => curveKind(e) === "circle");
     // entities that own a center (circle/arc), for concentric/radius/equalRadius
@@ -7601,6 +7715,11 @@ export class SketchMode {
    *  dropped: its indices refer to the geometry we just replaced. */
   private applyHistory(s: SketchSnapshot) {
     this.restore(s);
+    // what the last solve blamed was about the state just replaced; the solve
+    // this ends in repopulates it
+    this.conflictIdx = new Set();
+    this.overIdx = new Set();
+    this.conflictImplicit = [];
     this.selected.clear();
     this.base = null;
     this.chainStart = null;
@@ -7701,6 +7820,7 @@ export class SketchMode {
           if (!this.active || (forBody ? !this.moveDrag : !this.dragFrom)) continue;
           this.conflict = r.conflicts.length > 0;
           this.conflictIdx = parseConflictIdx(r.conflicts);
+          this.conflictImplicit = r.conflicts.filter((id) => id.includes("~"));
           this.overIdx = parseConflictIdx(r.overDefined);
           if (!this.conflict) {
             // A cluster-scoped solve returned only its own entities: merge
@@ -7756,7 +7876,14 @@ export class SketchMode {
           // left the arithmetic move in place, fixed points and all
           const fixAt = this.moveDrag ? null : this.fixHold;
           if (fixAt) this.fixHold = null;
-          if (this.constraints.length === 0) { this.lastDof = -1; this.conflict = false; continue; }
+          if (this.constraints.length === 0) {
+            this.lastDof = -1;
+            this.conflict = false;
+            this.conflictIdx.clear();
+            this.overIdx.clear();
+            this.conflictImplicit = [];
+            continue;
+          }
           const ver = this.entityVersion;
           // a copy, so the indices the solve reports still name the constraints
           // it saw if the live list is edited while it runs
@@ -7797,12 +7924,33 @@ export class SketchMode {
             const trial = this.trial;
             this.trial = null;
             const w = withdrawTrial(this.constraints, trial, blamed);
+            // A snap made while drawing that alone is in the way (g4-snap):
+            // found on the list that was SOLVED, with the entities it was
+            // solved on, before either is handed back. Solved here, inside
+            // the pump, because the WASM wrapper is never re-entered.
+            const offer = trial.snapOffer && !r.reason && this.conflict && solved.includes(trial.snapOffer.edited)
+              ? await this.findSnapOffer(solved, blamed, trial.snapOffer.edited, [...this.entities])
+              : null;
+            if (!this.active) break;
             this.constraints = w.constraints;
+            if (trial.restoreEntities) this.entities = trial.restoreEntities;
             // The solve's own reason wins over the tool's when it has one: a
             // tangency with no answer left on the segment it was created
             // against does not CONFLICT with anything, and saying it does sends
             // the user looking for a contradiction that is not there.
-            toast(r.reason ?? w.msg);
+            if (offer && trial.snapOffer) {
+              const { msg, actions } = snapOffer(offer, this.entities);
+              const { retry, alreadyOffered } = trial.snapOffer;
+              const [first, second] = actions.map((a) => ({ label: a.label, onClick: () => retry(a.drop) }));
+              // a warning, not info: it is a sentence to read and a button to reach
+              toast(`${alreadyOffered ?? w.msg} ${msg}`, {
+                kind: "warning",
+                ...(first ? { action: first } : {}),
+                ...(second ? { secondaryAction: second } : {}),
+              });
+            } else {
+              toast(r.reason ?? w.msg);
+            }
             this.conflict = false; // the restored list is the last GOOD state
             this.solveDirty = true; // re-solve without them, back to the last good state
             continue;
@@ -7833,6 +7981,7 @@ export class SketchMode {
             trial.dropRedundant(trial.cons);
           }
           this.conflictIdx = parseConflictIdx(r.conflicts);
+          this.conflictImplicit = r.conflicts.filter((id) => id.includes("~"));
           this.overIdx = parseConflictIdx(r.overDefined);
           if (!this.conflict) this.entities = r.entities; // keep last good on conflict
           this.lastDof = r.dof;

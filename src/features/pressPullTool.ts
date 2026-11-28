@@ -14,6 +14,7 @@ import type { Viewport } from "../viewport/viewport";
 import type { DocumentStore } from "../document/store";
 import type { Feature, Selector } from "../types";
 import type { SketchOverlay, WorldRegion } from "../sketch/overlay";
+import { regionUnderCursor } from "../sketch/regionUnderCursor";
 import type { EdgeRef } from "../viewport/edgeLines";
 import { DimInput } from "../sketch/dimInput";
 import { setPrompt } from "../ui/prompt";
@@ -165,9 +166,7 @@ export class PressPullTool {
         this.handOff(e, { kind: "edge", edge: entity.edge });
         return;
       }
-      const region = this.overlay.committedRegionAtRay(
-        this.viewport.rayFrom(e.clientX, e.clientY).ray,
-      );
+      const region = regionUnderCursor(this.overlay, this.viewport, e.clientX, e.clientY);
       if (region) {
         this.handOff(e, { kind: "region", region });
         return;

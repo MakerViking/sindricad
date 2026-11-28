@@ -42,6 +42,7 @@
 import { describe, expect, it, vi } from "vitest";
 import * as THREE from "three";
 import { SketchPlane } from "../sketch/plane";
+import { SketchOverlay } from "../sketch/overlay";
 import { ExtrudeTool } from "./extrudeTool";
 
 const SCALE = 10; // screen px per mm
@@ -155,6 +156,8 @@ function harness(
 
   const overlay = {
     regions: opts.otherRegion ? [wr, square(30)] : [wr],
+    // the real pick over `regions`: the tool's regionUnder goes through it
+    committedRegionAtRay: SketchOverlay.prototype.committedRegionAtRay,
     selectedRegions: () => selection,
     selectRegionsByEntities: () => ({ resolved: [wr], unresolved: [] }),
     setHoverRegion() {},
@@ -202,6 +205,8 @@ function harness(
     removeFromScene() {},
     // side-on: eye at +X looking -X; screen x -> world y, screen y -> world z.
     // topDown: eye at +Z looking -Z; screen x -> world x, screen y -> world y.
+    // no body in these scenes, so nothing hides a profile (regionUnderCursor)
+    behindSurfaceAt: () => () => false,
     rayFrom: (cx: number, cy: number) => ({
       ray: opts.topDown
         ? new THREE.Ray(

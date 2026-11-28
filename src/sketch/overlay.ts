@@ -677,13 +677,25 @@ export class SketchOverlay {
   /** Front-most COMMITTED region whose material the cursor ray hits — lets a visible
    *  sketch's profile areas be selected directly in the model view (not just inside
    *  the extrude tool). Only visible sketches contribute regions (see update()), so
-   *  this is inert when every sketch is hidden/consumed. */
-  committedRegionAtRay(ray: THREE.Ray): WorldRegion | null {
+   *  this is inert when every sketch is hidden/consumed.
+   *
+   *  `hidden` (Viewport.behindSurfaceAt for this pixel) says a world point lies
+   *  behind the body surface the cursor is on. A region there is not drawn (the
+   *  fills are depth-tested), so it must not be picked there either: the sketch
+   *  the body was extruded FROM sits under the whole solid, and without this test
+   *  it took every click aimed at a face above or beside it, from any angle whose
+   *  ray happened to land inside its outline. A sketch lying ON the face is within
+   *  the occluder's two-pixel allowance and still wins, as the priority wants. */
+  committedRegionAtRay(
+    ray: THREE.Ray,
+    hidden?: (world: THREE.Vector3, wr: WorldRegion) => boolean,
+  ): WorldRegion | null {
     const hit = new THREE.Vector3();
     let best: WorldRegion | null = null;
     let bestDist = Infinity;
     for (const wr of this.regions) {
       if (!ray.intersectPlane(wr.plane.plane, hit)) continue;
+      if (hidden?.(hit, wr)) continue;
       if (!pointInRegion(wr.plane.to2D(hit), wr.region)) continue;
       const d = ray.origin.distanceToSquared(hit);
       if (d < bestDist) {

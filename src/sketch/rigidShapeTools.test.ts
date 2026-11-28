@@ -332,7 +332,7 @@ describe("Rotate pivots on a polygon's centre", () => {
     // the corner is a point the solver has now (point 0), so the snap records
     // the join the way it does on a rectangle's corner
     expect((s as unknown as { constraints: unknown[] }).constraints)
-      .toContainEqual({ type: "coincident", e1: "p", p1: 0, e2: line!.id, p2: 0 });
+      .toContainEqual({ type: "coincident", e1: "p", p1: 0, e2: line!.id, p2: 0, snap: true });
   });
 
   it("a centre rectangle drawn from a point joins its CENTRE to it", () => {
@@ -342,7 +342,7 @@ describe("Rotate pivots on a polygon's centre", () => {
     const rect = s.entities.find((e) => e.type === "rectangle") as { id: string; x: number; y: number } | undefined;
     expect([rect?.x, rect?.y]).toEqual([20, 10]);
     expect((s as unknown as { constraints: unknown[] }).constraints)
-      .toEqual([{ type: "coincident", e1: "q", p1: 0, e2: rect!.id, p2: 4 }]);
+      .toEqual([{ type: "coincident", e1: "q", p1: 0, e2: rect!.id, p2: 4, snap: true }]);
   });
 });
 

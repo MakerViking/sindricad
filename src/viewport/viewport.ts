@@ -658,7 +658,14 @@ export class Viewport {
     // silently, with the only clue being a small "Faces/Bodies" chip in a row of
     // camera buttons. Reported as "I can only select the sketch in sketch mode",
     // after switching to Bodies to assign filament slots and never switching back.
-    if (this.regionHoverAt?.(e.clientX, e.clientY)) { this.hoverDatum(null); return; }
+    // The face lit by the previous move goes dark too: this return used to skip
+    // clearHover, so a face stayed lit while the cursor sat on a sketch area.
+    if (this.regionHoverAt?.(e.clientX, e.clientY)) {
+      this.hoverDatum(null);
+      this.highlighter?.clearHover();
+      this.requestRender();
+      return;
+    }
     // A construction plane is CLICKABLE here (see handleClick's datum fallback,
     // and the right-click plane menu) in either selection mode and whether or
     // not the document has a solid — so it has to light up here too. Report

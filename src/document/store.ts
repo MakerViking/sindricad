@@ -12,13 +12,16 @@ import { applyDrivingDimsDirect, dimBindingFor, planDimEdit, upsertDrivingDim, t
 import { rowConstraintAt, type SketchDimRow } from "../sketch/dimRows";
 import { alignmentAsDistance, entityDims, listedDims, rebindPolygonSides } from "../sketch/entityDims";
 import { followOffsets, followRefusal, type FollowRefusal } from "../sketch/modify";
-import { dimConflictMsg } from "../sketch/dimConflict";
+import { alreadyRedMsg, dimConflictMsg, snapOffer, snapsInTheWay } from "../sketch/dimConflict";
 import { isDimConstraint, newConstraintId } from "../sketch/id";
 import { resolveRealEntities, toSketchEntity } from "../sketch/resolve";
 import type { ResolvedEntity } from "../sketch/snap";
 import * as params from "../params/engine";
 import { renameRefs } from "../params/parse";
 import type { FieldKind } from "./numFields";
+import { sketchHealthMessage } from "../sketch/sketchHealth";
+
+const SKETCH_HEALTH_MIN_GAP_MS = 150;
 import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, hasUpToTarget, paramValueOfDim, releaseFromGrid, restOnGrid, writeTarget } from "./numFields";
 import { p2lSideFlipped, paramStep, paramSteps, refreshStep, refreshSteps } from "./projectionWalk";
 import { applyPointCarry, type PointCarry } from "./pointCarry";
@@ -450,8 +453,10 @@ export class DocumentStore {
 
   /** surfaced when the store hits something worth telling the user without
    *  failing (newer-version file on load, a dropped sketch binding, a param
-   *  commit that failed mid-cascade). Wired to a warning toast in main.ts. */
-  onWarning?: (msg: string) => void;
+   *  commit that failed mid-cascade). Wired to a warning toast in main.ts
+   *  (toast.warningToast). `action` and `secondaryAction` are its buttons: a
+   *  refused sketch dimension offers to remove the snap in the way with them. */
+  onWarning?: (msg: string, action?: { label: string; onClick: () => void }, secondaryAction?: { label: string; onClick: () => void }) => void;
 
   constructor(
     private geometry: GeometryBackend,
@@ -810,6 +815,65 @@ export class DocumentStore {
     // schedules a rebuild, and that build's emit repaints.
     if (this.placeCarriedColors()) this.markDirty();
     for (const fn of this.docListeners) fn(this.doc);
+    this.scheduleSketchHealth();
+  }
+
+  private healthLastStart = 0;
+  private healthTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The first change after a quiet spell refreshes at once; a burst (a parameter
+   *  or dimension drag) is coalesced into one trailing pass. */
+  private scheduleSketchHealth() {
+    const gap = Date.now() - this.healthLastStart;
+    if (this.healthTimer === null && gap >= SKETCH_HEALTH_MIN_GAP_MS) {
+      this.healthLastStart = Date.now();
+      void this.refreshSketchHealth();
+      return;
+    }
+    if (this.healthTimer !== null) return; // the pending pass reads the newest doc
+    this.healthTimer = setTimeout(() => {
+      this.healthTimer = null;
+      this.healthLastStart = Date.now();
+      void this.refreshSketchHealth();
+    }, Math.max(0, SKETCH_HEALTH_MIN_GAP_MS - gap));
+  }
+
+  // --- sketch health: an amber chip on a sketch that disagrees with itself ---
+  /** Injected (main.ts): the solve the health check uses. A separate hook from
+   *  headlessSolve so a check that runs after every document change never shows
+   *  up as a cascade solve to code (and tests) that watch headlessSolve. */
+  healthSolve?: DocumentStore["headlessSolve"];
+  private sketchHealthMap = new Map<string, string>();
+  private sketchHealthListeners = new Set<() => void>();
+  private sketchHealthEpoch = 0;
+  /** feature id -> amber message, for sketches whose constraints conflict or no
+   *  longer match their geometry (sketchHealth.ts). Filled asynchronously after
+   *  each document change; the timeline reads it. */
+  get sketchHealth(): ReadonlyMap<string, string> {
+    return this.sketchHealthMap;
+  }
+  onSketchHealth(fn: () => void): () => void {
+    this.sketchHealthListeners.add(fn);
+    return () => this.sketchHealthListeners.delete(fn);
+  }
+  /** Solve each constrained sketch (cached by content) and publish the result;
+   *  a newer document change supersedes an older pass. The sketch open in the
+   *  editor is skipped: its document copy is stale until finish(). */
+  async refreshSketchHealth(): Promise<void> {
+    const solve = this.healthSolve;
+    if (!solve) return;
+    const epoch = ++this.sketchHealthEpoch;
+    const doc = this.doc;
+    const open = this.openSketchId?.() ?? null;
+    const next = new Map<string, string>();
+    for (const f of doc.features) {
+      if (f.type !== "sketch" || f.id === open || !(f.constraints ?? []).length) continue;
+      const msg = await sketchHealthMessage(f, doc.parameters, solve, boundShapeFields(doc, f.id));
+      if (epoch !== this.sketchHealthEpoch) return;
+      if (msg) next.set(f.id, msg);
+    }
+    const same = next.size === this.sketchHealthMap.size && [...next].every(([k, v]) => this.sketchHealthMap.get(k) === v);
+    this.sketchHealthMap = next;
+    if (!same) for (const fn of this.sketchHealthListeners) fn();
   }
   private emitBuild() {
     for (const fn of this.buildListeners) fn(this.build);
@@ -1234,6 +1298,80 @@ export class DocumentStore {
     return r.status === "solved" ? r.entities : null;
   }
 
+  /** What to say when an inspector dimension edit on a closed sketch came back
+   *  unsatisfiable (and was therefore not committed), and, with `offer`, the
+   *  snap(s) made while drawing that are in the way (snapsInTheWay). `cur` is
+   *  the sketch as it was, `next` the edited one that failed, `blamed` indexes
+   *  into `next`'s constraints. A sketch that already failed to solve BEFORE
+   *  the edit is the reason, not the new number: solved once more as it was,
+   *  to name what it was already held by (the canvas does the same from its
+   *  last solve). Named the way the sketch names its shapes ("Rectangle 2"),
+   *  never by raw id: these are the entities as they were before the edit,
+   *  in drawing order, which is where the canvas takes its numbers from. */
+  private async refusedDim(
+    cur: Extract<Feature, { type: "sketch" }>,
+    next: Extract<Feature, { type: "sketch" }>,
+    edited: SketchConstraint | undefined,
+    blamed: Set<number>,
+    prevValue: number | undefined,
+    offer: boolean,
+  ): Promise<{ msg: string; offer?: { msg: string; actions: { label: string; drop: SketchConstraint[] }[] } }> {
+    const entities = resolveRealEntities(cur, this.doc.parameters);
+    const was = await this.solveSketchOutcome(cur, this.doc.parameters);
+    const solved = next.constraints ?? [];
+    let msg: string;
+    // what the already-red sentence says when an offer follows it (alreadyRedMsg's `offered`)
+    let alreadyOffered: string | undefined;
+    if (was.status === "failed") {
+      const cs = cur.constraints ?? [];
+      const held = [...was.blamed].map((i) => cs[i]).filter((k): k is SketchConstraint => !!k);
+      msg = alreadyRedMsg(held, entities);
+      alreadyOffered = alreadyRedMsg(held, entities, [], true);
+    } else if (!edited) {
+      msg = t("sketch.dimConflict.changeConflicts", { what: t("sketch.dimConflict.kind.dimension") });
+    } else {
+      msg = dimConflictMsg(edited, blamed, solved, prevValue, entities);
+    }
+    // A sketch that was red before the edit gets the offer too: a snap that
+    // alone is in the way of the sketch AND the typed value is exactly what
+    // turns it green (the widen report's own sketch).
+    if (!offer || !edited) return { msg };
+    let choices: SketchConstraint[][] = [];
+    try {
+      choices = await snapsInTheWay(solved, blamed, edited, async (list) =>
+        (await this.solveSketchOutcome({ ...next, constraints: list }, this.doc.parameters)).status === "solved");
+    } catch {
+      choices = []; // an offer is a help, never a reason for the refusal not to be said
+    }
+    return choices.length ? { msg: alreadyOffered ?? msg, offer: snapOffer(choices, entities) } : { msg };
+  }
+
+  /** Say a refusal and its snap offer, if any: one button per way out, each
+   *  making the same edit again through `retry` with those snaps removed. */
+  private warnRefused(refused: Awaited<ReturnType<DocumentStore["refusedDim"]>>, retry: (drop: SketchConstraint[]) => void) {
+    const offer = refused.offer;
+    if (!offer) { this.onWarning?.(refused.msg); return; }
+    const [first, second] = offer.actions.map((a) => ({ label: a.label, onClick: () => retry(a.drop) }));
+    this.onWarning?.(`${refused.msg} ${offer.msg}`, first, second);
+  }
+
+  /** `drop` (snaps an offer named, taken off an earlier copy of the sketch)
+   *  matched to the constraints of `cur` they stand for, or null when any is
+   *  gone. By content, not by object: an unrelated edit elsewhere in the
+   *  document between the refusal and the click can hand the sketch back as an
+   *  equal copy, and the snap is still there to remove. */
+  private matchDrop(cur: Extract<Feature, { type: "sketch" }>, drop: readonly SketchConstraint[]): SketchConstraint[] | null {
+    const left = [...(cur.constraints ?? [])];
+    const out: SketchConstraint[] = [];
+    for (const k of drop) {
+      const key = JSON.stringify(k);
+      const i = left.findIndex((c) => c === k || JSON.stringify(c) === key);
+      if (i < 0) return null;
+      out.push(left.splice(i, 1)[0]!);
+    }
+    return out;
+  }
+
   /** The same solve, with its two failure modes kept apart — they need opposite
    *  handling and a bare null cannot say which happened:
    *
@@ -1297,7 +1435,7 @@ export class DocumentStore {
    *  `entityIndex` indexes the sketch's own `entities` (which resolveRealEntities
    *  maps 1:1). Serialized on paramChain, and constraint + solved coordinates
    *  land in ONE mutate = one undo step = one rebuild. */
-  setSketchDimension(sketchId: string, entityIndex: number, field: DimField, mm: number) {
+  setSketchDimension(sketchId: string, entityIndex: number, field: DimField, mm: number, drop?: SketchConstraint[]) {
     const f = this.doc.features.find((x): x is Extract<Feature, { type: "sketch" }> => x.type === "sketch" && x.id === sketchId);
     if (!f) return;
     if ((this.openSketchId?.() ?? null) === sketchId) {
@@ -1310,16 +1448,26 @@ export class DocumentStore {
       return;
     }
     this.paramChain = this.paramChain
-      .then(() => this.commitSketchDimension(sketchId, entityIndex, field, mm))
+      .then(() => this.commitSketchDimension(sketchId, entityIndex, field, mm, drop))
       .catch((e) => {
         console.error("sketch dimension edit failed:", e);
         this.onWarning?.(t("sketch.dimension.applyFailed"));
       });
   }
 
-  private async commitSketchDimension(sketchId: string, entityIndex: number, field: DimField, mm: number): Promise<void> {
-    const cur = this.doc.features.find((x): x is Extract<Feature, { type: "sketch" }> => x.type === "sketch" && x.id === sketchId);
-    if (!cur) return;
+  private async commitSketchDimension(sketchId: string, entityIndex: number, field: DimField, mm: number, drop?: SketchConstraint[]): Promise<void> {
+    const stored = this.doc.features.find((x): x is Extract<Feature, { type: "sketch" }> => x.type === "sketch" && x.id === sketchId);
+    if (!stored) return;
+    // The "remove the snap in the way" retry (g4-snap): the same edit on the
+    // sketch without those snaps, committed in the one mutate below or not at
+    // all. Offered on a refusal; by the time it is clicked the snaps have to
+    // still be there, or the sketch moved on and nothing is removed.
+    const matched = drop ? this.matchDrop(stored, drop) : [];
+    if (!matched) {
+      this.onWarning?.(t("sketch.dimConflict.snap.stale"));
+      return;
+    }
+    const cur = drop ? { ...stored, constraints: (stored.constraints ?? []).filter((k) => !matched.includes(k)) } : stored;
     const resolved = resolveRealEntities(cur, this.doc.parameters);
     const e = resolved[entityIndex];
     if (!e) return;
@@ -1394,8 +1542,21 @@ export class DocumentStore {
     }
     const r = await this.solveSketchOutcome(next, this.doc.parameters);
     if (r.status === "solved") next = { ...next, entities: r.entities };
-    else if (r.status === "failed") this.onParamSolveIssue?.(sketchId);
-    else if (r.status === "unavailable" && direct && applyDrivingDimsDirect([e], [direct])) {
+    else if (r.status === "failed") {
+      // Refused: nothing is committed (the written geometry and the new lock
+      // go together or not at all), and the reason is said. See refusedDim.
+      // the new dimension as it sits in the solved list (upsertDrivingDim
+      // hands back a copy with its id), so it is never named as its own reason
+      const edited = (dim ? (next.constraints ?? []).at(-1) : direct) ?? undefined;
+      const prev = edited && isDimConstraint(edited)
+        ? (cur.constraints ?? []).find((k) => isDimConstraint(k) && edited && k.id === (edited as { id?: string }).id)
+        : undefined;
+      // one offer per typed value: a retry that is still refused only says why
+      const refused = await this.refusedDim(cur, next, edited, r.blamed, prev && isDimConstraint(prev) ? prev.value : undefined, !drop);
+      if (this.doc.features.find((x) => x.id === sketchId) !== stored) delete refused.offer;
+      this.warnRefused(refused, (d) => this.setSketchDimension(sketchId, entityIndex, field, mm, d));
+      return;
+    } else if (r.status === "unavailable" && direct && applyDrivingDimsDirect([e], [direct])) {
       // No solver on this machine (see directDims): the typed value has to go
       // into the geometry here, or it is recorded and never seen. The constraint
       // stays, so a working solver drives it properly later. Only when the
@@ -1408,7 +1569,7 @@ export class DocumentStore {
     // have entered this very sketch. Same guard commitProjectionRefresh keeps —
     // applying `next` now would resurrect the pre-edit entities, or write the
     // document copy of a sketch that is open after all.
-    if (this.doc.features.find((x) => x.id === sketchId) !== cur) return;
+    if (this.doc.features.find((x) => x.id === sketchId) !== stored) return;
     if ((this.openSketchId?.() ?? null) === sketchId) return;
     this.mutate((d) => {
       const i = d.features.findIndex((x) => x.id === sketchId);
@@ -1595,9 +1756,16 @@ export class DocumentStore {
    *  an angle, a distance between two entities): retyped and re-solved the way
    *  commitSketchDimension does a badge, in one mutate. An offset keeps its
    *  side (numFields.dimValueFromParam). */
-  private async commitSketchConstraintDim(sketchId: string, ref: Extract<SketchDimRow["ref"], { kind: "constraint" }>, value: number): Promise<void> {
-    const cur = this.closedSketch(sketchId);
-    if (!cur) return;
+  private async commitSketchConstraintDim(sketchId: string, ref: Extract<SketchDimRow["ref"], { kind: "constraint" }>, value: number, drop?: SketchConstraint[]): Promise<void> {
+    const stored = this.closedSketch(sketchId);
+    if (!stored) return;
+    // the snap offer's retry, as commitSketchDimension takes it
+    const matched = drop ? this.matchDrop(stored, drop) : [];
+    if (!matched) {
+      this.onWarning?.(t("sketch.dimConflict.snap.stale"));
+      return;
+    }
+    const cur = drop ? { ...stored, constraints: (stored.constraints ?? []).filter((k) => !matched.includes(k)) } : stored;
     const at = rowConstraintAt(cur.constraints ?? [], ref);
     const held = cur.constraints?.[at];
     // a Horizontal/Vertical on two points becomes the X/Y distance it held at 0
@@ -1610,8 +1778,20 @@ export class DocumentStore {
     let next: Extract<Feature, { type: "sketch" }> = { ...cur, constraints };
     const r = await this.solveSketchOutcome(next, this.doc.parameters);
     if (r.status === "solved") next = { ...next, entities: r.entities };
-    else if (r.status === "failed") this.onParamSolveIssue?.(sketchId);
-    else if (r.status === "unavailable") {
+    else if (r.status === "failed") {
+      // one offer per typed value: a retry that is still refused only says why
+      const refused = await this.refusedDim(cur, next, retyped, r.blamed, isDimConstraint(old) ? old.value : undefined, !drop);
+      if (this.doc.features.find((x) => x.id === sketchId) !== stored) delete refused.offer;
+      this.warnRefused(refused, (d) => {
+        this.paramChain = this.paramChain
+          .then(() => this.commitSketchConstraintDim(sketchId, ref, value, d))
+          .catch((e) => {
+            console.error("sketch dimension edit failed:", e);
+            this.onWarning?.(t("sketch.dimension.applyFailed"));
+          });
+      });
+      return;
+    } else if (r.status === "unavailable") {
       // No solver (directDims): the one-entity dimensions are written into
       // the geometry, and only the entity that moved is re-serialized.
       const resolved = resolveRealEntities(cur, this.doc.parameters);
@@ -1621,7 +1801,7 @@ export class DocumentStore {
       }
     }
     // the same guard as commitSketchDimension: the solve was awaited
-    if (this.doc.features.find((x) => x.id === sketchId) !== cur) return;
+    if (this.doc.features.find((x) => x.id === sketchId) !== stored) return;
     if ((this.openSketchId?.() ?? null) === sketchId) return;
     this.mutate((d) => {
       const i = d.features.findIndex((x) => x.id === sketchId);

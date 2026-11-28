@@ -8,12 +8,11 @@
 // preview rebuild re-detects regions, so a held ref would go stale. The anchor
 // point is stable and re-resolves against the rebuilt regions each time.
 
-import * as THREE from "three";
 import type { Viewport } from "../viewport/viewport";
 import type { SketchOverlay, WorldRegion } from "../sketch/overlay";
 import type { DocumentStore } from "../document/store";
 import type { Feature } from "../types";
-import { pointInRegion } from "../sketch/region";
+import { lastClickAt, regionKey, regionUnderCursor, type LastClick } from "../sketch/regionUnderCursor";
 import { setPrompt } from "../ui/prompt";
 import { t } from "../i18n";
 
@@ -27,8 +26,9 @@ export class LoftTool {
   active = false;
   private profiles: Profile[] = [];
   private previewId = "";
+  /** the last click: it can undo itself at the same spot even behind a body */
+  private lastClick: LastClick | null = null;
   private onDone: ((id: string | null) => void) | null = null;
-  private hitScratch = new THREE.Vector3();
 
   private boundMove: (e: PointerEvent) => void;
   private boundDown: (e: PointerEvent) => void;
@@ -47,6 +47,7 @@ export class LoftTool {
   start(onDone: (id: string | null) => void) {
     if (this.active) return;
     this.active = true;
+    this.lastClick = null;
     this.onDone = onDone;
     this.previewId = this.store.nextId();
     this.viewport.suspendPicking = true;
@@ -77,6 +78,7 @@ export class LoftTool {
     const r = this.regionUnder(e.clientX, e.clientY);
     if (!r) return;
     e.preventDefault();
+    this.lastClick = { key: regionKey(r), x: e.clientX, y: e.clientY };
     const prof = this.toProfile(r);
     const i = this.profiles.findIndex((p) => p.key === prof.key);
     if (i >= 0) this.profiles.splice(i, 1); // click a picked profile again to drop it
@@ -146,17 +148,14 @@ export class LoftTool {
     setPrompt(null);
   }
 
-  /** front-most committed region whose material (loop minus holes) is under the cursor */
+  /** front-most committed region whose material (loop minus holes) is under
+   *  the cursor, and that the body does not hide there (regionUnderCursor). A
+   *  picked profile stays pickable behind it: the loft preview stands on it,
+   *  and clicking it again is how it is dropped. */
   private regionUnder(cx: number, cy: number): WorldRegion | null {
-    const ray = this.viewport.rayFrom(cx, cy).ray;
-    let best: WorldRegion | null = null;
-    let bestDist = Infinity;
-    for (const wr of this.overlay.regions) {
-      if (!ray.intersectPlane(wr.plane.plane, this.hitScratch)) continue;
-      if (!pointInRegion(wr.plane.to2D(this.hitScratch), wr.region)) continue;
-      const d = ray.origin.distanceToSquared(this.hitScratch);
-      if (d < bestDist) { bestDist = d; best = wr; }
-    }
-    return best;
+    return regionUnderCursor(this.overlay, this.viewport, cx, cy, (wr) => {
+      const key = this.toProfile(wr).key;
+      return lastClickAt(this.lastClick, wr, cx, cy) || this.profiles.some((p) => p.key === key);
+    });
   }
 }

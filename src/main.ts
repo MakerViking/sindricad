@@ -45,12 +45,13 @@ import { publishToTinkerAtlas } from "./tinkeratlas/publish";
 import { currentAccount } from "./tinkeratlas/client";
 import { Menubar, dismissContextMenu } from "./ui/menu";
 import { choose, isChoiceOpen, type ChoiceOption } from "./ui/choice";
-import { toast } from "./ui/toast";
+import { toast, warningToast } from "./ui/toast";
 import { StallNotice, wireImportStallNotice } from "./ui/stallNotice";
 import { hiddenBodiesCue } from "./ui/hiddenBodiesCue";
 import { LoadDebts } from "./viewport/loadDebts";
 import { FEATURE_META } from "./ui/featureMeta";
 import { SketchOverlay } from "./sketch/overlay";
+import { regionUnderCursor } from "./sketch/regionUnderCursor";
 import { EDGE_HOVER } from "./viewport/colors3d";
 import { SketchMode, type SketchTool } from "./sketch/sketchMode";
 import { setTextBackend } from "./sketch/textCache";
@@ -180,7 +181,7 @@ if ("__TAURI_INTERNALS__" in window) {
 const store = new DocumentStore(geometry, EMPTY_DOCUMENT);
 // A warning, not info: info is a 3.5 s glance, and these are sentences to read
 // (a projected edge that lost its source says how to repair it, 66d7eb71).
-store.onWarning = (msg) => toast(msg, { kind: "warning" });
+store.onWarning = warningToast;
 
 // THE VIEWPORT IS BUILT HERE, NOT AT THE TOP, and the reason is a field report:
 // on a machine with no WebGL2 this line throws, module evaluation of main.ts
@@ -237,6 +238,7 @@ void installWindowCloseGuard(store, () => t("file.close.confirmQuit"), () => {
 // params engine ↔ sketcher plumbing: closed sketches re-solve headlessly after
 // a parameter edit; the open one refreshes its live dim values itself.
 store.headlessSolve = solveSketchFeature;
+store.healthSolve = solveSketchFeature;
 store.openSketchId = () => sketch.openDocId;
 store.onParamsApplied = () => sketch.syncParamValues();
 // projection refresh entries for the OPEN sketch bypass the doc (the session
@@ -990,15 +992,17 @@ tree.onSetSketchesVisibility = (vis) => {
 // click a shown sketch's cell to (pre)select it, then Extrude (E) uses it. Only
 // fires when a sketch is visible (overlay.regions is empty otherwise), so normal
 // face/body picking is untouched the rest of the time.
+// A region hidden behind the body at this pixel is not drawn there, so it is not
+// picked there either (regionUnderCursor): the face in front wins.
 viewport.regionHoverAt = (x, y) => {
   if (sketch.active || toolBusy()) { overlay.setHoverRegion(null); return false; }
-  const wr = overlay.committedRegionAtRay(viewport.rayFrom(x, y).ray);
+  const wr = regionUnderCursor(overlay, viewport, x, y);
   overlay.setHoverRegion(wr);
   return !!wr;
 };
 viewport.regionPickAt = (x, y, additive) => {
   if (sketch.active || toolBusy()) return false;
-  const wr = overlay.committedRegionAtRay(viewport.rayFrom(x, y).ray);
+  const wr = regionUnderCursor(overlay, viewport, x, y);
   if (!wr) return false;
   overlay.toggleRegionSelection(wr, additive);
   const n = overlay.selectedRegions().length;

@@ -351,7 +351,7 @@ describe("drawing a chain of lines", () => {
     const [a, b] = d.drawn() as Line[];
     expect(b, "the third click committed no second segment").toBeDefined();
     expect(d.h.constraints.filter((c) => c.type === "coincident")).toEqual([
-      { type: "coincident", e1: a!.id, p1: 1, e2: b!.id, p2: 0 },
+      { type: "coincident", e1: a!.id, p1: 1, e2: b!.id, p2: 0, snap: true },
     ]);
 
     // pull the second segment's start 1 mm off the corner, then solve
@@ -484,7 +484,7 @@ describe("tangent, drawn", () => {
     d.click(to);
     const [n] = d.drawn() as Line[];
     expect(d.inferred()).toEqual([{ type: "tangent2", a: n!.id, b: "q" }]);
-    expect(d.h.constraints).toContainEqual({ type: "coincident", e1: "q", p1: 1, e2: n!.id, p2: 0 });
+    expect(d.h.constraints).toContainEqual({ type: "coincident", e1: "q", p1: 1, e2: n!.id, p2: 0, snap: true });
     expect(offTangentDeg(n!, slanted(), at)).toBeLessThan(1e-9);
     expect(len(n!)).toBeCloseTo(12, 9);
 
@@ -590,7 +590,7 @@ describe("the Sketch Palette's Auto Constrain switch", () => {
     expect(a!.y2, "the line was straightened").toBeCloseTo(2.4, 12);
     expect(b!.x2).toBeCloseTo(p2.x, 12);
     expect(b!.y2).toBeCloseTo(p2.y, 12);
-    expect(d.h.constraints).toEqual([{ type: "coincident", e1: a!.id, p1: 1, e2: b!.id, p2: 0 }]);
+    expect(d.h.constraints).toEqual([{ type: "coincident", e1: a!.id, p1: 1, e2: b!.id, p2: 0, snap: true }]);
   });
 
   it("back on: the next segment is inferred again", () => {

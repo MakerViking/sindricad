@@ -33,7 +33,7 @@ import { lineOperand, refPoint } from "../sketch/entityDims";
 import { distToSeg, paramOnSeg } from "../sketch/geom2d";
 import type { SketchPlane } from "../sketch/plane";
 import type { ResolvedEntity } from "../sketch/snap";
-import { pointInRegion } from "../sketch/region";
+import { lastClickAt, regionKey, regionUnderCursor, type LastClick } from "../sketch/regionUnderCursor";
 import { DimInput } from "../sketch/dimInput";
 import { round } from "../ui/units";
 import { setPrompt } from "../ui/prompt";
@@ -252,6 +252,9 @@ export class ExtrudeTool {
   active = false;
   private phase: Phase = "pick";
   private selected: WorldRegion[] = [];
+  /** the last area click: once it dropped an area that is out of `selected` and
+   *  hidden behind a body, so the same click at the same spot must put it back */
+  private lastClick: LastClick | null = null;
   private distance = DEFAULT_EXTRUDE_DISTANCE;
   private preview: THREE.Group | null = null;
   private previewMat: THREE.MeshStandardMaterial | null = null;
@@ -283,7 +286,6 @@ export class ExtrudeTool {
    *  and a press that MISSED the arrow by 15 px commit a feature the user was
    *  still editing. */
   private press: { x: number; y: number; onArrow: boolean; moved: boolean } | null = null;
-  private hitScratch = new THREE.Vector3();
   private onDone: ((id: string | null) => void) | null = null;
 
   // --- edit mode (re-opening a committed extrude) ---
@@ -399,6 +401,7 @@ export class ExtrudeTool {
   start(onDone: (id: string | null) => void, opts: { fromFace?: FromFace } = {}) {
     if (this.active) return;
     this.active = true;
+    this.lastClick = null;
     this.phase = "pick";
     this.onDone = onDone;
     // A fresh extrude has no end condition. Cleared HERE and not in beginDrag,
@@ -451,6 +454,7 @@ export class ExtrudeTool {
       return false; // parameter-driven distance — inspector's job
 
     this.active = true;
+    this.lastClick = null;
     this.phase = "pick";
     this.onDone = onDone;
     this.editId = featureId;
@@ -909,6 +913,7 @@ export class ExtrudeTool {
       if (this.refusesForeignRegion(r)) return;
       e.preventDefault();
       const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+      this.lastClick = { key: regionKey(r), x: e.clientX, y: e.clientY };
       this.overlay.toggleRegionSelection(r, additive);
       this.selected = this.editSelection();
       // Picking here STATES the area set, exactly as the modifier click does in
@@ -951,6 +956,7 @@ export class ExtrudeTool {
         const r = this.regionUnder(e.clientX, e.clientY);
         if (!r) return; // modifier on empty space: do nothing rather than commit
         if (this.refusesForeignRegion(r)) return;
+        this.lastClick = { key: regionKey(r), x: e.clientX, y: e.clientY };
         this.overlay.toggleRegionSelection(r, true);
         this.selected = this.editSelection();
         // The user is now stating the area set by hand, so the unmatched areas
@@ -2002,22 +2008,11 @@ export class ExtrudeTool {
   }
 
   // --- geometry helpers ---
-  /** the front-most region whose material (loop minus holes) contains the cursor */
+  /** the front-most region whose material (loop minus holes) contains the
+   *  cursor, and that the body does not hide there (regionUnderCursor). An area
+   *  already picked stays pickable behind it: a built preview stands on it. */
   private regionUnder(cx: number, cy: number): WorldRegion | null {
-    const ray = this.viewport.rayFrom(cx, cy).ray;
-    let best: WorldRegion | null = null;
-    let bestDist = Infinity;
-    for (const wr of this.overlay.regions) {
-      if (!ray.intersectPlane(wr.plane.plane, this.hitScratch)) continue;
-      const p2d = wr.plane.to2D(this.hitScratch);
-      if (!pointInRegion(p2d, wr.region)) continue;
-      const d = ray.origin.distanceToSquared(this.hitScratch);
-      if (d < bestDist) {
-        bestDist = d;
-        best = wr;
-      }
-    }
-    return best;
+    return regionUnderCursor(this.overlay, this.viewport, cx, cy, (wr) => this.selected.includes(wr) || lastClickAt(this.lastClick, wr, cx, cy));
   }
 
   /** average of the selected areas' interior points — the arrow anchor */

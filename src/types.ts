@@ -378,12 +378,19 @@ export type SketchConstraint =
   // 0..3 for a RECTANGLE CORNER (rectCorners CCW order), the same `p` semantics
   // p2pDistance and `fix` use. One convention for a corner, in every constraint
   // that names a point: sketchSolve's endpointPoint and dimPoint both resolve it.
-  | { type: "coincident"; e1: string; p1: number; e2: string; p2: number }
+  //
+  // `snap: true` on a coincident, midpoint or pointOn: a click's SNAP made it
+  // while drawing (SketchMode.emitSnapCoincidences), not the user one by one.
+  // Only these are ever offered for removal when a typed dimension is refused
+  // (dimConflict.snapsInTheWay). Absent on every join made before the flag
+  // existed, and on every join the constraint tool or menu adds: those are
+  // never offered. An older build ignores it.
+  | { type: "coincident"; e1: string; p1: number; e2: string; p2: number; snap?: true }
   // concentric: two circles/arcs share a center
   | { type: "concentric"; c1: string; c2: string }
   // midpoint: a point (`e`/`p`, same semantics as coincident) sits at the
   // midpoint of a line operand (`line` may be a rect edge)
-  | { type: "midpoint"; e: string; p: number; line: string }
+  | { type: "midpoint"; e: string; p: number; line: string; snap?: true }
   // pointOn: a point (`e`/`p`, same semantics as coincident) lies ON a curve.
   // `curve` is a line operand (a line, a projected line, an origin axis, a
   // rect edge `R~k`, or a polygon's or slot's side or a slot's axis, see the
@@ -398,7 +405,7 @@ export type SketchConstraint =
   // never` default) and no glyph draws, so the point just stops being held
   // there. Nothing throws. One on a rectangle's, polygon's or slot's side
   // makes the document format v6 (migrate.savedVersion).
-  | { type: "pointOn"; e: string; p: number; curve: string }
+  | { type: "pointOn"; e: string; p: number; curve: string; snap?: true }
   // symmetric: two points (same semantics as coincident) mirror across a line
   // operand (the symmetry axis; may be a rect edge)
   | { type: "symmetric"; e1: string; p1: number; e2: string; p2: number; line: string }
