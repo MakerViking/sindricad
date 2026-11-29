@@ -1634,6 +1634,7 @@
       "fit": "Fit view",
       "fit2": "Fit view (alt)",
       "help": "Shortcut help",
+      "palette": "Command palette: search and run any command",
       "viewDown": "Turn the view down 15°",
       "viewLeft": "Turn the view left 15°",
       "viewRight": "Turn the view right 15°",
@@ -1641,7 +1642,7 @@
     },
     "hud": {
       "always": "Always",
-      "cancelClear": "Cancel / clear selection",
+      "cancelClear": "Cancel / clear selection / back to Select in a sketch",
       "deleteFaceFeature": "Delete face (heal) / feature",
       "foot": "Rebind any of these in Help ▸ Customize Shortcuts…",
       "newOpenExport": "New / Open / Export",

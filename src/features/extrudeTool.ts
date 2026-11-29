@@ -1161,7 +1161,7 @@ export class ExtrudeTool {
       this.armTargetPick();
     } else if ((e.key === "s" || e.key === "S") && !e.ctrlKey && !e.metaKey && this.phase === "drag" && !this.pickingTarget && !this.hasTarget()) {
       // Toggle symmetric while the depth is live, so the ghost shows what it
-      // means. Stopped here so the model-context S (start a sketch) never sees
+      // means. Stopped here so the global S (the command palette) never sees
       // it. Ignored with a target, where half each way means nothing.
       e.preventDefault();
       e.stopPropagation();

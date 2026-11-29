@@ -49,7 +49,7 @@ export const MODEL: Group[] = [
   {
     id: "CREATE", label: t("ribbon.group.create"),
     items: [
-      { action: "sketch", label: t("tool.sketch"), iconName: "sketch", key: "S" },
+      { action: "sketch", label: t("tool.sketch"), iconName: "sketch" },
       { action: "extrude", label: t("tool.extrude"), iconName: "extrude", key: "E" },
       { action: "primitive", label: t("tool.primitive"), iconName: "primitive" },
       {
@@ -160,7 +160,7 @@ export const SKETCH: Group[] = [
     // where the only route back was Escape, and Escape is the third branch of
     // that key's chain, so it can take two presses to reach the tool.
     id: "SELECT", label: t("ribbon.group.select"),
-    items: [{ action: "select", label: t("tool.select"), iconName: "select", key: "S" }],
+    items: [{ action: "select", label: t("tool.select"), iconName: "select" }],
   },
   {
     id: "CREATE", label: t("ribbon.group.create"),

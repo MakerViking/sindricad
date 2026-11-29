@@ -43,8 +43,10 @@ describe("defaults", () => {
     const { SHORTCUTS, bindingOf, findConflict } = await load();
     for (const s of SHORTCUTS) {
       const b = bindingOf(s);
-      expect(b).not.toBeNull();
-      const clash = findConflict(s.id, b!);
+      // only an entry that ships with no key may start out unbound
+      expect(b === null, s.id).toBe(s.key === null);
+      if (!b) continue;
+      const clash = findConflict(s.id, b);
       expect(clash && `${s.id} clashes with ${clash.id}`).toBeNull();
     }
   });
@@ -61,6 +63,44 @@ describe("defaults", () => {
     expect(resolveShortcut("h", true, "model")).toBe("show-all-bodies");
     expect(resolveShortcut("home", false, "sketch")).toBe("fit"); // global reaches both
     expect(resolveShortcut("z", false, "model")).toBeNull();
+  });
+});
+
+describe("S is the command palette (GH #77)", () => {
+  it("opens the palette in a model and in a sketch", async () => {
+    const { resolveShortcut, keyHint } = await load();
+    expect(resolveShortcut("s", false, "model")).toBe("command-palette");
+    expect(resolveShortcut("s", false, "sketch")).toBe("command-palette");
+    expect(keyHint("command-palette")).toBe("S");
+  });
+
+  it("leaves Sketch and Select with no default key, so nothing advertises the old S", async () => {
+    const { keyHint } = await load();
+    // the ribbon tooltip, the right-click menu and the palette all print this
+    expect(keyHint("sketch")).toBeUndefined();
+    expect(keyHint("select")).toBeUndefined();
+  });
+
+  it("still lets a user give Sketch a key of their own, and take it away", async () => {
+    const { rebindShortcut, resolveShortcut, isShortcutOverridden, resetShortcut } = await load();
+    // S itself is taken everywhere now, by a global entry
+    const r = rebindShortcut("m.sketch", { key: "s", shift: false });
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.conflict.id).toBe("g.palette");
+    expect(rebindShortcut("m.sketch", { key: "n", shift: false }).ok).toBe(true);
+    expect(resolveShortcut("n", false, "model")).toBe("sketch");
+    resetShortcut("m.sketch");
+    expect(resolveShortcut("n", false, "model")).toBeNull();
+    // clearing an entry that ships unbound is no change at all
+    rebindShortcut("m.sketch", null);
+    expect(isShortcutOverridden("m.sketch")).toBe(false);
+  });
+
+  it("keeps a key a user gave Sketch before the change", async () => {
+    storage.setItem("sindricad.shortcuts.v1", JSON.stringify({ version: 1, overrides: { "m.sketch": { key: "n", shift: false } } }));
+    const { resolveShortcut } = await load();
+    expect(resolveShortcut("n", false, "model")).toBe("sketch");
+    expect(resolveShortcut("s", false, "model")).toBe("command-palette");
   });
 });
 

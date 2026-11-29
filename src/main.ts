@@ -409,8 +409,13 @@ ribbon.onAction = handleAction;
 // the window — nothing here unmounts it.
 const toolCursor = mountToolCursor(document.body, canvas);
 
-// Cmd/Ctrl-K command palette — search + run any command (discoverability safety net)
+// The command palette: S (the rebindable g.palette entry, GH #77) or Cmd/Ctrl-K
+// search and run any command. S opens it at the pointer, as the request asked
+// ("a small search bar floating near the cursor"); Ctrl+K keeps the centred
+// card, since it is pressed from anywhere, menus included.
 const cmdk = new CommandPalette(handleAction);
+let lastPointer: { x: number; y: number } | undefined;
+window.addEventListener("pointermove", (e) => { lastPointer = { x: e.clientX, y: e.clientY }; }, { passive: true });
 window.addEventListener("keydown", (e) => {
   if (isImeComposing(e)) return; // the IME owns this keystroke
   if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
@@ -1775,6 +1780,10 @@ async function cancelSketch() {
 }
 
 function handleAction(action: string) {
+  // The command palette (S, GH #77) runs nothing by opening: it must not become
+  // "Repeat", end a section cut, or finish the sketch it was opened from, so it
+  // is answered before any of the lines below can see it.
+  if (action === "command-palette") return void cmdk.open(sketch.active ? "sketch" : "model", lastPointer);
   if (!NON_REPEATABLE.has(action)) lastAction = action; // for "Repeat <command>"
   // A section cut is a VIEW state, not a mode. Starting any other tool hands the
   // cut over to the viewport and takes the gizmo down, rather than the tool
