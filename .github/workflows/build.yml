@@ -217,6 +217,8 @@ jobs:
           uv run python test_join_inputs_untouched.py
           uv run python test_split.py
           uv run python test_mirror_plane.py
+          # A midplane sits halfway between two parallel references and follows both.
+          uv run python test_midplane.py
           # The edit-chain fuzz's own self-test (2 chains of 3 edits on a box, ~25 s):
           # a broken harness would report a clean product.
           uv run python tools/mesh_eval/test_chain_fuzz.py
