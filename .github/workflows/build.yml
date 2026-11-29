@@ -1202,6 +1202,14 @@ jobs:
           SC_TOKEN: citoken
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/sketch_body_drag_e2e.cjs
+      # GitHub #85: a circle drawn with its centre snapped onto a point must be
+      # joined to it. The join is decided from what the cursor snapped to, so
+      # only real clicks can show it, and the check is that the circle follows.
+      - name: Circle centre snap end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/circle_centre_snap_e2e.cjs
 
       # No SC_TOKEN: this one never reaches the sidecar. It breaks getContext
       # before the page loads and asserts on what the user is left looking at,

@@ -114,8 +114,12 @@ export const JOIN_TOL = 1e-6;
  *    end that lies on it, the one join the solver used to make by position
  *    alone (sketchSolve's origin point). Revisit if a user reports a spline
  *    micro-gap anywhere else.
- *  A CIRCLE is not emitted for: its second click lands on the rim, which is no
- *  solver point.
+ *  - a CIRCLE's centre (idx 0), from `startRef`: the Circle tool's first
+ *    click places the centre. Its second click lands on the rim, which is no
+ *    solver point, so `endRef` is never joined. Without this a circle drawn
+ *    centred on the origin, a point or an arc's centre only LOOKED attached:
+ *    the next solve was free to slide it off, and a circle meant to share an
+ *    arc's centre ended up beside it (GitHub #85).
  *
  *  Refuses the three ways a coincident can be nonsense, matching what the manual
  *  Coincident tool already refuses: the same entity on both sides (it would
@@ -147,7 +151,7 @@ export function snapCoincidences(
     entity.type === "line" ? [[startRef, [0]], [endRef, [1]]]
     : entity.type === "arc" ? [[startRef, [0]], [endRef, [1]], [centerRef, [2]]]
     : entity.type === "rectangle" ? [[startRef, corners], [endRef, corners], [centerRef, [RECT_CENTRE]]]
-    : entity.type === "point" ? [[startRef, [0]]]
+    : entity.type === "point" || entity.type === "circle" ? [[startRef, [0]]]
     : entity.type === "spline" ? (entity.closed ? [[startRef, [0]]] : [[startRef, [0]], [endRef, [1]]])
     : [];
   const out: SketchConstraint[] = [];
@@ -229,7 +233,7 @@ export function snapPointOns(
     entity.type === "line" ? [[startRef, [0]], [endRef, [1]]]
     : entity.type === "arc" ? [[startRef, [0]], [endRef, [1]], [centerRef, [2]]]
     : entity.type === "rectangle" ? [[startRef, corners], [endRef, corners], [centerRef, [RECT_CENTRE]]]
-    : entity.type === "point" ? [[startRef, [0]]]
+    : entity.type === "point" || entity.type === "circle" ? [[startRef, [0]]]
     : [];
   const out: SketchConstraint[] = [];
   for (const [ref, candidates] of placed) {

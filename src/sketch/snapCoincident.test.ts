@@ -23,7 +23,7 @@ vi.mock("@salusoft89/planegcs/dist/planegcs_dist/planegcs.wasm?url", () => ({
 import { compileAndSolve } from "./sketchSolve";
 import type { SketchConstraint } from "../types";
 import * as THREE from "three";
-import { candidatesFromEntities, snap, snapCoincidences, type ResolvedEntity, type PointRef } from "./snap";
+import { candidatesFromEntities, snap, snapCoincidences, snapPointOns, type ResolvedEntity, type PointRef } from "./snap";
 import { rectCorners } from "./region";
 import sketchSrc from "./sketchMode.ts?raw";
 
@@ -247,9 +247,31 @@ describe("which drawn entities owe a coincident", () => {
     expect(emit(off, { id: "t", idx: 1 }, null)).toEqual([]);
   });
 
-  it("a circle gets NOTHING: its second click lands on the rim, which is no solver point", () => {
+  it("a circle's RIM click gets nothing: the rim is no solver point", () => {
     const c: ResolvedEntity = { type: "circle", id: "c1", x: 10, y: 3, radius: 3 };
     expect(emit(c, null, { id: "t", idx: 1 })).toEqual([]);
+  });
+
+  // GitHub #85: the Circle tool's FIRST click is the centre, and it used to get
+  // nothing either, so a circle drawn on the origin, a point or an arc's centre
+  // was free to slide off it (the e2e circle_centre_snap_e2e.cjs drives this
+  // with real clicks).
+  it("a circle's CENTRE click gets one, as solver point 0", () => {
+    const c: ResolvedEntity = { type: "circle", id: "c1", x: 10, y: 0, radius: 3 };
+    expect(emit(c, { id: "t", idx: 1 }, null)).toEqual([
+      { type: "coincident", e1: "t", p1: 1, e2: "c1", p2: 0 },
+    ]);
+    // ...and nothing when a typed size or anything else put the centre elsewhere
+    const off: ResolvedEntity = { type: "circle", id: "c2", x: 12, y: 0, radius: 3 };
+    expect(emit(off, { id: "t", idx: 1 }, null)).toEqual([]);
+  });
+
+  it("a circle centred on the MIDDLE of a line gets a pointOn", () => {
+    const c: ResolvedEntity = { type: "circle", id: "c1", x: 4, y: 0, radius: 2 };
+    const on = { id: "t", at: new THREE.Vector2(4, 0) };
+    expect(snapPointOns(c, on, null, [])).toEqual([{ type: "pointOn", e: "c1", p: 0, curve: "t" }]);
+    // the rim click never joins: it is no solver point
+    expect(snapPointOns(c, null, { id: "t", at: new THREE.Vector2(6, 0) }, [])).toEqual([]);
   });
 
   it("a spline's ends join what their refs name (finishSpline names only the origin)", () => {
