@@ -110,6 +110,8 @@ export const MODEL: Group[] = [
         hint: t("ribbon.hint.offsetPlane") },
       { action: "datum-plane", label: t("tool.datumPlane"), iconName: "datumPlane",
         hint: t("ribbon.hint.datumPlane") },
+      { action: "midplane", label: t("tool.midplane"), iconName: "midplane",
+        hint: t("ribbon.hint.midplane") },
     ],
   },
   {

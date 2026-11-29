@@ -123,6 +123,8 @@ const PATHS = {
   check: `<path d="M4 12l5 5L20 6"/>`,
   palette: `<rect x="4" y="4" width="16" height="16" rx="2"/><line x1="4" y1="9" x2="20" y2="9"/>`,
   offsetPlane: `<path d="M3 8l8-4 10 4-8 4z"/><path d="M3 15l8-4 10 4-8 4z" stroke-dasharray="2 2"/>`,
+  // two planes with a dashed one halfway between them
+  midplane: `<path d="M3 6l8-3 10 3-8 3z"/><path d="M3 12l8-3 10 3-8 3z" stroke-dasharray="2 2"/><path d="M3 18l8-3 10 3-8 3z"/>`,
 
   // print pipeline
   print: `<path d="M6 9V3h12v6"/><rect x="4" y="9" width="16" height="8" rx="1"/><rect x="7" y="14" width="10" height="6"/><circle cx="17" cy="12" r="0.9" fill="currentColor"/>`,
