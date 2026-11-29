@@ -10,7 +10,7 @@
 import * as THREE from "three";
 import { createCameraRig, type CameraRig } from "./cameras";
 
-// createCameraRig binds Shift on `window` for the middle-button pan swap.
+// createCameraRig listens on `window` for blur (a drag that loses focus).
 if (typeof (globalThis as { window?: unknown }).window === "undefined") {
   (globalThis as { window?: unknown }).window = { addEventListener() {}, removeEventListener() {} };
 }
@@ -36,8 +36,10 @@ export class FakePointerEvent {
   buttons: number;
   movementX: number;
   movementY: number;
+  shiftKey: boolean;
+  altKey: boolean;
   pointerType = "mouse";
-  constructor(init: { pointerId?: number; clientX?: number; clientY?: number; button?: number; buttons?: number; movementX?: number; movementY?: number } = {}) {
+  constructor(init: { pointerId?: number; clientX?: number; clientY?: number; button?: number; buttons?: number; movementX?: number; movementY?: number; shiftKey?: boolean; altKey?: boolean } = {}) {
     this.pointerId = init.pointerId ?? 1;
     this.clientX = init.clientX ?? 0;
     this.clientY = init.clientY ?? 0;
@@ -45,6 +47,8 @@ export class FakePointerEvent {
     this.buttons = init.buttons ?? (this.button === 0 ? 1 : this.button === 1 ? 4 : this.button === 2 ? 2 : 0);
     this.movementX = init.movementX ?? 0;
     this.movementY = init.movementY ?? 0;
+    this.shiftKey = init.shiftKey ?? false;
+    this.altKey = init.altKey ?? false;
   }
   preventDefault() {}
 }
@@ -58,8 +62,9 @@ const H = 600;
 
 export interface RigHarness {
   rig: CameraRig;
-  /** press a mouse button on the canvas (0 = left, 1 = middle, 2 = right) */
-  down(button: number, x?: number, y?: number): void;
+  /** press a mouse button on the canvas (0 = left, 1 = middle, 2 = right),
+   *  optionally with Shift and/or Alt held, as a real press reports them */
+  down(button: number, x?: number, y?: number, mods?: { shift?: boolean; alt?: boolean }): void;
   /** move the pointer, as the document sees it during a drag */
   move(x: number, y: number): void;
   up(): void;
@@ -101,8 +106,8 @@ export function harness(): RigHarness {
   let held = { button: -1, buttons: 0, x: 0, y: 0 };
   return {
     rig,
-    down: (button, x = 0, y = 0) => {
-      const e = new PE({ button, clientX: x, clientY: y });
+    down: (button, x = 0, y = 0, mods = {}) => {
+      const e = new PE({ button, clientX: x, clientY: y, shiftKey: !!mods.shift, altKey: !!mods.alt });
       held = { button, buttons: e.buttons, x, y };
       fire(domL, "pointerdown", e);
     },

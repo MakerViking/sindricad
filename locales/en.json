@@ -1343,6 +1343,10 @@
         "shaderOffset": "Graphics fix: edge offset done by SindriCAD"
       },
       "iso": "Isometric View",
+      "mouse": {
+        "middleOrbits": "Mouse: middle-drag orbits, Shift+middle-drag pans",
+        "middlePans": "Mouse: middle-drag pans, Shift+middle-drag orbits"
+      },
       "projection": {
         "auto": "Auto",
         "ortho": "Ortho",
