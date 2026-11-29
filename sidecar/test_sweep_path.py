@@ -354,6 +354,30 @@ def test_field_report_42cb159c_says_where_the_path_is_broken():
     print(f"{PASS} field report 42cb159c says where the path is broken: {reason!r}")
 
 
+def test_field_report_42cb159c_sweeps_round_the_corner_and_along():
+    """With the arc joined to the line, the profile has to run from where it is
+    drawn, round the corner and along the 108 mm edge: X 45.5..158.1, never past
+    the part's side at X 158.2 and never off its top at Z 126.29.
+
+    RED before the fix: the profile's plane misses the arc's end by 0.007 mm
+    and crosses the LINE 77 mm away, so the sweep was measured from there and
+    refused as folding over the corner ("reaches 4.03 mm toward the inside of a
+    3.99 mm bend"). The path as Doug left it, in pieces, swept a 15 mm3 sliver
+    from X 121 out to X 231, beside the part."""
+    part, err, bodies = rebuild(_sweep_doc(_42C_PROFILE, _42c_path(joined=True)))
+    assert not err, err
+    solid = bodies[0]["shape"]
+    lo, hi = _bbox(solid)
+    assert solid.is_valid and solid.volume > 0
+    assert 44.5 < lo[0] < 46.5 and 157.5 < hi[0] < 158.3, (
+        f"the sweep did not run from the corner along the edge: X {lo[0]:.2f}..{hi[0]:.2f}")
+    assert lo[1] > 10.5 and hi[1] < 16.5 and hi[2] < 126.3 and lo[2] > 123.0, (
+        f"the sweep left the corner and edge it follows: Y {lo[1]:.2f}..{hi[1]:.2f}, "
+        f"Z {lo[2]:.2f}..{hi[2]:.2f}")
+    print(f"{PASS} field report 42cb159c sweeps round the corner and along: "
+          f"X {lo[0]:.2f}..{hi[0]:.2f}, Y {lo[1]:.2f}..{hi[1]:.2f}, vol {solid.volume:.2f}")
+
+
 def test_a_sweep_that_builds_nothing_refuses_loudly():
     """A hairpin: two legs doubling back on each other at 1 degree, with a
     profile fat enough that the section has nowhere to go round the turn. OCCT
@@ -730,6 +754,7 @@ if __name__ == "__main__":
     test_a_profile_at_the_far_end_of_a_line_chain_sweeps_back_along_it()
     test_field_report_af8fb5bb_sweeps_up_the_drawn_arc()
     test_field_report_42cb159c_says_where_the_path_is_broken()
+    test_field_report_42cb159c_sweeps_round_the_corner_and_along()
     test_a_sweep_that_builds_nothing_refuses_loudly()
     test_a_helix_cuts_an_m6_thread_to_its_analytic_volume()
     test_a_twenty_turn_thread_cuts_within_the_heartbeat()

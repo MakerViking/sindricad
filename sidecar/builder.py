@@ -12792,7 +12792,11 @@ def _sweep_anchor(prof, path):
     quarter below it drawn either way round all gave that same body. In the
     same document a welt profile whose plane missed the end of its path by 0.03
     mm was anchored at the path's FAR end and swept 108 mm out past the part.
-    Such a profile is taken to start at the path end nearest it."""
+    Such a profile is taken to start at the path end nearest it.
+
+    A plane that DOES cross the path, but only far from the profile, while an
+    end of the path touches the profile, is the same mistake by the kernel and
+    gets the same answer (`_sweep_end_touching`)."""
     if path.is_closed:
         return None
     faces = prof.faces()
@@ -12808,10 +12812,74 @@ def _sweep_anchor(prof, path):
     reach = 4 * (bb.diagonal + (bb.center() - foot).length) + 1.0
     sheet = Face.make_rect(reach, reach, Plane(foot, pln.x_dir, pln.z_dir))
     if path.distance_to(sheet) <= 1e-6:
-        return None
+        return _sweep_end_touching(faces, path, pln)
     c = prof.bounding_box().center()
     end = min((path.start_point(), path.end_point()), key=lambda p: (p - c).length)
     return min(path.vertices(), key=lambda v: (Vector(v) - end).length)
+
+
+# How close an end of the path has to come to the profile to count as the
+# place the profile was drawn (`_sweep_end_touching`). Field report 42cb159c,
+# MEASURED: the profile's plane, on a face tipped 3 degrees, missed the end of
+# the path it was drawn round by 0.007 mm; af8fb5bb's welt missed by 0.03 mm.
+# Both are far below anything a user can see, and far below a profile's size.
+_SWEEP_END_TOUCH = 0.05
+
+
+def _sweep_end_touching(faces, path, pln):
+    """The vertex at the end of `path` that touches the profile `faces`, when
+    the profile's plane `pln` crosses the path only away from the profile; else
+    None, which leaves the profile where OCCT puts it.
+
+    MakePipeShell anchors the profile where its plane crosses the path. When
+    the profile is drawn round an END of the path, on a plane that misses that
+    end by a hair and, being tipped, crosses the path somewhere else entirely,
+    the kernel anchors it there and carries it the whole way out of place.
+    Field report 42cb159c (Doug): the plane missed the end of a 114 mm path by
+    0.007 mm and crossed its straight run 77 mm away, so the sweep came out
+    beside the part (or, with the path in one piece, was refused as folding
+    over a 3.99 mm bend the profile was nowhere near).
+
+    Only when no crossing touches the profile: a profile its plane crosses the
+    path inside of, the everyday case, is left exactly as it was."""
+    body = Compound(faces)
+    try:
+        near = [e for e in (path.start_point(), path.end_point())
+                if body.distance_to(e) <= _SWEEP_END_TOUCH]
+        if not near:
+            return None
+        for p in _plane_crossings(path, pln):
+            if body.distance_to(p) <= _SWEEP_END_TOUCH:
+                return None
+        end = min(near, key=lambda e: body.distance_to(e))
+    except Exception:
+        return None
+    return min(path.vertices(), key=lambda v: (Vector(v) - end).length)
+
+
+def _plane_crossings(path, pln, samples=64):
+    """Where `path` crosses the plane `pln`, found per edge by sampling for a
+    change of side and halving down onto it. A stretch of path lying in the
+    plane counts as crossing at each sample along it."""
+    out = []
+    for e in path.edges():
+        sd = lambda u: (e.position_at(u) - pln.origin).dot(pln.z_dir)
+        us = [k / samples for k in range(samples + 1)]
+        vals = [sd(u) for u in us]
+        for k in range(samples):
+            lo, hi = us[k], us[k + 1]
+            if vals[k] * vals[k + 1] > 0:
+                continue
+            slo = vals[k]
+            for _ in range(50):
+                mid = (lo + hi) / 2
+                sm = sd(mid)
+                if slo * sm <= 0:
+                    hi = mid
+                else:
+                    lo, slo = mid, sm
+            out.append(e.position_at((lo + hi) / 2))
+    return out
 
 
 def _sweep_anchored(prof, path, transition, anchor):
