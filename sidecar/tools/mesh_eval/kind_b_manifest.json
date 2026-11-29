@@ -1,0 +1,902 @@
+[
+ {
+  "id": "thingi-57181-big-love-3-heart-gears",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/57181.stl",
+  "sha256": "0142bc645a45447af739eb9c5a2db82f2ca92562e8329598e75a3e22371851a4",
+  "licence": "CC-BY-SA",
+  "author": "faberdasher",
+  "title": "Big Love <3 - Heart Gears",
+  "ntri": 632,
+  "format": "stl",
+  "stratum": "<2k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:16909",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-98351-nautilus-gears",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/98351.stl",
+  "sha256": "d106464fb8ed4fe86b8a77c9ed63d9faa0c8dd949b6b0c6bdf6c5acda9906818",
+  "licence": "CC-BY",
+  "author": "MishaT",
+  "title": "Nautilus Gears",
+  "ntri": 1192,
+  "format": "stl",
+  "stratum": "<2k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:27233",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-1066896-swiss-army-style-sd-hold",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/1066896.stl",
+  "sha256": "6e35da5456cd5ae6b8744e8fd5864e2000120d84d231bd8969e6a1b5e55235af",
+  "licence": "CC-BY-SA",
+  "author": "Dranoweb",
+  "title": "Swiss Army Style SD Holder (Expandable)(Raspberry adaptors)",
+  "ntri": 888,
+  "format": "stl",
+  "stratum": "<2k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:633436",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-107068-geiger-counter-case",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/107068.stl",
+  "sha256": "1ae92535ffd8ba29d4bdb06ed161ee5f1d63c4419e81a8c387064886935ba821",
+  "licence": "CC-BY-SA",
+  "author": "Stephen",
+  "title": "Geiger Counter Case",
+  "ntri": 1214,
+  "format": "stl",
+  "stratum": "<2k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:36678",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-90286-sam-s-gears",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/90286.stl",
+  "sha256": "c6fcdf1c830ef15cd2e4d343e84bf2f795e9836f35ef0030db92d7fe726b42aa",
+  "licence": "CC-BY",
+  "author": "pleppik",
+  "title": "Sam's Gears",
+  "ntri": 664,
+  "format": "stl",
+  "stratum": "<2k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:30981",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-58393-gaussian-bearing-launche",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/58393.stl",
+  "sha256": "6d1181c00661dafd42f9196f6383996a11576787ba14c4ab70a7dfb9f6249394",
+  "licence": "CC-BY",
+  "author": "23Meteor",
+  "title": "Gaussian Bearing Launcher",
+  "ntri": 828,
+  "format": "stl",
+  "stratum": "<2k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:17977",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-70943-sd-holder-ring-for-stubb",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/70943.stl",
+  "sha256": "db4cd57558f865e1e7241cab36e5c6c690152ca89b6eb2f87cef3069b063672d",
+  "licence": "CC-BY-SA",
+  "author": "cymon",
+  "title": "SD Holder Ring for Stubby Ring-a-thing",
+  "ntri": 1116,
+  "format": "stl",
+  "stratum": "<2k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:23222",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-1099672-steampunk-cube-gears",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/1099672.stl",
+  "sha256": "ed57b90a09a74eee529f6b4b41bc3263e45e3019b470eb3c60c0e14a65d8f88c",
+  "licence": "CC-BY-SA",
+  "author": "joefe",
+  "title": "Steampunk cube gears",
+  "ntri": 1192,
+  "format": "stl",
+  "stratum": "<2k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:684376",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-101170-iphone-tank-case-gen-4-a",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/101170.stl",
+  "sha256": "9e239333829afcaa24ba5472db36ac8d8ce457f6bfaf1ac28690a1d1e51cde05",
+  "licence": "CC-BY-SA",
+  "author": "jasonwelsh",
+  "title": "iPhone Tank Case - Gen 4 and 4s",
+  "ntri": 144,
+  "format": "stl",
+  "stratum": "<2k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:35278",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-40601-cupcake-case-maker",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/40601.stl",
+  "sha256": "1a919d2d50fd281d8e7dd5dcdb1c40a1e460be3b141567107cf165ad0bb8d48c",
+  "licence": "CC-BY-SA",
+  "author": "irts",
+  "title": "Cupcake case maker",
+  "ntri": 1436,
+  "format": "stl",
+  "stratum": "<2k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:12560",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-447330-customizable-box",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/447330.stl",
+  "sha256": "1b5116c4c08aa4b351031a5ceee96fab7fadfd733f335e96d0afd79951738df4",
+  "licence": "CC-BY-SA",
+  "author": "thingiverse",
+  "title": "Customizable Box",
+  "ntri": 6212,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:243650",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 2
+  }
+ },
+ {
+  "id": "thingi-1207665-the-amazing-gyroscopic-c",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/1207665.stl",
+  "sha256": "bd8cbd6a2765117e9894aa0ab3941cbaf1f2373379c3fb6646099466bb01c4db",
+  "licence": "CC-BY-SA",
+  "author": "joefe",
+  "title": "The Amazing Gyroscopic Cube Gears!",
+  "ntri": 2382,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:338808",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-60955-gear-o-clock-number-plat",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/60955.stl",
+  "sha256": "c2d0867fd669325dc92b2ed637dfa584257068accb36ea8f7a47e19428cc4e19",
+  "licence": "CC-BY",
+  "author": "Alzibiff",
+  "title": "Gear O'Clock - number plates and couple of changes",
+  "ntri": 2524,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:18959",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-1437919-sharkz-fun-multipurpose-",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/1437919.stl",
+  "sha256": "2cc1fc5b85181ae624247b546b9ea406e6431786700ae7e23ae9cb9bbb07680c",
+  "licence": "CC-BY",
+  "author": "muzz64",
+  "title": "SHARKZ... Fun Multipurpose Clips / Holders / Pegs with moving jaws that bite!",
+  "ntri": 4900,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:910216",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 2
+  }
+ },
+ {
+  "id": "thingi-70043-non-warping-complex-deck",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/70043.stl",
+  "sha256": "c47cc5f2a39b5370aa7da2486dcc997a6fd870d683c198b8b880e04a246f2b27",
+  "licence": "CC-BY-SA",
+  "author": "destroyer2012",
+  "title": "Non-warping complex deck box with spring",
+  "ntri": 2616,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:22854",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-39442-screwless-heart-gears",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/39442.stl",
+  "sha256": "1ff2eede65b2bebfae03a69e8ce2f8b7b7b4749c341c4ed5ab1f0e547b3dd661",
+  "licence": "CC-BY-SA",
+  "author": "emmett",
+  "title": "Screwless Heart Gears",
+  "ntri": 4550,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:12208",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-77336-heavy-rotation-45-rpm-ad",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/77336.stl",
+  "sha256": "cd0078bb026ad561636cc19f9ef2b1138657418e4a9ade3aa482b9ecf5fe8e40",
+  "licence": "CC-BY",
+  "author": "HeavyRotation",
+  "title": "Heavy Rotation 45 rpm adapter",
+  "ntri": 2512,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:25837",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-89417-high-reduction-ratio-pla",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/89417.stl",
+  "sha256": "4489cfd9c93efec416534f9e784135395f9ebaa39753f911863101cafccf3dd1",
+  "licence": "CC-BY",
+  "author": "mkeveney",
+  "title": "High Reduction Ratio Planetary Drive",
+  "ntri": 3446,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:30615",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-135365-customizable-battery-cas",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/135365.stl",
+  "sha256": "4fba3e4b68cb8eb6277214618e0531bcbf2dcc4bf1fe7a04057a5f7586ff591b",
+  "licence": "CC-BY-SA",
+  "author": "walter",
+  "title": "Customizable Battery Case (magnetic)",
+  "ntri": 5460,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:51376",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-86593-22-x-22-mm-glass-cover-s",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/86593.stl",
+  "sha256": "3d8ac3a493dd47fc66a5e5989bea4be61c8863566ca6b77b1b99c1113bb86e96",
+  "licence": "CC-BY-SA",
+  "author": "Stark060",
+  "title": "22 x 22 mm Glass Cover Slip Holder",
+  "ntri": 3992,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:29422",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-190248-maxglide-glidecam-simple",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/190248.stl",
+  "sha256": "f66e8ec4817564120478c90107230ceda707510921934fb7246bec875965a1cb",
+  "licence": "CC-BY",
+  "author": "MaximSachs",
+  "title": "MaxGlide - Glidecam simple; efficient and cheap!",
+  "ntri": 4440,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:84142",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-40585-thumb-roller-hook-for-di",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/40585.stl",
+  "sha256": "eb471c86e8955c268322c07ab21a344aab181145e32b4a96e802b9512ef8c1b8",
+  "licence": "CC-BY",
+  "author": "scorch",
+  "title": "Thumb Roller Hook for Dial Caliper",
+  "ntri": 2058,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:12556",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-55352-simple-planetary-gears",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/55352.stl",
+  "sha256": "352c2e1c4080732d6eb7716c65eb6eba474dc7da300be897bb6b77f052a77e78",
+  "licence": "CC-BY-SA",
+  "author": "jonducrou",
+  "title": "Simple Planetary Gears",
+  "ntri": 2920,
+  "format": "stl",
+  "stratum": "2k-8k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:16897",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-1087135-i-love-you-box",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/1087135.stl",
+  "sha256": "a7cbd57734ebd973166da8222c360a141421f62d44500f45fe2e5c519ed836db",
+  "licence": "CC-BY",
+  "author": "MakeALot",
+  "title": "\"I Love You\" Box",
+  "ntri": 13760,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:676630",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-84914-polargraphsd-case",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/84914.stl",
+  "sha256": "94fe694ca2920dd1c1e5df7454ab5de43351c9b49e8486e28c9581503ba8f61f",
+  "licence": "CC-BY",
+  "author": "euphy",
+  "title": "PolargraphSD Case",
+  "ntri": 9542,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:28516",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-34783-spiral-bevel-gear",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/34783.stl",
+  "sha256": "df73fe5d55ace13d3bc2e1fb61efd32bb065ff03319fd85fc1a503bb10b2941d",
+  "licence": "CC-BY-SA",
+  "author": "GeneralRulofDumb",
+  "title": "Spiral bevel gear",
+  "ntri": 29132,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:10955",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-153948-raspi-case",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/153948.stl",
+  "sha256": "01b95c03ea8365e0546248692a438590d11a8836098adf66b914573f3bee88f9",
+  "licence": "CC-BY",
+  "author": "MakerBot",
+  "title": "RasPi Case",
+  "ntri": 20884,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:61532",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-136023-violin-bracket",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/136023.stl",
+  "sha256": "a1323c011b281b12adf82ff6a70033d735d18959be94dedb93f4c8bf7cd538d9",
+  "licence": "CC-BY-SA",
+  "author": "Jewcookie",
+  "title": "Violin bracket",
+  "ntri": 9970,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:51313",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-972830-sleeve-case-for-raspberr",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/972830.stl",
+  "sha256": "f3ef640b7650fcb8187d9147c75d14cd72c90762418100333ba82142a7f97437",
+  "licence": "CC-BY-SA",
+  "author": "walter",
+  "title": "Sleeve Case for Raspberry Pi B+",
+  "ntri": 21220,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:604915",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-1492345-longboard-clamp-for-gopr",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/1492345.stl",
+  "sha256": "6a937a40babc778473919f146587997221529647b4b47cee8af1a7a717cd9290",
+  "licence": "CC-BY-SA",
+  "author": "daGHIZmo",
+  "title": "Longboard clamp for GoPro camera",
+  "ntri": 10424,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:939266",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-233970-thumbtack-able-thumbtack",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/233970.stl",
+  "sha256": "6c78c36f8c4e1133092a625cd1f3d3c69eabe254e9d6fc666368977d3657e1c8",
+  "licence": "CC-BY",
+  "author": "JamieLaing",
+  "title": "Thumbtack-able thumbtack holder",
+  "ntri": 23956,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:111635",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-747838-paper-clip-to-set-up-sim",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/747838.stl",
+  "sha256": "08397c8fe240db1a7cdd6d46a2e6ef22e283e403b26afc112fc521b6d1ce50e9",
+  "licence": "CC-BY-SA",
+  "author": "slepcat",
+  "title": "Paper Clip to set up simple photo background",
+  "ntri": 25124,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:95180",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 2
+  }
+ },
+ {
+  "id": "thingi-248395-hingebox-printable-as-an",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/248395.stl",
+  "sha256": "fb65eb489a21c3e8b98695c7dead457920101a1f47734fde001d61e79291d78e",
+  "licence": "CC-BY",
+  "author": "profhankd",
+  "title": "HingeBox Printable As An Assembled Unit Without Supports",
+  "ntri": 13264,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:120179",
+  "stats": {
+   "closed": false,
+   "edge_manifold": false,
+   "components": 4
+  }
+ },
+ {
+  "id": "thingi-122550-bb-king-the-3d-printed-r",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/122550.stl",
+  "sha256": "e781ac32f5e740daac01e57916aaed51132558d79df0eeb468337515798d475c",
+  "licence": "CC-BY",
+  "author": "Mr_MegaTronic",
+  "title": "BB King - the 3D Printed Roller Bearing",
+  "ntri": 10200,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:44501",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 2
+  }
+ },
+ {
+  "id": "thingi-1126618-bequi-jointed-robot",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/1126618.stl",
+  "sha256": "96ed447663d5f732b20523683b8d60143a0e44a09459603781492ab521def2d9",
+  "licence": "CC-BY-SA",
+  "author": "bqLabs",
+  "title": "BeQui;  Jointed Robot",
+  "ntri": 28424,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:701051",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 4
+  }
+ },
+ {
+  "id": "thingi-908189-universal-stand-alone-fi",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/908189.stl",
+  "sha256": "593069e9fa750bd706c454f6e52a9bc8c06584ec0e5117b49743dbb42006a0f7",
+  "licence": "CC-BY",
+  "author": "CreativeTools",
+  "title": "Universal stand-alone filament spool holder (Fully 3D-printable)",
+  "ntri": 17204,
+  "format": "stl",
+  "stratum": "8k-30k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:508896",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 2
+  }
+ },
+ {
+  "id": "thingi-161461-3d-printable-bottle-and-",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/161461.stl",
+  "sha256": "24b81503380b39d4355a370f5590ab65c616173e24db983cf537d564074682b9",
+  "licence": "CC-BY",
+  "author": "CreativeTools",
+  "title": "3D printable bottle and screw cap",
+  "ntri": 63772,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:65922",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-425600-earbud-case",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/425600.stl",
+  "sha256": "3da125f6fb5775e719c0012d52e58327559b01073ddddd93f43c29b384c7ad53",
+  "licence": "CC-BY-SA",
+  "author": "walter",
+  "title": "Earbud Case",
+  "ntri": 103290,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:210142",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-282598-pen-holder",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/282598.stl",
+  "sha256": "c592b47821b407a8b6c948400a3803192ebee47dc53500079990284697227c1f",
+  "licence": "CC-BY",
+  "author": "damm301",
+  "title": "Pen Holder",
+  "ntri": 115140,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:73489",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-461110-hhmi-s-biointeractive-or",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/461110.stl",
+  "sha256": "b42edeaa0f2b10910fae3a493d2b68c426ad37df2ab52141b95c43a6889673ba",
+  "licence": "CC-BY-SA",
+  "author": "BioInteractive",
+  "title": "HHMI's BioInteractive.org 2013 Holiday Lectures on Science Models",
+  "ntri": 146656,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:222545",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-96579-keyed-screwless-heart-ge",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/96579.stl",
+  "sha256": "a9fe3971a300c0755c7703933f7ea7394382958309e0de05b2092070dd5732da",
+  "licence": "CC-BY-SA",
+  "author": "latigerlilly",
+  "title": "Keyed Screwless Heart Gear Keychain Pendant",
+  "ntri": 43762,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:32037",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 9
+  }
+ },
+ {
+  "id": "thingi-74543-working-micro-gear-heart",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/74543.stl",
+  "sha256": "c10bb705486d62d2a52f7975561d8d0c9f2c1a18151c05127df55c07715f38f6",
+  "licence": "CC-BY",
+  "author": "CrazyJaw",
+  "title": "Working Micro Gear Heart Keychain",
+  "ntri": 31422,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:24675",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 9
+  }
+ },
+ {
+  "id": "thingi-76192-hook-for-hanging-pots-an",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/76192.stl",
+  "sha256": "2d1509bdd8c1b3794ba61ea0358c1e44bf0d493fc2d5f3590b9219054f6e0d46",
+  "licence": "CC-BY-SA",
+  "author": "PolygonPusher",
+  "title": "Hook for hanging pots and pans",
+  "ntri": 71706,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:11882",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-446787-three-heart-gears",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/446787.stl",
+  "sha256": "c93105c837372c33e2df510ac9788ba56885e1cd99267a25ac1a1980a00696c0",
+  "licence": "CC-BY-SA",
+  "author": "emmett",
+  "title": "Three Heart Gears",
+  "ntri": 36346,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:243278",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 17
+  }
+ },
+ {
+  "id": "thingi-1215157-ball-joint-articulated-o",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/1215157.stl",
+  "sha256": "b74faf8a362d9673d7ebf203f39a15b92cfcf622ffb0038fdfa352e2745a0e0b",
+  "licence": "CC-BY",
+  "author": "Ellindsey",
+  "title": "Ball-joint articulated octopus",
+  "ntri": 98222,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:584405",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-82257-cover-of-sid-meier-s-civ",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/82257.stl",
+  "sha256": "4954e91d765266178fe6ac40dcd4874329fecbf6370a39745c674cda68f6bf37",
+  "licence": "CC-BY",
+  "author": "MakerBot",
+  "title": "Cover of Sid Meier's Civilization",
+  "ntri": 97572,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "mechanical",
+  "source_page": "https://www.thingiverse.com/thing:27688",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-314003-scanned-illuminated-jack",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/314003.stl",
+  "sha256": "aa42411726a3effe332fd6e95cbf80f4b6b6bf4dc0a86a8eaf1cf666e1105d7b",
+  "licence": "CC-BY-SA",
+  "author": "",
+  "title": "Scanned illuminated jack o lantern ring by mrigs",
+  "ntri": 76972,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "organic",
+  "source_page": "https://www.thingiverse.com/thing:163387",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 4
+  }
+ },
+ {
+  "id": "thingi-73877-head-and-shoulders-of-a-",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/73877.stl",
+  "sha256": "296340db04bfa5addefdc2ad8cc33afa39d6685da255feb9b1c936845a911f9c",
+  "licence": "CC-BY-SA",
+  "author": "OZAR",
+  "title": "Head and Shoulders of a Sphinx of Hatshepsut",
+  "ntri": 94052,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "organic",
+  "source_page": "https://www.thingiverse.com/thing:24450",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 1
+  }
+ },
+ {
+  "id": "thingi-437350-digitized-swedish-hand-c",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/437350.stl",
+  "sha256": "f8e153efad2ffc5df6a507af260130c9a52fafb55c1d30902e131af799be4e6e",
+  "licence": "CC-BY",
+  "author": "CreativeTools",
+  "title": "Digitized Swedish hand-carved wooden moose sculpture",
+  "ntri": 87218,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "organic",
+  "source_page": "https://www.thingiverse.com/thing:188003",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 2
+  }
+ },
+ {
+  "id": "thingi-46463-tarbosaurus-skull-sliced",
+  "url": "https://huggingface.co/datasets/Thingi10K/Thingi10K/resolve/main/raw_meshes/46463.stl",
+  "sha256": "fbfa83c9b3f8f2d8db28011f7454a2c2a35142ccc2225ff5057ed6812b7c1c95",
+  "licence": "CC-BY-SA",
+  "author": "gpvillamil",
+  "title": "Tarbosaurus skull; sliced for printing",
+  "ntri": 56862,
+  "format": "stl",
+  "stratum": "30k-150k",
+  "category": "organic",
+  "source_page": "https://www.thingiverse.com/thing:14173",
+  "stats": {
+   "closed": true,
+   "edge_manifold": true,
+   "components": 3
+  }
+ }
+]

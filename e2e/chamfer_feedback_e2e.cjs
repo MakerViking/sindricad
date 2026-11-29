@@ -135,6 +135,14 @@ const DOC = {
 
   // Enter commits it: one more feature, and an undo step to reach for below.
   await page.keyboard.press("Enter");
+  // The commit first reads the picked edge's fingerprint back from the sidecar
+  // (authorMatch: edges are saved by shape, not by click point), so the feature
+  // lands a round trip after Enter: wait for it, not for a build that has not
+  // started yet.
+  await page.waitForFunction(
+    () => window.__sindri.store.document.features.length === 3 && !window.__sindri.busyWhy().edgeFeature,
+    null, { timeout: 30000 },
+  ).catch(() => {});
   await settled();
   const committed = await featureCount();
   check("Enter committed the chamfer", committed === 3, `${committed} features`);

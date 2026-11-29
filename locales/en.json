@@ -244,6 +244,7 @@
     "error": {
       "badRequest": "the geometry engine rejected this request (update SindriCAD)",
       "blendCornerTaken": "This edge runs into a corner that {feature} already shaped, and I can't fit this size into it. Add this edge to that one instead, or move this feature in front of it in the timeline. A smaller size may also work.",
+      "blendEdgeNotTwoFaces": "I can't round this edge: it is where more than two faces meet, for example where two parts touch along one edge. Pick edges that sit between exactly two faces, or move the parts so they only touch on a face.",
       "bodyTooLarge": "this body is too large to process",
       "budgetExhausted": "this operation ran out of its time budget",
       "cancelled": "cancelled",
@@ -272,6 +273,7 @@
         "other": "I left {count} pieces out of the join because each is under a thousandth of the joined body's size and does not touch it. Any gap counts, however small: make them overlap the body to keep them."
       },
       "kernelCrashed": "the geometry kernel crashed on this operation",
+      "upToLevel": "The face I was pushing up to is already level with the face you picked, so there was nothing to move and I left it as it is.",
       "mergeAllDamaged": {
         "one": "Merge changed nothing: the only solid part of {body} is damaged, and I leave damaged parts out rather than repair them.",
         "other": "Merge changed nothing: all {count} solid parts of {body} are damaged, and I leave damaged parts out rather than repair them."
@@ -311,6 +313,7 @@
         "one": "{count} of the bodies this split was made on does not exist at this point in the timeline, so I cut only the others.",
         "other": "{count} of the bodies this split was made on do not exist at this point in the timeline, so I cut only the others."
       },
+      "featureCrashed": "I crashed building this feature, so I left it out and built the rest. Try a slightly different value.",
       "splitCrashed": "Split crashed the geometry kernel, so nothing was split. Moving the plane slightly with an offset may help.",
       "splitDamaged": "Split changed nothing: every part of {body} that the plane crosses is damaged, and I leave damaged parts whole rather than cut them.",
       "splitDamagedAll": {
@@ -352,8 +355,21 @@
       "one": "Still working on one step, for over a minute now. A big model can take this long, but it may also be stuck. Wait for it, or press Stop.",
       "other": "Still working on one step, for over {count} minutes now. A big model can take this long, but it may also be stuck. Wait for it, or press Stop."
     },
+    "importStalledAsk": {
+      "one": "Importing {name} has not moved for over a minute. A big file can take this long, but it may also be stuck. I can keep waiting, or you can stop it.",
+      "other": "Importing {name} has not moved for over {count} minutes. A big file can take this long, but it may also be stuck. I can keep waiting, or you can stop it."
+    },
+    "importStalledAskUnnamed": {
+      "one": "This import has not moved for over a minute. A big file can take this long, but it may also be stuck. I can keep waiting, or you can stop it.",
+      "other": "This import has not moved for over {count} minutes. A big file can take this long, but it may also be stuck. I can keep waiting, or you can stop it."
+    },
+    "importStalledWait": {
+      "one": "Wait 1 more minute",
+      "other": "Wait {count} more minutes"
+    },
     "reportHere": "click the bug button in the bottom-right corner so I get the log",
     "warning": {
+      "regionRebound": "The sketch area this extrude was made from has changed shape, so it may now cover a different area than the one you picked. Check the result, or edit the extrude and pick the area again.",
       "splitMissed": "The plane does not pass through {body}, so I left it as it was."
     },
     "wire": {
@@ -710,9 +726,11 @@
         "title": "Create primitive"
       },
       "repick": {
-        "featureGone": "That feature is gone — nothing to re-pick",
+        "featureGone": "That feature is gone, so there is nothing to re-pick",
+        "otherBody": "That face is on another body. Pick a face of the body this step changes",
         "pickFace": "Pick the face this feature should use · Esc to cancel",
-        "referenceChanged": "That reference has already changed — nothing to re-pick"
+        "reading": "Reading the face you picked",
+        "referenceChanged": "That reference has already changed, so there is nothing to re-pick"
       },
       "revolve": {
         "axisTitle": "Revolve around axis",
@@ -960,7 +978,9 @@
       "fitSkipped": {
         "checks": "I found curved surfaces here, but the rebuilt body did not pass its checks, so I kept the faceted import.",
         "coarse": "This mesh is too coarse to tell a curve from a corner, so every face stayed faceted.",
-        "dense": "This mesh is too dense for me to look for curved surfaces, so every face stayed faceted."
+        "dense": "This mesh is too dense for me to look for curved surfaces, so every face stayed faceted.",
+        "offMesh": "I found curved surfaces here, but the closest fit I could make was up to {d} mm off your mesh: close enough to look right, not close enough for Split and the other tools to cut it cleanly. So I kept the flat faces, which match your mesh exactly.",
+        "offMeshPlain": "I found curved surfaces here, but the closest fit I could make was off your mesh: close enough to look right, not close enough for Split and the other tools to cut it cleanly. So I kept the flat faces, which match your mesh exactly."
       },
       "fitSummary": "{recognised} {faceted}",
       "manyBodies": {
@@ -982,7 +1002,12 @@
         "tooManyFacesInBody": "I recognised the curved surfaces I could here, and body {index} of {count} is still too detailed to edit at {n} faces against a limit of {limit}.",
         "tooManyTotalFaces": "Each part in this file is simple enough on its own, but together they come to {n} faces across {bodies} bodies, past the {limit} this document can draw comfortably.",
         "tooManyTriangles": "This mesh has {n} triangles, past the {limit} that can become an editable solid, so it came in as a reference scan. You can see it, snap sketch points to it and measure it, but the modelling tools will not change it.",
-        "workerCrashed": "This mesh was too heavy for me to turn into solid geometry — heavy enough that the attempt crashed the geometry engine outright — so it came in as a reference scan instead. You can see it, snap sketch points to it and measure it, but the modelling tools will not change it."
+        "workerCrashed": "This mesh was too heavy for me to turn into solid geometry: the attempt crashed the geometry engine outright, so it came in as a reference scan instead. You can see it, snap sketch points to it and measure it, but the modelling tools will not change it.",
+        "failedCheck": "I could not turn this mesh into a solid that matches it exactly: {reason}. It came in as a reference scan instead. You can see it, snap sketch points to it and measure it, but the modelling tools will not change it.",
+        "failedCheckPlain": "I could not turn this mesh into a solid that matches it exactly, so it came in as a reference scan instead. You can see it, snap sketch points to it and measure it, but the modelling tools will not change it.",
+        "unmerged": "I could not merge this mesh's triangles into larger faces without changing its shape, so it has {n} faces against a limit of {limit}.",
+        "tooManyFacesFlat": "Keeping the flat faces left this mesh too detailed to edit, at {n} faces against a limit of {limit}.",
+        "tooManyFacetDirectionsFlat": "This mesh has {n} distinct facet directions, where a clean CAD part has a few hundred at most, and keeping its flat faces left it too detailed to edit."
       },
       "stayedFaceted": {
         "one": "{n} face stayed faceted.",
@@ -991,6 +1016,67 @@
       "tooManyBodies": {
         "one": "Imported {n} body. Expect the 3D view to be slow: measured 27-37 fps at {slow} bodies against 60 at {smooth}. Modelling, export and printing are unaffected.",
         "other": "Imported {n} bodies. Expect the 3D view to be slow: measured 27-37 fps at {slow} bodies against 60 at {smooth}. Modelling, export and printing are unaffected."
+      },
+      "check": {
+        "checkInvalid": "the solid I built failed the geometry kernel's own check",
+        "checkSlit": "merging its flat faces left a face folded back on itself",
+        "checkPointLoop": "the solid I built had an edge too short to have a direction",
+        "checkOffMesh": "the surfaces I built were up to {d} mm away from your mesh",
+        "checkFacetOff": "some of your mesh's triangles ended up away from the surfaces I built",
+        "checkSurfaceOff": "parts of the surfaces I built bulged away from your mesh",
+        "checkLooseTolerance": "the edges I built did not meet closely enough",
+        "checkOpened": "the solid I built had gaps your mesh does not have",
+        "checkLostPart": "the solid I built was missing parts of your mesh",
+        "checkEmptySolid": "a part of the solid I built had no volume inside it",
+        "checkInsideOut": "the solid I built was inside out",
+        "checkInsideOutside": "the solid I built disagreed with your mesh about what is inside it",
+        "checkVolume": "the solid I built did not hold the same volume as your mesh",
+        "checkError": "my own check of the solid failed to run"
+      },
+      "flipped": {
+        "one": "This mesh was inside out, so I turned it the right way round.",
+        "other": "{n} parts of this mesh were inside out, so I turned them the right way round."
+      },
+      "recognitionOff": "My first try at this mesh crashed the geometry engine, so I imported it again without simplifying its faces.",
+      "profiles": {
+        "one": "I rebuilt {n} through-cut as an exact outline.",
+        "other": "I rebuilt {n} through-cuts as exact outlines."
+      },
+      "sourceNotEmbedded": "This file is {size} MB, too big for me to keep a copy inside the document (the limit is {limit} MB). Updating this import from its source later will need the original file where it is now."
+    },
+    "importUpdate": {
+      "apply": "Update",
+      "applied": "I updated {name}. Undo puts the old import back exactly.",
+      "busy": "Updating {name} from its source",
+      "comparing": "Checking what the update changes after {name}",
+      "current": "{name} is already what the current importer makes, so nothing changed.",
+      "detail": {
+        "bodies": "bodies {from} → {to}",
+        "error": "({message})",
+        "faces": "faces {from} → {to}",
+        "owned": "its faces {from} → {to}",
+        "volume": "volume {from} → {to} mm³"
+      },
+      "failed": "I couldn't update {name}: {reason}",
+      "fromPath": "The document has no copy of this file, so I read it from {path}.",
+      "keep": "Keep the current import",
+      "menu": "Update Import from Source…",
+      "missing": "I can't update {name}: the document has no copy of its source file, and there is no file at {path}.",
+      "missingNoPath": "I can't update {name}: the document has no copy of its source file and no path to it.",
+      "outdated": {
+        "one": "{name} was imported by an older version of my importer. Update it from its source to get the current result. I'll show you what changes before anything does.",
+        "other": "{n} imports in this document were made by an older version of my importer. Update them from their source to get the current result. I'll show you what changes before anything does."
+      },
+      "outdatedAction": "Update…",
+      "row": "{feature}: {verdict} {detail}",
+      "sourceChanged": "The file at {path} has changed since it was imported. The update uses it as it is now.",
+      "title": "Update {name} from its source?",
+      "unavailable": "Updating an import needs the geometry engine, and it isn't running.",
+      "verdict": {
+        "broken": "fails after the update",
+        "changed": "changes",
+        "fixed": "works again",
+        "same": "stays the same"
       }
     },
     "insert": {
@@ -1722,10 +1808,15 @@
     "dimConflict": {
       "addConflicts": "I could not add this {what}: the new value conflicts with the constraints already on this sketch.",
       "addHeld": "I could not add this {what}: {reasons}, so it cannot take the new value.",
+      "alreadyRed": "I did not apply that edit and nothing moved. This sketch already had conflicting constraints before it, so no new value can be solved until they are fixed.",
+      "alreadyRedHeld": "I did not apply that edit and nothing moved. This sketch already conflicted before it, held by {list}. Remove or fix those first.",
+      "alreadyRedHeldOffer": "I did not apply that edit and nothing moved. This sketch already conflicted before it, held by {list}.",
+      "alreadyRedOffer": "I did not apply that edit and nothing moved. This sketch already had conflicting constraints before it.",
       "centreFixed": "its centre is fixed",
       "changeConflicts": "I could not change this {what}: the new value conflicts with the constraints already on this sketch.",
       "changeHeld": "I could not change this {what}: {reasons}, so it cannot take the new value.",
       "heldBy": "it is held by {list}",
+      "heldByMembers": "{list} hold it",
       "heldItem": {
         "one": "a {name} constraint",
         "other": "{count} {name} constraints"
@@ -1737,6 +1828,7 @@
         "diameter": "diameter",
         "dimension": "dimension",
         "distance": "length",
+        "height": "height",
         "offset": "offset",
         "p2cDistance": "point-to-rim distance",
         "p2lDistance": "distance to line",
@@ -1744,10 +1836,35 @@
         "p2pDistanceX": "horizontal distance",
         "p2pDistanceY": "vertical distance",
         "radialGap": "radial gap",
-        "radius": "radius"
+        "radius": "radius",
+        "width": "width"
       },
       "leftAt": "The dimension was left at {value}.",
-      "pointFixed": "one of its points is fixed"
+      "member": {
+        "atMiddle": "{a} held at the middle of {b}",
+        "diameter": "{name}'s diameter",
+        "fixed": "{name} fixed in place",
+        "generic": "the {name} constraint",
+        "height": "{name}'s height",
+        "joined": "{a} joined to {b}",
+        "length": "{name}'s length",
+        "offset": "the offset of {b} as {a}",
+        "origin": "the origin",
+        "radius": "{name}'s radius",
+        "straight": "{name}'s straight sides",
+        "width": "{name}'s width"
+      },
+      "pointFixed": "one of its points is fixed",
+      "snap": {
+        "anyOf": "Any one of these snaps made while drawing is in the way on its own: {list}. Delete the one you do not need, then type the value again.",
+        "either": "Either of these snaps made while drawing is in the way on its own: {list}. Pick the one to remove and I will apply the new value.",
+        "many": "Snaps made while drawing are in the way together: {list}. I can remove them and apply the new value.",
+        "one": "A snap made while drawing is in the way: {member}. I can remove it and apply the new value.",
+        "removeMany": "Remove those snaps and apply",
+        "removeOne": "Remove that snap and apply",
+        "removeThis": "Remove snap: {member}",
+        "stale": "The sketch changed since that message, so I did not remove anything. Type the value again to see what is in the way now."
+      }
     },
     "dimension": {
       "appliedDirectly": "Without the constraint solver, a length or diameter is applied to the shape directly and is not kept as a live dimension. It will drive the geometry properly once the solver runs.",
@@ -1860,6 +1977,11 @@
       "originFixed": "The sketch origin is fixed reference geometry — snap and constrain to it, but it can't be edited",
       "pointFixed": "That point is fixed — delete its Fix constraint to move it",
       "projectedFixed": "Projected geometry is fixed — Break Link to edit it"
+    },
+    "health": {
+      "conflict": "The constraints in this sketch conflict with each other ({list}). I kept the drawing as it is, so changing a dimension here may not move what you expect.",
+      "conflictBare": "The constraints in this sketch conflict with each other. I kept the drawing as it is, so changing a dimension here may not move what you expect.",
+      "drift": "This sketch does not match its own constraints (off by {gap}). The next change to it may make the shape jump."
     },
     "history": {
       "nothingToRedo": "Nothing to redo in this sketch",
@@ -2087,6 +2209,7 @@
       "other": "{count} bodies selected — Move (M) to drag · Esc to clear"
     },
     "buildError": "⚠ {name} (step {index}): {message}",
+    "buildErrorKept": "{message} The screen still shows the build before this one.",
     "buildErrorNoStep": "⚠ {message}",
     "chainNothingToGrow": "Select part of a chain first — then G takes the whole contour (or double-click it)",
     "componentColorsOff": "Component colors off",

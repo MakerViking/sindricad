@@ -40,16 +40,19 @@ def edge_sel(point, **kw):
 def test_equidistant_faces_raise_instead_of_guessing():
     """(15,15,0) is exactly as far from the +X face as from the +Y face. The old
     code silently picked whichever min() happened to see first."""
+    diag = []
     try:
-        resolve_faces(BOX, face_sel([15.0, 15.0, 0.0]))
+        resolve_faces(BOX, face_sel([15.0, 15.0, 0.0]), diag=diag, feature_id="fE")
     except ValueError as ex:
         msg = str(ex)
-        assert "ambiguous face reference" in msg, msg
-        # the message must name the competing candidates so the user knows what
-        # to re-pick — a bare "ambiguous" is not actionable
-        assert msg.count("a face at") >= 2, msg
-        assert "15.00" in msg, msg
-        print(PASS, "equidistant faces raise, naming both candidates")
+        # the user reads plain words and the gesture; the coordinates and areas
+        # of the competing candidates ride in the diagnostic, for tools/agents
+        assert "equally close" in msg and "Re-pick the face" in msg, msg
+        assert "a face at" not in msg and "mm vs" not in msg, msg
+        d = next(x for x in diag if x.get("candidates"))
+        assert len(d["candidates"]) >= 2 and all("a face at" in c for c in d["candidates"]), d
+        assert d["at"] == [15.0, 15.0, 0.0], d
+        print(PASS, "equidistant faces raise, naming both candidates in the payload")
         return
     raise AssertionError("an exactly ambiguous face pick did not raise")
 
@@ -59,7 +62,7 @@ def test_point_on_a_shared_edge_raises():
     try:
         resolve_faces(BOX, face_sel([10.0, 10.0, 0.0]))
     except ValueError as ex:
-        assert "ambiguous" in str(ex)
+        assert "equally close" in str(ex), str(ex)
         print(PASS, "a point on a shared edge raises (0mm vs 0mm)")
         return
     raise AssertionError("a point on a shared edge did not raise")
@@ -76,19 +79,36 @@ def test_clear_winner_still_resolves():
 
 def test_moved_face_still_resolves_when_it_stays_nearest():
     """Ordinary parametric motion must keep working: the discriminator is
-    AMBIGUITY, not distance-from-the-point. Grow the box and the top face moves
-    away from the stored click point, but stays the unique nearest.
+    AMBIGUITY, not distance-from-the-point. Shrink the box and the top face
+    moves away from the stored click point, which is now OUTSIDE the body, but
+    the top stays the unique nearest.
 
-    LIMIT, deliberately pinned here: this holds while the top face is still
-    closest. Grow the box far enough and the stored point ends up deep inside,
-    where the side walls are nearer and mutually tied — then it raises, which is
-    correct: the point no longer identifies the top face. `by:"match"`
-    fingerprints are what survive that, not `nearest`."""
-    tall = Box(20, 20, 24)                 # was 20 tall, top z=10 -> now z=12
-    got = resolve_faces(tall, face_sel([0.0, 0.0, 10.0]))
+    Growing it is the other half, and it is refused since round 3 of the
+    widen-timeline arc (geom_select._refuse_buried_face_click): the click ends
+    up INSIDE the body, and a box grown past a click and a box whose side was
+    pushed toward it leave the same picture. Near a wall that wall wins clearly
+    and the feature built on it with no warning (field document), so a buried
+    click off its face is red with a coded diagnostic carrying the point, and
+    the timeline offers Re-pick. A clean build hardens every pick that lies on
+    its face into `by:"match"` first, so only a stale point ever gets here."""
+    import errors
+    short = Box(20, 20, 16)                # was 20 tall, top z=10 -> now z=8
+    got = resolve_faces(short, face_sel([0.0, 0.0, 10.0]))
     c = got[0].center()
-    assert abs(c.Z - 12.0) < 1e-6, f"expected the top face at z=12, got {c.Z}"
-    print(PASS, "a moved face still resolves while it stays the unique nearest")
+    assert abs(c.Z - 8.0) < 1e-6, f"expected the top face at z=8, got {c.Z}"
+    tall = Box(20, 20, 24)                 # was 20 tall, top z=10 -> now z=12
+    diag = []
+    try:
+        resolve_faces(tall, face_sel([0.0, 0.0, 10.0]), diag=diag, feature_id="pp")
+    except errors.GeomError as ex:
+        assert ex.code == errors.AMBIGUOUS_REFERENCE, ex.code
+    else:
+        raise AssertionError("a click buried 2 mm inside the grown box must not bind silently")
+    assert [d.get("at") for d in diag] == [[0.0, 0.0, 10.0]], diag
+    # a click still ON its face is untouched, however much of a body is behind it
+    got = resolve_faces(tall, face_sel([3.0, 0.0, 12.0]))
+    assert abs(got[0].center().Z - 12.0) < 1e-6
+    print(PASS, "a moved face still resolves while it stays the unique nearest; a buried click refuses")
 
 
 def test_nth_disambiguates_a_deliberate_tie():
@@ -108,7 +128,7 @@ def test_equidistant_edges_raise():
     try:
         resolve_edges(BOX, edge_sel([0.0, 0.0, 0.0]))  # centre: every edge equidistant
     except ValueError as ex:
-        assert "ambiguous edge reference" in str(ex), str(ex)
+        assert "edges are equally close" in str(ex), str(ex)
         print(PASS, "equidistant edges raise")
         return
     raise AssertionError("an ambiguous edge pick did not raise")
@@ -289,7 +309,7 @@ def test_a_point_off_BOTH_tied_surfaces_still_refuses():
     try:
         got = resolve_faces(BOX, face_sel([15.0, 0.0, 12.0]), diag=diag, feature_id="fO")
     except ValueError as ex:
-        assert "ambiguous face reference" in str(ex), str(ex)
+        assert "faces are equally close" in str(ex), str(ex)
         print(PASS, "a point off both tied surfaces still refuses")
         return
     raise AssertionError(
@@ -306,7 +326,7 @@ def test_a_point_on_BOTH_tied_surfaces_still_refuses():
     try:
         got = resolve_faces(BOX, face_sel([10.0, 0.0, 10.00005]))
     except ValueError as ex:
-        assert "ambiguous face reference" in str(ex), str(ex)
+        assert "faces are equally close" in str(ex), str(ex)
         print(PASS, "a point on both tied surfaces still refuses")
         return
     raise AssertionError(
@@ -325,7 +345,7 @@ def test_the_slid_face_tiebreak_does_not_resurrect_guessing():
         try:
             resolve_faces(BOX, face_sel(point))
         except ValueError as ex:
-            assert "ambiguous face reference" in str(ex), str(ex)
+            assert "faces are equally close" in str(ex), str(ex)
             continue
         raise AssertionError(f"the tie-break guessed at {point} instead of refusing")
     print(PASS, "genuinely equidistant faces still refuse")

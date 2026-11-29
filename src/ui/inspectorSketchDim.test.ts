@@ -221,18 +221,19 @@ describe("inspector: a sketch dimension edits like it does on the canvas", () =>
     // that ran and could not satisfy the sketch says nothing about where the
     // circle should go, so writing the diameter in anyway would put geometry
     // where the user never asked (applyDrivingDimsDirect's own warning). The
-    // constraint is still recorded, as it is on the canvas, and the user hears.
+    // edit is withdrawn whole, as on the canvas (widen-timeline fix 1: it used
+    // to commit the unsatisfiable constraint), and the user hears.
     const { store, root } = mount();
     store.headlessSolve = async () => null; // ran, conflicted
-    const issues: string[] = [];
-    store.onParamSolveIssue = (id) => issues.push(id);
+    const warnings: string[] = [];
+    store.onWarning = (m) => warnings.push(m);
     const row = input(root, "Circle 1 · Diameter mm");
     row.value = "30";
     row.dispatch("change");
     await settle();
     expect(entity(store, "c1").radius).toBe(10);
-    expect((sketchOf(store).constraints ?? []).some((k) => k.type === "diameter")).toBe(true);
-    expect(issues).toEqual(["f1"]);
+    expect((sketchOf(store).constraints ?? []).some((k) => k.type === "diameter")).toBe(false);
+    expect(warnings).toHaveLength(1);
   });
 
   it("hands the edit to the live session instead of writing an open sketch", async () => {

@@ -62,6 +62,10 @@ export const HANDLE_CUT = 0xff6b5c;
 /** The translucent preview of a plane that does not exist yet: where an offset
  *  plane will land, and where a split will cut. */
 export const PLANE_PREVIEW = 0xffd24a;
+/** The bare mesh of a file being imported, drawn while its surfaces are being
+ *  recognised (mesh first, then swap): a cool neutral grey, plainly not a
+ *  finished body and not a palette colour. */
+export const IMPORT_PREVIEW = 0x9aa4ae;
 
 // --- analysis / flags ------------------------------------------------------
 

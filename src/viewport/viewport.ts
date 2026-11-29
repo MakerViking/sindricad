@@ -658,7 +658,14 @@ export class Viewport {
     // silently, with the only clue being a small "Faces/Bodies" chip in a row of
     // camera buttons. Reported as "I can only select the sketch in sketch mode",
     // after switching to Bodies to assign filament slots and never switching back.
-    if (this.regionHoverAt?.(e.clientX, e.clientY)) { this.hoverDatum(null); return; }
+    // The face lit by the previous move goes dark too: this return used to skip
+    // clearHover, so a face stayed lit while the cursor sat on a sketch area.
+    if (this.regionHoverAt?.(e.clientX, e.clientY)) {
+      this.hoverDatum(null);
+      this.highlighter?.clearHover();
+      this.requestRender();
+      return;
+    }
     // A construction plane is CLICKABLE here (see handleClick's datum fallback,
     // and the right-click plane menu) in either selection mode and whether or
     // not the document has a solid — so it has to light up here too. Report
@@ -1386,7 +1393,13 @@ export class Viewport {
   }
 
   /** Tear down a stream that cannot finish. The caller then re-renders whatever
-   *  the store still holds, which rebuilds the previous model from scratch. */
+   *  the store still holds, which rebuilds the previous model from scratch, or,
+   *  when it holds none (a fatal reply to an Open), nothing at all: so this
+   *  leaves the empty view's state, not the dropped stream's. Leaving the grid
+   *  at the stream's floor and the zoom contained around the model before it
+   *  outlived even File > New (clearModel had no model to clear): the grid
+   *  400 mm under the origin view, and each zoom-out notch dragged the orbit
+   *  target toward a model that was gone. */
   abortProgressiveModel() {
     if (!this.streaming) return;
     this.progressive.abort();
@@ -1394,6 +1407,8 @@ export class Viewport {
     this.model = null;
     this.adoptHighlighter(null);
     this.lastResult = null;
+    this.rig.setContentBounds(null);
+    this.targetGridZ = 0;
     this.picker.invalidate();
     this.requestRender();
   }
@@ -1775,8 +1790,7 @@ export class Viewport {
   /** Drop the model. `fit` is a load's owed fit (see setModel) for a document
    *  with no solid: it frames the human-scale origin view, as Fit does. */
   clearModel(fit = false) {
-    if (fit && !this.cameraDriven) this.rig.fit(new THREE.Box3(), true);
-    // END THE STREAM FIRST, above the early return. A build whose mesh is empty
+    // END THE STREAM FIRST, whether or not there is a model. A build whose mesh is empty
     // (any document with a sketch but no solid yet) still arrives chunked, so it
     // opens a stream, and main.ts answers it with clearModel instead of
     // setModel — the other exit that clears the flag. With the flag left raised,
@@ -1784,11 +1798,10 @@ export class Viewport {
     // document, clicking a profile area to pre-select it for Extrude did nothing
     // at all (field report 91b20cce).
     //
-    // Above the early return because dropping the model and ending the stream
-    // are separate duties and only one of them is conditional. Today a stream
-    // always leaves a (bodyless) ModelView behind, so the return is not reached
-    // with the flag still raised — but any caller that clears the model without
-    // one would strand it again, invisibly, for the rest of the session.
+    // Unconditional because dropping the model and ending the stream are
+    // separate duties and only one of them depends on there being a model: a
+    // caller that clears without one (an aborted stream, then a fatal reply)
+    // must not strand the flag, invisibly, for the rest of the session.
     //
     // finish() hands ownership of the stream's bodies to the model — including
     // any it was HOLDING on screen from the previous model (progressive.ts
@@ -1802,15 +1815,23 @@ export class Viewport {
       this.progressive.finish();
       this.streaming = false;
     }
-    if (!this.model) return;
-    for (const b of this.model.bodies) this.scene.modelGroup.remove(b.mesh);
-    for (const d of edgeObjects(this.model)) this.scene.modelGroup.remove(d.object);
-    disposeModel(this.model);
-    this.model = null;
-    this.adoptHighlighter(null);
+    if (this.model) {
+      for (const b of this.model.bodies) this.scene.modelGroup.remove(b.mesh);
+      for (const d of edgeObjects(this.model)) this.scene.modelGroup.remove(d.object);
+      disposeModel(this.model);
+      this.model = null;
+      this.adoptHighlighter(null);
+      this.savedMats.clear(); // materials died with the model
+    }
+    // Not behind the model: whatever dropped the model before this call (an
+    // aborted stream) must not leave its grid height and containment ball for
+    // the empty view to inherit, and an early return here kept both.
     this.rig.setContentBounds(null); // nothing to keep the orbit target near
     this.targetGridZ = 0; // no model → grid back on the world XY plane
-    this.savedMats.clear(); // materials died with the model
+    // After the ball is gone: Fit reads it for how far an ortho camera stands
+    // back (fitDistance's reach), and the old model's ball stood the empty
+    // view's camera 1,992 mm out in Ortho (measured, a 2 m box then a fatal Open).
+    if (fit && !this.cameraDriven) this.rig.fit(new THREE.Box3(), true);
     if (this.combsObj) {
       this.scene.modelGroup.remove(this.combsObj);
       this.combsObj.geometry.dispose();
@@ -2734,6 +2755,48 @@ export class Viewport {
   }
   removeFromScene(obj: THREE.Object3D) {
     this.scene.scene.remove(obj);
+    this.requestRender();
+  }
+
+  // --- Import preview (mesh first, then swap): the bare triangles of a file
+  // being imported, drawn the moment the sidecar has read them, while its
+  // surfaces are still being recognised. Read-only and outside the model: it is
+  // never picked, measured or exported, and store.importPreview takes it down
+  // once the import's own body is built. Framed only when there is no model to
+  // keep the camera on, so it never yanks the view away from the user's work.
+  private importPreviewMesh: THREE.Mesh | null = null;
+  showImportPreview(positions: Float32Array, indices: Uint32Array) {
+    this.clearImportPreview();
+    if (positions.length < 9 || indices.length < 3) return;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    geo.computeVertexNormals();
+    geo.computeBoundingBox();
+    const mat = new THREE.MeshStandardMaterial({
+      color: C.IMPORT_PREVIEW,
+      roughness: 0.85,
+      metalness: 0,
+      transparent: true,
+      opacity: 0.75,
+      side: THREE.DoubleSide,
+    });
+    this.importPreviewMesh = new THREE.Mesh(geo, mat);
+    this.importPreviewMesh.renderOrder = 997;
+    this.importPreviewMesh.raycast = () => {}; // never picked
+    this.addToScene(this.importPreviewMesh);
+    const empty = !this.model || this.model.bodies.length === 0;
+    if (empty && geo.boundingBox && !geo.boundingBox.isEmpty() && !this.cameraDriven) {
+      this.rig.fit(geo.boundingBox.clone(), true);
+    }
+    this.requestRender();
+  }
+  clearImportPreview() {
+    if (!this.importPreviewMesh) return;
+    this.removeFromScene(this.importPreviewMesh);
+    this.importPreviewMesh.geometry.dispose();
+    (this.importPreviewMesh.material as THREE.Material).dispose();
+    this.importPreviewMesh = null;
     this.requestRender();
   }
 

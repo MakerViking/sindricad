@@ -46,6 +46,9 @@ export interface ContextMenusDeps {
   offsetPlaneFromFace: (face: PlaneDef, anchor?: Selector) => void;
   copySketchToPlane: (sketchId: string) => void;
   moveSketchPlane: (sketchId: string) => void;
+  /** "Update Import from Source…" on an import's Timeline chip
+   *  (src/io/importUpdate.ts). Optional: a harness without it shows no item. */
+  updateImport?: (featureId: string) => void;
 }
 
 export function createContextMenus(deps: ContextMenusDeps) {
@@ -73,6 +76,7 @@ export function createContextMenus(deps: ContextMenusDeps) {
     offsetPlaneFromFace,
     copySketchToPlane,
     moveSketchPlane,
+    updateImport,
   } = deps;
 
   /** Wrap a menu item that starts a tool or mutates the DOCUMENT: the click runs
@@ -272,10 +276,14 @@ export function createContextMenus(deps: ContextMenusDeps) {
   }
 
   /** What a Timeline chip's right-click adds for its feature: a sketch's
-   *  actions, nothing for anything else. */
+   *  actions, an import's update, nothing for anything else. */
   function featureActions(featureId: string): CtxItem[] {
     const f = store.document.features.find((x) => x.id === featureId);
-    return f?.type === "sketch" ? sketchActions(featureId) : [];
+    if (f?.type === "sketch") return sketchActions(featureId);
+    if (f?.type === "import" && updateImport) {
+      return [{ label: t("file.importUpdate.menu"), onClick: unlessBusy(() => updateImport(featureId)) }];
+    }
+    return [];
   }
 
   function openBodyMenu(x: number, y: number, bodyId: string) {

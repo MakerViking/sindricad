@@ -157,6 +157,6 @@ describe("a spline drawn from the origin is joined to it", () => {
     await live.settle();
     const sp = live.s.entities.find((e) => e.type === "spline");
     expect(sp).toBeDefined();
-    expect(live.s.constraints).toEqual([{ type: "coincident", e1: ORIGIN_ID, p1: 0, e2: sp!.id, p2: 0 }]);
+    expect(live.s.constraints).toEqual([{ type: "coincident", e1: ORIGIN_ID, p1: 0, e2: sp!.id, p2: 0, snap: true }]);
   });
 });

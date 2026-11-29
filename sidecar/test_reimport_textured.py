@@ -123,6 +123,47 @@ def test_a_slow_replane_is_cut_off_and_the_import_still_lands():
     print(f"{PASS} a replane past its time cap falls back, the import lands in {took:.0f} s")
 
 
+def test_a_replane_with_too_much_to_sew_declines_before_the_sew():
+    """Round 3: a replane that would hand its sew more than
+    REPLANE_MAX_SEW_FACES faces declines BEFORE the sew, whatever the clock
+    says (the field House file at b_v: 47,569 faces, one sew call over 5
+    minutes the time cap never cut). The bound is lowered to 10 here so this
+    mesh's rebuild is past it; the sew must never run and the import must
+    still land (the plain path). RED before: the sew ran."""
+    import OCP.BRepBuilderAPI as BA
+
+    real = BA.BRepBuilderAPI_Sewing
+    sewn = []
+
+    class Counting(real):
+        def Add(self, f):
+            sewn.append(1)
+            return super().Add(f)
+
+    real_replane = builder._replane_mesh_file
+    replane_sews = []
+
+    def watched(*a, **k):
+        n = len(sewn)
+        out = real_replane(*a, **k)
+        replane_sews.append(len(sewn) - n)
+        return out
+
+    tmp = tempfile.mkdtemp()
+    BA.BRepBuilderAPI_Sewing = Counting
+    builder._replane_mesh_file = watched
+    try:
+        with gate(MAX_IMPORT_FACET_DIRECTIONS=10, REPLANE_MAX_SEW_FACES=10):
+            _payload, bodies = round_trip({"parameters": {}, "features": FEATURES}, tmp)
+        assert replane_sews and replane_sews[0] == 0, f"replane sewed {replane_sews} faces"
+        assert_valid_solids(bodies, 4)
+    finally:
+        BA.BRepBuilderAPI_Sewing = real
+        builder._replane_mesh_file = real_replane
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"{PASS} a replane with too much to sew declines before the sew, the import lands")
+
+
 def test_the_field_document():
     """The finding's own four-body textured document, end to end."""
     path = os.environ.get("SINDRI_TEXTURED_FIELD_DOC")
@@ -149,6 +190,7 @@ def test_the_field_document():
 def main():
     test_a_textured_stl_comes_back_as_four_valid_solids()
     test_a_slow_replane_is_cut_off_and_the_import_still_lands()
+    test_a_replane_with_too_much_to_sew_declines_before_the_sew()
     test_the_field_document()
     print("all textured re-import tests passed")
 

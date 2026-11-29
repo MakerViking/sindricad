@@ -1426,7 +1426,13 @@ def test_simplify_mesh():
     fit, so it arrives as hundreds of leftover facets with real work left to do.
     The cylinder stays as the control on the other side of that: a body the
     importer already made analytic has nothing for Simplify Mesh to take away,
-    and it must not damage it either."""
+    and it must not damage it either.
+
+    RE-BLESSED again for M2 (D9, Simplify Mesh guarded): on the faceted cone
+    the widened merge returns 62 faces that BRepCheck calls INVALID, and an
+    invalid body is what breaks every later boolean, so the merge now keeps the
+    input there. The reduction is pinned on a body whose merge stays valid: a
+    40 mm box whose sides are bumpy by up to 0.14 mm (430 faces -> 6)."""
     from build123d import Cone, Cylinder
     d = tempfile.mkdtemp()
 
@@ -1446,9 +1452,28 @@ def test_simplify_mesh():
     assert f_before > 100, (
         f"the fixture must still be faceted for this to test anything, got "
         f"{f_before} faces")
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    assert BRepCheck_Analyzer(simp.wrapped).IsValid(), "Simplify Mesh left an invalid body"
+    assert f_after == f_before, (
+        f"the cone's widened merge is invalid, so Simplify Mesh must keep it ({f_before}→{f_after})")
+
+    # The reduction, on a body whose merge stays valid.
+    import test_import_gate as _tig
+    bp = _tig._write_stl(os.path.join(d, "bumpy.stl"), _tig._noisy_box(100))
+    bdoc = {"parameters": {}, "features": [
+        {"id": "im", "type": "import", "format": "stl", "name": "bumpy",
+         "geom": import_geometry(bp, "stl")["geom"]}]}
+    bbase, e3, _ = rebuild(bdoc)
+    bdoc["features"].append({"id": "sm", "type": "simplifyMesh", "tolerance": 15})
+    bsimp, e4, _ = rebuild(bdoc)
+    assert not e3 and not e4, (e3, e4)
+    f_before, f_after = len(bbase.faces()), len(bsimp.faces())
+    assert f_before > 100, f"the bumpy box must still be faceted, got {f_before} faces"
     assert f_after < f_before / 2, \
-        f"simplify should roughly halve a faceted cone ({f_before}→{f_after})"
-    assert abs(simp.volume - base.volume) / base.volume < 0.1, "volume should stay close"
+        f"simplify should roughly halve a faceted body ({f_before}→{f_after})"
+    assert BRepCheck_Analyzer(bsimp.wrapped).IsValid()
+    assert abs(bsimp.volume - bbase.volume) / bbase.volume < 0.1, "volume should stay close"
+    simp = bsimp
 
     # The control: an import the fitter already turned into analytic faces.
     pc = os.path.join(d, "cyl.stl")
@@ -1465,7 +1490,7 @@ def test_simplify_mesh():
         f"alone, got {len(csimp.faces())}")
     assert abs(csimp.volume - 2261.9467) < 1.0, (
         f"Simplify Mesh damaged an analytic body: vol {csimp.volume:.4f}")
-    print(f"  simplify-mesh OK: faceted cone {f_before}→{f_after} faces, vol "
+    print(f"  simplify-mesh OK: an invalid merge keeps the cone; a bumpy box {f_before}→{f_after} faces, vol "
           f"{simp.volume:.0f}; a fitted cylinder stays at 3 faces")
 
 
@@ -2295,8 +2320,10 @@ def test_unify_never_costs_a_valid_solid():
         {"id": "c1", "type": "combine", "operation": "cut", "target": "body1", "tool": "body2"}]}
     from unittest.mock import patch
 
-    with patch.object(builder, "_validated_boolean_cleanup",
-                      wraps=builder._validated_boolean_cleanup) as cleanup_check:
+    # The real path validates through `_tidy_and_check` (the local tidy-up,
+    # 2026-11-22), which falls back to `_validated_boolean_cleanup`'s rule.
+    with patch.object(builder, "_tidy_and_check",
+                      wraps=builder._tidy_and_check) as cleanup_check:
         _, err, bodies = rebuild(doc)
     assert cleanup_check.called, "the real boolean path bypassed the cleanup guard"
     assert not err, err
@@ -2376,11 +2403,13 @@ def test_blend_hang_guard():
     and a blend that FAILS still fails with OCCT's own message rather than the
     guard's, because "try a smaller length value(s)" is far more actionable.
     """
-    # 1. an ordinary fillet is unaffected
+    # 1. an ordinary fillet is unaffected. The pick is the upright edge's
+    # midpoint, as the app stores it: a pick on the corner (20, 20, 10) is
+    # refused now, since three edges meet there (test_rim_chamfer).
     doc = {"parameters": {}, "features": [
         {"id": "b1", "type": "box", "length": 40, "width": 40, "height": 20},
         {"id": "f1", "type": "fillet",
-         "edges": {"kind": "edge", "by": "nearest", "point": [20, 20, 10]}, "radius": 3}]}
+         "edges": {"kind": "edge", "by": "nearest", "point": [20, 20, 0]}, "radius": 3}]}
     _, err, bodies = rebuild(doc)
     assert not err, f"an ordinary fillet was refused: {err}"
     solids = [b["shape"] for b in bodies if b.get("shape") is not None]
@@ -4313,13 +4342,20 @@ def test_offset_ladder():
             assert "sandbox" in str(e), f"wrong refusal for a silent probe: {e}"
         assert not calls, "the kernel was called anyway after a silent probe"
         # A child that RAISED did report, so it is not the silence this guard is
-        # about: let the real call run and raise the same way, because there OCCT's
-        # own message is accurate and a different amount genuinely does help.
-        builder._probe_offsets = lambda part, pairs: "raise"
-        got = builder._offset_faces(tube, [(lip_bore, 0.15), (outer, 0.15)])
-        assert got is tube and len(calls) == 1 and len(calls[0]) == 2, (
-            "a reported kernel refusal did not reach the kernel, so the user would "
-            f"get the guard's sentence instead of OCCT's: {got}, {calls}")
+        # about: the user gets the kernel's own refusal, OCCT's accurate "by that
+        # amount", because a different amount genuinely does help. CHANGED
+        # 2026-11-22 (edit path, round 2): it is no longer run a second time in
+        # the worker to get it, since the kernel refuses the same way again
+        # (thingi-972830: a second 15 s run, 35 to 38 s in all). A raw kernel
+        # throw ("kernel") gets the kernel sentence the same way.
+        for verdict, said in (("raise", "by that amount"), ("kernel", "gave up part way")):
+            builder._probe_offsets = lambda part, pairs, v=verdict: v
+            try:
+                builder._offset_faces(tube, [(lip_bore, 0.15), (outer, 0.15)])
+                raise AssertionError(f"a reported {verdict} let the offset through")
+            except ValueError as e:
+                assert said in str(e), f"wrong refusal for a reported {verdict}: {e}"
+            assert not calls, f"the kernel was run again after a reported {verdict}: {calls}"
     finally:
         builder._probe_offsets, builder._brep_offset_pass = real_probe, real_pass
 
@@ -5327,12 +5363,19 @@ def test_offset_probe_survives_a_segfault():
                               env=dict(os.environ, PYTHONIOENCODING="utf-8"))
 
     # 1. the control: the kernel call the ladder is standing in front of.
+    # DECIDED 2026-11-22 (edit path, round 2), the case this tripwire was
+    # written for: the crash on this fixture was never INSIDE BRepOffset.
+    # MakeOffsetShape reports IsDone() with no error and hands back a NULL
+    # shape, and `_brep_offset_pass` read its type, which is what segfaulted
+    # (gdb: three frames deep in the binding; the same on every face of the
+    # corpus plates prismatic-0000/-0003). `_brep_offset_pass` now refuses a
+    # null result in words, so the raw call lives. The probe stays: it is
+    # still the only deadline on BRepOffset (Thomas's phone case runs 22 s to
+    # its null) and the guard for crashes nobody has traced.
     raw = child("builder._brep_offset_pass(s, pairs)", "raw.py")
-    assert raw.returncode != 0 and "ALIVE" not in raw.stdout, (
-        f"BRepOffset returned {raw.returncode} on offset_chamfer_bore.brep instead "
-        f"of dying. The probe costs a fork on every curved offset and it is "
-        f"justified by this crash; if the crash is gone, so is the justification. "
-        f"stdout: {raw.stdout[-200:]!r}")
+    assert raw.returncode == 0 and "ALIVE" in raw.stdout and "MSG can't offset" in raw.stdout, (
+        f"BRepOffset on offset_chamfer_bore.brep: exit {raw.returncode}, want the "
+        f"null result refused in words. stdout: {raw.stdout[-200:]!r}")
 
     # 2. the ladder, same body, same two faces: a sentence, and a live process.
     led = child("builder._offset_faces(s, pairs)", "ladder.py")
@@ -5340,11 +5383,8 @@ def test_offset_probe_survives_a_segfault():
         f"the ladder took the process down with it (exit {led.returncode}) — the "
         f"probe did not fail closed. stderr tail: {led.stderr[-400:]}")
     assert "ALIVE" in led.stdout, f"the child stopped early: {led.stdout[-300:]!r}"
-    assert "MSG " in led.stdout and "sandbox" in led.stdout, (
-        f"want the sandbox refusal, got {led.stdout[-400:]!r}")
-    assert "never run on your model" in led.stdout, (
-        "the refusal no longer says the model was left alone, which is the one "
-        f"thing the user needs to know after a crash: {led.stdout[-400:]!r}")
+    assert "MSG can't offset this face" in led.stdout, (
+        f"want the offset refusal, got {led.stdout[-400:]!r}")
     assert "RUNGS []" in led.stdout, (
         f"a multi-face offset consulted the single-face rungs: {led.stdout[-300:]!r}. "
         "Answering one face at a time breaks the one-pass contract silently, which "
@@ -5661,10 +5701,14 @@ def test_offset_gate_and_probe_child_fail_closed():
     # "raise" is the one verdict that tells the parent to run the unprobed call
     # on the real body. A child that could not even resolve the face has learned
     # nothing and must report the silence-equivalent.
-    recipe = json.dumps({"brep": builder._shape_to_brep_b64(box),
+    import base64
+
+    import geomstore
+
+    recipe = json.dumps({"brep": base64.b64encode(geomstore.serialize_shape(box.wrapped)).decode("ascii"),
                          "pairs": [[9999, 0.15]]})
     p = subprocess.run(
-        [sys.executable, "-c", "import builder; builder._offset_probe_main()"],
+        [sys.executable, "-c", "import shell_sandbox; shell_sandbox.offset_probe_main()"],
         input=recipe, capture_output=True, text=True, encoding="utf-8",
         env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         cwd=os.path.dirname(os.path.abspath(builder.__file__)), timeout=300)

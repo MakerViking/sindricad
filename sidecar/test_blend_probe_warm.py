@@ -21,6 +21,7 @@ import io
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 os.environ.setdefault("SINDRI_DISK_CACHE", "0")  # every case starts from a cold, RAM-only cache
@@ -37,6 +38,25 @@ SLEEPER = [PY, "-c", _READY + "time.sleep(60)  # blend_probe fake: ready, then n
 NEVER_READY = [PY, "-c", "import time; time.sleep(60)  # blend_probe fake: a start that never ends"]
 DIES_AT_START = [PY, "-c", "pass  # blend_probe fake: exits before it is ready"]
 DIES_ANSWERING = [PY, "-c", _READY + "sys.stdin.readline()  # blend_probe fake: dies on the recipe"]
+_SEGV = "import os, signal; os.kill(os.getpid(), signal.SIGSEGV)"
+CRASHES_ANSWERING = [PY, "-c", _READY + "sys.stdin.readline(); " + _SEGV + "  # blend_probe fake"]
+
+
+def _crash_then_answer(flag, raise_first=False):
+    """A fake whose FIRST process crashes by SIGSEGV and every later one answers
+    `blend: True`. With `raise_first`, the first process answers its first
+    recipe "raised" (blend False) and crashes on its second: a blend that fails
+    in the probe and leaves it to die on the next feature's probe."""
+    return [PY, "-c", _READY + (
+        "import os\n"
+        f"first = not os.path.exists({flag!r})\n"
+        f"open({flag!r}, 'a').close()\n"
+        "n = 0\n"
+        "for line in sys.stdin:  # blend_probe fake\n"
+        "    rec = json.loads(line); n += 1\n"
+        f"    if first and ({not raise_first} or n == 2):\n"
+        "        " + _SEGV + "\n"
+        "    print('\\n' + json.dumps({'id': rec['id'], 'blend': not (first and n == 1)}), flush=True)\n")]
 CHATTY = [PY, "-c", _READY + (
     "for line in sys.stdin:  # blend_probe fake\n"
     "    rec = json.loads(line)\n"
@@ -64,6 +84,8 @@ def _reset():
         setattr(builder, k, v)
     builder._CACHE = {"feature_sigs": [], "snaps": [], "global_sig": None}
     builder._BLEND_PROBE_CACHE.clear()
+    builder._BLEND_PROBE_CRASHED.clear()
+    builder._BLEND_PROBE_BODY = None
 
 
 class _Spawns:
@@ -220,7 +242,8 @@ def test_a_child_that_dies_at_start_fails_open_after_one_retry():
 
 
 def test_a_child_that_dies_answering_fails_open_without_a_retry():
-    """A crash on the recipe would crash again: retrying costs two more starts for nothing."""
+    """A clean exit on the recipe is the machinery, not the blend: fail open, no
+    retry. (A death by a SIGNAL is a crash, and is the next tests' business.)"""
     _reset()
     try:
         builder._BLEND_PROBE_CHILD_CMD = DIES_ANSWERING
@@ -232,6 +255,63 @@ def test_a_child_that_dies_answering_fails_open_without_a_retry():
     finally:
         _reset()
     print(f"{PASS} a child that dies on the recipe fails open with no retry")
+
+
+def test_a_blend_that_crashes_the_probe_twice_is_refused():
+    """Thomas, 2026-11-23: a blend that kills the kernel in the probe, and again
+    in a fresh probe, is refused in words, never run in the worker; the refusal
+    is remembered, so the next rebuild pays no crash. RED before: a child that
+    died answering failed open and the worker ran the blend itself."""
+    _reset()
+    try:
+        builder._BLEND_PROBE_CHILD_CMD = CRASHES_ANSWERING
+        with _Spawns() as spawns:
+            err, _b, _s, _l = _build(0.10)
+        assert len(err) == 1 and "crashed trying it twice" in err[0]["message"], err
+        assert "would crash the session" in err[0]["message"], err
+        assert spawns.n == 2, f"{spawns.n} starts: expected the first plus one fresh one"
+        builder._CACHE = {"feature_sigs": [], "snaps": [], "global_sig": None}
+        with _Spawns() as again:
+            err, _b, _s, _l = _build(0.10)
+        assert len(err) == 1 and "crashed trying it twice" in err[0]["message"], err
+        assert again.n == 0, "a remembered crash was probed again"
+    finally:
+        _reset()
+    print(f"{PASS} a blend that crashes the probe twice is refused and remembered")
+
+
+def test_one_crash_then_an_answer_builds():
+    """A crash the fresh probe does not repeat was not the blend: it builds."""
+    _reset()
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            builder._BLEND_PROBE_CHILD_CMD = _crash_then_answer(os.path.join(d, "flag"))
+            with _Spawns() as spawns:
+                err, _b, _s, _l = _build(0.10)
+            assert not err, f"one crash refused a blend the fresh probe completed: {err}"
+            assert spawns.n == 2, spawns.n
+        finally:
+            _reset()
+    print(f"{PASS} one crash then an answer builds")
+
+
+def test_a_probe_left_broken_by_a_failed_blend_does_not_blame_the_next():
+    """The open case from fuzz chain c045: a blend RAISES in the probe and leaves
+    it to segfault on the next recipe. The next size (the next feature's probe)
+    is asked again in a fresh probe, which answers, so it builds."""
+    _reset()
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            builder._BLEND_PROBE_CHILD_CMD = _crash_then_answer(os.path.join(d, "flag"), True)
+            with _Spawns() as spawns:
+                err, _b, _s, _l = _build(0.10)
+                assert not err, err
+                err, _b, _s, _l = _build(0.11)
+            assert not err, f"the next blend was blamed for the last one's damage: {err}"
+            assert spawns.n == 2, spawns.n
+        finally:
+            _reset()
+    print(f"{PASS} a probe a failed blend broke does not count against the next blend")
 
 
 def test_a_start_that_never_finishes_fails_open():
@@ -321,15 +401,189 @@ def test_a_long_lived_child_is_recycled():
     print(f"{PASS} the child is replaced after _BLEND_PROBE_RECYCLE answers")
 
 
+class _Shipped:
+    """Record each recipe the asker writes to the child: did it carry the body?"""
+
+    def __enter__(self):
+        self.sent = []
+        self._real = builder._blend_probe_exchange
+        outer = self
+
+        def _recording(child, recipe):
+            outer.sent.append("path" in recipe or "brep" in recipe)
+            return outer._real(child, recipe)
+
+        builder._blend_probe_exchange = _recording
+        return self
+
+    def __exit__(self, *_exc):
+        builder._blend_probe_exchange = self._real
+        return False
+
+
+def test_a_new_size_on_the_same_body_does_not_ship_the_body_again():
+    """Typing larger sizes for one blend probes every value, all on one
+    unchanged body. On Thomas's 14,800-face case each probe wrote a 24 MB BREP
+    line and the child read it back: 4.6 s of an 11 s chamfer edit. The child
+    keeps the body now, so it travels once; a CHANGED body still travels."""
+    _reset()
+    try:
+        sizes = (0.10, 0.15, 0.20)
+        with _Shipped() as shipped:
+            runs = [_build(d) for d in sizes]
+        for d, (err, _b, _s, _l) in zip(sizes, runs):
+            assert not err, f"f4 at {d}: {err}"
+        assert shipped.sent == [True, False, False], (
+            f"recipes carrying the body: {shipped.sent}; the same body was shipped to the "
+            "child again for a new size")
+        assert _probe_entry()[0] == 0.20, "the largest size that passed was not remembered"
+
+        # f3 changed: the body under f4 is a different one, and it must travel.
+        doc = _doc(0.25)
+        doc["features"][2]["distance"] = 0.35
+        with _Shipped() as shipped, contextlib.redirect_stdout(io.StringIO()):
+            _part, err, _bodies = builder.rebuild_cached(doc)
+        assert not err, err
+        assert shipped.sent == [True], f"a changed body was not sent to the child: {shipped.sent}"
+    finally:
+        _reset()
+    print(f"{PASS} three sizes on one body ship it once; a changed body is shipped")
+
+
+def test_a_child_that_lost_the_body_is_sent_it():
+    """The asker only believes the child holds a body. When the child says it
+    does not, the recipe goes again with the body, and the answer is real."""
+    _reset()
+    try:
+        _part, err, bodies = builder.rebuild(_doc())
+        assert not err, err
+        part = bodies[0]["shape"]
+        edges = list(part.edges())[:1]
+        assert builder._probe_blend(part, edges, "chamfer", 0.1)
+        held = builder._BLEND_PROBE_CHILD.held
+        from build123d import Box
+        other = Box(50, 40, 30)
+        other = builder.chamfer(other.edges(), length=1.0)
+        other = builder.chamfer(other.edges()[:20], length=0.2)
+        assert builder._probe_blend(other, list(other.edges())[:1], "chamfer", 0.1)
+        assert builder._BLEND_PROBE_CHILD.held != held, "the child was not sent the second body"
+        builder._BLEND_PROBE_CHILD.held = held  # wrong: the child holds `other` now
+        with _Shipped() as shipped:
+            assert builder._probe_blend(part, edges, "chamfer", 0.2)
+        assert shipped.sent == [False, True], f"recipes carrying the body: {shipped.sent}"
+        key = next(k for k in builder._BLEND_PROBE_CACHE if k[0] == held)
+        assert builder._BLEND_PROBE_CACHE[key][0] == 0.2, "the resent probe's pass was not remembered"
+    finally:
+        _reset()
+    print(f"{PASS} a child that does not hold the body asks for it and gets it")
+
+
+def test_the_probe_names_the_edges_the_child_will_list():
+    """_probe_body indexes edges through a TopTools map; the child picks them
+    from its own edges() list. Both must enumerate the same edges in the same
+    order (first occurrence by IsSame, degenerate edges left out), or the probe
+    tests a blend on a different edge than the worker is about to build."""
+    from build123d import Box, Cone, Sphere, Torus, fillet as _fillet
+
+    _part, err, bodies = builder.rebuild(_doc())
+    assert not err, err
+    shapes = {"sphere": Sphere(5), "cone": Cone(5, 0, 8), "torus": Torus(5, 1),
+              "filleted box": _fillet(Box(10, 10, 10).edges(), 1), "fixture": bodies[0]["shape"]}
+    for name, shape in shapes.items():
+        builder._BLEND_PROBE_BODY = None
+        _brep, _digest, emap, pos = builder._probe_body(shape)
+        listed = list(shape.edges())
+        named = [pos[emap.FindIndex(e.wrapped)] for e in listed]
+        assert named == list(range(len(listed))), f"{name}: edge indices differ from edges(): {named[:10]}"
+        assert sum(p is not None for p in pos) == len(listed), f"{name}: a degenerate edge got an index"
+        # ...and the child's copy, read back from the binary file, lists the
+        # same edges in the same order (what an index into it relies on)
+        back = builder._probe_read_body(_brep)
+        mid = lambda es: [tuple(round(c, 6) for c in tuple(e.center())) for e in es]
+        assert mid(back.edges()) == mid(listed), f"{name}: the child's copy lists its edges in another order"
+    builder._BLEND_PROBE_BODY = None
+    print(f"{PASS} the probe's edge indices are the child's edges() positions")
+
+
+def test_the_child_runs_the_kernel_and_leaves_the_result_check_alone():
+    """The child skips build123d's whole-body check of the RESULT (its verdict
+    does not depend on it), and nothing else may lose that check."""
+    import inspect
+    from build123d.topology.shape_core import Shape
+
+    saved = inspect.getattr_static(Shape, "is_valid")
+    try:
+        _part, err, bodies = builder.rebuild(_doc())
+        assert not err, err
+        builder._BLEND_PROBE_BODY = None
+        path, _digest, _emap, _pos = builder._probe_body(bodies[0]["shape"])
+        ok = builder._blend_probe_run({"key": "k", "path": path, "idxs": [0], "kind": "fillet", "size": 0.2})
+        assert ok is True, "a plain fillet did not run in the probe"
+        assert builder._blend_probe_run({"key": "k", "idxs": [0], "kind": "fillet", "size": 500}) is False, \
+            "an impossible fillet on the held body did not come back as raised"
+        assert builder._blend_probe_run({"key": "other", "idxs": [0], "kind": "fillet", "size": 0.2}) is None, \
+            "a recipe for a body the child does not hold was answered"
+        assert inspect.getattr_static(Shape, "is_valid") is saved, "the result check was not put back"
+    finally:
+        Shape.is_valid = saved
+        builder._BLEND_PROBE_HELD = None
+        builder._BLEND_PROBE_BODY = None
+    print(f"{PASS} the child answers on its held body and restores the result check")
+
+
+def test_the_workers_result_check_runs_parallel_with_the_same_verdict():
+    """Every fillet and chamfer ends with build123d's `Shape.is_valid`. It asks
+    for a parallel check, but through SetParallel(True) AFTER the constructor
+    has already run the whole analysis serially: 2.9 s of a chamfer on the
+    14,800-face phone case. `occt_smp.configure()`, which every worker runs,
+    makes it construct the analyzer parallel (2.0 s there). The verdict must
+    not move: a valid solid and a self-intersecting face."""
+    from unittest import mock
+
+    import occt_smp
+    import OCP.BRepCheck as brepcheck
+    from build123d import Box, Face
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+    from OCP.gp import gp_Pnt
+
+    occt_smp.configure()
+    bow = BRepBuilderAPI_MakePolygon(gp_Pnt(0, 0, 0), gp_Pnt(10, 10, 0), gp_Pnt(10, 0, 0),
+                                     gp_Pnt(0, 10, 0), True)
+    shapes = {"box": (Box(10, 20, 30), True),
+              "bow-tie face": (Face(BRepBuilderAPI_MakeFace(bow.Wire(), True).Face()), False)}
+    real = brepcheck.BRepCheck_Analyzer
+    calls = []
+
+    def recording(*a):
+        calls.append(a[1:])
+        return real(*a)
+
+    with mock.patch.object(brepcheck, "BRepCheck_Analyzer", recording):
+        for name, (shape, want) in shapes.items():
+            assert shape.is_valid is want, f"{name}: is_valid says {not want}"
+            assert real(shape.wrapped).IsValid() is want, f"{name}: the serial check disagrees"
+    assert calls == [(True, True), (True, True)], \
+        f"Shape.is_valid did not build a parallel analyzer: constructor flags {calls}"
+    print(f"{PASS} Shape.is_valid checks in parallel, same verdict on a valid and an invalid shape")
+
+
 if __name__ == "__main__":
     print("blend probe: one warm child")
     test_a_drag_on_a_many_edge_body_starts_one_interpreter()
     test_a_probe_that_never_answers_still_refuses_and_is_killed()
     test_a_child_that_dies_at_start_fails_open_after_one_retry()
     test_a_child_that_dies_answering_fails_open_without_a_retry()
+    test_a_blend_that_crashes_the_probe_twice_is_refused()
+    test_one_crash_then_an_answer_builds()
+    test_a_probe_left_broken_by_a_failed_blend_does_not_blame_the_next()
     test_a_start_that_never_finishes_fails_open()
     test_chatter_on_the_childs_stdout_is_not_an_answer()
     test_a_stale_reply_never_answers_a_later_recipe()
     test_an_idle_child_exits_and_the_next_probe_starts_another()
     test_a_long_lived_child_is_recycled()
+    test_a_new_size_on_the_same_body_does_not_ship_the_body_again()
+    test_a_child_that_lost_the_body_is_sent_it()
+    test_the_probe_names_the_edges_the_child_will_list()
+    test_the_child_runs_the_kernel_and_leaves_the_result_check_alone()
+    test_the_workers_result_check_runs_parallel_with_the_same_verdict()
     print("all blend probe tests passed")

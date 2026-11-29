@@ -210,6 +210,13 @@ sectioned, textured, and used as sketch planes instead of arriving as a triangle
 Mesh formats are cleaned up on the way in, and STEP is canonicalized so its faces come
 back in a form the selectors can address.
 
+A mesh import keeps a copy of its file inside the document (up to 48 MB) and remembers
+which version of the importer made it. While it is being recognised, the bare mesh is on
+screen at once, and importing the same file again is instant. When the importer gets
+better, right-click the import on the timeline and choose Update Import from Source: the
+import is rebuilt from that copy, every later feature is shown before and after, and
+nothing changes until you apply it, as one step you can undo.
+
 A STEP file holding an assembly keeps its structure. The Browser shows the tree the
 originating CAD system wrote: subassemblies as collapsible groups, parts named as the
 file names them, and one entry per solid so a product like "M3 Nut (x20)" stays a single

@@ -29,6 +29,10 @@ export interface EdgeFingerprint {
   // the reference with no error anywhere.
   radius_rank?: number;
   radius_group?: number;
+  // The faces the edge bounds: a plane's outward normal, or the surface kind of
+  // anything curved. It is what tells a plate's top edge from its bottom edge
+  // once the plate gets thicker (geom_select._edge_adj).
+  adj?: (Vec3 | string)[];
 }
 export interface FaceFingerprint {
   centroid: Vec3; // area centroid, world mm
@@ -378,12 +382,19 @@ export type SketchConstraint =
   // 0..3 for a RECTANGLE CORNER (rectCorners CCW order), the same `p` semantics
   // p2pDistance and `fix` use. One convention for a corner, in every constraint
   // that names a point: sketchSolve's endpointPoint and dimPoint both resolve it.
-  | { type: "coincident"; e1: string; p1: number; e2: string; p2: number }
+  //
+  // `snap: true` on a coincident, midpoint or pointOn: a click's SNAP made it
+  // while drawing (SketchMode.emitSnapCoincidences), not the user one by one.
+  // Only these are ever offered for removal when a typed dimension is refused
+  // (dimConflict.snapsInTheWay). Absent on every join made before the flag
+  // existed, and on every join the constraint tool or menu adds: those are
+  // never offered. An older build ignores it.
+  | { type: "coincident"; e1: string; p1: number; e2: string; p2: number; snap?: true }
   // concentric: two circles/arcs share a center
   | { type: "concentric"; c1: string; c2: string }
   // midpoint: a point (`e`/`p`, same semantics as coincident) sits at the
   // midpoint of a line operand (`line` may be a rect edge)
-  | { type: "midpoint"; e: string; p: number; line: string }
+  | { type: "midpoint"; e: string; p: number; line: string; snap?: true }
   // pointOn: a point (`e`/`p`, same semantics as coincident) lies ON a curve.
   // `curve` is a line operand (a line, a projected line, an origin axis, a
   // rect edge `R~k`, or a polygon's or slot's side or a slot's axis, see the
@@ -398,7 +409,7 @@ export type SketchConstraint =
   // never` default) and no glyph draws, so the point just stops being held
   // there. Nothing throws. One on a rectangle's, polygon's or slot's side
   // makes the document format v6 (migrate.savedVersion).
-  | { type: "pointOn"; e: string; p: number; curve: string }
+  | { type: "pointOn"; e: string; p: number; curve: string; snap?: true }
   // symmetric: two points (same semantics as coincident) mirror across a line
   // operand (the symmetry axis; may be a rect edge)
   | { type: "symmetric"; e1: string; p1: number; e2: string; p2: number; line: string }
@@ -734,8 +745,10 @@ export type Feature =
   // `upToOffset` shifts where the extrude stops. It is measured ALONG THE EXTRUDE
   // DIRECTION (the source face normal), NOT along the target's normal: positive =
   // past the target, negative = stop short. It applies to a face target and a
-  // plane target alike.
-  | { id: string; type: "press-pull"; face: Selector | Selector[]; distance: Num; operation: "join" | "cut"; body?: string; upTo?: Selector; upToPlane?: string; upToOffset?: Num }
+  // plane target alike. `upToLevelOk` / `upToLevelSeen` are store stamps (no undo):
+  // built clean once (a level target is then amber, not red) / the amber "already
+  // level" note was shown once (later level rebuilds are silent).
+  | { id: string; type: "press-pull"; face: Selector | Selector[]; distance: Num; operation: "join" | "cut"; body?: string; upTo?: Selector; upToPlane?: string; upToOffset?: Num; upToLevelOk?: boolean; upToLevelSeen?: boolean }
   | { id: string; type: "deleteFace"; face: Selector | Selector[]; body?: string }
   // `plane`: a base plane, or a datumPlane feature id (GH #64), resolved where
   // the mirror runs so it follows the plane. A datum not built by then makes the
@@ -837,6 +850,11 @@ export type Feature =
       // of becoming an inside-out body of its own. Absent on imports saved
       // before, which keep their old split so no later body id moves.
       keepCavities?: true;
+      // Set only by the sidecar's crash retry (the first try at the mesh took
+      // the geometry engine down after reading it): every rebuild explodes the
+      // bodies WITHOUT merging their faces, so it cannot rerun the call that
+      // crashed. Load-bearing like keepCavities; absent everywhere else.
+      noUnify?: true;
       // explode:false keeps a multi-solid payload as ONE body (large imported
       // assemblies: divides body count by solids-per-import). Absent/true =
       // historical one-body-per-solid behavior.
@@ -862,6 +880,16 @@ export type Feature =
       // would delete the small pieces of an assembly that document kept whole.
       nodes?: { name: string; parent: number | null; color?: string }[];
       parts?: { node: number; faces: number; intact?: boolean }[];
+      // Provenance (sidecar/import_source.py), set on every import made from
+      // now on and absent on every older one, which rebuilds exactly as it
+      // did. `sourceHash` is the sha256 of the file's bytes; `importerVersion`
+      // the importer that made `geom` (an older one OFFERS "Update import from
+      // source", src/io/importUpdate.ts); `sourceEmbedded` says a copy of the
+      // file rides in the .sindri (container.rs `source/`), so the update works
+      // on a machine that never had the file. Never read by a rebuild.
+      sourceHash?: string;
+      importerVersion?: number;
+      sourceEmbedded?: true;
     }
   // Cut a body by a plane. keep=top/bottom keeps one side; keep=both splits it
   // into separate bodies. `body` targets a specific body (default: the active one);
@@ -1179,6 +1207,7 @@ export type GeomErrorCode =
   | "timedOut"
   | "stalled"
   | "kernelCrashed"
+  | "featureCrashed"
   | "stoppedByOther"
   | "engineUnavailable"
   | "replyTooLarge"
@@ -1268,6 +1297,10 @@ export interface ResolveDiag {
   confidence: number; // 0..1 — margin to the runner-up candidate (1 = lone clear winner)
   lossy: boolean; // a marginal / drift-path match was taken (or a feature was skipped)
   reason?: string;
+  /** upToLevel only: the note was already said for this target (the store's
+   *  `upToLevelSeen` stamp), so the sidecar sends it without a `reason` and it
+   *  lights no chip or toast. Still in the reply so an agent sees the no-op. */
+  acknowledged?: boolean;
   /** Machine-readable classification; prefer this over matching `reason`. */
   code?: GeomErrorCode;
   /** A `{body}` slot in `reason` is filled from these, exactly as for a
@@ -1423,11 +1456,72 @@ export interface RebuildResult {
   // the store lands them via a derived, no-undo commit — see
   // DocumentStore.commitProjectionRefresh.
   projectionUpdates?: ProjectionUpdate[];
+  /** by:"nearest" picks (and up-to targets) this CLEAN build bound unambiguously,
+   *  each with the by:"match" fingerprint of what it bound. The store lands them
+   *  through a derived, no-undo commit (DocumentStore.applySelectorUpgrades).
+   *  `field` + `index` (lists only) locate the selector in feature `feature`;
+   *  `point` is the pick the sidecar built from, so a selector the user has
+   *  since re-picked is left alone. `body` is the body the fingerprint was taken
+   *  from (up-to targets only). */
+  selectorUpgrades?: (SelectorUpgrade | RegionPointRefresh)[];
+}
+
+/** An extrude's stored region point that the build replaced: the area was named
+ *  by its sketch entities alone (one cell), so the point was only a stale
+ *  tie-break, and `to` is that cell's interior now. Written over `old` (the point
+ *  as built) only, no undo step, so the regionRebound note shows on at most one
+ *  build (the reply that offers this leaves it out). */
+export interface RegionPointRefresh {
+  feature: string;
+  field: "regions" | "region";
+  /** `regions` only */
+  index?: number;
+  kind: "region";
+  refresh: true;
+  old: [number, number, number];
+  to: [number, number, number];
+}
+
+export interface SelectorUpgrade {
+  feature: string;
+  field: "face" | "faces" | "edges" | "upTo";
+  index?: number;
+  /** the pick the sidecar built from (a nearest upgrade only) */
+  point?: [number, number, number];
+  kind: "face" | "edge";
+  fp: FaceFingerprint | EdgeFingerprint;
+  body?: string;
+  /** a REFRESH: the selector is already by:"match", resolved marginally to one
+   *  clear winner; `fp` is what it bound and `old` the fingerprint it was built
+   *  from (a selector since changed is left alone). */
+  refresh?: boolean;
+  old?: FaceFingerprint | EdgeFingerprint;
 }
 
 export type RebuildReply =
   | { ok: true; result: RebuildResult }
   | { ok: false; error: FeatureError };
+
+/** One row of "Update import from source"'s comparison (sidecar
+ *  import_update.py): what the import and each feature after it left behind,
+ *  built as it is (`before`) and with the updated import (`after`). */
+export interface ImportCompareState {
+  bodies: number;
+  faces: number;
+  volume: number;
+  // faces whose last modifier is this feature (the build's face ownership)
+  owned: number;
+  error: { message: string; code?: string } | null;
+  // low-confidence reference resolutions this feature logged
+  shaky: number;
+}
+export interface ImportCompareRow {
+  id: string;
+  type: string;
+  before: ImportCompareState;
+  after: ImportCompareState;
+  verdict: "same" | "changed" | "broken" | "fixed";
+}
 
 export type ExportFormat = "step" | "stl" | "3mf" | "glb";
 
@@ -1488,6 +1582,30 @@ export type ImportReply =
       triangles?: number;
       // copied onto the import feature; see `keepCavities` there
       keepCavities?: true;
+      // copied onto the import feature; see `noUnify` there
+      noUnify?: true;
+      // The import gate's record of a MESH import (sidecar import_gate.py, M2):
+      // which rung shipped ("R2" fit/plain/unified/replane, "R3" raw, "R4" the
+      // reference scan), what it measured, and every refused attempt. Import
+      // time only, never persisted. describeImportCheck() in src/io/files.ts
+      // reads `flipped` and `recognise`.
+      importCheck?: ImportCheck;
+      // How far off the mesh the refused fit was, in mm, when a distance check
+      // turned the fit down and the flat faces shipped instead (fitSkipped
+      // "offMesh"). Absent otherwise.
+      fitOffMm?: number;
+      // Provenance, copied onto the feature (see the `import` feature above).
+      // `sourceNotEmbedded`: the file is past the embed cap, so only its hash
+      // and path are kept. `cached`: this reply came from the result cache.
+      // `from` / `sourceChanged`: a reimport's source, and whether the file at
+      // the path no longer holds the bytes the import recorded.
+      sourceHash?: string;
+      importerVersion?: number;
+      sourceEmbedded?: true;
+      sourceNotEmbedded?: { bytes: number; limit: number };
+      cached?: true;
+      from?: "embedded" | "path";
+      sourceChanged?: true;
       reference?: {
         why: string;
         triangles?: number;
@@ -1497,10 +1615,36 @@ export type ImportReply =
         bodyIndex?: number;
         bodyCount?: number;
         directions?: number;
+        // why "failedCheck": the check that refused the last attempt
+        item?: string | null;
+        code?: string | null;
+        dVertMax?: number;
       } }
   // `cancelled` = the user stopped it. Distinct from a failure so the UI can
   // dismiss quietly instead of showing an error the user already knows about.
   | { ok: false; cancelled?: boolean; message: string };
+
+/** One mesh import's gate record (`importCheck` on the import reply). */
+export interface ImportCheck {
+  rung: string;
+  step?: string;
+  bV?: number | null;
+  D?: number | null;
+  gateSecondsTotal?: number;
+  // closed shells of the mesh that were inside out and were turned outward
+  flipped?: number;
+  // false only on the crash retry (no surface recognition, no face merge)
+  recognise?: boolean;
+  // through-cuts the profile pass rebuilt as exact outlines, and their arcs
+  profiles?: number;
+  profileArcs?: number;
+  item?: string | null;
+  code?: string | null;
+  metrics?: Record<string, unknown>;
+  attempts?: { rung: string; step: string; pass: boolean; item?: string | null; code?: string | null;
+               dVertMax?: number | null; seconds?: number | null }[];
+  bodies?: { bV?: number; codes?: string[] }[];
+}
 
 /** What the sidecar's `insertDocument` sends back (Insert > Part from File):
  *  the same embeddable payload an assembly import produces, one part per

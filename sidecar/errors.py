@@ -58,6 +58,7 @@ SPLIT_NO_PLANE = "splitNoPlane"              # the plane it cuts along is not th
 MIRROR_NO_PLANE = "mirrorNoPlane"            # the plane a body Mirror reflects across is not there at this point in the timeline
 SPLIT_FACE_GONE = "splitFaceGone"           # the face its plane is anchored to belongs to a body not there
 SPLIT_CRASHED = "splitCrashed"              # the worker died while a split was cutting
+FEATURE_CRASHED = "featureCrashed"          # the worker died building this feature; the build was rerun without it
 SPLIT_NO_BODY = "splitNoBody"               # none of the bodies it names exists at its place in the timeline
 SPLIT_LEGACY_FAILED = "splitLegacyFailed"   # a split saved by an older version, whose way of cutting fails on {body}
 # Split warnings (diagnostics on a split that DID change something):
@@ -91,8 +92,12 @@ JOIN_ONLY_HIDDEN = "joinOnlyHidden"         # a Join added a new body instead of
 # Join warning (a Combine join, or a join-mode extrude/revolve/sweep/loft/thicken):
 JOIN_PIECES_LEFT_OUT = "joinPiecesLeftOut"  # `count` pieces going into the join do not touch {body} and were left out (the debris rule)
 JOIN_PIECES_APART = "joinPiecesApart"  # `count` pieces of a `joinTouchingOnly` join do not touch the rest of {body} and stay in it as pieces of their own
+# Extrude warning (advisory, amber):
+REGION_REBOUND = "regionRebound"            # an extrude's region ids name a cell that does not hold its stored point (advisory)
 # Fillet/chamfer error (the feature changed nothing, so it is red):
+UP_TO_LEVEL = "upToLevel"  # warning: an up-to target is already level with the face (kept as satisfied, rebuild only)
 BLEND_CORNER_TAKEN = "blendCornerTaken"  # an edge runs into a corner the earlier fillet/chamfer `feature_ref` already shaped
+BLEND_EDGE_NOT_TWO_FACES = "blendEdgeNotTwoFaces"  # a picked edge is where more (or fewer) than two faces of the body meet; refused before the kernel is asked
 
 ALL = frozenset({
     AMBIGUOUS_REFERENCE, REFERENCE_NOT_FOUND, CANCELLED, TIMED_OUT, STALLED,
@@ -100,14 +105,41 @@ ALL = frozenset({
     UNKNOWN_OP, BAD_REQUEST, EXPECT_FAILED, BUDGET_EXHAUSTED, MATCH_IMPLAUSIBLE,
     PLANE_TILTED, SEALED_VOID, CLEAN_UP_FITTED, FONT_MISSING_GLYPHS,
     FONT_UNUSABLE, SPLIT_MISSED, SPLIT_ON_FACE, SPLIT_DAMAGED, SPLIT_MISSED_ALL,
-    SPLIT_DAMAGED_ALL, SPLIT_FAILED, SPLIT_NO_PLANE, SPLIT_CRASHED, SPLIT_SEPARATED,
+    SPLIT_DAMAGED_ALL, SPLIT_FAILED, SPLIT_NO_PLANE, SPLIT_CRASHED, FEATURE_CRASHED, SPLIT_SEPARATED,
     SPLIT_SEPARATED_KEPT, SPLIT_DAMAGED_PARTS, SPLIT_NO_BODY, SPLIT_LEGACY_FAILED,
     SPLIT_BODIES_GONE, SPLIT_LEGACY_VOLUME, SPLIT_DAMAGED_ALL_MORE, SPLIT_FACE_GONE,
     MERGE_NOTHING, MERGE_NOTHING_APART, MERGE_NO_SOLID, MERGE_ALL_DAMAGED, MERGE_FAILED, MERGE_NO_BODY,
     MERGE_DROPPED_SURFACES, MERGE_DAMAGED_LEFT_OUT, MERGE_SEPARATE_PIECES,
     SEPARATE_DROPPED_SURFACES, SEPARATE_DROPPED_FACES, CUT_ONLY_HIDDEN, CUT_LOST_PROJECTION,
     JOIN_ONLY_HIDDEN, JOIN_PIECES_LEFT_OUT, JOIN_PIECES_APART, INSERT_NOTHING_BUILT, INSERT_NO_BODIES,
-    BLEND_CORNER_TAKEN, MIRROR_NO_PLANE,
+    BLEND_CORNER_TAKEN, BLEND_EDGE_NOT_TWO_FACES, MIRROR_NO_PLANE, UP_TO_LEVEL, REGION_REBOUND,
+})
+
+# --- import result gate (import_gate.py) --------------------------------------
+# NOT feature errors and not in ALL: an import whose every rung the gate refused
+# lands as a reference scan, and its `reference.code` names the item that
+# refused the last attempt. The app words each one as the end of "...exactly:
+# {reason}." (`file.import.check.<code>` in en.json; test_error_codes.py holds
+# that every code has its key).
+CHECK_INVALID = "checkInvalid"                # G1 / G8 (e): the kernel's own check failed
+CHECK_SLIT = "checkSlit"                      # G2: a merged flat face folded back on itself
+CHECK_POINT_LOOP = "checkPointLoop"           # G3a: an edge inside its own vertex
+CHECK_OFF_MESH = "checkOffMesh"               # G4: a mesh vertex too far from the result
+CHECK_FACET_OFF = "checkFacetOff"             # G5: a facet's interior on the wrong side of its face
+CHECK_SURFACE_OFF = "checkSurfaceOff"         # G6: a point of the result away from the mesh
+CHECK_LOOSE_TOLERANCE = "checkLooseTolerance" # G7: an edge or vertex tolerance over 0.1 mm
+CHECK_OPENED = "checkOpened"                  # G8: free or non-manifold edges the mesh does not have
+CHECK_LOST_PART = "checkLostPart"             # G8: a closed part of the mesh is missing
+CHECK_EMPTY_SOLID = "checkEmptySolid"         # G8: a closed shell enclosing (almost) nothing
+CHECK_INSIDE_OUT = "checkInsideOut"           # G8: a solid of negative volume
+CHECK_INSIDE_OUTSIDE = "checkInsideOutside"   # G9: winding numbers disagree away from the surface
+CHECK_VOLUME = "checkVolume"                  # G10: volume off by more than the facets allow
+CHECK_ERROR = "checkError"                    # the gate itself raised (a refused attempt, never a pass)
+
+IMPORT_CHECK = frozenset({
+    CHECK_INVALID, CHECK_SLIT, CHECK_POINT_LOOP, CHECK_OFF_MESH, CHECK_FACET_OFF,
+    CHECK_SURFACE_OFF, CHECK_LOOSE_TOLERANCE, CHECK_OPENED, CHECK_LOST_PART,
+    CHECK_EMPTY_SOLID, CHECK_INSIDE_OUT, CHECK_INSIDE_OUTSIDE, CHECK_VOLUME, CHECK_ERROR,
 })
 
 # --- the body slot -----------------------------------------------------------

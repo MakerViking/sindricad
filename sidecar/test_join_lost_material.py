@@ -55,11 +55,11 @@ class _EmptyFuse:
     def __enter__(self):
         self.real = builder._serial_bool
 
-        def fake(base, tool, kind):
+        def fake(base, tool, kind, **kw):
             if kind == "fuse":
                 from build123d import Compound
                 return Compound([])
-            return self.real(base, tool, kind)
+            return self.real(base, tool, kind, **kw)
 
         builder._serial_bool = fake
         return self
@@ -97,43 +97,77 @@ def test_a_real_join_still_joins():
     print(f"{PASS} an ordinary Join still merges: vol 1800")
 
 
-def test_a_tidy_up_that_throws_half_way_leaves_the_input_body_alone():
-    """RED before the fix: the input box's edges came back with the tolerance the
-    failed tidy-up wrote into them."""
+class _ThrowingUnify:
+    """ShapeUpgrade_UnifySameDomain as field report 995a4717 met it: it rewrites
+    the edges it was handed (tolerance 0.5 into every one), then throws."""
+
+    def __init__(self, shape, *a):
+        self.shape = shape
+
+    def AllowInternalEdges(self, *a):
+        pass
+
+    def KeepShapes(self, *a):  # the tidy-up keeps what the boolean did not touch
+        pass
+
+    def Build(self):
+        from OCP.BRep import BRep_Builder
+        from OCP.TopExp import TopExp_Explorer
+        from OCP.TopAbs import TopAbs_EDGE
+        from OCP.TopoDS import TopoDS
+        ex = TopExp_Explorer(self.shape, TopAbs_EDGE)
+        while ex.More():
+            BRep_Builder().UpdateEdge(TopoDS.Edge_s(ex.Current()), 0.5)
+            ex.Next()
+        raise RuntimeError("Courbes non jointives")
+
+
+def _cut_with_a_throwing_tidy_up(cut):
     import OCP.ShapeUpgrade as su
-    from OCP.BRep import BRep_Builder, BRep_Tool
+    from OCP.BRep import BRep_Tool
     from build123d import Box, Pos
 
     real = su.ShapeUpgrade_UnifySameDomain
-
-    class Throws:
-        def __init__(self, shape, *a):
-            self.shape = shape
-
-        def AllowInternalEdges(self, *a):
-            pass
-
-        def Build(self):
-            from OCP.TopExp import TopExp_Explorer
-            from OCP.TopAbs import TopAbs_EDGE
-            from OCP.TopoDS import TopoDS
-            ex = TopExp_Explorer(self.shape, TopAbs_EDGE)
-            while ex.More():
-                BRep_Builder().UpdateEdge(TopoDS.Edge_s(ex.Current()), 0.5)
-                ex.Next()
-            raise RuntimeError("Courbes non jointives")
-
     base = Box(10, 10, 10)
     tool = Pos(8, 0, 0) * Box(10, 2, 2)
-    su.ShapeUpgrade_UnifySameDomain = Throws
+    su.ShapeUpgrade_UnifySameDomain = _ThrowingUnify
     try:
-        out = builder._serial_bool(builder._as_compound(base), builder._as_compound(tool), "cut")
+        out = cut(base, tool)
     finally:
         su.ShapeUpgrade_UnifySameDomain = real
     worst = max(BRep_Tool.Tolerance_s(e.wrapped) for e in base.edges())
+    return out, worst
+
+
+def test_a_tidy_up_that_throws_half_way_leaves_the_input_body_alone():
+    """RED before the fix: the input box's edges came back with the tolerance the
+    failed tidy-up wrote into them."""
+    out, worst = _cut_with_a_throwing_tidy_up(
+        lambda base, tool: builder._serial_bool(builder._as_compound(base),
+                                                builder._as_compound(tool), "cut"))
     assert worst < 1e-3, f"the failed tidy-up rewrote the INPUT body's edges: tol {worst}"
     assert out.volume > 0 and abs(out.volume - (1000 - 2 * 2 * 2)) < 1e-6, out.volume
     print(f"{PASS} a tidy-up that throws leaves the input body untouched (tol {worst:.0e})")
+
+
+def test_a_press_pull_tidy_up_that_throws_leaves_the_input_body_alone():
+    """The same through `_tidied_bool`, the boolean Press/Pull, Mirror, closed
+    Shell and pattern cells run. RED before the fix (2026-11-22 review): the
+    input box's worst edge tolerance came back 0.5, with the cut handed on."""
+    out, worst = _cut_with_a_throwing_tidy_up(
+        lambda base, tool: builder._tidied_bool(base, tool, "cut"))
+    assert worst < 1e-3, f"the failed tidy-up rewrote the INPUT body's edges: tol {worst}"
+    assert out.volume > 0 and abs(out.volume - (1000 - 2 * 2 * 2)) < 1e-6, out.volume
+    # And the real Press/Pull on a box: push the top down 2 mm.
+    from build123d import Box
+    from OCP.BRep import BRep_Tool
+    box = Box(10, 10, 10)
+    top = max(box.faces(), key=lambda f: f.center().Z)
+    out, _ = _cut_with_a_throwing_tidy_up(lambda base, tool: builder._press_pull(box, top, -2))
+    worst_box = max(BRep_Tool.Tolerance_s(e.wrapped) for e in box.edges())
+    assert worst_box < 1e-3, f"the press/pull's failed tidy-up rewrote the body's edges: tol {worst_box}"
+    assert abs(out.volume - 800) < 1e-6, out.volume
+    print(f"{PASS} a Press/Pull tidy-up that throws leaves the input body untouched (tol {worst:.0e})")
 
 
 if __name__ == "__main__":
@@ -141,4 +175,5 @@ if __name__ == "__main__":
     test_an_extrude_join_that_comes_back_empty_fails_and_keeps_the_body()
     test_a_real_join_still_joins()
     test_a_tidy_up_that_throws_half_way_leaves_the_input_body_alone()
+    test_a_press_pull_tidy_up_that_throws_leaves_the_input_body_alone()
     print("\nall join lost-material tests passed")

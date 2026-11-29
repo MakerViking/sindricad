@@ -37,6 +37,10 @@
 //! geom/<hash>.bbrep    DEFLATE — binary OCCT BinTools; the NAME is the hash
 //! mesh/<key>.bin       DEFLATE(1) — packed f32/u32; optional by design, a
 //!                      reader that skips this section is still correct
+//! source/<sha256>.<fmt> DEFLATE — the mesh file an import was read from, so
+//!                      "Update import from source" works on any machine.
+//!                      Optional like meshes: a reader that skips it (every
+//!                      build before this section existed) is still correct
 //! ```
 
 use std::collections::BTreeMap;
@@ -86,6 +90,31 @@ pub struct MeshRow {
     pub bytes: u64,
 }
 
+/// One embedded import source (sidecar/import_source.py). Keyed by the sha256
+/// of the FILE, not the blob store's blake2b-128: it names a file a person may
+/// hold and check with any tool, and it is the `sourceHash` the import feature
+/// records.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SourceRow {
+    pub entry: String,
+    pub hash: String,
+    pub format: String,
+    pub bytes: u64,
+}
+
+/// The formats a source may carry. The readers pick a format by file suffix, so
+/// the suffix is kept, and it lands in a filename, so it is checked against this
+/// list rather than trusted.
+const SOURCE_FORMATS: [&str; 4] = ["stl", "3mf", "obj", "glb"];
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+fn is_source_format(f: &str) -> bool {
+    SOURCE_FORMATS.contains(&f)
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Manifest {
     pub container: u32,
@@ -97,6 +126,10 @@ pub struct Manifest {
     pub blobs: Vec<BlobRow>,
     #[serde(default)]
     pub meshes: Vec<MeshRow>,
+    /// Absent in every container written before import sources existed; serde
+    /// ignores the key in an older reader, so old and new open each other.
+    #[serde(default)]
+    pub sources: Vec<SourceRow>,
 }
 
 /// The durable blob store: content-addressed geometry, one file per hash.
@@ -138,6 +171,20 @@ pub fn mesh_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .app_data_dir()
         .map_err(|e| e.to_string())?
         .join("meshes");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+/// The import source store (sidecar/import_source.py `source_root`):
+/// `<app data>/sources`, the sibling of `blob_dir`, which is how the sidecar
+/// finds it from `SINDRI_BLOB_DIR` alone.
+pub fn source_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("sources");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -225,12 +272,28 @@ pub fn write_container(
     mesh_paths: &BTreeMap<String, PathBuf>,
     app: &str,
 ) -> Result<Manifest, String> {
+    write_container_with_sources(dest, document_json, blob_paths, mesh_paths, &BTreeMap::new(), app)
+}
+
+/// `write_container`, also carrying import sources: `source_paths` maps a
+/// sha256 to (format, a readable path holding exactly those bytes). Rows with
+/// an unsafe hash or format, or whose file has vanished, are skipped: a source
+/// is optional, and a save must never fail over one.
+pub fn write_container_with_sources(
+    dest: &Path,
+    document_json: &str,
+    blob_paths: &BTreeMap<String, PathBuf>,
+    mesh_paths: &BTreeMap<String, PathBuf>,
+    source_paths: &BTreeMap<String, (String, PathBuf)>,
+    app: &str,
+) -> Result<Manifest, String> {
     let mut manifest = Manifest {
         container: CONTAINER_VERSION,
         hash_alg: HASH_ALG.to_string(),
         app: app.to_string(),
         blobs: Vec::new(),
         meshes: Vec::new(),
+        sources: Vec::new(),
     };
     for (h, src) in blob_paths {
         let bytes = std::fs::metadata(src)
@@ -250,6 +313,21 @@ pub fn write_container(
         manifest.meshes.push(MeshRow {
             entry: format!("mesh/{k}.bin"),
             key: k.clone(),
+            bytes,
+        });
+    }
+    for (h, (fmt, src)) in source_paths {
+        if !is_sha256_hex(h) || !is_source_format(fmt) {
+            continue;
+        }
+        let bytes = match std::fs::metadata(src) {
+            Ok(m) => m.len(),
+            Err(_) => continue,
+        };
+        manifest.sources.push(SourceRow {
+            entry: format!("source/{h}.{fmt}"),
+            hash: h.clone(),
+            format: fmt.clone(),
             bytes,
         });
     }
@@ -292,6 +370,10 @@ pub fn write_container(
         for row in &manifest.meshes {
             z.start_file(&row.entry, deflated_fast).map_err(|e| e.to_string())?;
             copy_into(&mut z, &mesh_paths[&row.key])?;
+        }
+        for row in &manifest.sources {
+            z.start_file(&row.entry, deflated).map_err(|e| e.to_string())?;
+            copy_into(&mut z, &source_paths[&row.hash].1)?;
         }
 
         let mut file = z.finish().map_err(|e| e.to_string())?;
@@ -383,6 +465,20 @@ pub fn read_container(
     blob_dir: &Path,
     mesh_dir: Option<&Path>,
 ) -> Result<(String, Manifest), String> {
+    read_container_with_sources(path, blob_dir, mesh_dir, None)
+}
+
+/// `read_container`, also extracting import sources into `source_dir`. Each
+/// one is published only if its bytes hash (sha256) to the name the manifest
+/// gives it; a mismatched, missing or unsafely named source is dropped, never
+/// an error: the document is whole without it, and "Update import from
+/// source" then falls back to the path.
+pub fn read_container_with_sources(
+    path: &Path,
+    blob_dir: &Path,
+    mesh_dir: Option<&Path>,
+    source_dir: Option<&Path>,
+) -> Result<(String, Manifest), String> {
     let manifest = read_manifest(path)?;
     std::fs::create_dir_all(blob_dir).map_err(|e| e.to_string())?;
     if let Some(d) = mesh_dir {
@@ -417,7 +513,64 @@ pub fn read_container(
         }
     }
 
+    if let Some(dir) = source_dir {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        for row in &manifest.sources {
+            if !is_sha256_hex(&row.hash) || !is_source_format(&row.format) {
+                continue;
+            }
+            let dest = dir.join(format!("{}.{}", row.hash, row.format));
+            if dest.exists() {
+                continue; // same hash => same bytes
+            }
+            let _ = extract_sha256(&mut z, &row.entry, &row.hash, &dest, dir);
+        }
+    }
+
     Ok((document_json, manifest))
+}
+
+/// Stream one entry to `final_path`, publishing it only if its sha256 is
+/// `want`. Nothing is left behind on any failure.
+fn extract_sha256(
+    z: &mut zip::ZipArchive<File>,
+    entry: &str,
+    want: &str,
+    final_path: &Path,
+    dest_dir: &Path,
+) -> Result<(), String> {
+    use sha2::Sha256;
+    let tmp = temp_sibling(final_path);
+    let mut run = || -> Result<(), String> {
+        let mut src = z.by_name(entry).map_err(|_| format!("missing {entry}"))?;
+        let mut out = File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = src.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        out.sync_all().map_err(|e| e.to_string())?;
+        if hex(&h.finalize()) != want {
+            return Err("source does not match its hash".to_string());
+        }
+        Ok(())
+    };
+    if let Err(e) = run() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, final_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    fsync_dir(dest_dir);
+    Ok(())
 }
 
 fn extract_verified(
@@ -489,6 +642,7 @@ pub async fn container_save(
     document_json: String,
     hashes: Vec<String>,
     mesh_keys: Vec<String>,
+    sources: Option<Vec<SourceRef>>,
 ) -> Result<(), String> {
     let blobs_root = blob_dir(&app)?;
     let meshes_root = mesh_dir(&app)?;
@@ -524,15 +678,42 @@ pub async fn container_save(
         }
     }
 
+    // Import sources (sidecar/import_source.py): carried when present in the
+    // local store, skipped when not. A source is what makes "Update import
+    // from source" work on another machine; its absence never stops a save,
+    // because the document's geometry is complete without it.
+    let mut source_paths = BTreeMap::new();
+    if let Some(list) = sources {
+        let sources_root = source_dir(&app)?;
+        for s in list {
+            if !is_sha256_hex(&s.hash) || !is_source_format(&s.format) {
+                continue;
+            }
+            let p = sources_root.join(format!("{}.{}", s.hash, s.format));
+            if p.exists() {
+                source_paths.insert(s.hash, (s.format, p));
+            }
+        }
+    }
+
     let app_version = app.package_info().version.to_string();
-    write_container(
+    write_container_with_sources(
         std::path::Path::new(&path),
         &document_json,
         &blobs,
         &meshes,
+        &source_paths,
         &app_version,
     )
     .map(|_| ())
+}
+
+/// One import source the frontend asks a save to carry: the sha256 its import
+/// feature recorded, and the format (the file suffix in the source store).
+#[derive(Deserialize, Debug, Clone)]
+pub struct SourceRef {
+    pub hash: String,
+    pub format: String,
 }
 
 /// Read a container at `path`: extract its geometry into the blob store and
@@ -542,7 +723,9 @@ pub async fn container_save(
 pub async fn container_open(app: tauri::AppHandle, path: String) -> Result<String, String> {
     let blobs = blob_dir(&app)?;
     let meshes = mesh_dir(&app)?;
-    read_container(std::path::Path::new(&path), &blobs, Some(&meshes)).map(|(doc, _)| doc)
+    let sources = source_dir(&app)?;
+    read_container_with_sources(std::path::Path::new(&path), &blobs, Some(&meshes), Some(&sources))
+        .map(|(doc, _)| doc)
 }
 
 /// True if `path` is a container rather than a legacy plain-JSON document.
@@ -731,6 +914,7 @@ mod tests {
                     key: "../../pwned".into(),
                     bytes: 1,
                 }],
+                sources: Vec::new(),
             };
             z.start_file(MANIFEST_NAME, opts).unwrap();
             z.write_all(serde_json::to_string(&manifest).unwrap().as_bytes()).unwrap();
@@ -790,6 +974,125 @@ mod tests {
         let err = read_manifest(&p).unwrap_err();
         assert!(err.contains("Update SindriCAD"), "unexpected message: {err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        use sha2::Sha256;
+        hex(&Sha256::digest(data))
+    }
+
+    /// "Update import from source" on another machine needs the source mesh in
+    /// the document. It rides in its own section, keyed by the sha256 the
+    /// sidecar recorded, deduplicated, and comes back into the source store
+    /// byte for byte.
+    #[test]
+    fn source_meshes_round_trip_keyed_by_sha256() {
+        let dir = tmpdir("src");
+        let stl = b"solid x\nendsolid x\n".repeat(400);
+        let h = sha256_hex(&stl);
+        let mut sources = BTreeMap::new();
+        sources.insert(h.clone(), ("stl".to_string(), blob(&dir, "case.stl", &stl)));
+        let doc = format!(r#"{{"version":5,"features":[{{"type":"import","sourceHash":"{h}"}}]}}"#);
+        let dest = dir.join("doc.sindri");
+        let manifest =
+            write_container_with_sources(&dest, &doc, &BTreeMap::new(), &BTreeMap::new(), &sources, "t")
+                .unwrap();
+        assert_eq!(manifest.sources.len(), 1);
+        assert_eq!(manifest.sources[0].entry, format!("source/{h}.stl"));
+        assert_eq!(manifest.sources[0].bytes, stl.len() as u64);
+
+        let blobs_out = dir.join("blobs");
+        let src_out = dir.join("sources");
+        let (got, m) =
+            read_container_with_sources(&dest, &blobs_out, None, Some(&src_out)).unwrap();
+        assert_eq!(got, doc);
+        assert_eq!(m.sources.len(), 1);
+        assert_eq!(std::fs::read(src_out.join(format!("{h}.stl"))).unwrap(), stl);
+
+        // A reader that knows nothing of sources (every build before this one)
+        // still opens it: the section is skipped, the document is intact.
+        let (got_old, _) = read_container(&dest, &dir.join("blobs2"), None).unwrap();
+        assert_eq!(got_old, doc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source is OPTIONAL data: a copy whose bytes do not match its hash is
+    /// dropped (never published, so it can never be imported), and the document
+    /// still opens. Geometry blobs keep their hard refusal.
+    #[test]
+    fn a_tampered_source_is_dropped_and_the_document_still_opens() {
+        let dir = tmpdir("srctamper");
+        let data = vec![9u8; 4096];
+        let h = sha256_hex(&data);
+        let mut sources = BTreeMap::new();
+        sources.insert(h.clone(), ("stl".to_string(), blob(&dir, "s.stl", &data)));
+        let good = dir.join("ok.sindri");
+        write_container_with_sources(&good, r#"{"version":5}"#, &BTreeMap::new(), &BTreeMap::new(), &sources, "t")
+            .unwrap();
+        let bad = dir.join("bad.sindri");
+        {
+            let mut src = zip::ZipArchive::new(File::open(&good).unwrap()).unwrap();
+            let mut z = zip::ZipWriter::new(File::create(&bad).unwrap());
+            for i in 0..src.len() {
+                let mut e = src.by_index(i).unwrap();
+                let name = e.name().to_string();
+                let mut buf = Vec::new();
+                e.read_to_end(&mut buf).unwrap();
+                if name.starts_with("source/") {
+                    buf[10] ^= 0xff;
+                }
+                z.start_file(name, SimpleFileOptions::default()).unwrap();
+                z.write_all(&buf).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let out = dir.join("sources");
+        let (doc, _) = read_container_with_sources(&bad, &dir.join("blobs"), None, Some(&out)).unwrap();
+        assert_eq!(doc, r#"{"version":5}"#);
+        let left: Vec<_> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(left.is_empty(), "nothing published, no temp litter: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The manifest's names are never paths: a row with a hash that is not
+    /// sha256 hex, or a format outside the mesh formats, is skipped.
+    #[test]
+    fn source_rows_with_unsafe_names_are_skipped() {
+        let dir = tmpdir("srcnames");
+        let p = dir.join("evil.sindri");
+        {
+            let mut z = zip::ZipWriter::new(File::create(&p).unwrap());
+            z.start_file(MANIFEST_NAME, SimpleFileOptions::default()).unwrap();
+            let m = format!(
+                r#"{{"container":{CONTAINER_VERSION},"hashAlg":"{HASH_ALG}","blobs":[],"meshes":[],
+                    "sources":[{{"entry":"source/x","hash":"../../evil","format":"stl","bytes":1}},
+                               {{"entry":"source/y","hash":"{}","format":"sh","bytes":1}}]}}"#,
+                "a".repeat(64)
+            );
+            z.write_all(m.as_bytes()).unwrap();
+            z.start_file(DOCUMENT_NAME, SimpleFileOptions::default()).unwrap();
+            z.write_all(b"{}").unwrap();
+            for n in ["source/x", "source/y"] {
+                z.start_file(n, SimpleFileOptions::default()).unwrap();
+                z.write_all(b"x").unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let out = dir.join("sources");
+        read_container_with_sources(&p, &dir.join("blobs"), None, Some(&out)).unwrap();
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+        assert!(!dir.join("evil").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A container written before sources existed has no `sources` key at all.
+    #[test]
+    fn a_manifest_without_sources_still_parses() {
+        let m: Manifest = serde_json::from_str(
+            r#"{"container":1,"hashAlg":"blake2b-128","blobs":[],"meshes":[]}"#,
+        )
+        .unwrap();
+        assert!(m.sources.is_empty());
     }
 
     #[test]

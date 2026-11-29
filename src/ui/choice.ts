@@ -243,3 +243,67 @@ export function listModal(title: string, items: string[]): Promise<void> {
     }
   });
 }
+
+/** `listModal`'s list with `choose`'s buttons: a read-only list of `items`
+ *  (what a decision will do) above the options. Resolves to the picked value,
+ *  or null on Esc / backdrop click. The FIRST option has focus, so Enter picks
+ *  it: callers put the safe answer first. Used by "Update import from source"
+ *  to show every later feature's before/after before anything changes. */
+export function chooseAfterList<T extends string>(
+  title: string,
+  items: string[],
+  options: ChoiceOption<T>[],
+): Promise<T | null> {
+  return new Promise((resolve) => {
+    openModals++;
+    const backdrop = document.createElement("div");
+    backdrop.className = "choice-backdrop";
+    const card = document.createElement("div");
+    card.className = "choice-card";
+    const rows = items.map((it) => `<li title="${esc(it)}">${esc(it)}</li>`).join("");
+    const buttons = options
+      .map((o, i) => `<button class="choice-btn${i === 0 ? " choice-primary" : ""}" data-i="${i}">` +
+        `<span>${esc(o.label)}</span>${o.hint ? `<small>${esc(o.hint)}</small>` : ""}</button>`)
+      .join("");
+    card.innerHTML =
+      `<div class="choice-title">${esc(title)}</div>` +
+      `<ul class="choice-list">${rows}</ul>` +
+      `<div class="choice-row">${buttons}</div>`;
+    backdrop.appendChild(card);
+    document.body.appendChild(backdrop);
+    const btns = [...card.querySelectorAll<HTMLButtonElement>("button")];
+    btns.forEach((b, i) => b.addEventListener("click", () => done(options[i]!.value)));
+    btns[0]?.focus();
+
+    const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        done(null);
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const el = document.activeElement as HTMLButtonElement | null;
+        (el && btns.includes(el) ? el : btns[0])?.click();
+        return;
+      }
+      if (e.key === "Tab" || e.key === "ArrowRight" || e.key === "ArrowLeft") return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    backdrop.addEventListener("pointerdown", (e) => {
+      if (e.target === backdrop) done(null);
+    });
+    window.addEventListener("keydown", onKey, true);
+
+    function done(value: T | null) {
+      window.removeEventListener("keydown", onKey, true);
+      openModals--;
+      backdrop.remove();
+      resolve(value);
+    }
+  });
+}

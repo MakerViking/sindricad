@@ -80,6 +80,7 @@ and on `ResolveDiag` entries.
 | `mirrorNoPlane` | the construction plane a body Mirror reflects across does not exist at its place in the timeline (a datum made after it, suppressed or failed) |
 | `splitFaceGone` | the face a split's plane is anchored to belongs to a body that does not exist at its place in the timeline |
 | `splitCrashed` | the worker died while a split was cutting |
+| `featureCrashed` | the worker died building this feature; the server reran the build with the feature marked crashed (at most 3 times), so the reply is ok with this feature red |
 | `splitNoBody` | none of the bodies a split names exists at its place in the timeline |
 | `splitLegacyFailed` | a split saved before the Split Body panel, whose old whole-body computation failed on `{body}`; it stays red rather than cut part by part and renumber later bodies |
 | `splitSeparated` | warning (`ResolveDiag` with a `reason`): no solid was cut through, the parts on each side of the plane were separated |
@@ -104,6 +105,7 @@ and on `ResolveDiag` entries.
 | `cutLostProjection` | an extrude Cut removed nothing, and its profile is placed by a projected entity in its sketch whose source no longer resolves (stale in the document, or gone stale in this rebuild's `projectionUpdates`): the entity bounds one of the cut's areas, or is reached from one through the sketch's constraints, not passing through another projected entity. Takes the place of the plain "Cut removed nothing" message, and ends with its advice: reached is not proof the lost edge is why. The app's sentence names the sketch through a `{sketch}` slot it fills from the document (featureErrorText); the reply carries no name |
 | `joinPiecesLeftOut` | warning (`ResolveDiag` with a `reason`): a join (Combine join, or a Join-mode extrude, revolve, sweep, loft or thicken) left `count` of the pieces going into it out of `{body}`: they do not touch it, and the debris rule drops a floating solid under 0.1% of the biggest. Counts the solids of the target, the tools, the prism and every body a Join-mode feature fused in (a whole body can go), as the user saw them: a chip an earlier cut left floating in a body, which its own final pass already hid, is not counted; every solid of a body imported whole (`_intact`) is. Not reported: when the join's clean-up (`_unify_body`) refuses its result, the glued original keeps its floating pieces and the final pass drops them later with no warning. The geometry is unchanged; only the word is new. The `reason` says "the joined body" and never names it: the result goes by the target's (or a Join's first hit's) name, which can be the piece that went |
 | `blendCornerTaken` | a fillet or chamfer failed, and an edge it could not blend runs into a corner the earlier fillet or chamfer `feature_ref` already shaped: at one end of the edge, two or more faces other than the edge's own two belong to that feature (two fillets meeting in a mitre over a tip). Takes the place of OCCT's "try a smaller value", which is little help there: on the measured case only about a tenth of the size builds, while both edges in one feature, or this one first, build at the size asked for. The app's sentence names that feature as its timeline does, through a `{feature}` slot it fills from the document (featureErrorText); the reply carries only the id |
+| `blendEdgeNotTwoFaces` | a fillet or chamfer was refused before the kernel was asked: a picked edge is shared by more than two faces of its body (two parts touching along one edge, a non-manifold body) or by one face only (a free edge). OCCT's fillet kills the process on the first kind. The English sentence names the edge by its midpoint; the app's translation carries no slot. The edge is also reported in an `edgeOpFailed` diagnostic (`reason` "non-manifold") so it paints red |
 | `joinPiecesApart` | warning (`ResolveDiag` with a `reason`): a join stamped `joinTouchingOnly` (a Combine join, or a Join-mode extrude, revolve, sweep, loft or thicken made by a build that stamps it) kept `count` pieces in `{body}` that do not touch the rest of it, as pieces of their own. Counts the connected pieces of the result (solids sharing a vertex) that hold none of the material of the bodies joined into: the Combine's target, or the bodies a Join feature took in. A piece one of those bodies already had is not counted. Such a join never drops a piece as debris, so it never raises `joinPiecesLeftOut`; the body is exempt from the final debris pass once it holds more than one solid |
 
 **Treat an unrecognised code as unclassified, never as an error.** The set only grows, and
@@ -199,6 +201,7 @@ Reply `result` is one of:
     "bbox": { "min": [x,y,z], "max": [x,y,z] },
     "diagnostics": [ /* selector resolutions worth reporting; see below */ ],
     "planes": { "<featureId>": { "origin": [x,y,z], "normal": [x,y,z], "xdir": [x,y,z] } }, // optional
+    "selectorUpgrades": [ /* picks the client should rewrite; see below */ ],  // optional
     "featureError": { "message": "...", "feature_id": "..." },   // optional
     "featureErrors": [ { "message": "...", "feature_id": "..." }, ... ]  // optional
   }
@@ -225,7 +228,54 @@ Reply `result` is one of:
   the "Re-pick face" repair is offered only when the build carries an `ambiguous
   nearest pick` entry, so a partial array would silently withdraw a repair path on
   exactly the documents that need it. (Before 0.1.70 the array *was* partial — a
-  resumed build re-reported every error with zero diagnostics.)
+  resumed build re-reported every error with zero diagnostics.) One exception: the
+  lossy-match note ("The saved reference is no longer a close match...") of a pick
+  that the same reply offers a `refresh` for (below) is left out, because the reply
+  is repairing the reference it describes.
+
+  `selectorUpgrades` (omitted when empty) lists picks the client should rewrite in its
+  document. It comes from a rebuild only (not `computeAll`, exports or the other ops).
+  Three shapes:
+  - **Upgrade** `{ feature, field, index?, point, kind, fp, body? }`: a `by:"nearest"`
+    pick at `point` bound one clear winner; replace it with
+    `{ kind, by:"match", fp, body? }`. `body` is the body the face was taken from (an
+    up-to target can sit on any body). Apply it only while the selector is still
+    `by:"nearest"` at exactly `point`.
+  - **Refresh** `{ feature, field, index?, kind, fp, refresh: true, old }`: a `by:"match"`
+    pick bound one clear winner, but only marginally (the lossy-match note). Replace
+    only its `fp` with `fp` and keep everything else (`nth`, `body`). Apply it only while
+    the selector is still `by:"match"` on a fingerprint equal to `old` (compare the
+    values, not the key order).
+  - **Region point** `{ feature, field, index?, kind: "region", refresh: true, old, to }`:
+    an extrude's stored area point (`field` `regions`, with `index`, or the legacy
+    `region`) lay outside the cell its `regionEntities` named, and those ids alone named
+    exactly one cell. `to` is a point inside that cell now. Replace the point with `to`
+    only while it still equals `old` exactly. Its `regionRebound` note is left out of
+    `diagnostics` in the reply that offers it. Not offered when the ids name several
+    cells or none (the point still decides there, and the note shows), nor on or after
+    the first red feature. A warm checkpoint that holds such a note is resumed before
+    the extrude, so a reopened document is offered it too.
+
+  `field` is one of `edges` (fillet, chamfer), `face` and `upTo` (press-pull), `upTo`
+  (extrude), `face` (deleteFace), `faces` (shell, offsetFace, thicken, draft); `index`
+  is present when the field holds a list. Sketch, datum-plane and split `face` anchors
+  are never offered. **Before the first red feature:** a feature is offered only when
+  it built with no error and comes before the first feature that failed in this build.
+  An upgrade also needs the feature to have no diagnostic of its own (a lossy-match
+  note does not count); a refresh does not, because it only records the clear winner
+  the pick already bound (a tie on a sibling pick keeps its own note). A feature after a red one was built on a model that may not be the one
+  the user means, so its picks are never cemented. An error that names no feature
+  offers nothing at all. A tied pick is never offered; it stays `by:"nearest"`.
+
+  The sidecar cannot tell a preview build from a commit, so the client decides: the app
+  applies these only from a reply to a build that had no preview open and that no edit
+  overtook (no rebuild queued or pending behind it, the same feature objects as were
+  sent), as a write that adds no undo step and leaves a clean document clean. An offer
+  that is not applied is made again: a rebuild that would resume past an offered
+  feature without resolving it (the same document again, or reopened on a warm
+  checkpoint whose replayed diagnostics carry the lossy-match note) is resumed no
+  deeper than that feature. A feature that was offered nothing (a tie, a red feature)
+  costs that shallower resume once per worker, not on every build.
 - **Fatal** - nothing built at all: `{ "error": { "message": "...", "feature_id": "..." } }`.
 - **Stalled worker** - one operation ran past the stall timeout (60 s of no build
   progress): the sidecar kills and respawns the geometry worker and returns
@@ -680,6 +730,14 @@ tube's outer rim stays the outer rim. Without them the match falls back to absol
 and, on a resized model, resolves to the *inner* rim instead — a wrong reference written
 into the document with no error anywhere. Never drop them when passing a fingerprint on.
 
+**`adj`** lists the faces the edge bounds: the outward normal of each plane, or the surface
+kind (`"cylinder"`, ...) of anything curved. It is what tells a plate's top edge from its
+bottom edge once the plate gets thicker: both have the same direction and length, and the
+stored midpoint ends up nearer the bottom one. When present, an edge whose faces match it
+wins over one that does not, however close the other one is. A fingerprint without it (saved
+before it existed) resolves as before, and a close match on one is offered back as a
+`refresh` carrying it.
+
 **Face:** `centroid`, `normal` (unit, oriented), `area`, `surface`, and `radius` where the
 surface has one.
 
@@ -746,7 +804,7 @@ and each chunk decodes independently. The framing rides in one extra envelope fi
 ```
 
 - **`seq: 0` (the head)** carries every non-body field (`protocol`, `bbox`,
-  `diagnostics`, `planes`, `projectionUpdates`, `featureError(s)`) plus a **`manifest`**: one entry
+  `diagnostics`, `planes`, `projectionUpdates`, `selectorUpgrades`, `featureError(s)`) plus a **`manifest`**: one entry
   per body of the reply, in final order, as `{id, name, etag, nodeRef?, pieceOf?, unchanged?}` plus
   `{faceCount, nVerts3, nIdx, nTris, nEdges, hasNormals?}` **for full bodies only**.
   Sizes are absent on stubs by design - the sidecar does not have them, because those

@@ -345,7 +345,8 @@ def test_texture_targets_bound_body_not_active_in_multibody():
     # gate now refuses, so the feature red-chips and NOTHING is textured.
     part, errors, bodies = rebuild({"parameters": {}, "features": feats + [
         {"id": "tex", "type": "texture", "kind": "knurl", "depth": 0.4, "scale": 2.0, "faces": sel}]})
-    assert errors and "ambiguous face reference" in errors[0]["message"], errors
+    assert errors and errors[0].get("code") == "ambiguousReference", errors
+    assert "equally close" in errors[0]["message"], errors
     by_id = {b["id"]: b for b in bodies}
     assert not by_id["body1"].get("_textures") and not by_id["body2"].get("_textures"), \
         "a refused selector must not texture ANY body"

@@ -5,7 +5,10 @@ import type { GeometryBackend } from "../geometry/client";
 import type { CadDocument, Feature, RebuildReply, RebuildResult } from "../types";
 import { t } from "../i18n";
 
-import { describeImportCapability, describeReferenceImport, describeSurfaceFit, extToFormat, extToImportFormat, importedBodyCount, looksLikeContainer, nearestPaletteSlot, needsUnassignedConfirm } from "./files";
+import { describeImportCapability, describeImportCheck, describeReferenceImport, describeSurfaceFit, extToFormat, extToImportFormat, importedBodyCount, looksLikeContainer, nearestPaletteSlot, needsUnassignedConfirm } from "./files";
+import { Geometry } from "../geometry/client";
+import insideOutFixture from "./__fixtures__/import-inside-out-box.json";
+import offMeshFixture from "./__fixtures__/import-off-mesh-plain.json";
 
 // Both mappers are TOTAL — an unrecognised extension silently becomes "step"
 // rather than erroring. That is deliberate (the save dialog can hand back a bare
@@ -380,6 +383,24 @@ describe("an import feature carries keepCavities from the sidecar", () => {
     const f = await imported({});
     expect(f?.type).toBe("import");
     expect(f && "keepCavities" in f).toBe(false);
+    expect(f && "noUnify" in f).toBe(false);
+  });
+
+  // The crash retry's bodies must never be merged on a rebuild (the merge is
+  // what crashed the worker): `noUnify` is load-bearing like keepCavities.
+  it("carries noUnify from the crash retry onto the feature", async () => {
+    expect((await imported({ noUnify: true }))?.noUnify).toBe(true);
+  });
+
+  it("toasts what the import check did (an inside-out mesh turned round)", async () => {
+    const toasts: string[] = [];
+    vi.doMock("../ui/toast", () => ({ toast: (m: string) => void toasts.push(m) }));
+    try {
+      await imported({ importCheck: { rung: "R2", step: "fit", flipped: 1, recognise: true } });
+    } finally {
+      vi.doUnmock("../ui/toast");
+    }
+    expect(toasts).toContain(t("file.import.flipped", { count: 1, n: "1" }));
   });
 });
 
@@ -887,5 +908,135 @@ describe("describeReferenceImport", () => {
     expect(msg!).not.toContain("—");              // house style: no em-dashes
     // and it must not borrow the limit reasons' wording: nothing was too much here
     expect(msg!).not.toMatch(/too detailed|limit/i);
+  });
+});
+
+
+// --- the import gate (M2) -----------------------------------------------------
+//
+// The sidecar's gate refuses a result that does not match the mesh and ships the
+// next rung down, or, when every rung is refused, a reference scan that says
+// which check refused it. Each of these sentences is the only thing that tells
+// the user why the import came back the way it did.
+const CHECK_CODES = [
+  "checkInvalid", "checkSlit", "checkPointLoop", "checkOffMesh", "checkFacetOff", "checkSurfaceOff",
+  "checkLooseTolerance", "checkOpened", "checkLostPart", "checkEmptySolid", "checkInsideOut",
+  "checkInsideOutside", "checkVolume", "checkError",
+];
+
+describe("describeReferenceImport: a failed import check", () => {
+  for (const code of CHECK_CODES) {
+    it(`words ${code} as the reason`, () => {
+      const msg = describeReferenceImport({ reference: { why: "failedCheck", triangles: 900, code, dVertMax: 0.0254 } });
+      expect(msg).toContain(t(`file.import.check.${code}`, { d: "0.025" }));
+      expect(msg).toContain("reference scan");
+      expect(msg).not.toContain("{");
+    });
+  }
+
+  it("quotes the distance at two significant digits", () => {
+    const msg = describeReferenceImport({ reference: { why: "failedCheck", code: "checkOffMesh", dVertMax: 0.025437 } });
+    expect(msg).toContain("0.025 mm");
+  });
+
+  it("still says it is a scan for a code it does not know, never silence", () => {
+    const msg = describeReferenceImport({ reference: { why: "failedCheck", code: "checkSomethingNew" } });
+    expect(msg).toBe(t("file.import.reference.failedCheckPlain"));
+  });
+
+  it("words the unmerged faces of the raw sew", () => {
+    const msg = describeReferenceImport({ reference: { why: "unmerged", faces: 10200, limit: 2000 } });
+    expect(msg).toContain("10,200");
+    expect(msg).toContain("merge");
+    expect(msg).not.toContain("{");
+  });
+
+  it("does not talk about recognising curves after the curves were dropped", () => {
+    const faces = describeReferenceImport({ reference: { why: "tooManyFaces", faces: 3413, limit: 2000 }, fitSkipped: "offMesh" });
+    expect(faces).toContain(t("file.import.reference.tooManyFacesFlat", { n: "3,413", limit: "2,000" }));
+    expect(faces).not.toContain("recognised");
+    const dirs = describeReferenceImport({ reference: { why: "tooManyFacetDirections", directions: 30000 }, fitSkipped: "offMesh" });
+    expect(dirs).toContain(t("file.import.reference.tooManyFacetDirectionsFlat", { n: "30,000" }));
+    expect(dirs).not.toContain("recognise as a curve");
+  });
+});
+
+describe("describeReferenceImport: the crash retry and a refused fit", () => {
+  // The crash retry ships the raw sew without recognising anything: over the
+  // face limit it says the triangles could not be merged, never "I recognised
+  // the curved surfaces I could".
+  it("words a safe retry over the face limit as unmerged", () => {
+    const msg = describeReferenceImport({ reference: { why: "unmerged", faces: 2532, limit: 2000 } });
+    expect(msg).toContain(t("file.import.reference.unmerged", { n: "2,532", limit: "2,000" }));
+    expect(msg).not.toContain(t("file.import.reference.tooManyFaces", { n: "2,532", limit: "2,000" }));
+  });
+
+  it("uses the flat wording after a fit that failed its checks", () => {
+    const msg = describeReferenceImport({ reference: { why: "tooManyFaces", faces: 2532, limit: 2000 }, fitSkipped: "checks" });
+    expect(msg).toContain(t("file.import.reference.tooManyFacesFlat", { n: "2,532", limit: "2,000" }));
+  });
+});
+
+describe("describeSurfaceFit: a fit refused for distance", () => {
+  it("says how far off the fit was", () => {
+    const msg = describeSurfaceFit({ fitted: 0, faceted: 84, fitSkipped: "offMesh", fitOffMm: 0.0154 });
+    expect(msg).toBe(t("file.import.fitSkipped.offMesh", { d: "0.015" }));
+  });
+
+  it("says it without a number when none came", () => {
+    expect(describeSurfaceFit({ fitSkipped: "offMesh" })).toBe(t("file.import.fitSkipped.offMeshPlain"));
+  });
+});
+
+describe("describeImportCheck", () => {
+  it("says nothing for an ordinary import", () => {
+    expect(describeImportCheck({})).toEqual([]);
+    expect(describeImportCheck({ importCheck: { flipped: 0, recognise: true } })).toEqual([]);
+  });
+
+  it("says one inside-out mesh was turned round, and how many parts", () => {
+    expect(describeImportCheck({ importCheck: { flipped: 1 } })).toEqual([t("file.import.flipped", { count: 1, n: "1" })]);
+    const three = describeImportCheck({ importCheck: { flipped: 3 } })[0];
+    expect(three).toContain("3 parts");
+  });
+
+  it("says how many through-cuts the profile pass rebuilt, and only when it rebuilt any", () => {
+    expect(describeImportCheck({ importCheck: { profiles: 0 } })).toEqual([]);
+    expect(describeImportCheck({ importCheck: { profiles: 61 } }))
+      .toEqual([t("file.import.profiles", { count: 61, n: "61" })]);
+    expect(t("file.import.profiles", { count: 61, n: "61" })).toBe("I rebuilt 61 through-cuts as exact outlines.");
+    expect(t("file.import.profiles", { count: 1, n: "1" })).toBe("I rebuilt 1 through-cut as an exact outline.");
+  });
+
+  it("says the crash retry imported without simplifying faces", () => {
+    expect(describeImportCheck({ importCheck: { recognise: false } })).toEqual([t("file.import.recognitionOff")]);
+  });
+});
+
+// The fixtures are payloads the SIDECAR wrote (test_import_gate.py): fed
+// through the real client whitelist and the describers importPath uses, they
+// must produce the toast text. A field the whitelist drops fails here.
+describe("sidecar import payloads through the client and the describers", () => {
+  function through(payload: unknown) {
+    const g = new Geometry();
+    (g as unknown as { call: () => Promise<unknown> }).call = async () => ({ ok: true, result: payload });
+    return g.importGeometry("/x/part.stl", "stl");
+  }
+
+  it("an inside-out box: the flipped toast", async () => {
+    const r = await through(insideOutFixture);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(describeImportCheck(r)).toEqual([t("file.import.flipped", { count: 1, n: "1" })]);
+    expect(describeReferenceImport(r)).toBeNull();
+  });
+
+  it("a fit off the mesh: the offMesh toast with its distance", async () => {
+    const r = await through(offMeshFixture);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const msg = describeSurfaceFit(r);
+    expect(msg).toContain(t("file.import.fitSkipped.offMesh", { d: "0.015" }));
+    expect(r.importCheck?.step).toBe("plain");
   });
 });

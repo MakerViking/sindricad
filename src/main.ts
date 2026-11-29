@@ -45,12 +45,14 @@ import { publishToTinkerAtlas } from "./tinkeratlas/publish";
 import { currentAccount } from "./tinkeratlas/client";
 import { Menubar, dismissContextMenu } from "./ui/menu";
 import { choose, isChoiceOpen, type ChoiceOption } from "./ui/choice";
-import { toast } from "./ui/toast";
-import { StallNotice } from "./ui/stallNotice";
+import { toast, warningToast } from "./ui/toast";
+import { StallNotice, wireImportStallNotice } from "./ui/stallNotice";
 import { hiddenBodiesCue } from "./ui/hiddenBodiesCue";
 import { LoadDebts } from "./viewport/loadDebts";
+import { showChunk, showSettledBuild } from "./viewport/buildDisplay";
 import { FEATURE_META } from "./ui/featureMeta";
 import { SketchOverlay } from "./sketch/overlay";
+import { regionUnderCursor } from "./sketch/regionUnderCursor";
 import { EDGE_HOVER } from "./viewport/colors3d";
 import { SketchMode, type SketchTool } from "./sketch/sketchMode";
 import { setTextBackend } from "./sketch/textCache";
@@ -180,7 +182,7 @@ if ("__TAURI_INTERNALS__" in window) {
 const store = new DocumentStore(geometry, EMPTY_DOCUMENT);
 // A warning, not info: info is a 3.5 s glance, and these are sentences to read
 // (a projected edge that lost its source says how to repair it, 66d7eb71).
-store.onWarning = (msg) => toast(msg, { kind: "warning" });
+store.onWarning = warningToast;
 
 // THE VIEWPORT IS BUILT HERE, NOT AT THE TOP, and the reason is a field report:
 // on a machine with no WebGL2 this line throws, module evaluation of main.ts
@@ -237,6 +239,7 @@ void installWindowCloseGuard(store, () => t("file.close.confirmQuit"), () => {
 // params engine ↔ sketcher plumbing: closed sketches re-solve headlessly after
 // a parameter edit; the open one refreshes its live dim values itself.
 store.headlessSolve = solveSketchFeature;
+store.healthSolve = solveSketchFeature;
 store.openSketchId = () => sketch.openDocId;
 store.onParamsApplied = () => sketch.syncParamValues();
 // projection refresh entries for the OPEN sketch bypass the doc (the session
@@ -897,6 +900,9 @@ const menus = createContextMenus({
   offsetPlaneFromFace: starters.offsetPlaneFromFace,
   copySketchToPlane: starters.copySketchToPlane,
   moveSketchPlane: starters.moveSketchPlane,
+  updateImport: (id) => {
+    void import("./io/importUpdate").then(({ updateImportFromSource }) => updateImportFromSource(store, geometry, id));
+  },
 });
 
 // ---------------------------------------------------------------------------
@@ -987,15 +993,17 @@ tree.onSetSketchesVisibility = (vis) => {
 // click a shown sketch's cell to (pre)select it, then Extrude (E) uses it. Only
 // fires when a sketch is visible (overlay.regions is empty otherwise), so normal
 // face/body picking is untouched the rest of the time.
+// A region hidden behind the body at this pixel is not drawn there, so it is not
+// picked there either (regionUnderCursor): the face in front wins.
 viewport.regionHoverAt = (x, y) => {
   if (sketch.active || toolBusy()) { overlay.setHoverRegion(null); return false; }
-  const wr = overlay.committedRegionAtRay(viewport.rayFrom(x, y).ray);
+  const wr = regionUnderCursor(overlay, viewport, x, y);
   overlay.setHoverRegion(wr);
   return !!wr;
 };
 viewport.regionPickAt = (x, y, additive) => {
   if (sketch.active || toolBusy()) return false;
-  const wr = overlay.committedRegionAtRay(viewport.rayFrom(x, y).ray);
+  const wr = regionUnderCursor(overlay, viewport, x, y);
   if (!wr) return false;
   overlay.toggleRegionSelection(wr, additive);
   const n = overlay.selectedRegions().length;
@@ -1228,6 +1236,12 @@ store.onReplace(() => {
   for (const dismiss of failureToasts.values()) dismiss();
   failureToasts.clear();
 });
+// Mesh first, then swap: the bare mesh of a file being imported, drawn while
+// its surfaces are recognised (store.importPreview, set by io/files.ts).
+store.onImportPreview((p) => {
+  if (p) viewport.showImportPreview(p.positions, p.indices);
+  else viewport.clearImportPreview();
+});
 // The split, merge and separate warnings, and a join's pieces left out, already
 // toasted (toastsWarnings in splitWarnings.ts), by what they are about (feature,
 // and per note its code, body and count; SplitWarning.key), so each is said once
@@ -1254,62 +1268,36 @@ let lastStatusCrumb = "";
 // document for the whole stream, so export, the browser tree, and every feature
 // that bakes body ids into the document are structurally unable to see a partial
 // model. The completed build below is still what makes it official.
-store.onBuildChunk((c) => {
-  if (c.phase === "begin") {
-    const hidden = c.manifest.filter((b) => !store.isBodyVisible(b.id)).map((b) => b.id);
-    // Push the palette BEFORE the first body lands, from the manifest — so
-    // streamed bodies arrive already wearing their assigned colour instead of
-    // popping from grey when the build commits.
-    viewport.setBodyPaint(computeBodyPaint(c.manifest));
-    // A replacing document's first frame. The one it replaces stayed on screen
-    // and navigable until now, for a minute or more on a cold open, and the
-    // user's moves over it must not cost this one its fit.
-    if (owed.firstFrame()) viewport.releaseCamera();
-    // It declines to fit on a box it cannot trust, and with bodies hidden
-    // it frames the whole model for now; either way the fit stays owed to the
-    // commit below. Neither fits once the user has moved the camera over this
-    // document.
-    if (viewport.beginProgressiveModel(c.epoch, c.manifest, c.result, c.bbox, hidden, owed.fit)) {
-      owed.fit = false;
-    }
-    return;
-  }
-  const hidden = c.bodies.filter((b) => !store.isBodyVisible(b.id)).map((b) => b.id);
-  viewport.appendProgressiveBodies(c.epoch, c.result, c.bodies, c.edgesByBody, c.triRange, hidden);
-});
+store.onBuildChunk((c) =>
+  showChunk(viewport, owed, c, (id) => store.isBodyVisible(id), (manifest) =>
+    viewport.setBodyPaint(computeBodyPaint(manifest)),
+  ),
+);
 store.onBuildAbort(() => viewport.abortProgressiveModel());
 
 // "Still working on the Mirror at step 86: wait, or Stop?" when one step runs
 // past the sidecar's stall limit (see stallNotice.ts).
 const stallNotice = new StallNotice(toast, () => void store.cancelBusy());
+// The same question for an import gone quiet past its budget, with Wait as
+// the second answer: the sidecar asks instead of stopping it.
+wireImportStallNotice(store, toast);
 
 store.onBuild((s) => {
   // Every state, even one this handler otherwise ignores: the owing build is
   // recognised by its start, and what it leaves unpaid at its settle is dropped
-  // (bar one case, a dropped connection: see LoadDebts.reconnected).
-  const due = owed.onBuild(s);
+  // (bar one case, a build that built nothing: see loadDebts.ts).
+  const due = owed.onBuild(s, store.hasPreview);
   stallNotice.update(s, store.document.features);
   // Only render COMPLETED builds. A `building` tick carries the previous result
   // (the new geometry isn't ready yet); re-rendering it would momentarily revert an
   // in-progress ghost (a committed Move/Press-Pull) to the old placement until the
   // real rebuild lands. Skipping it keeps the ghost on screen seamlessly.
+  // The model itself: buildDisplay.ts, which the tests drive against the store.
+  if (showSettledBuild(viewport, s, due, (id) => store.isBodyVisible(id))) {
+    viewport.setBodyPaint(computeBodyPaint()); // apply assigned per-body colors
+    viewport.setTexturePaint(computeTexturePaint()); // + per-face inlay colors
+  }
   if (s.result && !s.building) {
-    // A reply that did not stream: this commit is the replacing document's
-    // first frame (see the chunk handler above).
-    if (due.release) viewport.releaseCamera();
-    if (s.result.mesh.positions.length > 0) {
-      // hide the faces AND wireframe of any body the user toggled off (filtered
-      // in the render, no sidecar rebuild — setBodyVisibility re-emits the build).
-      const hidden = (s.result.bodies ?? [])
-        .filter((b) => !store.isBodyVisible(b.id))
-        .map((b) => b.id);
-      viewport.setModel(s.result, due.fit, hidden);
-      viewport.setBodyPaint(computeBodyPaint()); // apply assigned per-body colors
-      viewport.setTexturePaint(computeTexturePaint()); // + per-face inlay colors
-    } else {
-      // no solid yet (sketches only): an owed fit frames the origin view
-      viewport.clearModel(due.fit);
-    }
     // A document that opens with most of its bodies hidden looks empty or
     // broken, and the eye icons in the Browser are the only other trace.
     const bodyIds = (s.result.bodies ?? []).map((b) => b.id);
@@ -1477,9 +1465,8 @@ geometry.onStatus((connected) => {
     // report of a dead engine: after "Try again" the flag stays set until one
     // does, so the status line is never optimistic on the strength of a click.
     engineDown = false;
-    // A load whose build the dropped connection failed is owed its Fit and
-    // cue by this rebuild of the same document (loadDebts.ts).
-    owed.reconnected();
+    // A load whose build the dropped connection failed is still owed its Fit
+    // and cue, and this rebuild of the same document pays them (loadDebts.ts).
     void store.rebuildNow();
   }
 });

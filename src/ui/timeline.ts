@@ -177,6 +177,7 @@ export class Timeline {
 
     store.onDocChange(() => this.render());
     store.onBuild(() => this.render());
+    store.onSketchHealth?.(() => this.render());
     store.onBusy((b) => {
       // Timestamp the TRANSITION, not each emission: an op emits busy frames
       // throughout, and re-arming a delay timer on every one means it never
@@ -273,6 +274,11 @@ export class Timeline {
       const shown = lines.slice(0, DIAG_LINES);
       if (lines.length > DIAG_LINES) shown.push(t("timeline.moreNotes", { count: lines.length - DIAG_LINES }));
       m.set(id, shown.join("\n"));
+    }
+    // a sketch that disagrees with its own constraints: amber, never over a red
+    for (const [id, msg] of this.store.sketchHealth ?? []) {
+      if (errors.has(id) || !features.some((f) => f.id === id)) continue;
+      m.set(id, m.has(id) ? `${m.get(id)}\n${msg}` : msg);
     }
     return m;
   }

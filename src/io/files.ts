@@ -6,7 +6,7 @@
 
 import type { DocumentStore } from "../document/store";
 import type { GeometryBackend } from "../geometry/client";
-import type { CadDocument, ExportFormat, Feature, ImportFormat, InsertReply } from "../types";
+import type { CadDocument, ExportFormat, Feature, ImportFormat, ImportReply, InsertReply } from "../types";
 import { displayBodyName, savedBuildDocument, savedPalette } from "../document/store";
 import { featureErrorText } from "../geometry/featureErrorText";
 import { clearRecovery } from "./recovery";
@@ -32,6 +32,57 @@ function referencedHashes(store: DocumentStore): string[] {
   return [...out];
 }
 
+/** The import sources a save carries (container.rs `source/`), once each: the
+ *  mesh files the document's imports were read from, where a copy was kept
+ *  (`sourceEmbedded`). They are what lets "Update import from source" run on
+ *  a machine that never had the file. Rust skips any it cannot find, so a
+ *  missing copy never stops a save. */
+export function referencedSources(store: DocumentStore): { hash: string; format: string }[] {
+  const seen = new Map<string, string>();
+  for (const f of store.document.features ?? []) {
+    if (f.type !== "import" || f.sourceEmbedded !== true || typeof f.sourceHash !== "string") continue;
+    if (!MESH_IMPORT_FORMATS.has(f.format)) continue;
+    if (!seen.has(f.sourceHash)) seen.set(f.sourceHash, f.format);
+  }
+  return [...seen].map(([hash, format]) => ({ hash, format }));
+}
+
+/** The formats whose source is embedded (sidecar import_source.MESH_FORMATS):
+ *  a STEP or BREP is exact already, and a STEP assembly can be huge. */
+export const MESH_IMPORT_FORMATS: ReadonlySet<string> = new Set(["stl", "3mf", "obj", "glb"]);
+
+/** The provenance an import reply carries, as the feature stores it. Empty
+ *  for a sidecar that predates provenance, so its features are unchanged. */
+export function importProvenance(res: Extract<ImportReply, { ok: true }>): {
+  sourceHash?: string; importerVersion?: number; sourceEmbedded?: true;
+} {
+  return {
+    ...(typeof res.sourceHash === "string" ? { sourceHash: res.sourceHash } : {}),
+    ...(typeof res.importerVersion === "number" ? { importerVersion: res.importerVersion } : {}),
+    ...(res.sourceEmbedded === true ? { sourceEmbedded: true as const } : {}),
+  };
+}
+
+/** The fields of an `import` feature that come from the import's RESULT
+ *  rather than from the user (id, name, format, source stay): exactly what
+ *  "Update import from source" replaces, and what it removes when the new
+ *  result no longer has them (IMPORT_RESULT_KEYS). */
+export function importResultFields(res: Extract<ImportReply, { ok: true }>): Record<string, unknown> {
+  return {
+    geom: res.geom,
+    solid: res.solid,
+    ...(res.meshOnly ? { meshOnly: true as const } : {}),
+    ...(res.keepCavities ? { keepCavities: true as const } : {}),
+    ...(res.noUnify ? { noUnify: true as const } : {}),
+    ...(res.color !== undefined ? { color: res.color } : {}),
+    ...(res.nodes !== undefined ? { nodes: res.nodes } : {}),
+    ...(res.parts !== undefined ? { parts: res.parts } : {}),
+    ...importProvenance(res),
+  };
+}
+export const IMPORT_RESULT_KEYS = ["geom", "solid", "meshOnly", "keepCavities", "noUnify", "color", "nodes", "parts",
+  "sourceHash", "importerVersion", "sourceEmbedded"] as const;
+
 /** Write the document as a container at `path`. Returns an error message, or
  *  null on success.
  *
@@ -47,6 +98,7 @@ async function writeContainer(store: DocumentStore, path: string): Promise<strin
       documentJson: store.toJSON(),
       hashes: referencedHashes(store),
       meshKeys: [],
+      sources: referencedSources(store),
     });
     return null;
   } catch (e) {
@@ -297,6 +349,9 @@ export async function openDocumentAtPath(
   }
   store.markSaved(path); // freshly opened == clean, with a known path
   noteRecent(path);
+  // Imports an older importer made are OFFERED an update, never re-run: one
+  // notice, nothing changes unless the user presses Update.
+  if (geometry) void import("./importUpdate").then(({ offerImportUpdates }) => offerImportUpdates(store, geometry));
   return "ok";
 }
 
@@ -816,7 +871,7 @@ function isCount(n: number | undefined): n is number {
  *  is ever changed to speak up on fitted 0, the branch belongs AFTER the
  *  fitSkipped lookup below, not before it: a declined fit has faceted > 0 too,
  *  and preempting it would replace a true sentence with a false one. */
-export function describeSurfaceFit(res: { fitted?: number; faceted?: number; fitSkipped?: string }): string | null {
+export function describeSurfaceFit(res: { fitted?: number; faceted?: number; fitSkipped?: string; fitOffMm?: number }): string | null {
   if (isCount(res.fitted) && res.fitted > 0) {
     const found = t("file.import.recognised", { count: res.fitted, n: formatCount(res.fitted) });
     // A leftover count the sidecar did not send (or sent as nonsense) is not
@@ -827,8 +882,52 @@ export function describeSurfaceFit(res: { fitted?: number; faceted?: number; fit
       : t("file.import.stayedFaceted", { count: res.faceted, n: formatCount(res.faceted) });
     return t("file.import.fitSummary", { recognised: found, faceted: rest });
   }
+  // The import gate refused the fit for distance (M2) and the flat faces
+  // shipped: say how far off the fit was when the sidecar measured it.
+  if (res.fitSkipped === "offMesh") {
+    return typeof res.fitOffMm === "number" && Number.isFinite(res.fitOffMm) && res.fitOffMm > 0
+      ? t("file.import.fitSkipped.offMesh", { d: formatMm2(res.fitOffMm) })
+      : t("file.import.fitSkipped.offMeshPlain");
+  }
   const key = res.fitSkipped ? FIT_SKIP_REASONS[res.fitSkipped] : undefined;
   return key ? t(key) : null;
+}
+
+/** A distance in mm at two significant digits, in the active locale. */
+function formatMm2(mm: number): string {
+  const digits = Math.max(0, 1 - Math.floor(Math.log10(Math.abs(mm))));
+  return new Intl.NumberFormat(localeTag(), {
+    maximumSignificantDigits: 2, minimumFractionDigits: 0, maximumFractionDigits: Math.min(20, digits + 1),
+  }).format(mm);
+}
+
+/** The import gate's codes the app can word (sidecar errors.IMPORT_CHECK). A
+ *  code missing here falls back to the sentence without a reason, never to
+ *  silence. */
+const IMPORT_CHECK_CODES = new Set([
+  "checkInvalid", "checkSlit", "checkPointLoop", "checkOffMesh", "checkFacetOff", "checkSurfaceOff",
+  "checkLooseTolerance", "checkOpened", "checkLostPart", "checkEmptySolid", "checkInsideOut",
+  "checkInsideOutside", "checkVolume", "checkError",
+]);
+
+/** What the import gate's record says that the other toasts do not: shells of
+ *  the mesh that were inside out and were turned round, the through-cuts the
+ *  profile pass rebuilt as exact outlines, and the crash retry that imported
+ *  the mesh without merging its faces. Empty when none. Pure. */
+export function describeImportCheck(
+  res: { importCheck?: { flipped?: number; recognise?: boolean; profiles?: number } },
+): string[] {
+  const c = res.importCheck;
+  if (!c) return [];
+  const out: string[] = [];
+  if (isCount(c.flipped) && c.flipped > 0) {
+    out.push(t("file.import.flipped", { count: c.flipped, n: formatCount(c.flipped) }));
+  }
+  if (isCount(c.profiles) && c.profiles > 0) {
+    out.push(t("file.import.profiles", { count: c.profiles, n: formatCount(c.profiles) }));
+  }
+  if (c.recognise === false) out.push(t("file.import.recognitionOff"));
+  return out;
 }
 
 /** What to tell the user about an import that came back as read-only REFERENCE
@@ -848,7 +947,8 @@ export function describeSurfaceFit(res: { fitted?: number; faceted?: number; fit
 export function describeReferenceImport(res: { reference?: {
   why: string; faces?: number; limit?: number; bodies?: number;
   bodyIndex?: number; bodyCount?: number; directions?: number; triangles?: number;
-} }): string | null {
+  code?: string | null; dVertMax?: number;
+}; fitSkipped?: string }): string | null {
   const ref = res.reference;
   if (!ref) return null;
   // A scan is a different KIND of reference body, not a detailed solid: there
@@ -874,9 +974,30 @@ export function describeReferenceImport(res: { reference?: {
   if (ref.why === "workerCrashed") {
     return t("file.import.reference.workerCrashed");
   }
+  // The import gate (M2) refused every solid it could build from this mesh: a
+  // scan again, and the reason names the check that refused the last try. An
+  // unknown code still says the import is a scan, without the reason.
+  if (ref.why === "failedCheck") {
+    if (ref.code && IMPORT_CHECK_CODES.has(ref.code)) {
+      const d = typeof ref.dVertMax === "number" && Number.isFinite(ref.dVertMax) ? formatMm2(ref.dVertMax) : "?";
+      return t("file.import.reference.failedCheck", { reason: t(`file.import.check.${ref.code}`, { d }) });
+    }
+    return t("file.import.reference.failedCheckPlain");
+  }
+  // After the gate turned a fit down (for distance, or a fit that failed its
+  // checks), the flat faces shipped and THEY are over the limit: the usual
+  // wording would talk about recognising curves, next to a toast that just
+  // said the curves were dropped.
+  const flat = res.fitSkipped === "offMesh" || res.fitSkipped === "checks";
   let why: string | null = null;
-  if (ref.why === "tooManyFacetDirections" && isCount(ref.directions)) {
-    why = t("file.import.reference.tooManyFacetDirections", { n: formatCount(ref.directions) });
+  if (ref.why === "unmerged" && isCount(ref.faces) && isCount(ref.limit)) {
+    why = t("file.import.reference.unmerged", { n: formatCount(ref.faces), limit: formatCount(ref.limit) });
+  } else if (ref.why === "tooManyFacetDirections" && isCount(ref.directions)) {
+    why = flat
+      ? t("file.import.reference.tooManyFacetDirectionsFlat", { n: formatCount(ref.directions) })
+      : t("file.import.reference.tooManyFacetDirections", { n: formatCount(ref.directions) });
+  } else if (ref.why === "tooManyFaces" && flat && isCount(ref.faces) && isCount(ref.limit)) {
+    why = t("file.import.reference.tooManyFacesFlat", { n: formatCount(ref.faces), limit: formatCount(ref.limit) });
   } else if (ref.why === "tooManyFaces" && isCount(ref.faces) && isCount(ref.limit)) {
     // The body index is sent only for a multi-body file, where "which one" is
     // an actual question; naming "body 1 of 1" would be noise.
@@ -904,7 +1025,7 @@ export function describeReferenceImport(res: { reference?: {
 }
 
 const KNOWN_REFERENCE_REASONS = new Set([
-  "tooManyFacetDirections", "tooManyFaces", "tooManyTotalFaces", "notWatertight",
+  "tooManyFacetDirections", "tooManyFaces", "tooManyTotalFaces", "notWatertight", "unmerged",
 ]);
 
 
@@ -914,9 +1035,20 @@ async function importPath(store: DocumentStore, geometry: GeometryBackend, path:
   // run with no busy state at all, so the timeline showed nothing and there was
   // nothing for a Cancel button to attach to. onStarted hands back the request
   // id so a cancel targets this import specifically.
+  // Mesh first, then swap: the bare triangles are drawn as soon as the sidecar
+  // has read them (store.importPreview, drawn by the viewport), and taken down
+  // once the import's own body is built, or the import is stopped or fails.
+  try {
+    await importPathShown(store, geometry, path, fmt);
+  } finally {
+    store.setImportPreview(null);
+  }
+}
+
+async function importPathShown(store: DocumentStore, geometry: GeometryBackend, path: string, fmt: ImportFormat) {
   const res = await store.runBusy(
     t("file.import.busy", { name: baseName(path) }),
-    (onStarted) => geometry.importGeometry(path, fmt, onStarted),
+    (onStarted) => geometry.importGeometry(path, fmt, onStarted, (p) => store.setImportPreview(p)),
   );
   if (!res.ok) {
     if (res.cancelled) {
@@ -947,11 +1079,17 @@ async function importPath(store: DocumentStore, geometry: GeometryBackend, path:
     solid: res.solid,
     ...(res.meshOnly ? { meshOnly: true as const } : {}),
     ...(res.keepCavities ? { keepCavities: true as const } : {}),
+    // decides the rebuild like keepCavities: the crash retry's bodies are
+    // exploded without the face merge that may have crashed the engine
+    ...(res.noUnify ? { noUnify: true as const } : {}),
     ...(res.color !== undefined ? { color: res.color } : {}),
     // the file's assembly tree, when it had one. Spread the same way `color` is,
     // so an import with no tree produces exactly the feature it always did.
     ...(res.nodes !== undefined ? { nodes: res.nodes } : {}),
     ...(res.parts !== undefined ? { parts: res.parts } : {}),
+    // Which bytes and which importer made it, and whether a copy rides in the
+    // document. Spread like the rest: absent from an older sidecar.
+    ...importProvenance(res),
   }, t("file.import.busy", { name: baseName(path) }));
 
   // Say what the document will be like while the user is still deciding what to
@@ -968,10 +1106,18 @@ async function importPath(store: DocumentStore, geometry: GeometryBackend, path:
   // with, this one says they cannot, which is the thing they will otherwise
   // discover as every tool refusing.
   const reference = describeReferenceImport(res);
-  if (capability || surfaces || reference) {
+  // What the import gate turned round or switched off (M2): an inside-out mesh
+  // the import fixed, and the crash retry. Info, like the surfaces toast.
+  const checked = describeImportCheck(res);
+  // A file past the embed cap: the document keeps its hash and path only, so
+  // "Update import from source" will need the original file.
+  const notEmbedded = describeSourceNotEmbedded(res);
+  if (capability || surfaces || reference || checked.length || notEmbedded) {
     const { toast } = await import("../ui/toast");
+    if (notEmbedded) toast(notEmbedded, { kind: "info" });
     if (capability) toast(capability, { kind: "info" });
     if (surfaces) toast(surfaces, { kind: "info" });
+    for (const line of checked) toast(line, { kind: "info" });
     if (reference) toast(reference, { kind: "warning" });
   }
 
@@ -995,6 +1141,15 @@ async function importPath(store: DocumentStore, geometry: GeometryBackend, path:
   for (const b of store.buildState.result?.bodies ?? []) {
     if (b.faceOwners?.some((owner) => owner === id)) store.setBodyColorSlot(b.id, slot);
   }
+}
+
+/** The sentence for an import whose source file is too big to carry inside
+ *  the document, or null. Sizes in whole MiB, grouped in the active locale. */
+export function describeSourceNotEmbedded(res: { sourceNotEmbedded?: { bytes: number; limit: number } }): string | null {
+  const n = res.sourceNotEmbedded;
+  if (!n || !isCount(n.bytes) || !isCount(n.limit)) return null;
+  const mib = (b: number) => formatCount(Math.max(1, Math.round(b / (1024 * 1024))));
+  return t("file.import.sourceNotEmbedded", { size: mib(n.bytes), limit: mib(n.limit) });
 }
 
 /** The assembly tree an inserted part is stored with: the sidecar's, with each

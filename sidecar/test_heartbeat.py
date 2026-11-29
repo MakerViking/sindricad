@@ -258,7 +258,7 @@ _RECYCLES = []
 
 
 def _drive_run_stall(job, stall, warm=None, stdout=None, new_pool=None,
-                     plain=False, cancel=False, pool=None, on_progress=None):
+                     plain=False, cancel=False, pool=None, on_progress=None, ask_user=True):
     """Run server._run_stall(job) against a thread pool and a stub heartbeat.
     Returns (result, elapsed_seconds), and records every pool recycle the
     supervisor performed in the module-level `_RECYCLES`.
@@ -313,7 +313,7 @@ def _drive_run_stall(job, stall, warm=None, stdout=None, new_pool=None,
                 res = await server._run(loop, job, hb, timeout=stall)
             else:
                 res = await server._run_stall(loop, job, hb, stall=stall,
-                                              on_progress=on_progress)
+                                              on_progress=on_progress, ask_user=ask_user)
             return res, _time.monotonic() - t0
 
         if stdout is not None:
@@ -1596,9 +1596,9 @@ class _EchoChild:
                 outer.spawns += 1
                 super().__init__(*a, **k)
 
-        def _counting_ask(recipe):
+        def _counting_ask(recipe, *a, **k):
             outer.n += 1
-            return outer._ask(recipe)
+            return outer._ask(recipe, *a, **k)
 
         builder._blend_probe_discard(kill=True)
         builder._BLEND_PROBE_CHILD_CMD = [sys.executable, "-c", (

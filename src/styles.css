@@ -2283,6 +2283,12 @@ button.finish:hover {
   font-weight: 600;
   cursor: pointer;
 }
+/* The other answer beside the main one (Stop beside "Wait 5 more minutes"). */
+.toast-action-secondary {
+  border-color: var(--line-strong);
+  background: none;
+  color: var(--text);
+}
 .toast-copy,
 .toast-close {
   flex: 0 0 auto;
