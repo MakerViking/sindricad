@@ -12894,13 +12894,13 @@ def _sweep_edge_path(f, ctx):
             raise GeomError(f"no edge found to sweep along on {BODY_SLOT}",
                             body_id=body["id"], subject=body.get("name"))
         edges.extend(found)
-    wire, dropped = _path_wire(edges)
+    wire, dropped, gap = _path_wire(edges)
     if wire is None:
         raise ValueError(
             "the selected edges do not form a path to sweep along — they may not "
             "meet end to end"
         )
-    return wire, dropped
+    return wire, dropped, gap
 
 
 # A helix tail shorter than this many turns is dropped rather than built as its
@@ -13135,25 +13135,37 @@ def _sweep_path(f, ctx):
     # `pathEdges` (body edges) takes precedence over `path` (a sketch). Both are
     # resolved to the same kind of wire, so everything downstream is unchanged.
     if f.get("pathEdges"):
-        path, dropped = _sweep_edge_path(f, ctx)
+        path, dropped, gap = _sweep_edge_path(f, ctx)
         pieces_label = "the selected edges are"
+        find_it = ""
     else:
         path_sketch = _require_sketch(ctx, f.get("path"), "sweep")
         path = path_sketch.get("wire")
         if path is None:
             raise ValueError("sweep path sketch has no curve to follow")
         dropped = path_sketch.get("wireDropped") or []
+        gap = path_sketch.get("wireGap")
         pieces_label = "the path sketch is"
+        find_it = " Open the sketch and click Check to see it."
     # The path may form several disconnected wires; only the longest is
     # followed. Say so — a path in pieces was silently indistinguishable from a
     # whole one, which is exactly how field report 780bdbd0 reached the user as a
-    # lip hugging 54% of a contour with no error anywhere.
+    # lip hugging 54% of a contour with no error anywhere. And say WHERE: a
+    # piece count alone left Doug asking what he was doing wrong (42cb159c),
+    # for a gap of 0.40 mm that nothing on screen showed.
     if dropped:
         whole = path.length + sum(dropped)
+        where = ""
+        if gap is not None:
+            d, a, b = gap
+            at = (a + b) * 0.5
+            where = (f" The closest ends of the pieces are {d:.3f} mm apart, near "
+                     f"({at.X:.2f}, {at.Y:.2f}, {at.Z:.2f}). Join them to sweep the "
+                     f"whole path.{find_it}")
         _skip_feature(
             ctx.diagnostics, f, "sweep",
             f"{pieces_label} in {len(dropped) + 1} disconnected pieces; the "
-            f"sweep followed the longest ({path.length:.3f} mm of {whole:.3f} mm)",
+            f"sweep followed the longest ({path.length:.3f} mm of {whole:.3f} mm).{where}",
         )
     return path
 
@@ -27299,7 +27311,7 @@ def _build_sketch(f, val, datums=None):
 
     # the located open/closed path wire from the free edges (for sweep paths),
     # plus the lengths of any pieces it could NOT join (see _path_wire)
-    path_wire, path_dropped = _path_wire(edges, plane)
+    path_wire, path_dropped, path_gap = _path_wire(edges, plane)
 
     # Region-pick faces = the planar ARRANGEMENT of every sketch edge: a line
     # crossing a profile carves it into separately-selectable sub-areas (mainstream MCAD
@@ -27347,11 +27359,11 @@ def _build_sketch(f, val, datums=None):
             sk = Compound(list(sk))
     else:
         return {"sketch": None, "faces": [], "wire": path_wire,
-                "wireDropped": path_dropped,
+                "wireDropped": path_dropped, "wireGap": path_gap,
                 "edgesByEntity": by_ent, "plane": plane, "cellEntities": [], "pickSource": pick_src}
 
     return {"sketch": sk, "faces": located_faces, "wire": path_wire,
-            "wireDropped": path_dropped,
+            "wireDropped": path_dropped, "wireGap": path_gap,
             "edgesByEntity": by_ent, "plane": plane, "cellEntities": cell_eids, "pickSource": pick_src}
 
 
@@ -27364,23 +27376,50 @@ def _path_wire(edges, plane=None):
     Pass None for edges that are already in world coordinates — the body edges a
     sweep can now follow (#16); there is nothing to transform them by.
 
-    Returns `(wire, dropped)`: the LONGEST wire the edges form, and the lengths of
-    the wires that were left behind. `dropped` is what makes the truncation
+    Returns `(wire, dropped, gap)`: the LONGEST wire the edges form, the lengths
+    of the wires that were left behind, and where the longest one stops short of
+    the nearest of them (`_path_gap`). `dropped` is what makes the truncation
     visible — a path in genuinely disconnected pieces used to be indistinguishable
-    from a whole one, because this picked the longest and said nothing. `(None,
-    [])` when there are no free edges.
+    from a whole one, because this picked the longest and said nothing. `gap` is
+    what makes it findable. `(None, [], None)` when there are no free edges.
     """
     if not edges:
-        return None, []
+        return None, [], None
     try:
         wires = Wire.combine(edges, tol=_PATH_JOIN_TOL)
     except Exception:
-        return None, []
+        return None, [], None
     if not wires:
-        return None, []
+        return None, [], None
     longest = max(wires, key=lambda w: w.length)
-    dropped = [w.length for w in wires if w is not longest]
-    return (longest if plane is None else plane * longest), dropped
+    others = [w for w in wires if w is not longest]
+    dropped = [w.length for w in others]
+    gap = _path_gap(longest, others)
+    if plane is not None:
+        longest = plane * longest
+        if gap is not None:
+            gap = (gap[0], plane.from_local_coords(gap[1]), plane.from_local_coords(gap[2]))
+    return longest, dropped, gap
+
+
+def _path_gap(longest, others):
+    """`(distance, a, b)`: the free end `a` of `longest` and the free end `b` of
+    one of `others` that are nearest each other, or None when no pair of free
+    ends exists (a closed piece has none).
+
+    Free ENDS, not the nearest points of the two wires: what splits a path is two
+    ends that were meant to meet and do not. Field report 42cb159c: an arc
+    started 0.40 mm short of where the line after it starts, and "2
+    disconnected pieces" gave Doug nothing to look for."""
+    ends = lambda w: [] if w.is_closed else [w.start_point(), w.end_point()]
+    best = None
+    for a in ends(longest):
+        for w in others:
+            for b in ends(w):
+                d = (a - b).length
+                if best is None or d < best[0]:
+                    best = (d, a, b)
+    return best
 
 
 # How far a rebuilt region's area may sit from the arrangement cell its anchor

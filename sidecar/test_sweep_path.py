@@ -298,6 +298,62 @@ def test_field_report_af8fb5bb_sweeps_up_the_drawn_arc():
           f"Y {lo[1]:.2f}..{hi[1]:.2f}, Z {lo[2]:.2f}..{hi[2]:.2f}")
 
 
+# Field report 42cb159c's own path and profile (Doug's sketches 15 and 14), the
+# drawn curves as stored; the projected construction curves round them take no
+# part. The path: an arc tracing a rounded corner of the part's top face, and a
+# line on from the corner's end. The arc STARTS 0.40 mm short of where the line
+# starts: its first click landed on the projected corner's last tessellation
+# sample instead of its end. The profile is drawn on a face tipped 3 degrees,
+# round the far end of the arc, (157.353, 11.125).
+_42C_PATH_ARC = {"id": "e2511", "type": "arc",
+                 "x1": 153.630371, "y1": 15.104174,
+                 "mx": 156.27724349546858, "my": 13.84963550057246,
+                 "x2": 157.353, "y2": 11.1252}
+_42C_PATH_LINE = _line("e2512", (153.230682, 15.110731), (45.50084429111483, 15.110731))
+
+
+def _42c_path(joined):
+    arc = dict(_42C_PATH_ARC)
+    if joined:  # what the sketch is once the arc starts where the line does
+        arc["x1"], arc["y1"] = _42C_PATH_LINE["x1"], _42C_PATH_LINE["y1"]
+    return {"id": "f47", "type": "sketch",
+            "plane": {"xdir": [1, 0, 0], "normal": [0, 0, 1],
+                      "origin": [0, 0, 126.28880310058594]},
+            "entities": [arc, _42C_PATH_LINE]}
+
+
+_42C_PROFILE = {"id": "f50", "type": "sketch",
+                "plane": {"xdir": [-7.94652214664672e-05, -0.001524213445101832,
+                                   0.9999988352286476],
+                          "normal": [0.05206446146897668, 0.998642559833396,
+                                     0.001526283508281443],
+                          "origin": [1.0146427155552906, 19.461747422130003,
+                                     0.02974452053965281]},
+                "entities": [
+                    _line("e2485", (123.485206, 156.003077), (124.991683, 157.16245)),
+                    _line("e2486", (123.485206, 156.003077), (125.370245, 155.757636)),
+                    {"id": "e2487", "type": "arc", "x1": 125.370245, "y1": 155.757636,
+                     "mx": 126.23219006633444, "my": 156.74332195517107,
+                     "x2": 124.991683, "y2": 157.16245}]}
+
+
+def test_field_report_42cb159c_says_where_the_path_is_broken():
+    """The path in two pieces is reported, as before, and now says where: the
+    gap's width and a point beside it, so it can be found and closed.
+
+    RED before the fix: "the path sketch is in 2 disconnected pieces; the sweep
+    followed the longest (107.730 mm of 113.728 mm)", and nothing to look for."""
+    diags = []
+    part, err, bodies = rebuild(_sweep_doc(_42C_PROFILE, _42c_path(joined=False)),
+                                diagnostics=diags)
+    reason = next(d["reason"] for d in diags if d.get("feature_id") == "sw")
+    assert "2 disconnected pieces" in reason, reason
+    assert "0.400 mm apart" in reason, reason
+    assert "near (153.43, 15.11, 126.29)" in reason, reason
+    assert "Check" in reason, reason
+    print(f"{PASS} field report 42cb159c says where the path is broken: {reason!r}")
+
+
 def test_a_sweep_that_builds_nothing_refuses_loudly():
     """A hairpin: two legs doubling back on each other at 1 degree, with a
     profile fat enough that the section has nowhere to go round the turn. OCCT
@@ -673,6 +729,7 @@ if __name__ == "__main__":
     test_a_profile_on_the_far_end_of_an_arc_is_unchanged()
     test_a_profile_at_the_far_end_of_a_line_chain_sweeps_back_along_it()
     test_field_report_af8fb5bb_sweeps_up_the_drawn_arc()
+    test_field_report_42cb159c_says_where_the_path_is_broken()
     test_a_sweep_that_builds_nothing_refuses_loudly()
     test_a_helix_cuts_an_m6_thread_to_its_analytic_volume()
     test_a_twenty_turn_thread_cuts_within_the_heartbeat()
