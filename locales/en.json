@@ -273,6 +273,7 @@
         "other": "I left {count} pieces out of the join because each is under a thousandth of the joined body's size and does not touch it. Any gap counts, however small: make them overlap the body to keep them."
       },
       "kernelCrashed": "the geometry kernel crashed on this operation",
+      "kernelNoShape": "The geometry kernel could not build this step and gave back nothing, so I left the model as it was before it. On a very large step this can mean the computer ran out of memory.",
       "upToLevel": "The face I was pushing up to is already level with the face you picked, so there was nothing to move and I left it as it is.",
       "mergeAllDamaged": {
         "one": "Merge changed nothing: the only solid part of {body} is damaged, and I leave damaged parts out rather than repair them.",

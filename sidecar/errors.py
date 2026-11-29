@@ -59,6 +59,7 @@ MIRROR_NO_PLANE = "mirrorNoPlane"            # the plane a body Mirror reflects 
 SPLIT_FACE_GONE = "splitFaceGone"           # the face its plane is anchored to belongs to a body not there
 SPLIT_CRASHED = "splitCrashed"              # the worker died while a split was cutting
 FEATURE_CRASHED = "featureCrashed"          # the worker died building this feature; the build was rerun without it
+KERNEL_NO_SHAPE = "kernelNoShape"           # the kernel finished the step but gave back no shape (out of memory, or input it cannot take)
 SPLIT_NO_BODY = "splitNoBody"               # none of the bodies it names exists at its place in the timeline
 SPLIT_LEGACY_FAILED = "splitLegacyFailed"   # a split saved by an older version, whose way of cutting fails on {body}
 # Split warnings (diagnostics on a split that DID change something):
@@ -113,6 +114,7 @@ ALL = frozenset({
     SEPARATE_DROPPED_SURFACES, SEPARATE_DROPPED_FACES, CUT_ONLY_HIDDEN, CUT_LOST_PROJECTION,
     JOIN_ONLY_HIDDEN, JOIN_PIECES_LEFT_OUT, JOIN_PIECES_APART, INSERT_NOTHING_BUILT, INSERT_NO_BODIES,
     BLEND_CORNER_TAKEN, BLEND_EDGE_NOT_TWO_FACES, MIRROR_NO_PLANE, UP_TO_LEVEL, REGION_REBOUND,
+    KERNEL_NO_SHAPE,
 })
 
 # --- import result gate (import_gate.py) --------------------------------------
