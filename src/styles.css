@@ -2953,6 +2953,18 @@ button.finish:hover {
   overflow: hidden;
   animation: pop-in var(--t-fast) var(--ease);
 }
+/* S opens the palette at the pointer (GH #77): a compact floating card, with a
+   clear backdrop that still catches the click outside that closes it. */
+.cmdk-backdrop.cmdk-at-pointer {
+  display: block;
+  padding-top: 0;
+  background: transparent;
+}
+.cmdk-at-pointer .cmdk-card {
+  position: absolute;
+  width: min(380px, 92vw);
+  max-height: min(420px, 60vh);
+}
 .cmdk-input {
   border: none;
   outline: none;
