@@ -121,15 +121,40 @@ const DOC = {
   }
   await page.screenshot({ path: `${OUT}/01-setup.png` });
 
-  // --- profile -> Extrude (the reported gesture) ----------------------------
-  const profilePt = await page.evaluate(() => {
+  // --- a profile HIDDEN under the plate's top face is not clickable ---------
+  // The plate's profile lies at z=0, under the top face the camera sees. A
+  // sketch area is only picked where it is visible (regionUnderCursor), so this
+  // click is a face click and Press/Pull keeps it: handing it to Extrude was the
+  // "sketch under a body steals clicks" bug.
+  const platePt = await page.evaluate(() => {
     const s = window.__sindri;
-    const wr = s.overlay.regions[0];
+    const wr = s.overlay.regions.find((r) => Math.hypot(r.interior3D.x, r.interior3D.y) > 12);
     const p = s.viewport.projectToScreen(wr.interior3D);
     return { x: Math.round(p.x), y: Math.round(p.y) };
   });
   await page.evaluate(() => window.__sindri.handleAction("presspull"));
   check("Press/Pull arms with nothing selected", (await busy()).pressPull === true);
+  await clickAt(platePt);
+  const afterHidden = await page.evaluate(() => ({
+    busy: window.__sindri.busyWhy(),
+    regions: window.__sindri.overlay.selectedRegions().length,
+  }));
+  check("a profile hidden under the top face does not divert to Extrude",
+    afterHidden.busy.extrude === false && afterHidden.regions === 0, JSON.stringify(afterHidden));
+  await esc();
+
+  // --- profile -> Extrude (the reported gesture) ----------------------------
+  // The hole's profile, seen straight down through the hole, where it IS visible.
+  await page.evaluate(() => window.__sindri.handleAction("top"));
+  await page.waitForTimeout(400);
+  const profilePt = await page.evaluate(() => {
+    const s = window.__sindri;
+    const wr = s.overlay.regions.find((r) => Math.hypot(r.interior3D.x, r.interior3D.y) < 8);
+    const p = s.viewport.projectToScreen(wr.interior3D);
+    return { x: Math.round(p.x), y: Math.round(p.y) };
+  });
+  await page.evaluate(() => window.__sindri.handleAction("presspull"));
+  check("Press/Pull arms again", (await busy()).pressPull === true);
 
   await clickAt(profilePt);
   const afterProfile = await page.evaluate(() => ({
@@ -151,6 +176,9 @@ const DOC = {
   // A handoff that skipped cleanup() would leave this raised and the viewport
   // would never pick again for the rest of the session.
   check("the viewport picks again afterwards", released.suspendPicking === false);
+  // back to the home view the rest of this script's points were chosen in
+  await page.evaluate(() => window.__sindri.viewport.resetView());
+  await page.waitForTimeout(400);
 
   // --- a pre-selected FACE still wins ---------------------------------------
   // The right-click "Press/Pull face" menu selects a face and dispatches through

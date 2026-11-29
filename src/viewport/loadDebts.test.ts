@@ -92,6 +92,7 @@ function app(initial = EMPTY) {
   const owed = new LoadDebts();
   const commits: ({ body: string } & Debts)[] = [];
   const released: { at: "begin" | "commit"; body: string }[] = [];
+  const dues: Debts[] = [];
   const nameOf = (bodies: { id: string }[] | undefined) => bodies?.[0]?.id ?? "(no solid)";
   store.onReplace((how) => owed.replaced(how));
   store.onBuildChunk((c) => {
@@ -99,12 +100,18 @@ function app(initial = EMPTY) {
   });
   store.onBuild((s) => {
     const due = owed.onBuild(s, store.hasPreview);
+    dues.push(due);
     if (s.result && !s.building) {
       if (due.release) released.push({ at: "commit", body: nameOf(s.result.bodies) });
       commits.push({ body: nameOf(s.result.bodies), fit: due.fit, cue: due.cue, release: due.release });
     }
   });
-  return { store, owed, commits, released, answer: h.answer };
+  return { store, owed, commits, released, dues, answer: h.answer };
+}
+
+/** What LoadDebts handed the build state just emitted. */
+function lastDue(a: ReturnType<typeof app>): Debts {
+  return a.dues.at(-1)!;
 }
 
 const open = (store: DocumentStore, d: CadDocument) => store.load(JSON.stringify(d));
@@ -232,6 +239,30 @@ describe("a load whose build the engine connection dropped", () => {
     await a.answer(false);
     void a.store.rebuildNow(); // the user edits something, and it fails too
     await a.answer(false);
+    reconnect(a);
+    await a.answer();
+    expect(a.commits.at(-1)).toEqual({ body: "B", fit: true, cue: true, release: false });
+  });
+
+  it("frames the empty view once, not again at every failed retry", async () => {
+    // The engine is down after an Open and every rebuild fails: each failed
+    // settle is blank, but only the first frames the origin view. Re-paying
+    // the carried Fit there snapped the camera back every half second.
+    const a = app();
+    const blankFits: boolean[] = [];
+    a.store.onBuild((s) => {
+      if (!s.building && !s.result && (s.errorMessage != null || s.cancelled)) blankFits.push(lastDue(a).fit);
+    });
+    void a.store.rebuildNow();
+    await a.answer();
+    open(a.store, doc("B"));
+    await a.answer(false);
+    for (let i = 0; i < 3; i++) {
+      void a.store.rebuildNow();
+      await a.answer(false);
+    }
+    expect(blankFits, "only the opened document's first empty frame fits").toEqual([true, false, false, false]);
+    // ...and the build that finally draws still pays the Fit and the cue
     reconnect(a);
     await a.answer();
     expect(a.commits.at(-1)).toEqual({ body: "B", fit: true, cue: true, release: false });

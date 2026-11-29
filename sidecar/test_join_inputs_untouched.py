@@ -38,12 +38,11 @@ def _tol(w):
 
 
 def _bytes(w):
-    fn = tempfile.mktemp(suffix=".brep")
-    BRepTools.Write_s(w, fn)
-    with open(fn, "rb") as fh:
-        data = fh.read()
-    os.unlink(fn)
-    return data
+    with tempfile.TemporaryDirectory() as d:
+        fn = os.path.join(d, "shape.brep")
+        BRepTools.Write_s(w, fn)
+        with open(fn, "rb") as fh:
+            return fh.read()
 
 
 class _Writes:

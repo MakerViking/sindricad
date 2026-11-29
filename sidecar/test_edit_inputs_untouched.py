@@ -45,12 +45,11 @@ def _tol(w):
 
 
 def _bytes(w):
-    fn = tempfile.mktemp(suffix=".brep")
-    BRepTools.Write_s(w, fn)
-    with open(fn, "rb") as fh:
-        data = fh.read()
-    os.unlink(fn)
-    return data
+    with tempfile.TemporaryDirectory() as d:
+        fn = os.path.join(d, "shape.brep")
+        BRepTools.Write_s(w, fn)
+        with open(fn, "rb") as fh:
+            return fh.read()
 
 
 def _filleted_body():
@@ -62,11 +61,11 @@ def _filleted_body():
     rng = random.Random(1027)  # the corpus case filleted-0000
     part, _meta = gen_parts.filleted(rng, 0)
     s = gen_kind_a.transform(part.wrapped, rng, True, False)
-    fn = tempfile.mktemp(suffix=".brep")
-    BRepTools.Write_s(s, fn)
     back = TopoDS_Shape()
-    BRepTools.Read_s(back, fn, BRep_Builder())
-    os.unlink(fn)
+    with tempfile.TemporaryDirectory() as d:
+        fn = os.path.join(d, "shape.brep")
+        BRepTools.Write_s(s, fn)
+        BRepTools.Read_s(back, fn, BRep_Builder())
     return [{"id": "im", "type": "import", "format": "brep", "name": "filleted",
              "geom": builder._shape_to_blob(Solid(back)), "solid": True, "keepCavities": True}]
 

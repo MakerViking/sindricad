@@ -81,7 +81,7 @@ export class LoadDebts implements Debts {
   private next: Debts | null = { fit: true, cue: false, release: false };
   /** What the running build was armed with at its start, and whether it was
    *  a tool preview: the settle decides from it whether anything is carried. */
-  private owing: (Debts & { preview: boolean }) | null = null;
+  private owing: (Debts & { preview: boolean; carried: boolean }) | null = null;
   /** What a build that settled with nothing built left owing, for the next
    *  build of this document to start. Dropped by a replacement. */
   private carried: Debts | null = null;
@@ -114,12 +114,12 @@ export class LoadDebts implements Debts {
     if (s.building) {
       if (this.next) {
         this.arm(this.next);
-        this.owing = { ...this.next, preview: false };
+        this.owing = { ...this.next, preview: false, carried: false };
         this.next = null;
       } else if (this.carried) {
         // A preview starts nothing it could pay: see the header.
         if (!preview) this.arm({ ...this.carried, release: false });
-        this.owing = { ...this.carried, preview };
+        this.owing = { ...this.carried, preview, carried: true };
         this.carried = null;
       }
       return NONE;
@@ -139,8 +139,12 @@ export class LoadDebts implements Debts {
       if (owing.fit || owing.cue) this.carried = { fit: owing.fit, cue: owing.cue, release: false };
       if (!owing.preview) {
         due.blank = true;
-        // a stream's first frame may have paid it on the model that never came
-        due.fit = owing.fit;
+        // a stream's first frame may have paid it on the model that never came.
+        // A CARRIED fit is not: the first empty settle already framed the
+        // empty view, and paying it again on every failed retry (the engine
+        // down after an Open retries every half second) snapped the camera
+        // back to the origin view over and over. It waits for a model.
+        due.fit = owing.fit && !owing.carried;
       }
     }
     return due;
