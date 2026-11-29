@@ -172,7 +172,7 @@ def _gone(pid, within=8.0):
                     state = [ln for ln in fh if ln.startswith("State:")]
                 if state and state[0].split()[1].startswith("Z"):
                     return True
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):  # it exited between the open and the read
                 return True
         else:
             try:
