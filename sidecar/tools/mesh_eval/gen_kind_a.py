@@ -60,14 +60,25 @@ def first_solid(shape):
 
 
 def load_occ(name):
+    """An OCCT sample file. Raises FileNotFoundError when it is not on this
+    machine (CI has none): read anyway, a missing file comes back as a NULL
+    shape, and exploring that segfaults OCCT instead of raising."""
+    path = os.path.join(OCC_DATA, "step", name) if name.endswith(".step") else os.path.join(OCC_DATA, "occ", name + ".brep")
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
     if name.endswith(".step"):
+        from OCP.IFSelect import IFSelect_RetDone
         from OCP.STEPControl import STEPControl_Reader
         r = STEPControl_Reader()
-        r.ReadFile(os.path.join(OCC_DATA, "step", name))
+        if r.ReadFile(path) != IFSelect_RetDone:
+            raise ValueError(f"could not read {path}")
         r.TransferRoots()
-        return first_solid(r.OneShape())
-    s = TopoDS_Shape()
-    BRepTools.Read_s(s, os.path.join(OCC_DATA, "occ", name + ".brep"), BRep_Builder())
+        s = r.OneShape()
+    else:
+        s = TopoDS_Shape()
+        BRepTools.Read_s(s, path, BRep_Builder())
+    if s.IsNull():
+        raise ValueError(f"{path} holds no shape")
     return first_solid(s)
 
 
