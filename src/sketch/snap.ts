@@ -70,6 +70,10 @@ export interface SnapCandidate {
    *  as `curve` (sketchSolve's `kindOf`). Mutually exclusive with `ref`: a
    *  candidate is either one of a curve's own named points or a spot on it. */
   curve?: string;
+  /** a vertex of a projected curve's tessellation: a spot on the model's edge
+   *  that nobody drew, there only because the curve was sampled. `snap` lets
+   *  it win only when no real point is in reach (see SAMPLES_YIELD). */
+  sample?: true;
 }
 
 export interface SnapResult {
@@ -264,6 +268,16 @@ export function snapPointOns(
  *  existing "higher priority wins when about equally close" case below). */
 const PRIORITY_TIE_PX = 2;
 
+/* SAMPLES_YIELD: a projected curve's interior tessellation vertices (`sample`)
+ * take part in a snap only when no real point is in reach. Under the nearest-
+ * wins rule above they beat the curve's own END whenever the cursor was nearer
+ * the last sample, and nothing on screen tells the two apart: both show the
+ * endpoint marker, and the projected curve itself is drawn across the gap
+ * between them. Report 42cb159c (Doug): an arc meant to start where a
+ * projected corner ends started on its last sample, 0.40 mm short, the line
+ * drawn next started on the real end, and the sweep along the two followed
+ * only the line. */
+
 /** How far, in screen pixels, a snap reaches. */
 export const SNAP_PX = 10;
 
@@ -283,10 +297,12 @@ export function snap(
   }
 
   let best: SnapCandidate | null = null;
-  if (inRange.length) {
-    const d0 = Math.min(...inRange.map((x) => x.d));
+  const real = inRange.filter((x) => !x.c.sample);
+  const pool = real.length ? real : inRange; // SAMPLES_YIELD
+  if (pool.length) {
+    const d0 = Math.min(...pool.map((x) => x.d));
     let bestD = Infinity;
-    for (const { c, d } of inRange) {
+    for (const { c, d } of pool) {
       // only a candidate about as close as the single nearest one may win on
       // priority — one that is genuinely farther away is a DIFFERENT point,
       // however strong its kind, and distance alone decides which one the
@@ -335,9 +351,13 @@ export function candidatesFromEntities(
     // corners and silently left circle centres and projected endpoints out,
     // though the solver resolves both.
     const refs = dimRefPoints(e);
-    const add = (x: number, y: number, kind: SnapKind, priority: number, curve?: string) => {
+    const add = (x: number, y: number, kind: SnapKind, priority: number, curve?: string, sample = false) => {
       const r = refs.find((q) => Math.abs(q.pos.x - x) <= JOIN_TOL && Math.abs(q.pos.y - y) <= JOIN_TOL);
-      out.push({ p: new THREE.Vector2(x, y), kind, priority, ...(r ? { ref: { id: e.id, idx: r.p } } : curve ? { curve } : {}) });
+      out.push({
+        p: new THREE.Vector2(x, y), kind, priority,
+        ...(r ? { ref: { id: e.id, idx: r.p } } : curve ? { curve } : {}),
+        ...(sample ? { sample: true as const } : {}),
+      });
     };
     if (e.type === "line") {
       add(e.x1, e.y1, "endpoint", 100);
@@ -417,7 +437,8 @@ export function candidatesFromEntities(
       // projected reference curves snap like their native counterparts — that's
       // half the point of projecting. Centers come from asRound (the one
       // circumcenter-for-projected-arc rule). Poly interior vertices are
-      // SAMPLES, not real model points, so they snap weakly (60).
+      // SAMPLES, not real model points, so they snap weakly (60) and give way
+      // to any real point in reach (SAMPLES_YIELD).
       const round = asRound(e);
       if (round) add(round.x, round.y, "center", 90);
       const cv = e.curve;
@@ -433,7 +454,7 @@ export function candidatesFromEntities(
         const pts = cv.pts;
         pts.forEach(([x, y], i) => {
           const isEnd = i === 0 || i === pts.length - 1;
-          add(x, y, "endpoint", isEnd ? 100 : 60);
+          add(x, y, "endpoint", isEnd ? 100 : 60, undefined, !isEnd);
         });
       } else if (cv.kind === "point") {
         add(cv.x, cv.y, "endpoint", 110); // as strong as a placed point
