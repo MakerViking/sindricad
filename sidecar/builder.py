@@ -20188,6 +20188,8 @@ def _split_body(shape, plane, tool):
                 "damaged" (only damaged parts cross) or "missed"
       up/down : parts or pieces cleanly on each side (damaged ones not counted)
       damaged : crossing parts left whole: invalid, or the kernel failed on them
+      uncut   : how many of `damaged` check valid and only the kernel failed on
+                (no result, or pieces that do not add up to the part)
       touches : some part reaches the plane without being cut through it
     """
     from OCP.BRepCheck import BRepCheck_Analyzer
@@ -20197,7 +20199,7 @@ def _split_body(shape, plane, tool):
     n, o = plane.z_dir, plane.origin
     S = _SPLIT_SLIVER
     out = {"pieces": [], "cut": 0, "cut_solids": 0, "has_solid": False, "up": 0,
-           "down": 0, "damaged": 0, "touches": False}
+           "down": 0, "damaged": 0, "uncut": 0, "touches": False}
     pieces = out["pieces"]
 
     def put(w, lo, hi, whole=False):
@@ -20261,6 +20263,7 @@ def _split_body(shape, plane, tool):
         progress_tick(keep_index=True)
         if res is None:
             out["damaged"] += 1
+            out["uncut"] += 1
             put(w, lo, hi, whole=True)
             continue
         up, down = [], []
@@ -20287,6 +20290,7 @@ def _split_body(shape, plane, tool):
                 (up if reach is None or _split_side(*reach) > 0 else down).append(p)
         if w.ShapeType() == TopAbs_SOLID and not _split_volumes_add_up(w, up + down):
             out["damaged"] += 1
+            out["uncut"] += 1
             put(w, lo, hi, whole=True)
             continue
         progress_tick(keep_index=True)
@@ -20710,6 +20714,15 @@ def _do_split(f, ctx):
     if not changed:
         if len(plans) == 1:
             t, r = plans[0]
+            if r["status"] == "damaged" and r.get("uncut") == r["damaged"]:
+                # Every part it left whole checks valid: the body is not
+                # damaged, the kernel failed on it. Saying "damaged" sent the
+                # user looking for a fault upstream that is not there (field
+                # report 35cdf0cf: every step before the split valid).
+                raise GeomError(
+                    f"Split failed on {BODY_SLOT}: the geometry kernel could not cut "
+                    "it. Nothing was changed.",
+                    errors_mod.SPLIT_FAILED, body_id=t["id"], subject=t.get("name"))
             if r["status"] == "damaged":
                 raise GeomError(
                     f"Split changed nothing: every part of {BODY_SLOT} that the "

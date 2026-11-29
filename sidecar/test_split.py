@@ -387,8 +387,10 @@ def test_a_split_that_does_not_add_up_is_not_taken():
              "groupSides": True}])
     finally:
         builder._run_splitter = real
+    # The box itself checks valid, so this is the kernel failing on it, and
+    # the sentence must not send the user looking for damage upstream.
     check("a split whose pieces duplicate material is refused, not committed",
-          [e.get("code") for e in errs] == ["splitDamaged"], errs)
+          [e.get("code") for e in errs] == ["splitFailed"], errs)
     check("...and the body is left whole", len(bodies) == 1 and vol(bodies[0]) == 2000.0,
           [vol(b) for b in bodies])
 
