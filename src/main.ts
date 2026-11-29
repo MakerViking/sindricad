@@ -591,6 +591,10 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
     items: [
       { label: t("menu.view.sidePanels"), checked: () => !panelsHidden, onClick: () => handleAction("toggle-panels") },
       { separator: true, label: "" },
+      // What the middle mouse button does (GitHub #76). Alt+left-drag follows it.
+      { label: t("menu.view.mouse.middleOrbits"), checked: () => viewport.mouseLayout() === "middleOrbits", onClick: () => viewport.setMouseLayout("middleOrbits") },
+      { label: t("menu.view.mouse.middlePans"), checked: () => viewport.mouseLayout() === "middlePans", onClick: () => viewport.setMouseLayout("middlePans") },
+      { separator: true, label: "" },
       { label: t("menu.view.spaceMouseObject"), checked: () => getSpaceMouseMode() === "object", onClick: () => setSpaceMouseMode("object") },
       { label: t("menu.view.spaceMouseCamera"), checked: () => getSpaceMouseMode() === "camera", onClick: () => setSpaceMouseMode("camera") },
       { separator: true, label: "" },

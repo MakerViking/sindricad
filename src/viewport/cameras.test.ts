@@ -4,14 +4,14 @@
 //
 // The property that matters most here is NOT that orbit works. It is that left
 // click still SELECTS. An earlier approach tracked Alt through keydown/keyup, the
-// way the Shift+middle swap still does, and that desyncs the moment a keyup is
+// way the Shift+middle swap also used to, and that desyncs the moment a keyup is
 // missed (Cmd-Tab away holding Option, focus loss, a window manager that grabs
 // Alt+drag). Left would then stay stuck on ROTATE and selection would be dead.
 // Deriving the action from the event that is being handled cannot desync, and
 // these tests pin that.
 import { describe, it, expect } from "vitest";
 import CameraControls from "camera-controls";
-import { leftButtonAction } from "./cameras";
+import { leftButtonAction, middleButtonAction } from "./cameras";
 
 const A = CameraControls.ACTION;
 
@@ -51,5 +51,38 @@ describe("leftButtonAction", () => {
       leftButtonAction(false, true, true),
     ];
     expect(withoutAlt.some((a) => a === A.ROTATE)).toBe(false);
+  });
+});
+
+describe("middleButtonAction (GitHub #76: which job the middle button does)", () => {
+  it("default layout: orbits, and Shift pans", () => {
+    expect(middleButtonAction(false, false)).toBe(A.ROTATE);
+    expect(middleButtonAction(true, false)).toBe(A.TRUCK);
+    expect(middleButtonAction(false, false, "middleOrbits")).toBe(A.ROTATE);
+    expect(middleButtonAction(true, false, "middleOrbits")).toBe(A.TRUCK);
+  });
+
+  it("middle-pans layout: pans, and Shift orbits", () => {
+    expect(middleButtonAction(false, false, "middlePans")).toBe(A.TRUCK);
+    expect(middleButtonAction(true, false, "middlePans")).toBe(A.ROTATE);
+  });
+
+  it("the sketch lock pans in every layout, Shift or not", () => {
+    for (const layout of ["middleOrbits", "middlePans"] as const) {
+      for (const shift of [false, true]) {
+        expect(middleButtonAction(shift, true, layout)).toBe(A.TRUCK);
+      }
+    }
+  });
+
+  it("Alt+left mirrors the middle button in both layouts, and left stays selection without Alt", () => {
+    for (const layout of ["middleOrbits", "middlePans"] as const) {
+      for (const shift of [false, true]) {
+        for (const locked of [false, true]) {
+          expect(leftButtonAction(true, shift, locked, layout)).toBe(middleButtonAction(shift, locked, layout));
+          expect(leftButtonAction(false, shift, locked, layout)).toBe(A.NONE);
+        }
+      }
+    }
   });
 });

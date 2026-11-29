@@ -47,6 +47,7 @@ import {
   savePivotMode,
   type PivotMode,
 } from "./orbitPivot";
+import { loadMouseLayout, saveMouseLayout, type MouseLayout } from "./mouseLayout";
 import { setPrompt } from "../ui/prompt";
 import { t } from "../i18n";
 import { setSketchLineResolution } from "../sketch/overlay";
@@ -323,6 +324,7 @@ export class Viewport {
     this.scene.scene.add(this.caps.root);
     const rect = canvas.getBoundingClientRect();
     this.rig = createCameraRig(canvas, rect.width / rect.height);
+    this.rig.setMouseLayout(loadMouseLayout()); // GitHub #76, before any press
 
     this.cube = new ViewCube(canvas, this.scene.renderer, {
       applySide: (side) => this.applyCubeSide(side),
@@ -384,6 +386,16 @@ export class Viewport {
   setOrbitPivotMode(mode: PivotMode) {
     this.pivotMode = mode;
     savePivotMode(mode);
+  }
+
+  /** What the middle mouse button does (View menu, GitHub #76). Persisted. */
+  mouseLayout(): MouseLayout {
+    return this.rig.mouseLayout();
+  }
+
+  setMouseLayout(layout: MouseLayout) {
+    this.rig.setMouseLayout(layout);
+    saveMouseLayout(layout);
   }
 
   /** Aim the gesture that is starting at whatever the pivot mode asks for.
