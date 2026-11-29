@@ -1208,6 +1208,7 @@ export type GeomErrorCode =
   | "stalled"
   | "kernelCrashed"
   | "featureCrashed"
+  | "kernelNoShape"
   | "stoppedByOther"
   | "engineUnavailable"
   | "replyTooLarge"

@@ -81,6 +81,7 @@ and on `ResolveDiag` entries.
 | `splitFaceGone` | the face a split's plane is anchored to belongs to a body that does not exist at its place in the timeline |
 | `splitCrashed` | the worker died while a split was cutting |
 | `featureCrashed` | the worker died building this feature; the server reran the build with the feature marked crashed (at most 3 times), so the reply is ok with this feature red |
+| `kernelNoShape` | the kernel finished the step but gave back no shape (it ran out of memory, or the input is one it cannot take, such as a Mirror of a body that holds a solid and a loose surface); the step is a no-op |
 | `splitNoBody` | none of the bodies a split names exists at its place in the timeline |
 | `splitLegacyFailed` | a split saved before the Split Body panel, whose old whole-body computation failed on `{body}`; it stays red rather than cut part by part and renumber later bodies |
 | `splitSeparated` | warning (`ResolveDiag` with a `reason`): no solid was cut through, the parts on each side of the plane were separated |

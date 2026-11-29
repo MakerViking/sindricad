@@ -9983,6 +9983,32 @@ def _feature_crash_gate(f):
         os.abort()
 
 
+# build123d's words when an OCCT operation finished without a shape: its
+# `shapetype()` raises a plain ValueError on the empty result, so the rebuild
+# loop took it for one of OUR sentences and showed it to the user as it was.
+_B123D_NULL_SHAPE = "Null TopoDS_Shape object"
+_KERNEL_NO_SHAPE_MSG = (
+    "The geometry kernel could not build this step and gave back nothing, so I "
+    "left the model as it was before it. On a very large step this can mean the "
+    "computer ran out of memory."
+)
+
+
+def _plain_null_shape(ex):
+    """`ex`, or a coded sentence in its place when it is build123d's bare
+    "Null TopoDS_Shape object".
+
+    Field report 6ddd01dc: its Mirror fuses a 1,192-face body with its own
+    mirror image, about 4 GB with 8 threads. Capped at 7.5 GB of address space
+    (24 threads) the boolean came back empty within 5 s in 2 runs of 4, and
+    the worker segfaulted in the other 2: the empty result reached the
+    timeline as that raw text. A body holding a solid and a loose surface (an
+    import kept as one body) does it every time: OCCT will not fuse the two."""
+    if type(ex) is ValueError and str(ex) == _B123D_NULL_SHAPE:
+        return errors_mod.GeomError(_KERNEL_NO_SHAPE_MSG, code=errors_mod.KERNEL_NO_SHAPE)
+    return ex
+
+
 @dataclass
 class _RebuildCtx:
     """Bundle of the per-rebuild closures/containers a feature handler needs.
@@ -15872,6 +15898,7 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
                 _flag_invalidated(f, bodies, pre_shape, diagnostics)
 
         except ValueError as ex:  # name the feature so the timeline can flag it red
+            ex = _plain_null_shape(ex)
             # MCAD-style: a failed feature is a recorded NO-OP and the build
             # CONTINUES — the body state stays as it was and every feature after
             # it still runs. (It used to `break` here: one permanently-failing
