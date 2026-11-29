@@ -102,6 +102,11 @@ jobs:
       # val_guard, body_binding) existed for weeks without ever running in CI.
       - name: Sidecar tests (direct __main__ invocation, not pytest)
         working-directory: sidecar
+        # A worker that segfaults takes its buffered output with it: unbuffered,
+        # with the fault handler on, a crash says which test and which line.
+        env:
+          PYTHONUNBUFFERED: "1"
+          PYTHONFAULTHANDLER: "1"
         run: |
           uv run python test_smoke.py
           uv run python test_geomstore.py
