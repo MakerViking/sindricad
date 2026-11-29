@@ -206,6 +206,8 @@ describe("f119f25e: the title bar folds the palette down to itself", () => {
     store.clear();
     const first = mount();
     title(first.host).dispatch("click");
+    // stored under the app's own sindri.* key, and nothing else
+    expect([...store.entries()]).toEqual([["sindri.sketchPaletteCollapsed", "true"]]);
     // the same palette, the next sketch: main.ts shows it again
     first.palette.setVisible(false);
     first.palette.setVisible(true);
@@ -217,7 +219,16 @@ describe("f119f25e: the title bar folds the palette down to itself", () => {
     expect(title(second.host).getAttribute("aria-expanded")).toBe("false");
     // and opening it again is remembered too
     title(second.host).dispatch("click");
+    expect(store.has("sindri.sketchPaletteCollapsed")).toBe(false);
     expect(mount().host.classList.contains("collapsed")).toBe(false);
+  });
+
+  it("a palette folded in an earlier session opens folded", () => {
+    store.clear();
+    store.set("sindri.sketchPaletteCollapsed", "true");
+    const { host } = mount();
+    expect(host.classList.contains("collapsed")).toBe(true);
+    expect(title(host).getAttribute("aria-expanded")).toBe("false");
   });
 
   it("with storage turned off it still folds, for this session only", () => {
