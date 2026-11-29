@@ -359,6 +359,58 @@ const S2 = Math.SQRT1_2;
   check("...and not on top of the ⊙", !!(T && C) && (T.l >= C.r || C.l >= T.r || T.top >= C.bot || C.top >= T.bot),
     JSON.stringify({ T, C }));
 
+  // ===== the title bar folds the palette (f119f25e) ========================
+  console.log("\n=== the title bar folds the palette down to itself (f119f25e) ===");
+  // "To help increase sketch work area if the sketch palette could have
+  // controls to contract so just the top part shows". Read from layout: how
+  // tall the palette is on screen and whether its rows take any room at all.
+  const pal = () => page.evaluate(() => {
+    const p = document.getElementById("palette");
+    const t = p.querySelector(".palette-title");
+    const rows = [...p.querySelectorAll(".palette-row, .palette-grid")];
+    const b = t.getBoundingClientRect();
+    return {
+      h: p.getBoundingClientRect().height,
+      titleH: b.height,
+      rowsShown: rows.filter((r) => r.getBoundingClientRect().height > 0).length,
+      expanded: t.getAttribute("aria-expanded"),
+      x: b.x + b.width / 2, y: b.y + b.height / 2,
+    };
+  });
+  await openSketch(sketchDoc([{ id: "r1", type: "rectangle", x: 25, y: 15, width: 30, height: 20 }]));
+  const open0 = await pal();
+  check("precondition: the palette starts open, rows showing", open0.expanded === "true" && open0.rowsShown > 0 && open0.h > 200,
+    JSON.stringify(open0));
+  await page.mouse.click(open0.x, open0.y);
+  await page.waitForTimeout(250);
+  const folded = await pal();
+  check("a click on the title bar leaves only the title bar", folded.rowsShown === 0 && folded.h < open0.titleH + 40 && folded.expanded === "false",
+    JSON.stringify(folded));
+  check("...and hands the keyboard back to the sketch", (await focused()) !== "BUTTON/button", await focused());
+  // the next sketch, and then a restart
+  await openSketch(sketchDoc([{ id: "c1", type: "circle", cx: 0, cy: 0, r: 10 }]));
+  check("the next sketch opens it folded", (await pal()).rowsShown === 0);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => !!window.__sindri, null, { timeout: 30000 });
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(300);
+  await openSketch(sketchDoc([{ id: "r1", type: "rectangle", x: 25, y: 15, width: 30, height: 20 }]));
+  const afterRestart = await pal();
+  check("after a restart it is still folded", afterRestart.rowsShown === 0 && afterRestart.expanded === "false", JSON.stringify(afterRestart));
+  // from the keyboard: focus the bar and press Enter, then Space
+  await page.focus("#palette .palette-title");
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(200);
+  const kbOpen = await pal();
+  check("Enter on the focused title bar opens it", kbOpen.rowsShown > 0 && kbOpen.expanded === "true", JSON.stringify(kbOpen));
+  await page.keyboard.press(" ");
+  await page.waitForTimeout(200);
+  check("Space folds it again", (await pal()).rowsShown === 0);
+  // the ribbon's Sketch Palette button brings a folded palette back
+  await page.evaluate(() => window.__sindri.handleAction("palette"));
+  await page.waitForTimeout(200);
+  check("the ribbon's Sketch Palette button opens it", (await pal()).rowsShown > 0);
+
   await browser.close();
   console.log(failures ? `\n${failures} check(s) FAILED` : "\nall checks passed");
   process.exit(failures ? 1 : 0);

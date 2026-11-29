@@ -154,3 +154,86 @@ describe("X-badge-legend: a legend names every constraint badge, closed by defau
     expect(pointOn!.children[1]!.textContent).toMatch(/point on/i);
   });
 });
+
+// Report f119f25e (Paul, Windows, 0.1.248): "To help increase sketch work area
+// if the sketch palette could have controls to contract so just the top part
+// shows". The title bar folds the palette down to itself, and the choice is
+// kept for the next sketch and the next start. What the fold hides on screen
+// is CSS (.palette.collapsed), which this stub does not lay out; the pixels
+// are checked in the real app by e2e/sketch_palette_e2e.cjs.
+describe("f119f25e: the title bar folds the palette down to itself", () => {
+  const store = new Map<string, string>();
+  (globalThis as unknown as { localStorage: unknown }).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, String(v)),
+    removeItem: (k: string) => void store.delete(k),
+  };
+  const title = (host: FakeEl) => {
+    const t = byClass(host, "palette-title")[0];
+    expect(t, "no palette title bar").toBeTruthy();
+    return t!;
+  };
+
+  it("the title bar is a button that says what it does, and starts open", () => {
+    store.clear();
+    const { host } = mount();
+    const bar = title(host);
+    expect(bar.tagName).toBe("button"); // Tab reaches it, Enter and Space press it
+    expect(bar.children[0]!.textContent).toBe("SKETCH PALETTE");
+    expect(bar.getAttribute("aria-expanded")).toBe("true");
+    expect(bar.title).toMatch(/more room to sketch/);
+    expect(host.classList.contains("collapsed")).toBe(false);
+  });
+
+  it("a click folds it, a second click opens it, and the rows and switches stay as they were", () => {
+    store.clear();
+    const { host, palette, row } = mount();
+    palette.set("reference", true);
+    const bar = title(host);
+    bar.dispatch("click");
+    expect(host.classList.contains("collapsed")).toBe(true);
+    expect(bar.getAttribute("aria-expanded")).toBe("false");
+    expect(bar.title).toMatch(/Open the palette again/);
+    // folding only hides: the title bar is still the first thing in it
+    expect(host.children[0]).toBe(bar);
+    bar.dispatch("click");
+    expect(host.classList.contains("collapsed")).toBe(false);
+    expect(bar.getAttribute("aria-expanded")).toBe("true");
+    expect(row("Reference Dim").box.checked).toBe(true);
+  });
+
+  it("folded stays folded across the next sketch and a restart", () => {
+    store.clear();
+    const first = mount();
+    title(first.host).dispatch("click");
+    // the same palette, the next sketch: main.ts shows it again
+    first.palette.setVisible(false);
+    first.palette.setVisible(true);
+    first.palette.emitAll();
+    expect(first.host.classList.contains("collapsed")).toBe(true);
+    // a restart builds a new palette, which reads the stored choice
+    const second = mount();
+    expect(second.host.classList.contains("collapsed")).toBe(true);
+    expect(title(second.host).getAttribute("aria-expanded")).toBe("false");
+    // and opening it again is remembered too
+    title(second.host).dispatch("click");
+    expect(mount().host.classList.contains("collapsed")).toBe(false);
+  });
+
+  it("with storage turned off it still folds, for this session only", () => {
+    store.clear();
+    const saved = (globalThis as unknown as { localStorage: unknown }).localStorage;
+    (globalThis as unknown as { localStorage: unknown }).localStorage = {
+      getItem: () => { throw new Error("denied"); },
+      setItem: () => { throw new Error("denied"); },
+      removeItem: () => { throw new Error("denied"); },
+    };
+    try {
+      const { host } = mount();
+      title(host).dispatch("click");
+      expect(host.classList.contains("collapsed")).toBe(true);
+    } finally {
+      (globalThis as unknown as { localStorage: unknown }).localStorage = saved;
+    }
+  });
+});

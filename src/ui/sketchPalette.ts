@@ -5,7 +5,6 @@
 // do, tooltip text may help" (report 9b764625).
 
 import { t, setText, setTitle } from "../i18n";
-import { esc } from "./escape";
 import { icon } from "./icons";
 import { SKETCH, leavesOf, type ToolItem } from "./ribbon";
 import { GLYPH_LEGEND } from "../sketch/glyphs";
@@ -54,6 +53,31 @@ const CONSTRAINT_TOOLS: ToolItem[] = (() => {
   return split ? leavesOf(split) : [];
 })();
 
+/** Report f119f25e (Paul): "To help increase sketch work area if the sketch
+ *  palette could have controls to contract so just the top part shows". The
+ *  title bar folds the palette down to itself. One choice for every sketch and
+ *  every restart, the same as the welcome screen's own switch, so a user who
+ *  wants the room does not have to fold it again each time. */
+const COLLAPSED_KEY = "sindri.sketchPaletteCollapsed";
+
+function loadCollapsed(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(COLLAPSED_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function saveCollapsed(on: boolean): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (on) localStorage.setItem(COLLAPSED_KEY, "true");
+    else localStorage.removeItem(COLLAPSED_KEY);
+  } catch {
+    // storage disabled: the choice lasts this session only
+  }
+}
+
 export class SketchPalette {
   /** The shipped default for one toggle. Exposed so the defaults can be asserted
    *  against SketchMode's own copy — `lockView` is declared in both places and
@@ -75,6 +99,11 @@ export class SketchPalette {
    *  material, not something every sketch needs open, and the palette already
    *  has to fit a 1280x688 window (see .palette-grid's own comment). */
   private legendCollapsed = true;
+  /** Folded to its title bar (f119f25e). Read once here, written on every
+   *  change, so it survives finishing a sketch and restarting the app. */
+  private collapsed = loadCollapsed();
+  private titleBtn: HTMLButtonElement | null = null;
+  private titleCaret: HTMLElement | null = null;
   onToggle: ((key: PaletteToggle, value: boolean) => void) | null = null;
   onLookAt: (() => void) | null = null;
   /** A constraint tool picked in the grid: the ribbon's action name, for the
@@ -91,6 +120,26 @@ export class SketchPalette {
 
   setVisible(on: boolean) {
     this.el.classList.toggle("hidden", !on);
+  }
+
+  /** Folded down to the title bar? */
+  isCollapsed(): boolean {
+    return this.collapsed;
+  }
+
+  /** Fold the palette to its title bar, or open it again, and remember it. */
+  setCollapsed(on: boolean) {
+    this.collapsed = on;
+    saveCollapsed(on);
+    this.drawCollapsed();
+  }
+
+  private drawCollapsed() {
+    this.el.classList.toggle("collapsed", this.collapsed);
+    if (!this.titleBtn || !this.titleCaret) return;
+    this.titleBtn.setAttribute("aria-expanded", String(!this.collapsed));
+    setTitle(this.titleBtn, this.collapsed ? "palette.expandTitle" : "palette.collapseTitle");
+    this.titleCaret.innerHTML = icon(this.collapsed ? "caretRight" : "caretDown");
   }
 
   get(key: PaletteToggle): boolean {
@@ -129,7 +178,12 @@ export class SketchPalette {
   }
 
   private render() {
-    this.el.innerHTML = `<div class="palette-title" data-i18n="palette.title">${esc(t("palette.title"))}</div><div class="palette-section" data-i18n="palette.options">${esc(t("palette.options"))}</div>`;
+    this.el.innerHTML = "";
+    this.renderTitle();
+    const options = document.createElement("div");
+    options.className = "palette-section";
+    setText(options, "palette.options");
+    this.el.appendChild(options);
 
     const lookAt = document.createElement("button");
     lookAt.className = "palette-btn";
@@ -188,6 +242,36 @@ export class SketchPalette {
     }
     this.el.append(section, grid);
     this.renderLegend();
+  }
+
+  /** The title bar is the fold control (f119f25e): a real button, so Tab
+   *  reaches it and Enter or Space work, and the whole bar is the target
+   *  rather than a small icon at its end. */
+  private renderTitle() {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "palette-title";
+    const label = document.createElement("span");
+    label.className = "palette-title-label";
+    setText(label, "palette.title");
+    const caret = document.createElement("span");
+    caret.className = "palette-title-caret";
+    btn.append(label, caret);
+    // A pointer click hands focus back, the same as the option boxes below,
+    // so a later Space or Enter goes to the sketch and does not fold the
+    // palette again. A keyboard press keeps focus, so Tab still walks on.
+    let pressed = false;
+    btn.addEventListener("pointerdown", () => { pressed = true; });
+    btn.addEventListener("keydown", () => { pressed = false; });
+    btn.addEventListener("click", () => {
+      this.setCollapsed(!this.collapsed);
+      if (pressed) btn.blur();
+      pressed = false;
+    });
+    this.el.appendChild(btn);
+    this.titleBtn = btn;
+    this.titleCaret = caret;
+    this.drawCollapsed();
   }
 
   /** request X-badge-legend: "Constraint badges do not explain themselves: a
