@@ -1056,3 +1056,66 @@ describe("a point placed with the Point tool is joined to what it snapped onto",
     expect(s.lastDof).toBe(4);
   });
 });
+
+// --- a projected curve's END, not its last tessellation sample (42cb159c) ---
+//
+// Doug traced a projected rounded corner with an arc and then drew a line on
+// from the corner's end. The arc's first click landed on the corner's LAST
+// SAMPLE, 0.40 mm short of its end: the cursor was nearer that sample, both
+// show the endpoint marker, and the projected curve is drawn across the gap.
+// The line then started on the real end, so the path was two pieces and the
+// sweep along it followed only the line. At this fixture's 100 px per mm the
+// corner below has samples 7.9 px apart, as Doug's 0.4 mm were at ~20 px/mm.
+
+describe("a click near a projected curve's end lands on the end, not on its last sample (42cb159c)", () => {
+  const R = 0.8;
+  const N = 16;
+  const corner: ResolvedEntity = {
+    type: "projected", id: "pp", source: { kind: "silhouette", body: "b" },
+    curve: {
+      kind: "poly", smooth: true,
+      pts: Array.from({ length: N + 1 }, (_, i) => {
+        const a = (i / N) * (Math.PI / 2);
+        return [R * Math.cos(a), R * Math.sin(a)] as [number, number];
+      }),
+    },
+  };
+  const pts = (corner as { curve: { pts: [number, number][] } }).curve.pts;
+  const cornerEnd = { x: pts[N]![0], y: pts[N]![1] };
+  const lastSample = { x: pts[N - 1]![0], y: pts[N - 1]![1] };
+  // 1.5 px from the last sample, toward the end: the end is 6.4 px away
+  const toEnd = Math.hypot(cornerEnd.x - lastSample.x, cornerEnd.y - lastSample.y);
+  const nearSample = {
+    x: lastSample.x + ((cornerEnd.x - lastSample.x) / toEnd) * 0.015,
+    y: lastSample.y + ((cornerEnd.y - lastSample.y) / toEnd) * 0.015,
+  };
+
+  it("an arc traced over the corner and a line drawn on from its end make one path", () => {
+    const d = drawing("arc", [corner]);
+    d.click(nearSample.x, nearSample.y); // arc start, where Doug clicked
+    d.click(R, 0); // arc end, the corner's other end
+    d.click(R * Math.cos(0.7), R * Math.sin(0.7)); // through-point
+    const [arc] = d.drawn() as Arc[];
+    expect(arc?.type, "the third click committed no arc").toBe("arc");
+    expect(gap({ x: arc!.x1, y: arc!.y1 }, cornerEnd), "the arc started short of the corner's end").toBeLessThan(1e-9);
+    expect(
+      coincidents(d.h.constraints).some((c) => (c.e1 === "pp" && c.e2 === arc!.id && c.p2 === 0) || (c.e2 === "pp" && c.e1 === arc!.id && c.p1 === 0)),
+      "the arc's start is not joined to the corner's end",
+    ).toBe(true);
+
+    d.h.tool = "line";
+    d.click(cornerEnd.x, cornerEnd.y); // the line on from the corner's end
+    d.click(-30, cornerEnd.y);
+    const [ln] = d.drawn().filter((e) => e.type === "line") as Line[];
+    expect(ln, "no line was drawn").toBeDefined();
+    expect(gap({ x: arc!.x1, y: arc!.y1 }, start(ln!)), "the arc and the line do not meet").toBeLessThan(1e-9);
+  });
+
+  it("a sample still snaps where no real point is in reach", () => {
+    const d = drawing("point", [corner]);
+    const mid = { x: pts[8]![0] + 0.01, y: pts[8]![1] };
+    d.click(mid.x, mid.y);
+    const [p] = d.drawn() as Extract<ResolvedEntity, { type: "point" }>[];
+    expect(gap(p!, { x: pts[8]![0], y: pts[8]![1] })).toBeLessThan(1e-9);
+  });
+});
