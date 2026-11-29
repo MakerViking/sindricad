@@ -54,7 +54,7 @@ import {
   type ArcPoints, type LineInference,
 } from "./autoConstrain";
 import { detectRegions, entityPolyline, EPS, pointInLoop, polygonPoints, rectCorners, resolveRegionRef, sameRegionIds, twinRegion, type Region } from "./region";
-import { splineFlags } from "./spline";
+import { splineFlags, splineInsertion, splinePointRemovable } from "./spline";
 import { worldPointInRegion } from "./regionSelect";
 import { setSpaceMouseOrbitLocked } from "../input/spacemouse";
 import { stepDoublePress, type PressRecord } from "../input/doublePress";
@@ -2860,6 +2860,52 @@ export class SketchMode {
     return true;
   }
 
+  /** The fit-point edit a spline offers at `raw` (TA 9e8e0b6e: "How to add
+   *  additional points to a spline to edit its shape?"): on one of its INNER
+   *  fit points, removing it; on the curve away from every fit point,
+   *  inserting one there. Null anywhere else, and on a fit point that has to
+   *  stay (an end, or one the spline cannot lose, splinePointRemovable).
+   *
+   *  Only the user's own splines: a projected curve is reference geometry,
+   *  and a pattern's copies are not in `entities`. */
+  private splinePointEditAt(raw: THREE.Vector2):
+    | { kind: "add"; id: string; index: number; point: { x: number; y: number } }
+    | { kind: "remove"; id: string; index: number }
+    | null {
+    const tol = this.pickTol();
+    const handle = pickDragPoint(this.entities, raw, tol);
+    if (handle) {
+      // the nearest handle, whatever owns it: a fit point under another
+      // curve's end is that joint's, not the spline's to lose
+      const sp = this.entities[handle.idx];
+      if (sp?.type !== "spline") return null;
+      const k = sp.points.findIndex((q) => q.x === handle.x && q.y === handle.y);
+      return splinePointRemovable(sp, k) ? { kind: "remove", id: sp.id, index: k } : null;
+    }
+    const ci = pickEntity(this.entities, raw, tol);
+    const sp = ci >= 0 ? this.entities[ci] : undefined;
+    if (sp?.type !== "spline") return null;
+    const ins = splineInsertion(sp, raw);
+    return ins ? { kind: "add", id: sp.id, index: ins.index, point: ins.point } : null;
+  }
+
+  /** Put a fit point into spline `id` at `index` (splineInsertion), or take
+   *  the one at `index` out: one undo step (requestSolve banks it), and every
+   *  constraint on the spline still names the points it named, because only
+   *  its ends and a closed one's first point are named and neither moves. */
+  private editSplinePoints(edit: NonNullable<ReturnType<SketchMode["splinePointEditAt"]>>) {
+    const i = this.entities.findIndex((x) => x.id === edit.id);
+    const sp = this.entities[i];
+    if (sp?.type !== "spline") return;
+    const points = [...sp.points];
+    if (edit.kind === "add") points.splice(edit.index, 0, { x: edit.point.x, y: edit.point.y });
+    else if (splinePointRemovable(sp, edit.index)) points.splice(edit.index, 1);
+    else return;
+    this.entities = this.entities.map((x, k) => (k === i ? { ...sp, points } : x));
+    dismissContextMenu();
+    this.afterModify();
+  }
+
   /** A drag handle under a badge's press claims the whole press immediately,
    *  click or drag alike: a coincident's ⊙ or a fix's anchor is drawn ON its
    *  point, about 18 px across against a 9 px pick radius, so it covered the
@@ -3184,6 +3230,14 @@ export class SketchMode {
       // it takes the entity the point belongs to.
       if (doubleClick) {
         const ci = pickEntity(this.entities, raw, this.pickTol());
+        // A double-click on a SPLINE's curve puts a fit point there, to bend
+        // it by (TA 9e8e0b6e), the way one on a polygon opens its edit box.
+        // On a fit point it never gets here: the point branch above owns it.
+        const add = ci >= 0 && this.entities[ci]?.type === "spline" ? this.splinePointEditAt(raw) : null;
+        if (add?.kind === "add") {
+          this.editSplinePoints(add);
+          return;
+        }
         const under = ci >= 0 ? null : this.selKeyAt(raw);
         const ce = ci >= 0 ? this.entities[ci] : under ? this.entities.find((x) => x.id === selOwner(under)) : undefined;
         if (ce && this.takeWhole(ce.id, additiveClick(e), { x: e.clientX, y: e.clientY })) return;
@@ -5879,10 +5933,21 @@ export class SketchMode {
     const canDetach = !!(raw && joint && detachableEnd(this.entities, joint, raw));
     const lone = selEnts.length === 1 ? selEnts[0] : undefined;
     const at = { x: e.clientX, y: e.clientY };
+    // on a spline's curve, a fit point to add there; on an inner one, removing it
+    const splineEdit = raw ? this.splinePointEditAt(raw) : null;
     const items: CtxItem[] = [
       ...(lone?.type === "polygon"
         ? [
           { label: t("sketch.menu.editPolygon"), onClick: () => this.editPolygon(lone.id, at) },
+          { separator: true, label: "" } as CtxItem,
+        ]
+        : []),
+      ...(splineEdit
+        ? [
+          {
+            label: t(splineEdit.kind === "add" ? "sketch.menu.addSplinePoint" : "sketch.menu.removeSplinePoint"),
+            onClick: () => this.editSplinePoints(splineEdit),
+          },
           { separator: true, label: "" } as CtxItem,
         ]
         : []),

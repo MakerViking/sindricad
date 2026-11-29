@@ -1,12 +1,14 @@
 // Cameras + navigation. Perspective and Orthographic kept in parallel; toggle
 // preserves apparent zoom. camera-controls (yomotsu) with a MCAD-style mouse
-// map: middle = orbit, right = pan, wheel = zoom; Shift+middle = pan.
+// map: middle = orbit, right = pan, wheel = zoom; Shift+middle = pan. The
+// middle button's two jobs can be swapped (View menu, mouseLayout.ts).
 
 import * as THREE from "three";
 import CameraControls from "camera-controls";
 import { foldPivot } from "./orbitPivot";
 import { isSaneBox, isSaneCoord } from "./modelBox";
 import { PERSP_FAR_MIN, PERSP_NEAR_MIN } from "./depthRange";
+import type { MouseLayout } from "./mouseLayout";
 
 CameraControls.install({ THREE });
 
@@ -105,6 +107,10 @@ export interface CameraRig {
   orbitStep(az: number, pol: number): boolean;
   /** Lock out mouse orbit (sketch "lock to plane"); middle-drag pans instead. */
   setOrbitLocked(locked: boolean): void;
+  /** Which of its two jobs the middle button does without Shift (GitHub #76).
+   *  Alt+left follows it, since Alt+left IS the middle button. */
+  setMouseLayout(layout: MouseLayout): void;
+  mouseLayout(): MouseLayout;
   /** True while the gesture in progress is an ORBIT, as opposed to a pan or a
    *  dolly. Lets the viewport decide whether a drag wants an orbit pivot
    *  without importing camera-controls' action vocabulary. */
@@ -147,26 +153,47 @@ export type ProjectionMode = "persp" | "ortho" | "auto";
  *  locales/en.json) state this number; change them with it. */
 export const VIEW_STEP = (15 * Math.PI) / 180;
 
+/** What the MIDDLE mouse button should do for one press, given Shift, the
+ *  sketch's orbit lock and the chosen layout (GitHub #76).
+ *
+ *  Pure and derived per-press, like leftButtonAction. It used to be a Shift
+ *  keydown/keyup swap on `window`, which a missed keyup (focus loss with Shift
+ *  held) left stuck, and which also fired in the middle of a drag.
+ *
+ *  The lock wins over everything: inside a sketch locked to its plane the middle
+ *  button only ever pans, Shift or not, in either layout. */
+export function middleButtonAction(
+  shiftKey: boolean,
+  orbitLocked: boolean,
+  layout: MouseLayout = "middleOrbits",
+): typeof CameraControls.ACTION.ROTATE | typeof CameraControls.ACTION.TRUCK {
+  const A = CameraControls.ACTION;
+  if (orbitLocked) return A.TRUCK;
+  // Shift flips the button to its other job, whichever job is the plain one.
+  const orbits = layout === "middlePans" ? shiftKey : !shiftKey;
+  return orbits ? A.ROTATE : A.TRUCK;
+}
+
 /** What the LEFT mouse button should do for one press, given the modifiers held
  *  at that instant.
  *
  *  Pure and derived per-press on purpose. Without Alt the answer is always NONE,
  *  so left-click selection cannot be left broken by a modifier state that got out
- *  of sync — which is the failure the keydown/keyup Shift swap in createCameraRig
- *  is still exposed to. With Alt held it mirrors the middle button exactly,
- *  Shift-to-pan and sketch lock included, so the rule to teach is simply
+ *  of sync. With Alt held it mirrors the middle button exactly, Shift, sketch
+ *  lock and the mouse layout included, so the rule to teach is simply
  *  "Option+left-drag IS middle-drag". */
 export function leftButtonAction(
   altKey: boolean,
   shiftKey: boolean,
   orbitLocked: boolean,
+  layout: MouseLayout = "middleOrbits",
 ):
   | typeof CameraControls.ACTION.NONE
   | typeof CameraControls.ACTION.ROTATE
   | typeof CameraControls.ACTION.TRUCK {
   const A = CameraControls.ACTION;
   if (!altKey) return A.NONE; // left belongs to selection
-  return orbitLocked || shiftKey ? A.TRUCK : A.ROTATE;
+  return middleButtonAction(shiftKey, orbitLocked, layout);
 }
 
 
@@ -196,6 +223,11 @@ export function createCameraRig(
   let mode: ProjectionMode = "auto";
   let rollAngle = 0; // persistent view bank (radians), re-applied each update()
   let orbitLocked = false; // sketch "lock to plane": disable mouse orbit
+  let mouseLayout: MouseLayout = "middleOrbits"; // GitHub #76, set by the viewport
+  type MouseAction = CameraControls["mouseButtons"]["left"];
+  /** The mouse orbit in progress, if any (see beginOrbit). Declared up here
+   *  because the button-map listener below reads it. */
+  let orbitDrag: { id: number; x: number; y: number; button: "left" | "middle"; restore: MouseAction } | null = null;
   // ortho zoom queued this frame but not yet applied by controls.update() —
   // lets same-frame wheel bursts chain correctly (see zoomBy).
   let pendingOrthoZoom: number | null = null;
@@ -223,18 +255,14 @@ export function createCameraRig(
   // unreliable in the WebKitGTK webview, and an absolute dolly/zoom is robust.
   const A = CameraControls.ACTION;
   controls.mouseButtons.left = A.NONE; // left reserved for selection
-  controls.mouseButtons.middle = A.ROTATE;
+  controls.mouseButtons.middle = middleButtonAction(false, orbitLocked, mouseLayout);
   controls.mouseButtons.right = A.TRUCK;
   controls.mouseButtons.wheel = A.NONE;
 
-  // Shift+middle => pan (swap orbit<->truck on the middle button)
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "Shift" && !orbitLocked) controls.mouseButtons.middle = A.TRUCK;
-  });
-  window.addEventListener("keyup", (e) => {
-    if (e.key === "Shift" && !orbitLocked) controls.mouseButtons.middle = A.ROTATE;
-  });
-
+  // Shift+middle swaps the middle button to its other job (pan in the default
+  // layout, orbit in the "middle pans" one). Derived per press from the event,
+  // in the capture listener below, for the same reasons as Alt+left.
+  //
   // Alt/Option + left-drag behaves EXACTLY like a middle-drag, for the many mice
   // and trackballs that have no middle button at all (a Mac trackball user could
   // otherwise only reach standard views: right-drag pans, but nothing free-orbits).
@@ -246,8 +274,7 @@ export function createCameraRig(
   // never arrives as a left button anyway.
   //
   // Read from the EVENT, in the CAPTURE phase, rather than tracking Alt through
-  // keydown/keyup the way the Shift swap above does. Two reasons, and the first
-  // is the important one:
+  // keydown/keyup. Two reasons, and the first is the important one:
   //   1. A missed keyup (Cmd-Tab away with Option held, focus loss, a window
   //      manager grabbing Alt+drag) would leave `left` stuck on ROTATE and kill
   //      left-click SELECTION until Alt was tapped again. Trading "cannot orbit"
@@ -255,11 +282,16 @@ export function createCameraRig(
   //   2. camera-controls binds its own pointerdown to this same element and is
   //      constructed first, so a bubble-phase listener would run too late to
   //      change the mapping it is about to read.
+  //
+  // Not while an intercepted orbit is in progress: its button sits on NONE until
+  // release (see beginOrbit), and a second button pressed mid-drag putting it
+  // back on ROTATE would hand the same drag to camera-controls as well.
   dom.addEventListener(
     "pointerdown",
     (e) => {
-      if (!(e instanceof PointerEvent)) return;
-      controls.mouseButtons.left = leftButtonAction(e.altKey, e.shiftKey, orbitLocked);
+      if (!(e instanceof PointerEvent) || orbitDrag) return;
+      controls.mouseButtons.left = leftButtonAction(e.altKey, e.shiftKey, orbitLocked, mouseLayout);
+      controls.mouseButtons.middle = middleButtonAction(e.shiftKey, orbitLocked, mouseLayout);
     },
     { capture: true },
   );
@@ -363,8 +395,6 @@ export function createCameraRig(
     if (controls.currentAction !== A.NONE) onUserMove?.();
   });
   const TAU = Math.PI * 2;
-  type MouseAction = CameraControls["mouseButtons"]["left"];
-  let orbitDrag: { id: number; x: number; y: number; button: "left" | "middle"; restore: MouseAction } | null = null;
 
   /** Which button map slot this press uses, or null for one we never orbit on. */
   function slotFor(button: number): "left" | "middle" | null {
@@ -1011,8 +1041,15 @@ export function createCameraRig(
     },
     setOrbitLocked(locked) {
       orbitLocked = locked;
-      // middle-drag pans while locked (no orbit); restore orbit on unlock
-      controls.mouseButtons.middle = locked ? A.TRUCK : A.ROTATE;
+      // middle-drag pans while locked (no orbit); back to the layout on unlock
+      if (!orbitDrag) controls.mouseButtons.middle = middleButtonAction(false, orbitLocked, mouseLayout);
+    },
+    setMouseLayout(layout) {
+      mouseLayout = layout;
+      if (!orbitDrag) controls.mouseButtons.middle = middleButtonAction(false, orbitLocked, mouseLayout);
+    },
+    mouseLayout() {
+      return mouseLayout;
     },
   };
 

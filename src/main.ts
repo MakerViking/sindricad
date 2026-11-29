@@ -409,8 +409,13 @@ ribbon.onAction = handleAction;
 // the window — nothing here unmounts it.
 const toolCursor = mountToolCursor(document.body, canvas);
 
-// Cmd/Ctrl-K command palette — search + run any command (discoverability safety net)
+// The command palette: S (the rebindable g.palette entry, GH #77) or Cmd/Ctrl-K
+// search and run any command. S opens it at the pointer, as the request asked
+// ("a small search bar floating near the cursor"); Ctrl+K keeps the centred
+// card, since it is pressed from anywhere, menus included.
 const cmdk = new CommandPalette(handleAction);
+let lastPointer: { x: number; y: number } | undefined;
+window.addEventListener("pointermove", (e) => { lastPointer = { x: e.clientX, y: e.clientY }; }, { passive: true });
 window.addEventListener("keydown", (e) => {
   if (isImeComposing(e)) return; // the IME owns this keystroke
   if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
@@ -590,6 +595,10 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
     label: t("menu.view.title"),
     items: [
       { label: t("menu.view.sidePanels"), checked: () => !panelsHidden, onClick: () => handleAction("toggle-panels") },
+      { separator: true, label: "" },
+      // What the middle mouse button does (GitHub #76). Alt+left-drag follows it.
+      { label: t("menu.view.mouse.middleOrbits"), checked: () => viewport.mouseLayout() === "middleOrbits", onClick: () => viewport.setMouseLayout("middleOrbits") },
+      { label: t("menu.view.mouse.middlePans"), checked: () => viewport.mouseLayout() === "middlePans", onClick: () => viewport.setMouseLayout("middlePans") },
       { separator: true, label: "" },
       { label: t("menu.view.spaceMouseObject"), checked: () => getSpaceMouseMode() === "object", onClick: () => setSpaceMouseMode("object") },
       { label: t("menu.view.spaceMouseCamera"), checked: () => getSpaceMouseMode() === "camera", onClick: () => setSpaceMouseMode("camera") },
@@ -1771,6 +1780,10 @@ async function cancelSketch() {
 }
 
 function handleAction(action: string) {
+  // The command palette (S, GH #77) runs nothing by opening: it must not become
+  // "Repeat", end a section cut, or finish the sketch it was opened from, so it
+  // is answered before any of the lines below can see it.
+  if (action === "command-palette") return void cmdk.open(sketch.active ? "sketch" : "model", lastPointer);
   if (!NON_REPEATABLE.has(action)) lastAction = action; // for "Repeat <command>"
   // A section cut is a VIEW state, not a mode. Starting any other tool hands the
   // cut over to the viewport and takes the gizmo down, rather than the tool
@@ -1845,7 +1858,13 @@ function handleAction(action: string) {
     else setStatus(t("status.enterSketchToCheck"), "");
     return;
   }
-  if (action === "palette") return void palette.setVisible(true);
+  // The ribbon's Sketch Palette button also opens a palette folded to its
+  // title bar (f119f25e), so anyone who folded it and forgot finds it again.
+  if (action === "palette") {
+    palette.setVisible(true);
+    palette.setCollapsed(false);
+    return;
+  }
   // View > Side Panels (report 3d04e930) is a VIEW state, not a 3D modeling
   // command — the whole point is more sketch ROOM while sketching, so it must
   // not finish the active sketch as a side effect the way falling through to
@@ -1900,6 +1919,9 @@ function handleAction(action: string) {
       break;
     case "datum-plane":
       starters.createDatumPlane();
+      break;
+    case "midplane":
+      starters.createMidplane();
       break;
     case "import":
       void importModel(store, geometry);

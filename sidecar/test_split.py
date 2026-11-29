@@ -387,10 +387,81 @@ def test_a_split_that_does_not_add_up_is_not_taken():
              "groupSides": True}])
     finally:
         builder._run_splitter = real
+    # The box itself checks valid, so this is the kernel failing on it, and
+    # the sentence must not send the user looking for damage upstream.
     check("a split whose pieces duplicate material is refused, not committed",
-          [e.get("code") for e in errs] == ["splitDamaged"], errs)
+          [e.get("code") for e in errs] == ["splitFailed"], errs)
     check("...and the body is left whole", len(bodies) == 1 and vol(bodies[0]) == 2000.0,
           [vol(b) for b in bodies])
+
+
+def _line(i, x1, y1, x2, y2):
+    return {"id": f"l{i}", "type": "line", "x1": x1, "y1": y1, "x2": x2, "y2": y2}
+
+
+def ring_and_chute():
+    """A shroud ring and a chute through it, built the way field report
+    35cdf0cf's was: a profile with a spline in it revolved a full turn about Y,
+    moved up, and a tube revolved about X joined through its wall. Every step
+    checks valid. The kernel's fast volume integration is off by about 2% on
+    the faces where the tube meets the ring, and by a different amount on each
+    piece of a cut through them."""
+    ri, ro, h, b = 153.37, 157.35, 12.7, 3.0
+    ring = [{"id": "sp", "type": "spline", "points": [
+                {"x": -ro, "y": -h}, {"x": -ro - b, "y": -h / 3},
+                {"x": -ro - b / 2, "y": h / 3}, {"x": -ro, "y": h}]},
+            _line(1, -ro, h, -ri, h), _line(2, -ri, h, -ri, -h), _line(3, -ri, -h, -ro, -h)]
+    r0, r1 = 7.6, 10.0
+    tube = [_line(4, -200, r0, 200, r0), _line(5, 200, r0, 200, r1),
+            _line(6, 200, r1, -200, r1), _line(7, -200, r1, -200, r0)]
+    return [{"id": "s1", "type": "sketch", "plane": "XY", "entities": ring},
+            {"id": "r1", "type": "revolve", "axis": "Y", "angle": 360, "sketch": "s1",
+             "operation": "new"},
+            {"id": "m1", "type": "move", "dx": 0, "dy": 0, "dz": 150, "rx": 0, "ry": 0, "rz": 0,
+             "bodies": ["body1"]},
+            {"id": "s2", "type": "sketch", "plane": "XZ", "entities": tube},
+            {"id": "r2", "type": "revolve", "axis": "X", "angle": 360, "sketch": "s2",
+             "operation": "join"}]
+
+
+def test_a_sound_curved_body_is_cut_not_called_damaged():
+    """Field report 35cdf0cf: Split refused a body as "damaged" when every step
+    before it, the body included, checked valid. The splitter had cut it into
+    two valid pieces; the volume backstop measured them with the kernel's fast
+    integration, which on these faces is off by more than the slack, and
+    differently on each piece. Measured on this body: the fast measure puts the
+    pieces thousands of mm3 away from the body, the adaptive one within 0.1."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+
+    feats = ring_and_chute()
+    errs, bodies, _d = rebuild(feats)
+    check("(the ring and chute build as one valid body)",
+          not errs and len(bodies) == 1
+          and BRepCheck_Analyzer(builder._wrapped_or_none(bodies[0]["shape"])).IsValid(),
+          (errs, len(bodies)))
+    bid = bodies[0]["id"]
+
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    def exact(b):  # adaptive integration, the oracle the fast measure is not
+        total = 0.0
+        for s in solids_of(b):
+            props = GProp_GProps()
+            BRepGProp.VolumeProperties_s(s.wrapped, props, 1e-7, False)
+            total += abs(props.Mass())
+        return total
+
+    whole = exact(bodies[0])
+    for off in (0, 7, 150):
+        errs, bodies, _d = rebuild(feats + [
+            {"id": "sp", "type": "split", "offset": off, "plane": "XY", "keep": "both",
+             "body": bid, "groupSides": True}])
+        check(f"the split at z={off} cuts the body in two", not errs and len(bodies) == 2,
+              [e.get("code") for e in errs])
+        got = sum(exact(b) for b in bodies)
+        check(f"...and its pieces hold all of the body at z={off}",
+              abs(got - whole) < 1e-4 * whole, (got, whole))
 
 
 def test_a_split_crash_does_not_blame_a_fillet():
@@ -1031,6 +1102,7 @@ def main():
     test_the_cut_follows_its_face_and_offset()
     test_a_long_cut_all_keeps_the_heartbeat_moving()
     test_a_split_that_does_not_add_up_is_not_taken()
+    test_a_sound_curved_body_is_cut_not_called_damaged()
     test_a_split_crash_does_not_blame_a_fillet()
     test_an_old_split_puts_every_piece_where_it_always_was()
     test_an_old_split_keeps_its_old_body_count()

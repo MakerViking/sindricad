@@ -866,6 +866,9 @@ body {
   padding: var(--s-4);
   z-index: 20;
 }
+/* The title bar is a <button> that folds the palette (sketchPalette.ts's
+   renderTitle, report f119f25e), so the global button chrome is undone here:
+   it reads as the same title it always was, plus a caret at its end. */
 .palette-title {
   font-size: 10px;
   font-weight: 700;
@@ -876,6 +879,42 @@ body {
   display: flex;
   align-items: center;
   gap: 7px;
+  width: 100%;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: var(--r-sm);
+  text-align: left;
+  font-family: inherit;
+}
+.palette-title:hover {
+  background: transparent;
+  color: var(--text);
+}
+.palette-title:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+.palette-title-label {
+  flex: 1;
+}
+.palette-title-caret {
+  display: inline-flex;
+  color: var(--text-mute);
+}
+.palette-title-caret svg {
+  width: 14px;
+  height: 14px;
+}
+.palette-title:hover .palette-title-caret {
+  color: var(--text);
+}
+/* Folded: only the title bar is left. */
+.palette.collapsed > :not(.palette-title) {
+  display: none !important;
+}
+.palette.collapsed .palette-title {
+  margin-bottom: 0;
 }
 .palette-title::before {
   content: "";
@@ -2952,6 +2991,18 @@ button.finish:hover {
   box-shadow: var(--shadow-3);
   overflow: hidden;
   animation: pop-in var(--t-fast) var(--ease);
+}
+/* S opens the palette at the pointer (GH #77): a compact floating card, with a
+   clear backdrop that still catches the click outside that closes it. */
+.cmdk-backdrop.cmdk-at-pointer {
+  display: block;
+  padding-top: 0;
+  background: transparent;
+}
+.cmdk-at-pointer .cmdk-card {
+  position: absolute;
+  width: min(380px, 92vw);
+  max-height: min(420px, 60vh);
 }
 .cmdk-input {
   border: none;

@@ -1,5 +1,5 @@
-// Cmd/Ctrl-K command palette: fuzzy-search every command and run it. The
-// discoverability safety net (mainstream MCAD's "S" key equivalent) — so nothing is lost
+// The command palette, on S (rebindable, GH #77) and Cmd/Ctrl-K: fuzzy-search
+// every command and run it. The discoverability safety net, so nothing is lost
 // when the ribbon collapses tools into overflow, and shortcut-less / right-click-
 // only commands become findable by name.
 
@@ -26,11 +26,13 @@ export class CommandPalette {
     else this.open(context);
   }
 
-  open(context: "model" | "sketch") {
+  /** `at` (client px, the pointer) floats a compact card there, the way S opens
+   *  it; without it the card sits centred near the top, the Ctrl+K way. */
+  open(context: "model" | "sketch", at?: { x: number; y: number }) {
     if (this.backdrop) return;
     this.context = context;
     const backdrop = document.createElement("div");
-    backdrop.className = "cmdk-backdrop";
+    backdrop.className = at ? "cmdk-backdrop cmdk-at-pointer" : "cmdk-backdrop";
     const card = document.createElement("div");
     card.className = "cmdk-card";
     this.input = document.createElement("input");
@@ -50,6 +52,7 @@ export class CommandPalette {
     this.input.addEventListener("input", () => this.refresh());
     this.input.addEventListener("keydown", (e) => this.onKey(e));
     this.refresh();
+    if (at) placeAtPointer(card, at);
     this.input.focus();
   }
 
@@ -126,6 +129,22 @@ export class CommandPalette {
       this.close();
     }
   }
+}
+
+/** Put the card's input just under and right of the pointer, kept on screen.
+ *  Measured with the full list in it, the tallest it gets: typing only filters,
+ *  so the card shrinks toward its top edge and never runs off the bottom. */
+function placeAtPointer(card: HTMLElement, at: { x: number; y: number }) {
+  const M = 8;
+  // offsetWidth/Height, not the bounding rect: the card opens with a scale-in
+  // animation, and a rect read mid-animation is a few percent short, which put
+  // the far edge past the window.
+  const w = card.offsetWidth;
+  const h = card.offsetHeight;
+  const left = Math.max(M, Math.min(at.x - 16, window.innerWidth - w - M));
+  const top = Math.max(M, Math.min(at.y + 12, window.innerHeight - h - M));
+  card.style.left = `${Math.round(left)}px`;
+  card.style.top = `${Math.round(top)}px`;
 }
 
 // subsequence fuzzy score: every query char must appear in order; contiguous runs

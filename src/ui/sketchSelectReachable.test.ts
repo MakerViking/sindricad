@@ -57,29 +57,31 @@ describe("the sketch select tool is reachable", () => {
     ).toBe(true);
   });
 
-  it("is bound to a key in the sketch context", () => {
-    expect(
-      resolveShortcut("s", false, "sketch"),
-      "no sketch-context key resolves to `select`",
-    ).toBe("select");
-    // the ribbon tooltip and the command palette both render this hint
-    expect(keyHint("select")).toBe("S");
+  it("is not hidden behind S any more, and nothing still claims it is", () => {
+    // S was Select in a sketch until GH #77 made S the command palette, in a
+    // sketch too. Select keeps the pinned ribbon button (above), Escape (which
+    // ends on Select: in-progress shape, then selection, then tool), and a row
+    // in Customize Shortcuts for anyone who wants a key back.
+    expect(resolveShortcut("s", false, "sketch")).toBe("command-palette");
+    expect(keyHint("select"), "a menu or the palette would still print the old S").toBeUndefined();
+    const rows = SHORTCUTS.filter((s) => s.action === "select");
+    expect(rows.map((s) => [s.context, s.key]), "the rebindable Select row is gone or scoped wrong").toEqual([["sketch", null]]);
+    // the ribbon's own tooltip hint is hand-written: it must not say S either
+    expect(findInSketch("select")!.item.key).toBeUndefined();
   });
 
-  it("is bound only in the sketch context, so model-mode S still starts a sketch", () => {
-    // Written against the table rather than resolveShortcut(): the model entry
-    // `s -> sketch` is FIRST in SHORTCUTS, so a resolve check in model context
-    // returns "sketch" no matter what this binding says — an assertion that
-    // cannot fail. What can actually go wrong is this entry being written with
-    // context "global" or "model", which makes S in model mode a select that
-    // only reaches "Enter a sketch to select sketch geometry".
-    const contexts = SHORTCUTS.filter((s) => s.action === "select").map((s) => s.context);
-    expect(contexts, "the select binding is not sketch-scoped").toEqual(["sketch"]);
+  it("leaves no S on the model ribbon's Sketch button either", () => {
+    // The other half of the same move: model-context S used to start a sketch.
+    // allCommands() falls back to the ribbon's hand-written key when the table
+    // has none, so this reads the ribbon tooltip and the palette row together.
+    const cmd = allCommands().find((c) => c.id === "sketch" && c.context === "model");
+    expect(cmd, "Sketch is not in the command palette's registry").toBeDefined();
+    expect(cmd!.key).toBeUndefined();
   });
 
   it("is searchable in the command palette", () => {
     const cmd = allCommands().find((c) => c.id === "select" && c.context === "sketch");
-    expect(cmd, "select is not in the Ctrl+K command registry").toBeDefined();
-    expect(cmd!.key).toBe("S");
+    expect(cmd, "select is not in the command palette's registry").toBeDefined();
+    expect(cmd!.key).toBeUndefined();
   });
 });

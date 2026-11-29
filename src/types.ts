@@ -571,6 +571,17 @@ export type ExtrudeStart =
   | { kind: "plane"; plane: string }
   | { kind: "face"; face: Selector };
 
+/** One of a midplane's two references, as it was clicked, so it is followed:
+ *  a base plane ("XY"/"XZ"/"YZ"), a construction plane by its feature id
+ *  (`planeId`, the by-id link sketch and split already use), a flat body face
+ *  by its selector (with the face's plane as the fallback the sidecar keeps
+ *  when the face no longer resolves), or a sketch, which means whatever plane
+ *  that sketch sits on at its place in the timeline. */
+export type MidplaneRef =
+  | { plane: PlaneSpec; face?: Selector }
+  | { planeId: string }
+  | { sketch: string };
+
 export type Feature =
   // `planeId` (optional) is a by-id reference to a datumPlane feature, and takes
   // precedence over `plane` on rebuild. It follows the `split` precedent rather
@@ -814,7 +825,13 @@ export type Feature =
   // `face` mirrors the sketch arm above: the body face the source plane was
   // picked off, so the datum (and everything referencing it by id) follows that
   // face when the body changes upstream.
-  | { id: string; type: "datumPlane"; plane: PlaneSpec; face?: Selector; offset?: number; name?: string }
+  //
+  // `between` makes it a MIDPLANE (Doug 81d6a239): the plane halfway between two
+  // parallel references, re-derived by the sidecar every rebuild so it follows
+  // both. `plane` is then the cache of where it last sat (what an older build,
+  // which reads no `between`, places it at), `face` is unused, and `offset`
+  // still shifts it, from the middle. Absent on every datum saved before it.
+  | { id: string; type: "datumPlane"; plane: PlaneSpec; face?: Selector; offset?: number; name?: string; between?: [MidplaneRef, MidplaneRef] }
   // An imported body (STL/3MF/STEP/OBJ/GLB). The sewn/native solid is embedded as
   // a base64 BREP string so the document is self-contained and rebuilds
   // deterministically without the original file. `solid` is false for a
@@ -1208,6 +1225,7 @@ export type GeomErrorCode =
   | "stalled"
   | "kernelCrashed"
   | "featureCrashed"
+  | "kernelNoShape"
   | "stoppedByOther"
   | "engineUnavailable"
   | "replyTooLarge"

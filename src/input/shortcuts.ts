@@ -25,7 +25,10 @@ export interface Shortcut {
   // orphan a user's rebinding of that entry, and one action can legitimately
   // appear several times (Extrude in both contexts, Fit on two keys).
   id: string;
-  key: string; // default key, normalized lowercase
+  // Default key, normalized lowercase, or null for an entry that ships with no
+  // key at all: it still has a row in the settings panel, so a user can give it
+  // one, but nothing fires until they do.
+  key: string | null;
   shift?: boolean;
   action: string; // action id fed to main's handleAction (or a special-cased id)
   context: "model" | "sketch" | "global";
@@ -34,7 +37,10 @@ export interface Shortcut {
 
 export const SHORTCUTS: Shortcut[] = [
   // --- model context ---
-  { id: "m.sketch", key: "s", action: "sketch", context: "model", label: t("tool.sketch") },
+  // No default key. S was Sketch until GH #77: S is the command palette now, as
+  // in the mainstream MCAD tools, and a sketch is still one click (the ribbon),
+  // one search (S, then "sk"), or one key with a tool armed (L/C/R/A/P below).
+  { id: "m.sketch", key: null, action: "sketch", context: "model", label: t("tool.sketch") },
   { id: "m.extrude", key: "e", action: "extrude", context: "model", label: t("tool.extrude") },
   { id: "m.presspull", key: "q", action: "presspull", context: "model", label: t("tool.presspull") },
   { id: "m.fillet", key: "f", action: "fillet", context: "model", label: t("tool.fillet") },
@@ -51,10 +57,12 @@ export const SHORTCUTS: Shortcut[] = [
   { id: "m.selfaces", key: "1", action: "selmode-faces", context: "model", label: t("shortcut.m.selfaces") },
   { id: "m.selbodies", key: "2", action: "selmode-bodies", context: "model", label: t("shortcut.m.selbodies") },
   // --- sketch context ---
-  // S is free inside a sketch (the model-context S above starts one, and this
-  // table resolves sketch entries first while sketching). Field report c9db7ec2
-  // had no key at all for select, leaving Escape as the only route back.
-  { id: "s.select", key: "s", action: "select", context: "sketch", label: t("tool.select") },
+  // Select had S until GH #77 gave S to the command palette. Field report
+  // c9db7ec2 had no way back to it but Escape; what fixed that report is the
+  // pinned Select button on the sketch ribbon, and Escape always lands on Select
+  // (in-progress shape, then selection, then tool). The row stays so a user can
+  // bind a key of their own.
+  { id: "s.select", key: null, action: "select", context: "sketch", label: t("tool.select") },
   { id: "s.line", key: "l", action: "line", context: "sketch", label: t("tool.line") },
   { id: "s.circle", key: "c", action: "circle", context: "sketch", label: t("tool.circle") },
   { id: "s.rectangle", key: "r", action: "rectangle", context: "sketch", label: t("tool.rectangle") },
@@ -82,6 +90,10 @@ export const SHORTCUTS: Shortcut[] = [
   { id: "m.arc", key: "a", action: "arc", context: "model", label: t("shortcut.m.arc") },
   { id: "m.project", key: "p", action: "project", context: "model", label: t("shortcut.m.project") },
   // --- global ---
+  // GH #77: S searches every command, in a model and in a sketch. Global so the
+  // key means one thing everywhere; tools that use S while they run (Symmetric
+  // in Extrude and Thicken) take it first in their capture-phase handlers.
+  { id: "g.palette", key: "s", action: "command-palette", context: "global", label: t("shortcut.g.palette") },
   { id: "g.fit", key: "home", action: "fit", context: "global", label: t("shortcut.g.fit") },
   { id: "g.fit2", key: "f6", action: "fit", context: "global", label: t("shortcut.g.fit2") },
   { id: "g.help", key: "?", action: "shortcut-help", context: "global", label: t("shortcut.g.help") },
@@ -163,7 +175,7 @@ function persist() {
 export function bindingOf(s: Shortcut): Binding | null {
   const map = ov();
   if (Object.prototype.hasOwnProperty.call(map, s.id)) return map[s.id] ?? null;
-  return { key: s.key, shift: !!s.shift };
+  return s.key === null ? null : { key: s.key, shift: !!s.shift };
 }
 
 export function isShortcutOverridden(id: string): boolean {
@@ -225,7 +237,8 @@ function setOverride(s: Shortcut, b: Binding | null) {
   // Binding an entry back to its own default is not an override. Dropping the
   // record keeps the stored map to what the user actually changed, and lets a
   // future change of that default still reach them.
-  if (b && b.key === s.key && b.shift === !!s.shift) delete map[s.id];
+  // Clearing an entry that ships unbound is the same thing, for the same reason.
+  if (b ? b.key === s.key && b.shift === !!s.shift : s.key === null) delete map[s.id];
   else map[s.id] = b;
   persist();
 }
@@ -310,7 +323,7 @@ export function toggleShortcutHUD() {
     [CONTEXT_LABELS.global, rows("global")],
   ];
   const extra = [
-    ["Ctrl+K", t("shortcut.hud.palette")],
+    ["Ctrl+K", t("shortcut.hud.palette")], // the fixed twin of g.palette's S
     ["Ctrl+Z / Ctrl+Y", t("shortcut.hud.undoRedo")],
     ["Ctrl+C / Ctrl+X / Ctrl+V", t("shortcut.hud.sketchClipboard")],
     ["Ctrl+S / Ctrl+Shift+S", t("shortcut.hud.saveSaveAs")],

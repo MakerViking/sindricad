@@ -273,6 +273,7 @@
         "other": "I left {count} pieces out of the join because each is under a thousandth of the joined body's size and does not touch it. Any gap counts, however small: make them overlap the body to keep them."
       },
       "kernelCrashed": "the geometry kernel crashed on this operation",
+      "kernelNoShape": "The geometry kernel could not build this step and gave back nothing, so I left the model as it was before it. On a very large step this can mean the computer ran out of memory.",
       "upToLevel": "The face I was pushing up to is already level with the face you picked, so there was nothing to move and I left it as it is.",
       "mergeAllDamaged": {
         "one": "Merge changed nothing: the only solid part of {body} is damaged, and I leave damaged parts out rather than repair them.",
@@ -697,6 +698,13 @@
       "curvedFaceSketch": "Curved face — this sketch sits on a tangent plane and will not follow later edits.",
       "draft": {
         "pickFace": "Select a face to draft · Esc to cancel"
+      },
+      "midplane": {
+        "curved": "Midplane needs a flat face. A curved face has no single plane to measure from.",
+        "notParallel": "Those two are not parallel, so there is no plane halfway between them. Pick one that is parallel to the first.",
+        "pickFirst": "Midplane: select the first plane, flat face or sketch",
+        "pickSecond": "Midplane: select the second plane, flat face or sketch, parallel to the first",
+        "samePlane": "That is the same plane as the first one. Pick one at a distance from it."
       },
       "mirror": {
         "needsBody": "Mirror: create a body first",
@@ -1343,6 +1351,10 @@
         "shaderOffset": "Graphics fix: edge offset done by SindriCAD"
       },
       "iso": "Isometric View",
+      "mouse": {
+        "middleOrbits": "Mouse: middle-drag orbits, Shift+middle-drag pans",
+        "middlePans": "Mouse: middle-drag pans, Shift+middle-drag orbits"
+      },
       "projection": {
         "auto": "Auto",
         "ortho": "Ortho",
@@ -1364,7 +1376,9 @@
     }
   },
   "palette": {
+    "collapseTitle": "Fold the palette down to this title bar, for more room to sketch",
     "constraints": "Constraints",
+    "expandTitle": "Open the palette again",
     "legend": {
       "amber": "Amber: redundant (over-defined) — already implied by the others, safe to delete",
       "heading": "Legend",
@@ -1549,6 +1563,7 @@
       "import": "Brings in a STEP, STL, 3MF, OBJ or GLB file as a body.",
       "insertPart": "Copies the visible bodies of another SindriCAD document into this one. Later changes to that file do not follow.",
       "join": "Makes two lines that meet end to end in a straight line one line again, for example after Break.",
+      "midplane": "Creates a plane halfway between two parallel planes, faces or sketches. It moves when they do.",
       "offsetPlane": "Creates the plane AND starts a sketch on it.",
       "project": "Brings edges of bodies and other sketches into this sketch, linked so they follow their source."
     },
@@ -1621,6 +1636,7 @@
       "fit": "Fit view",
       "fit2": "Fit view (alt)",
       "help": "Shortcut help",
+      "palette": "Command palette: search and run any command",
       "viewDown": "Turn the view down 15°",
       "viewLeft": "Turn the view left 15°",
       "viewRight": "Turn the view right 15°",
@@ -1628,7 +1644,7 @@
     },
     "hud": {
       "always": "Always",
-      "cancelClear": "Cancel / clear selection",
+      "cancelClear": "Cancel / clear selection / back to Select in a sketch",
       "deleteFaceFeature": "Delete face (heal) / feature",
       "foot": "Rebind any of these in Help ▸ Customize Shortcuts…",
       "newOpenExport": "New / Open / Export",
@@ -1995,6 +2011,7 @@
       "nothing": "Nothing to lock: every dimension on that geometry is already held, or it has none"
     },
     "menu": {
+      "addSplinePoint": "Add point",
       "breakLink": "Break Link",
       "breakLinkCount": "Break Link ({count})",
       "deleteEntities": {
@@ -2006,7 +2023,8 @@
       "explode": "Explode to lines",
       "lockDimensions": "Lock dimensions",
       "makeConstruction": "Make construction",
-      "makeNormal": "Make normal"
+      "makeNormal": "Make normal",
+      "removeSplinePoint": "Remove point"
     },
     "modify": {
       "breakDropped": {
@@ -2144,7 +2162,7 @@
       "rotateChoose": "Rotate: click what to rotate · Shift or Ctrl-click adds more · Enter to continue · Esc",
       "scale": "Scale: click the base point to scale from (it snaps to points), then type a factor + Enter · Esc",
       "scaleChoose": "Scale: click what to scale · Shift or Ctrl-click adds more · Enter to continue · Esc",
-      "select": "Select: click a curve, an end, a corner, a centre or one side of a shape to pick it · double-click for the whole shape or chain · Shift- or Ctrl-click (Cmd on a Mac) adds or removes · drag a box to select several · right-click to constrain what is picked · drag to move · Delete to remove · while drawing, hold Ctrl to place without snapping · or pick a tool: Line (L) · Rectangle (R) · Circle (C) · Arc (A)",
+      "select": "Select: click a curve, an end, a corner, a centre or one side of a shape to pick it · double-click for the whole shape or chain, or on a spline to add a point there · Shift- or Ctrl-click (Cmd on a Mac) adds or removes · drag a box to select several · right-click to constrain what is picked · drag to move · Delete to remove · while drawing, hold Ctrl to place without snapping · or pick a tool: Line (L) · Rectangle (R) · Circle (C) · Arc (A)",
       "slot": "Slot: click the two arc centers, then a point for the width · Esc",
       "spline": "Spline: click to place fit points · click the first point to close it, or the last point or Enter to finish · Esc to cancel",
       "symmetric": "Symmetric: click two endpoints, then the symmetry axis line · Esc",
@@ -2400,6 +2418,7 @@
     "loft": "Loft",
     "measure": "Measure",
     "mergeSolids": "Merge into one solid",
+    "midplane": "Midplane",
     "midpoint": "Midpoint",
     "mirror": "Mirror",
     "move": "Move",

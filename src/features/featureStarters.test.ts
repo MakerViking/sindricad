@@ -115,6 +115,7 @@ const ARGS: Record<string, unknown[]> = {
   startSketch: [],
   offsetPlane: [],
   createDatumPlane: [],
+  createMidplane: [],
   offsetPlaneFromFace: [PLANE],
   startSplit: [],
   startCombine: [],

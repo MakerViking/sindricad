@@ -9983,6 +9983,32 @@ def _feature_crash_gate(f):
         os.abort()
 
 
+# build123d's words when an OCCT operation finished without a shape: its
+# `shapetype()` raises a plain ValueError on the empty result, so the rebuild
+# loop took it for one of OUR sentences and showed it to the user as it was.
+_B123D_NULL_SHAPE = "Null TopoDS_Shape object"
+_KERNEL_NO_SHAPE_MSG = (
+    "The geometry kernel could not build this step and gave back nothing, so I "
+    "left the model as it was before it. On a very large step this can mean the "
+    "computer ran out of memory."
+)
+
+
+def _plain_null_shape(ex):
+    """`ex`, or a coded sentence in its place when it is build123d's bare
+    "Null TopoDS_Shape object".
+
+    Field report 6ddd01dc: its Mirror fuses a 1,192-face body with its own
+    mirror image, about 4 GB with 8 threads. Capped at 7.5 GB of address space
+    (24 threads) the boolean came back empty within 5 s in 2 runs of 4, and
+    the worker segfaulted in the other 2: the empty result reached the
+    timeline as that raw text. A body holding a solid and a loose surface (an
+    import kept as one body) does it every time: OCCT will not fuse the two."""
+    if type(ex) is ValueError and str(ex) == _B123D_NULL_SHAPE:
+        return errors_mod.GeomError(_KERNEL_NO_SHAPE_MSG, code=errors_mod.KERNEL_NO_SHAPE)
+    return ex
+
+
 @dataclass
 class _RebuildCtx:
     """Bundle of the per-rebuild closures/containers a feature handler needs.
@@ -10045,11 +10071,102 @@ def _handle_datum_plane(f, ctx):
     # cached `plane` is the face's own plane and `offset` rides on top of it, so
     # anchoring the offset result instead would compound the offset on every
     # rebuild.
-    base = _plane_of(_face_anchored_plane(f, ctx, "Plane") if f.get("face")
-                     else f["plane"], ctx.datums)
+    #
+    # `between` (a midplane, Doug 81d6a239) replaces the source plane with the
+    # plane halfway between two references, re-derived here on every rebuild so
+    # it follows both. `plane` is then only the cache of where it last sat, for
+    # the frontend and for an older build, which reads no `between`.
+    if f.get("between") is not None:
+        base = _midplane(f, ctx)
+    else:
+        base = _plane_of(_face_anchored_plane(f, ctx, "Plane") if f.get("face")
+                         else f["plane"], ctx.datums)
     off = f.get("offset") or 0
     origin = base.origin + base.z_dir * off
     ctx.datums[f["id"]] = _plane_spec(origin, base.x_dir, base.z_dir)
+
+
+def _midplane_ref(ref, f, ctx):
+    """One of a midplane's two references, resolved to a Plane at this point in
+    the timeline.
+
+    A reference is what the user clicked, kept so it is followed:
+      {"plane": "XY" | "XZ" | "YZ" | PlaneDef}   a base plane (or a fixed one)
+      {"planeId": <datumPlane id>}               a construction plane
+      {"plane": PlaneDef, "face": Selector}      a flat body face, re-derived
+                                                 like a face-anchored datum
+      {"sketch": <sketch id>}                    the plane the sketch is on now
+    """
+    if not isinstance(ref, dict):
+        raise ValueError("Midplane: one of its two references is unreadable. "
+                         "Delete this plane and make it again.")
+    feats = list(ctx.features or ())
+    ids = [g.get("id") for g in feats]
+    here = ids.index(f.get("id")) if f.get("id") in ids else len(feats)
+    sid = ref.get("sketch")
+    try:
+        return _plane_of(_midplane_ref_spec(ref, sid, f, ctx, feats, ids, here), ctx.datums)
+    except (KeyError, TypeError, AttributeError) as e:
+        raise ValueError("Midplane: one of its two references is unreadable. "
+                         "Delete this plane and make it again.") from e
+
+
+def _midplane_ref_spec(ref, sid, f, ctx, feats, ids, here):
+    """_midplane_ref's PlaneSpec, before it is turned into a Plane."""
+    if sid is not None:
+        at = next((i for i, gid in enumerate(ids) if gid == sid), None)
+        if at is None or feats[at].get("type") != "sketch":
+            raise GeomError("Midplane: a sketch it sits between is gone (deleted, "
+                            "suppressed or rolled back). Delete this plane and make "
+                            "it again.", errors_mod.REFERENCE_NOT_FOUND, subject=sid)
+        if at > here:
+            raise GeomError("Midplane: a sketch it sits between comes after it in the "
+                            "timeline. Move the plane after both sketches.",
+                            errors_mod.REFERENCE_NOT_FOUND, subject=sid)
+        spec = _sketch_plane_ref(feats[at], ctx.datums)
+    elif ref.get("planeId") is not None:
+        spec = ref["planeId"]
+        if not isinstance(spec, str):
+            raise TypeError("planeId")
+    elif ref.get("face"):
+        spec = _face_anchored_plane({"id": f.get("id"), "plane": ref.get("plane"),
+                                     "face": ref["face"]}, ctx, "Midplane")
+    else:
+        spec = ref.get("plane")
+    if isinstance(spec, str) and spec not in PLANES and spec not in (ctx.datums or {}):
+        raise GeomError("Midplane: a plane it sits between is gone, comes after it in "
+                        "the timeline, or did not build. Fix that plane, or delete "
+                        "this one and make it again.",
+                        errors_mod.REFERENCE_NOT_FOUND, subject=spec)
+    return spec
+
+
+def _midplane(f, ctx):
+    """The plane halfway between a midplane's two references.
+
+    It keeps the FIRST reference's normal and in-plane x direction, so a sketch
+    on it is oriented like one on the first pick, and the origin is the first
+    reference's origin moved half the gap along that normal. The second
+    reference's normal may point either way: two facing walls of a slot have
+    opposite normals, and that is still parallel.
+
+    References that are not parallel are REFUSED. Halfway between two tilted
+    planes is not one plane (it would be a bisector, a different tool), and
+    reading the gap at one arbitrary point would put the plane somewhere that
+    is halfway nowhere else. The tolerance is the one extrude start/end
+    references use."""
+    refs = f.get("between")
+    if not isinstance(refs, list) or len(refs) != 2:
+        raise ValueError("Midplane: it needs exactly two references. Delete this "
+                         "plane and make it again.")
+    a = _midplane_ref(refs[0], f, ctx)
+    b = _midplane_ref(refs[1], f, ctx)
+    if a.z_dir.cross(b.z_dir).length > _REF_PARALLEL_TOL:
+        raise ValueError("Midplane: the two planes it sits between are no longer "
+                         "parallel, so there is no single plane halfway between "
+                         "them. Make them parallel again, or delete this plane.")
+    gap = a.z_dir.dot(b.origin - a.origin)
+    return Plane(origin=a.origin + a.z_dir * (gap / 2), x_dir=a.x_dir, z_dir=a.z_dir)
 
 
 def _handle_extrude(f, ctx):
@@ -12792,7 +12909,11 @@ def _sweep_anchor(prof, path):
     quarter below it drawn either way round all gave that same body. In the
     same document a welt profile whose plane missed the end of its path by 0.03
     mm was anchored at the path's FAR end and swept 108 mm out past the part.
-    Such a profile is taken to start at the path end nearest it."""
+    Such a profile is taken to start at the path end nearest it.
+
+    A plane that DOES cross the path, but only far from the profile, while an
+    end of the path touches the profile, is the same mistake by the kernel and
+    gets the same answer (`_sweep_end_touching`)."""
     if path.is_closed:
         return None
     faces = prof.faces()
@@ -12808,10 +12929,74 @@ def _sweep_anchor(prof, path):
     reach = 4 * (bb.diagonal + (bb.center() - foot).length) + 1.0
     sheet = Face.make_rect(reach, reach, Plane(foot, pln.x_dir, pln.z_dir))
     if path.distance_to(sheet) <= 1e-6:
-        return None
+        return _sweep_end_touching(faces, path, pln)
     c = prof.bounding_box().center()
     end = min((path.start_point(), path.end_point()), key=lambda p: (p - c).length)
     return min(path.vertices(), key=lambda v: (Vector(v) - end).length)
+
+
+# How close an end of the path has to come to the profile to count as the
+# place the profile was drawn (`_sweep_end_touching`). Field report 42cb159c,
+# MEASURED: the profile's plane, on a face tipped 3 degrees, missed the end of
+# the path it was drawn round by 0.007 mm; af8fb5bb's welt missed by 0.03 mm.
+# Both are far below anything a user can see, and far below a profile's size.
+_SWEEP_END_TOUCH = 0.05
+
+
+def _sweep_end_touching(faces, path, pln):
+    """The vertex at the end of `path` that touches the profile `faces`, when
+    the profile's plane `pln` crosses the path only away from the profile; else
+    None, which leaves the profile where OCCT puts it.
+
+    MakePipeShell anchors the profile where its plane crosses the path. When
+    the profile is drawn round an END of the path, on a plane that misses that
+    end by a hair and, being tipped, crosses the path somewhere else entirely,
+    the kernel anchors it there and carries it the whole way out of place.
+    Field report 42cb159c (Doug): the plane missed the end of a 114 mm path by
+    0.007 mm and crossed its straight run 77 mm away, so the sweep came out
+    beside the part (or, with the path in one piece, was refused as folding
+    over a 3.99 mm bend the profile was nowhere near).
+
+    Only when no crossing touches the profile: a profile its plane crosses the
+    path inside of, the everyday case, is left exactly as it was."""
+    body = Compound(faces)
+    try:
+        near = [e for e in (path.start_point(), path.end_point())
+                if body.distance_to(e) <= _SWEEP_END_TOUCH]
+        if not near:
+            return None
+        for p in _plane_crossings(path, pln):
+            if body.distance_to(p) <= _SWEEP_END_TOUCH:
+                return None
+        end = min(near, key=lambda e: body.distance_to(e))
+    except Exception:
+        return None
+    return min(path.vertices(), key=lambda v: (Vector(v) - end).length)
+
+
+def _plane_crossings(path, pln, samples=64):
+    """Where `path` crosses the plane `pln`, found per edge by sampling for a
+    change of side and halving down onto it. A stretch of path lying in the
+    plane counts as crossing at each sample along it."""
+    out = []
+    for e in path.edges():
+        sd = lambda u: (e.position_at(u) - pln.origin).dot(pln.z_dir)
+        us = [k / samples for k in range(samples + 1)]
+        vals = [sd(u) for u in us]
+        for k in range(samples):
+            lo, hi = us[k], us[k + 1]
+            if vals[k] * vals[k + 1] > 0:
+                continue
+            slo = vals[k]
+            for _ in range(50):
+                mid = (lo + hi) / 2
+                sm = sd(mid)
+                if slo * sm <= 0:
+                    hi = mid
+                else:
+                    lo, slo = mid, sm
+            out.append(e.position_at((lo + hi) / 2))
+    return out
 
 
 def _sweep_anchored(prof, path, transition, anchor):
@@ -12894,13 +13079,13 @@ def _sweep_edge_path(f, ctx):
             raise GeomError(f"no edge found to sweep along on {BODY_SLOT}",
                             body_id=body["id"], subject=body.get("name"))
         edges.extend(found)
-    wire, dropped = _path_wire(edges)
+    wire, dropped, gap = _path_wire(edges)
     if wire is None:
         raise ValueError(
             "the selected edges do not form a path to sweep along — they may not "
             "meet end to end"
         )
-    return wire, dropped
+    return wire, dropped, gap
 
 
 # A helix tail shorter than this many turns is dropped rather than built as its
@@ -13135,25 +13320,37 @@ def _sweep_path(f, ctx):
     # `pathEdges` (body edges) takes precedence over `path` (a sketch). Both are
     # resolved to the same kind of wire, so everything downstream is unchanged.
     if f.get("pathEdges"):
-        path, dropped = _sweep_edge_path(f, ctx)
+        path, dropped, gap = _sweep_edge_path(f, ctx)
         pieces_label = "the selected edges are"
+        find_it = ""
     else:
         path_sketch = _require_sketch(ctx, f.get("path"), "sweep")
         path = path_sketch.get("wire")
         if path is None:
             raise ValueError("sweep path sketch has no curve to follow")
         dropped = path_sketch.get("wireDropped") or []
+        gap = path_sketch.get("wireGap")
         pieces_label = "the path sketch is"
+        find_it = " Open the sketch and click Check to see it."
     # The path may form several disconnected wires; only the longest is
     # followed. Say so — a path in pieces was silently indistinguishable from a
     # whole one, which is exactly how field report 780bdbd0 reached the user as a
-    # lip hugging 54% of a contour with no error anywhere.
+    # lip hugging 54% of a contour with no error anywhere. And say WHERE: a
+    # piece count alone left Doug asking what he was doing wrong (42cb159c),
+    # for a gap of 0.40 mm that nothing on screen showed.
     if dropped:
         whole = path.length + sum(dropped)
+        where = ""
+        if gap is not None:
+            d, a, b = gap
+            at = (a + b) * 0.5
+            where = (f" The closest ends of the pieces are {d:.3f} mm apart, near "
+                     f"({at.X:.2f}, {at.Y:.2f}, {at.Z:.2f}). Join them to sweep the "
+                     f"whole path.{find_it}")
         _skip_feature(
             ctx.diagnostics, f, "sweep",
             f"{pieces_label} in {len(dropped) + 1} disconnected pieces; the "
-            f"sweep followed the longest ({path.length:.3f} mm of {whole:.3f} mm)",
+            f"sweep followed the longest ({path.length:.3f} mm of {whole:.3f} mm).{where}",
         )
     return path
 
@@ -15872,6 +16069,7 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
                 _flag_invalidated(f, bodies, pre_shape, diagnostics)
 
         except ValueError as ex:  # name the feature so the timeline can flag it red
+            ex = _plain_null_shape(ex)
             # MCAD-style: a failed feature is a recorded NO-OP and the build
             # CONTINUES — the body state stays as it was and every feature after
             # it still runs. (It used to `break` here: one permanently-failing
@@ -15960,10 +16158,13 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
         # name on purpose — it is what makes the shipped Re-pick repair cover
         # both), and a text feature registers no plane. A face-anchored split
         # registers its face's plane BEFORE its offset (_split_plane), which is
-        # what the Split Body panel re-opens on.
+        # what the Split Body panel re-opens on. A midplane (`between`) moves
+        # with its references, so its final placement goes out too.
         planes.update({g["id"]: dict(datums[g["id"]]) for g in features
                        if g.get("type") in ("sketch", "datumPlane", "split")
-                       and g.get("face") and g.get("id") in datums})
+                       and (g.get("face") or (g.get("type") == "datumPlane"
+                                              and g.get("between") is not None))
+                       and g.get("id") in datums})
 
     # A disjoint join (e.g. two bodies that don't touch) yields a ShapeList, which
     # has no single `.wrapped` TopoDS shape. Normalize each body to one Compound so
@@ -20119,13 +20320,52 @@ def _shell_sides(res, frame):
     return above, below
 
 
-def _solid_volume(w):
+def _solid_volume(w, eps=None):
+    """The volume of `w`. With `eps`, measured adaptively to that relative
+    precision (slower) instead of with the kernel's fixed-order quadrature."""
     from OCP.BRepGProp import BRepGProp
     from OCP.GProp import GProp_GProps
 
     props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(w, props)
+    if eps is None:
+        BRepGProp.VolumeProperties_s(w, props)
+    else:
+        BRepGProp.VolumeProperties_s(w, props, eps, False)
     return props.Mass()
+
+
+# The precision the second, adaptive measure of a split is taken to. The fixed
+# quadrature `_solid_volume` uses by default can be off by far more than the
+# split's volume slack on large curved faces, and off by a different amount on
+# each piece, because a cut changes how each face it crosses is trimmed. Field
+# report 35cdf0cf (a shroud revolved 180 degrees with a chute revolved through
+# it and sweeps joined on, 983 faces, every step valid): split at z=0 into two
+# valid pieces, the fast measure put the
+# pieces 40.3 mm3 short of the body, twice the 21.1 mm3 slack, and the split
+# was refused as "damaged". One revolved face alone was off by 98.7 mm3, the
+# tori and cylinders by up to 40.8 mm3 each. Measured adaptively the body
+# reads 211,279.54 mm3 against the fast 211,133.48, and the pieces add up to
+# within 0.0025 mm3 (1e-5, 0.8 s for the body and both pieces) or 0.11 mm3
+# (1e-3, 0.3 s). 1e-5 keeps the measure's own error ten times inside the
+# 1e-4 floor of the slack, so it cannot wave through a cut that really lost
+# or doubled material.
+_SPLIT_VOLUME_EXACT_EPS = 1e-5
+
+
+def _split_volumes_add_up(w, pieces):
+    """Whether the volumes of a split solid's `pieces` add up to the solid `w`
+    within `_split_volume_slack`. The fast measure first; only a part that
+    fails it pays for the adaptive one (`_SPLIT_VOLUME_EXACT_EPS`), and the
+    adaptive verdict is the one that counts."""
+    v_in = abs(_solid_volume(w))
+    v_out = sum(abs(_solid_volume(p)) for p in pieces)
+    slack = _split_volume_slack(w, v_in, pieces)
+    if abs(v_in - v_out) <= slack:
+        return True
+    eps = _SPLIT_VOLUME_EXACT_EPS
+    v_in = abs(_solid_volume(w, eps))
+    v_out = sum(abs(_solid_volume(p, eps)) for p in pieces)
+    return abs(v_in - v_out) <= slack
 
 
 def _split_body(shape, plane, tool):
@@ -20149,6 +20389,8 @@ def _split_body(shape, plane, tool):
                 "damaged" (only damaged parts cross) or "missed"
       up/down : parts or pieces cleanly on each side (damaged ones not counted)
       damaged : crossing parts left whole: invalid, or the kernel failed on them
+      uncut   : how many of `damaged` check valid and only the kernel failed on
+                (no result, or pieces that do not add up to the part)
       touches : some part reaches the plane without being cut through it
     """
     from OCP.BRepCheck import BRepCheck_Analyzer
@@ -20158,7 +20400,7 @@ def _split_body(shape, plane, tool):
     n, o = plane.z_dir, plane.origin
     S = _SPLIT_SLIVER
     out = {"pieces": [], "cut": 0, "cut_solids": 0, "has_solid": False, "up": 0,
-           "down": 0, "damaged": 0, "touches": False}
+           "down": 0, "damaged": 0, "uncut": 0, "touches": False}
     pieces = out["pieces"]
 
     def put(w, lo, hi, whole=False):
@@ -20222,6 +20464,7 @@ def _split_body(shape, plane, tool):
         progress_tick(keep_index=True)
         if res is None:
             out["damaged"] += 1
+            out["uncut"] += 1
             put(w, lo, hi, whole=True)
             continue
         up, down = [], []
@@ -20246,13 +20489,11 @@ def _split_body(shape, plane, tool):
             for p in _split_parts(res):
                 reach = _plane_extent(p, frame, optimal=True)
                 (up if reach is None or _split_side(*reach) > 0 else down).append(p)
-        if w.ShapeType() == TopAbs_SOLID:
-            v_in = abs(_solid_volume(w))
-            v_out = sum(abs(_solid_volume(p)) for p in up + down)
-            if abs(v_in - v_out) > _split_volume_slack(w, v_in, up + down):
-                out["damaged"] += 1
-                put(w, lo, hi, whole=True)
-                continue
+        if w.ShapeType() == TopAbs_SOLID and not _split_volumes_add_up(w, up + down):
+            out["damaged"] += 1
+            out["uncut"] += 1
+            put(w, lo, hi, whole=True)
+            continue
         progress_tick(keep_index=True)
         reach_up = max((e[1] for e in (_plane_extent(p, frame, True) for p in up) if e), default=0.0)
         reach_down = max((-e[0] for e in (_plane_extent(p, frame, True) for p in down) if e), default=0.0)
@@ -20674,6 +20915,15 @@ def _do_split(f, ctx):
     if not changed:
         if len(plans) == 1:
             t, r = plans[0]
+            if r["status"] == "damaged" and r.get("uncut") == r["damaged"]:
+                # Every part it left whole checks valid: the body is not
+                # damaged, the kernel failed on it. Saying "damaged" sent the
+                # user looking for a fault upstream that is not there (field
+                # report 35cdf0cf: every step before the split valid).
+                raise GeomError(
+                    f"Split failed on {BODY_SLOT}: the geometry kernel could not cut "
+                    "it. Nothing was changed.",
+                    errors_mod.SPLIT_FAILED, body_id=t["id"], subject=t.get("name"))
             if r["status"] == "damaged":
                 raise GeomError(
                     f"Split changed nothing: every part of {BODY_SLOT} that the "
@@ -27299,7 +27549,7 @@ def _build_sketch(f, val, datums=None):
 
     # the located open/closed path wire from the free edges (for sweep paths),
     # plus the lengths of any pieces it could NOT join (see _path_wire)
-    path_wire, path_dropped = _path_wire(edges, plane)
+    path_wire, path_dropped, path_gap = _path_wire(edges, plane)
 
     # Region-pick faces = the planar ARRANGEMENT of every sketch edge: a line
     # crossing a profile carves it into separately-selectable sub-areas (mainstream MCAD
@@ -27347,11 +27597,11 @@ def _build_sketch(f, val, datums=None):
             sk = Compound(list(sk))
     else:
         return {"sketch": None, "faces": [], "wire": path_wire,
-                "wireDropped": path_dropped,
+                "wireDropped": path_dropped, "wireGap": path_gap,
                 "edgesByEntity": by_ent, "plane": plane, "cellEntities": [], "pickSource": pick_src}
 
     return {"sketch": sk, "faces": located_faces, "wire": path_wire,
-            "wireDropped": path_dropped,
+            "wireDropped": path_dropped, "wireGap": path_gap,
             "edgesByEntity": by_ent, "plane": plane, "cellEntities": cell_eids, "pickSource": pick_src}
 
 
@@ -27364,23 +27614,50 @@ def _path_wire(edges, plane=None):
     Pass None for edges that are already in world coordinates — the body edges a
     sweep can now follow (#16); there is nothing to transform them by.
 
-    Returns `(wire, dropped)`: the LONGEST wire the edges form, and the lengths of
-    the wires that were left behind. `dropped` is what makes the truncation
+    Returns `(wire, dropped, gap)`: the LONGEST wire the edges form, the lengths
+    of the wires that were left behind, and where the longest one stops short of
+    the nearest of them (`_path_gap`). `dropped` is what makes the truncation
     visible — a path in genuinely disconnected pieces used to be indistinguishable
-    from a whole one, because this picked the longest and said nothing. `(None,
-    [])` when there are no free edges.
+    from a whole one, because this picked the longest and said nothing. `gap` is
+    what makes it findable. `(None, [], None)` when there are no free edges.
     """
     if not edges:
-        return None, []
+        return None, [], None
     try:
         wires = Wire.combine(edges, tol=_PATH_JOIN_TOL)
     except Exception:
-        return None, []
+        return None, [], None
     if not wires:
-        return None, []
+        return None, [], None
     longest = max(wires, key=lambda w: w.length)
-    dropped = [w.length for w in wires if w is not longest]
-    return (longest if plane is None else plane * longest), dropped
+    others = [w for w in wires if w is not longest]
+    dropped = [w.length for w in others]
+    gap = _path_gap(longest, others)
+    if plane is not None:
+        longest = plane * longest
+        if gap is not None:
+            gap = (gap[0], plane.from_local_coords(gap[1]), plane.from_local_coords(gap[2]))
+    return longest, dropped, gap
+
+
+def _path_gap(longest, others):
+    """`(distance, a, b)`: the free end `a` of `longest` and the free end `b` of
+    one of `others` that are nearest each other, or None when no pair of free
+    ends exists (a closed piece has none).
+
+    Free ENDS, not the nearest points of the two wires: what splits a path is two
+    ends that were meant to meet and do not. Field report 42cb159c: an arc
+    started 0.40 mm short of where the line after it starts, and "2
+    disconnected pieces" gave Doug nothing to look for."""
+    ends = lambda w: [] if w.is_closed else [w.start_point(), w.end_point()]
+    best = None
+    for a in ends(longest):
+        for w in others:
+            for b in ends(w):
+                d = (a - b).length
+                if best is None or d < best[0]:
+                    best = (d, a, b)
+    return best
 
 
 # How far a rebuilt region's area may sit from the arrangement cell its anchor
