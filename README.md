@@ -501,9 +501,16 @@ npm run tauri dev
 For frontend-only iteration you can run the two halves separately:
 
 ```bash
-cd sidecar && uv run python server.py     # ws://127.0.0.1:8765
-npm run dev                               # http://localhost:5173
+cd sidecar && uv run python server.py     # ws://127.0.0.1:8765, prints TOKEN <t>
+npm run dev                               # open http://localhost:5173/?token=<t>
 ```
+
+Every connection needs that token: the sidecar closes a WebSocket without the
+right `?token=<t>` on its URL (close code 1008, `unauthorized`), and there is no
+open mode. A standalone sidecar makes a
+new token at each start and prints it as its first line (`TOKEN <t>`); set
+`SINDRI_SIDECAR_TOKEN` before starting it to pick your own. A script that talks
+to the sidecar directly connects to `ws://127.0.0.1:8765/?token=<t>`.
 
 > Note: on Linux a standalone `python server.py` arms PR_SET_PDEATHSIG and dies with
 > the shell that started it. To keep one alive across shells (or on other platforms),
