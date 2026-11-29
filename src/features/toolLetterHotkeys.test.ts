@@ -41,17 +41,24 @@ class FakeField {
 }
 (globalThis as unknown as { HTMLInputElement: unknown }).HTMLInputElement ??= FakeField;
 
-/** A keystroke delivered to the tool's open dimension field. */
-function fieldKey(k: string, opts: { touched?: boolean } = {}) {
+/** A keystroke delivered to the tool's open dimension field, or (`canvas`)
+ *  pressed with the pointer over the canvas, where the window has focus.
+ *  `stopped` counts stopPropagation: the tools listen in the capture phase, so
+ *  an unstopped key goes on to the app's shortcut table as well. */
+function fieldKey(k: string, opts: { touched?: boolean; canvas?: boolean } = {}) {
   const prevented = { count: 0 };
+  const stopped = { count: 0 };
   const e = {
     key: k,
-    target: new FakeField(!!opts.touched),
+    target: opts.canvas ? null : new FakeField(!!opts.touched),
     preventDefault() {
       prevented.count++;
     },
+    stopPropagation() {
+      stopped.count++;
+    },
   } as unknown as KeyboardEvent;
-  return { e, prevented };
+  return { e, prevented, stopped };
 }
 
 /** A dim stub reporting the box as open and focused. The arbitration is
@@ -150,6 +157,20 @@ describe("FaceOffsetTool S while the distance box has focus", () => {
 
     expect(previews.at(-1)?.symmetric, "S went to the text field instead of the tool").toBe(true);
     expect(prevented.count, "the letter was left to be typed into the box as well").toBe(1);
+  });
+
+  it("S over the canvas is Symmetric's alone, not also the command palette's", () => {
+    // GH #77 made S the global command palette key. Thicken's capture-phase
+    // handler took S over the canvas without stopping it, so the same press
+    // toggled Symmetric AND reached the shortcut table (which used to start a
+    // sketch on top of the drag, and would now open the palette over it).
+    const { t, previews } = harness();
+    const { e, stopped } = fieldKey("s", { canvas: true });
+
+    t.onKey(e);
+
+    expect(previews.at(-1)?.symmetric).toBe(true);
+    expect(stopped.count, "S went on to the global shortcut table as well").toBe(1);
   });
 
   it("once a thickness has been typed, S stays TEXT", () => {

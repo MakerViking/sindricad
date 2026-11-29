@@ -177,6 +177,10 @@ export class FaceOffsetTool {
       // The distance box has focus, and unlike press/pull it STAYS up — so an
       // unswallowed "s" would sit in the field as an unparseable value (88c9bdf0).
       if (!this.dim.claimToolHotkey(e)) return;
+      // The key is Symmetric's here, and only Symmetric's: unstopped, an S
+      // pressed over the canvas also reached the global S and opened the
+      // command palette over the drag (it used to start a sketch).
+      e.stopPropagation();
       this.symmetric = !this.symmetric;
       this.pushPreview();
       this.prompt();
