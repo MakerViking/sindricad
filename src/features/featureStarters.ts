@@ -24,10 +24,13 @@ import { choose } from "../ui/choice";
 import { setPrompt } from "../ui/prompt";
 import { toast } from "../ui/toast";
 import { DimInput } from "../sketch/dimInput";
-import type { Feature, PlaneDef, PlaneSpec, Selector } from "../types";
+import type { Feature, MidplaneRef, PlaneDef, PlaneSpec, Selector } from "../types";
 import { findSelectorAt, picksByPosition, replaceSelectorAt } from "./repickReference";
 import { authorMatches } from "./authorMatch";
 import { datumPlaneDef, planeDefOf, planeOf } from "../document/planeOf";
+import { midplaneBetween } from "../document/midplane";
+import { regionUnderCursor } from "../sketch/regionUnderCursor";
+import { EDGE_HOVER } from "../viewport/colors3d";
 import { moveSketchPlaneBlocker } from "../document/sketchPlaneEdits";
 import { resolveEntities, resolveNum } from "../sketch/resolve";
 import { entityPolyline } from "../sketch/region";
@@ -54,6 +57,19 @@ export const CURVED_FACE_NOTE_PLANE = t("feature.starters.curvedFacePlane");
  *  two: right-clicking an edge and picking Fillet said one thing, clicking the
  *  Fillet button beside it said another, for the identical state. */
 export const TOOL_BUSY_MESSAGE = t("feature.starters.toolBusy");
+
+/** What a plane pick knows beyond the plane itself: the sketch it was picked
+ *  off (only when the caller asked for sketches), or that it landed on a body
+ *  face nothing can anchor (a curved one), which a caller that needs a flat
+ *  reference has to refuse rather than freeze. */
+export interface PickedPlaneMore {
+  sketchId?: string;
+  unanchoredFace?: boolean;
+}
+
+/** How near a sketch curve the cursor has to be to pick that sketch's plane:
+ *  the committed-curve pick's own default. */
+const SKETCH_CURVE_PX = 9;
 
 export interface FeatureStartersDeps {
   store: DocumentStore;
@@ -255,9 +271,9 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
    *  planes from most views and left them unpickable. */
   function pickPlaneInteractive(
     promptText: string,
-    onPick: (spec: PlaneSpec, face?: Selector, planeId?: string) => void,
+    onPick: (spec: PlaneSpec, face?: Selector, planeId?: string, more?: PickedPlaneMore) => void,
     unanchoredNote: string | null = CURVED_FACE_NOTE,
-    { datums = false }: { datums?: boolean } = {},
+    { datums = false, sketches = false }: { datums?: boolean; sketches?: boolean } = {},
   ) {
     if (busy()) return;
     setPlanePick(true);
@@ -270,7 +286,34 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       const base = viewport.basePlaneHitAt(x, y);
       return base && base.distance < hit.distance ? null : hit.id;
     };
+    // `sketches`: a committed sketch's curve or area under the cursor is the
+    // pick, by the model view's own order (a curve like an edge, then an area,
+    // then a body face; neither counts where the body hides it). Its plane is
+    // where the sketch sits NOW (planeOf), not its cached `plane`.
+    const sketchAt = (x: number, y: number): Extract<Feature, { type: "sketch" }> | null => {
+      if (!sketches) return null;
+      const hidden = viewport.behindSurfaceAt(x, y);
+      const curve = overlay.committedCurveAt(x, y, (w) => viewport.projectToScreen(w), SKETCH_CURVE_PX, undefined, hidden);
+      const id = curve?.sketchId ?? regionUnderCursor(overlay, viewport, x, y)?.sketchId;
+      const f = id ? store.document.features.find((g) => g.id === id) : undefined;
+      return f?.type === "sketch" ? f : null;
+    };
+    let litSketch: string | null = null;
+    const lightSketch = (s: Extract<Feature, { type: "sketch" }> | null) => {
+      if ((s?.id ?? null) === litSketch) return;
+      litSketch = s?.id ?? null;
+      if (s) overlay.linkSketchEntities(store.document, s.id, s.entities.map((e) => e.id).filter((id): id is string => !!id), EDGE_HOVER);
+      else overlay.setLinkHighlight([]);
+    };
     const onMove = (e: PointerEvent) => {
+      const sk = sketchAt(e.clientX, e.clientY);
+      if (sketches) lightSketch(sk);
+      if (sk) {
+        viewport.clearHover();
+        viewport.hoverPlane(null);
+        if (datums) viewport.hoverDatum(null);
+        return;
+      }
       // a face of the body takes priority over the base-plane quads behind it;
       // highlight whichever the click would select so the target is obvious.
       const face = viewport.pickFacePlane(e.clientX, e.clientY);
@@ -286,6 +329,15 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     };
     const onDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
+      const sk = sketchAt(e.clientX, e.clientY);
+      if (sk) {
+        const at = planeDefOf(planeOf(sk, store.buildState.result?.planes, store.document.features));
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        cleanup();
+        requestAnimationFrame(() => onPick(at, undefined, undefined, { sketchId: sk.id }));
+        return;
+      }
       // a face of the body takes priority over the base-plane quads behind it
       const facePlane = viewport.pickFacePlane(e.clientX, e.clientY);
       const datumId = facePlane ? null : datumAt(e.clientX, e.clientY);
@@ -301,7 +353,8 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       e.preventDefault();
       e.stopImmediatePropagation();
       cleanup();
-      requestAnimationFrame(() => onPick(spec, anchor ?? undefined, datum?.id));
+      const unanchoredFace = !!facePlane && !anchor;
+      requestAnimationFrame(() => onPick(spec, anchor ?? undefined, datum?.id, unanchoredFace ? { unanchoredFace } : undefined));
     };
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") cleanup();
@@ -313,6 +366,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       viewport.suspendPicking = false;
       viewport.clearHover();
       if (datums) viewport.hoverDatum(null);
+      if (sketches) lightSketch(null);
       canvas.removeEventListener("pointermove", onMove);
       canvas.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onEsc, true);
@@ -394,6 +448,57 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       });
       clearSelectionForCreate();
     }, CURVED_FACE_NOTE_PLANE);
+  }
+
+  // Midplane (Doug 81d6a239: "a datum plane between sketch 17 and sketch 18"):
+  // pick two parallel references, and a datum plane lands halfway between them.
+  // Each pick may be an origin plane, a construction plane, a flat body face or
+  // a sketch, and the datum stores what was CLICKED (`between`), so the sidecar
+  // re-derives the middle every rebuild and it follows both. `plane` is the
+  // cache of where it sits now.
+  //
+  // A second pick that cannot make a midplane (not parallel, the same plane, a
+  // curved face) says why and asks again, rather than ending the tool: the
+  // first pick was fine, and making the user redo it is the wrong punishment.
+  function createMidplane() {
+    type Pick = { ref: MidplaneRef; at: PlaneDef };
+    const asPick = (spec: PlaneSpec, face?: Selector, planeId?: string, more?: PickedPlaneMore): Pick | null => {
+      if (more?.unanchoredFace) {
+        toast(t("feature.starters.midplane.curved"), { kind: "warning" });
+        return null;
+      }
+      const at = planeDefOf(spec);
+      if (more?.sketchId) return { ref: { sketch: more.sketchId }, at };
+      if (planeId) return { ref: { planeId }, at };
+      return { ref: face ? { plane: spec, face } : { plane: spec }, at };
+    };
+    const pick = (prompt: string, onRef: (p: Pick) => void) =>
+      pickPlaneInteractive(prompt, (spec, face, planeId, more) => {
+        const p = asPick(spec, face, planeId, more);
+        if (p) onRef(p);
+        else pick(prompt, onRef);
+      }, null, { datums: true, sketches: true });
+    const second = (a: Pick) =>
+      pick(t("feature.starters.midplane.pickSecond"), (b) => {
+        const mid = midplaneBetween(a.at, b.at);
+        if (!mid) {
+          toast(t("feature.starters.midplane.notParallel"), { kind: "warning" });
+          second(a);
+          return;
+        }
+        const n = mid.normal;
+        const gap = (b.at.origin[0] - a.at.origin[0]) * n[0] + (b.at.origin[1] - a.at.origin[1]) * n[1] + (b.at.origin[2] - a.at.origin[2]) * n[2];
+        if (Math.abs(gap) < 1e-6) {
+          toast(t("feature.starters.midplane.samePlane"), { kind: "warning" });
+          second(a);
+          return;
+        }
+        const id = store.nextId();
+        store.addFeature({ id, type: "datumPlane", plane: mid, between: [a.ref, b.ref] });
+        selectFeature(id);
+      });
+    pick(t("feature.starters.midplane.pickFirst"), second);
+    clearSelectionForCreate();
   }
 
   // Right-click → "Offset plane from face": same as Datum Plane but the source is
@@ -1331,6 +1436,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     offsetPlane,
     createDatumPlane,
     offsetPlaneFromFace,
+    createMidplane,
     copySketchToPlane,
     moveSketchPlane,
     startSplit,

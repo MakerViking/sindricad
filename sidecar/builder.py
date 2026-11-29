@@ -10071,11 +10071,102 @@ def _handle_datum_plane(f, ctx):
     # cached `plane` is the face's own plane and `offset` rides on top of it, so
     # anchoring the offset result instead would compound the offset on every
     # rebuild.
-    base = _plane_of(_face_anchored_plane(f, ctx, "Plane") if f.get("face")
-                     else f["plane"], ctx.datums)
+    #
+    # `between` (a midplane, Doug 81d6a239) replaces the source plane with the
+    # plane halfway between two references, re-derived here on every rebuild so
+    # it follows both. `plane` is then only the cache of where it last sat, for
+    # the frontend and for an older build, which reads no `between`.
+    if f.get("between") is not None:
+        base = _midplane(f, ctx)
+    else:
+        base = _plane_of(_face_anchored_plane(f, ctx, "Plane") if f.get("face")
+                         else f["plane"], ctx.datums)
     off = f.get("offset") or 0
     origin = base.origin + base.z_dir * off
     ctx.datums[f["id"]] = _plane_spec(origin, base.x_dir, base.z_dir)
+
+
+def _midplane_ref(ref, f, ctx):
+    """One of a midplane's two references, resolved to a Plane at this point in
+    the timeline.
+
+    A reference is what the user clicked, kept so it is followed:
+      {"plane": "XY" | "XZ" | "YZ" | PlaneDef}   a base plane (or a fixed one)
+      {"planeId": <datumPlane id>}               a construction plane
+      {"plane": PlaneDef, "face": Selector}      a flat body face, re-derived
+                                                 like a face-anchored datum
+      {"sketch": <sketch id>}                    the plane the sketch is on now
+    """
+    if not isinstance(ref, dict):
+        raise ValueError("Midplane: one of its two references is unreadable. "
+                         "Delete this plane and make it again.")
+    feats = list(ctx.features or ())
+    ids = [g.get("id") for g in feats]
+    here = ids.index(f.get("id")) if f.get("id") in ids else len(feats)
+    sid = ref.get("sketch")
+    try:
+        return _plane_of(_midplane_ref_spec(ref, sid, f, ctx, feats, ids, here), ctx.datums)
+    except (KeyError, TypeError, AttributeError) as e:
+        raise ValueError("Midplane: one of its two references is unreadable. "
+                         "Delete this plane and make it again.") from e
+
+
+def _midplane_ref_spec(ref, sid, f, ctx, feats, ids, here):
+    """_midplane_ref's PlaneSpec, before it is turned into a Plane."""
+    if sid is not None:
+        at = next((i for i, gid in enumerate(ids) if gid == sid), None)
+        if at is None or feats[at].get("type") != "sketch":
+            raise GeomError("Midplane: a sketch it sits between is gone (deleted, "
+                            "suppressed or rolled back). Delete this plane and make "
+                            "it again.", errors_mod.REFERENCE_NOT_FOUND, subject=sid)
+        if at > here:
+            raise GeomError("Midplane: a sketch it sits between comes after it in the "
+                            "timeline. Move the plane after both sketches.",
+                            errors_mod.REFERENCE_NOT_FOUND, subject=sid)
+        spec = _sketch_plane_ref(feats[at], ctx.datums)
+    elif ref.get("planeId") is not None:
+        spec = ref["planeId"]
+        if not isinstance(spec, str):
+            raise TypeError("planeId")
+    elif ref.get("face"):
+        spec = _face_anchored_plane({"id": f.get("id"), "plane": ref.get("plane"),
+                                     "face": ref["face"]}, ctx, "Midplane")
+    else:
+        spec = ref.get("plane")
+    if isinstance(spec, str) and spec not in PLANES and spec not in (ctx.datums or {}):
+        raise GeomError("Midplane: a plane it sits between is gone, comes after it in "
+                        "the timeline, or did not build. Fix that plane, or delete "
+                        "this one and make it again.",
+                        errors_mod.REFERENCE_NOT_FOUND, subject=spec)
+    return spec
+
+
+def _midplane(f, ctx):
+    """The plane halfway between a midplane's two references.
+
+    It keeps the FIRST reference's normal and in-plane x direction, so a sketch
+    on it is oriented like one on the first pick, and the origin is the first
+    reference's origin moved half the gap along that normal. The second
+    reference's normal may point either way: two facing walls of a slot have
+    opposite normals, and that is still parallel.
+
+    References that are not parallel are REFUSED. Halfway between two tilted
+    planes is not one plane (it would be a bisector, a different tool), and
+    reading the gap at one arbitrary point would put the plane somewhere that
+    is halfway nowhere else. The tolerance is the one extrude start/end
+    references use."""
+    refs = f.get("between")
+    if not isinstance(refs, list) or len(refs) != 2:
+        raise ValueError("Midplane: it needs exactly two references. Delete this "
+                         "plane and make it again.")
+    a = _midplane_ref(refs[0], f, ctx)
+    b = _midplane_ref(refs[1], f, ctx)
+    if a.z_dir.cross(b.z_dir).length > _REF_PARALLEL_TOL:
+        raise ValueError("Midplane: the two planes it sits between are no longer "
+                         "parallel, so there is no single plane halfway between "
+                         "them. Make them parallel again, or delete this plane.")
+    gap = a.z_dir.dot(b.origin - a.origin)
+    return Plane(origin=a.origin + a.z_dir * (gap / 2), x_dir=a.x_dir, z_dir=a.z_dir)
 
 
 def _handle_extrude(f, ctx):
@@ -16067,10 +16158,13 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
         # name on purpose — it is what makes the shipped Re-pick repair cover
         # both), and a text feature registers no plane. A face-anchored split
         # registers its face's plane BEFORE its offset (_split_plane), which is
-        # what the Split Body panel re-opens on.
+        # what the Split Body panel re-opens on. A midplane (`between`) moves
+        # with its references, so its final placement goes out too.
         planes.update({g["id"]: dict(datums[g["id"]]) for g in features
                        if g.get("type") in ("sketch", "datumPlane", "split")
-                       and g.get("face") and g.get("id") in datums})
+                       and (g.get("face") or (g.get("type") == "datumPlane"
+                                              and g.get("between") is not None))
+                       and g.get("id") in datums})
 
     # A disjoint join (e.g. two bodies that don't touch) yields a ShapeList, which
     # has no single `.wrapped` TopoDS shape. Normalize each body to one Compound so

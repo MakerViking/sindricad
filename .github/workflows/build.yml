@@ -220,6 +220,8 @@ jobs:
           # A step the kernel gives back nothing for is red in words, not
           # "Null TopoDS_Shape object" (field report 6ddd01dc).
           uv run python test_kernel_no_shape.py
+          # A midplane sits halfway between two parallel references and follows both.
+          uv run python test_midplane.py
           # The edit-chain fuzz's own self-test (2 chains of 3 edits on a box, ~25 s):
           # a broken harness would report a clean product.
           uv run python tools/mesh_eval/test_chain_fuzz.py

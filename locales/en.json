@@ -699,6 +699,13 @@
       "draft": {
         "pickFace": "Select a face to draft · Esc to cancel"
       },
+      "midplane": {
+        "curved": "Midplane needs a flat face. A curved face has no single plane to measure from.",
+        "notParallel": "Those two are not parallel, so there is no plane halfway between them. Pick one that is parallel to the first.",
+        "pickFirst": "Midplane: select the first plane, flat face or sketch",
+        "pickSecond": "Midplane: select the second plane, flat face or sketch, parallel to the first",
+        "samePlane": "That is the same plane as the first one. Pick one at a distance from it."
+      },
       "mirror": {
         "needsBody": "Mirror: create a body first",
         "title": "Mirror across plane"
@@ -1550,6 +1557,7 @@
       "import": "Brings in a STEP, STL, 3MF, OBJ or GLB file as a body.",
       "insertPart": "Copies the visible bodies of another SindriCAD document into this one. Later changes to that file do not follow.",
       "join": "Makes two lines that meet end to end in a straight line one line again, for example after Break.",
+      "midplane": "Creates a plane halfway between two parallel planes, faces or sketches. It moves when they do.",
       "offsetPlane": "Creates the plane AND starts a sketch on it.",
       "project": "Brings edges of bodies and other sketches into this sketch, linked so they follow their source."
     },
@@ -2401,6 +2409,7 @@
     "loft": "Loft",
     "measure": "Measure",
     "mergeSolids": "Merge into one solid",
+    "midplane": "Midplane",
     "midpoint": "Midpoint",
     "mirror": "Mirror",
     "move": "Move",

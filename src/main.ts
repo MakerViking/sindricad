@@ -1901,6 +1901,9 @@ function handleAction(action: string) {
     case "datum-plane":
       starters.createDatumPlane();
       break;
+    case "midplane":
+      starters.createMidplane();
+      break;
     case "import":
       void importModel(store, geometry);
       break;
