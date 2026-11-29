@@ -1858,7 +1858,13 @@ function handleAction(action: string) {
     else setStatus(t("status.enterSketchToCheck"), "");
     return;
   }
-  if (action === "palette") return void palette.setVisible(true);
+  // The ribbon's Sketch Palette button also opens a palette folded to its
+  // title bar (f119f25e), so anyone who folded it and forgot finds it again.
+  if (action === "palette") {
+    palette.setVisible(true);
+    palette.setCollapsed(false);
+    return;
+  }
   // View > Side Panels (report 3d04e930) is a VIEW state, not a 3D modeling
   // command — the whole point is more sketch ROOM while sketching, so it must
   // not finish the active sketch as a side effect the way falling through to

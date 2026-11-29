@@ -1376,7 +1376,9 @@
     }
   },
   "palette": {
+    "collapseTitle": "Fold the palette down to this title bar, for more room to sketch",
     "constraints": "Constraints",
+    "expandTitle": "Open the palette again",
     "legend": {
       "amber": "Amber: redundant (over-defined) — already implied by the others, safe to delete",
       "heading": "Legend",
