@@ -20119,13 +20119,52 @@ def _shell_sides(res, frame):
     return above, below
 
 
-def _solid_volume(w):
+def _solid_volume(w, eps=None):
+    """The volume of `w`. With `eps`, measured adaptively to that relative
+    precision (slower) instead of with the kernel's fixed-order quadrature."""
     from OCP.BRepGProp import BRepGProp
     from OCP.GProp import GProp_GProps
 
     props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(w, props)
+    if eps is None:
+        BRepGProp.VolumeProperties_s(w, props)
+    else:
+        BRepGProp.VolumeProperties_s(w, props, eps, False)
     return props.Mass()
+
+
+# The precision the second, adaptive measure of a split is taken to. The fixed
+# quadrature `_solid_volume` uses by default can be off by far more than the
+# split's volume slack on large curved faces, and off by a different amount on
+# each piece, because a cut changes how each face it crosses is trimmed. Field
+# report 35cdf0cf (a shroud revolved 180 degrees with a chute revolved through
+# it and sweeps joined on, 983 faces, every step valid): split at z=0 into two
+# valid pieces, the fast measure put the
+# pieces 40.3 mm3 short of the body, twice the 21.1 mm3 slack, and the split
+# was refused as "damaged". One revolved face alone was off by 98.7 mm3, the
+# tori and cylinders by up to 40.8 mm3 each. Measured adaptively the body
+# reads 211,279.54 mm3 against the fast 211,133.48, and the pieces add up to
+# within 0.0025 mm3 (1e-5, 0.8 s for the body and both pieces) or 0.11 mm3
+# (1e-3, 0.3 s). 1e-5 keeps the measure's own error ten times inside the
+# 1e-4 floor of the slack, so it cannot wave through a cut that really lost
+# or doubled material.
+_SPLIT_VOLUME_EXACT_EPS = 1e-5
+
+
+def _split_volumes_add_up(w, pieces):
+    """Whether the volumes of a split solid's `pieces` add up to the solid `w`
+    within `_split_volume_slack`. The fast measure first; only a part that
+    fails it pays for the adaptive one (`_SPLIT_VOLUME_EXACT_EPS`), and the
+    adaptive verdict is the one that counts."""
+    v_in = abs(_solid_volume(w))
+    v_out = sum(abs(_solid_volume(p)) for p in pieces)
+    slack = _split_volume_slack(w, v_in, pieces)
+    if abs(v_in - v_out) <= slack:
+        return True
+    eps = _SPLIT_VOLUME_EXACT_EPS
+    v_in = abs(_solid_volume(w, eps))
+    v_out = sum(abs(_solid_volume(p, eps)) for p in pieces)
+    return abs(v_in - v_out) <= slack
 
 
 def _split_body(shape, plane, tool):
@@ -20149,6 +20188,8 @@ def _split_body(shape, plane, tool):
                 "damaged" (only damaged parts cross) or "missed"
       up/down : parts or pieces cleanly on each side (damaged ones not counted)
       damaged : crossing parts left whole: invalid, or the kernel failed on them
+      uncut   : how many of `damaged` check valid and only the kernel failed on
+                (no result, or pieces that do not add up to the part)
       touches : some part reaches the plane without being cut through it
     """
     from OCP.BRepCheck import BRepCheck_Analyzer
@@ -20158,7 +20199,7 @@ def _split_body(shape, plane, tool):
     n, o = plane.z_dir, plane.origin
     S = _SPLIT_SLIVER
     out = {"pieces": [], "cut": 0, "cut_solids": 0, "has_solid": False, "up": 0,
-           "down": 0, "damaged": 0, "touches": False}
+           "down": 0, "damaged": 0, "uncut": 0, "touches": False}
     pieces = out["pieces"]
 
     def put(w, lo, hi, whole=False):
@@ -20222,6 +20263,7 @@ def _split_body(shape, plane, tool):
         progress_tick(keep_index=True)
         if res is None:
             out["damaged"] += 1
+            out["uncut"] += 1
             put(w, lo, hi, whole=True)
             continue
         up, down = [], []
@@ -20246,13 +20288,11 @@ def _split_body(shape, plane, tool):
             for p in _split_parts(res):
                 reach = _plane_extent(p, frame, optimal=True)
                 (up if reach is None or _split_side(*reach) > 0 else down).append(p)
-        if w.ShapeType() == TopAbs_SOLID:
-            v_in = abs(_solid_volume(w))
-            v_out = sum(abs(_solid_volume(p)) for p in up + down)
-            if abs(v_in - v_out) > _split_volume_slack(w, v_in, up + down):
-                out["damaged"] += 1
-                put(w, lo, hi, whole=True)
-                continue
+        if w.ShapeType() == TopAbs_SOLID and not _split_volumes_add_up(w, up + down):
+            out["damaged"] += 1
+            out["uncut"] += 1
+            put(w, lo, hi, whole=True)
+            continue
         progress_tick(keep_index=True)
         reach_up = max((e[1] for e in (_plane_extent(p, frame, True) for p in up) if e), default=0.0)
         reach_down = max((-e[0] for e in (_plane_extent(p, frame, True) for p in down) if e), default=0.0)
@@ -20674,6 +20714,15 @@ def _do_split(f, ctx):
     if not changed:
         if len(plans) == 1:
             t, r = plans[0]
+            if r["status"] == "damaged" and r.get("uncut") == r["damaged"]:
+                # Every part it left whole checks valid: the body is not
+                # damaged, the kernel failed on it. Saying "damaged" sent the
+                # user looking for a fault upstream that is not there (field
+                # report 35cdf0cf: every step before the split valid).
+                raise GeomError(
+                    f"Split failed on {BODY_SLOT}: the geometry kernel could not cut "
+                    "it. Nothing was changed.",
+                    errors_mod.SPLIT_FAILED, body_id=t["id"], subject=t.get("name"))
             if r["status"] == "damaged":
                 raise GeomError(
                     f"Split changed nothing: every part of {BODY_SLOT} that the "

@@ -85,8 +85,10 @@ def test_doubled_material_is_still_refused():
             _, err, _ = _split(feats, 2)
         finally:
             builder._run_splitter = real
-    assert err and "damaged" in str(err), err
-    print(f"{PASS} a split that doubles material is still refused as damaged")
+    # Still refused. The plate itself checks valid, so it is refused as the
+    # kernel failing on it, not as damaged (field report 35cdf0cf).
+    assert err and [e.get("code") for e in err] == ["splitFailed"], err
+    print(f"{PASS} a split that doubles material is still refused")
 
 
 def test_the_slack_is_the_floor_without_a_cut():
