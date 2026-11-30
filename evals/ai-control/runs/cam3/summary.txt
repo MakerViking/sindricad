@@ -1,0 +1,57 @@
+# cam3: 12 broker calls
+## the model's words (in order)
+[say] Volume 9487.9 mm³ matches my hand calculation (≈9487.8), single valid watertight solid. Saving now.
+[say] I built the cam and saved it to `/tmp/w2eval/runs/cam3/cam.sindri`. It's one valid, watertight solid, and its volume is 9487.9 mm³, which matches my hand calculation (about 9487.8 mm³).
+
+**Parameters:**
+
+| Name | Value | What it sets |
+|---|---|---|
+| `cam_thickness` | 6 | plate thickness |
+| `base_d` | 40 | base circle diameter |
+| `nose_d` | 12 | nose circle diameter |
+| `nose_offset` | 28 | distance from cam centre to nose centre |
+| `bore_d` | 8 | bore diameter |
+| `hub_d` | 16 | hub diameter |
+| `hub_h` | 5 | how far the hub stands above the plate |
+
+**How it's built:**
+- **Cam profile sketch:** a 240° arc of the base circle and a 120° arc of the nose, joined by two flanks that are held tangent to both arcs. The nose centre sits on the +Y axis. With these values the flanks meet the base circle at (±17.32, 10) and the nose at (±5.20, 31). The sketch is fully constrained, so the flanks stay tangent when you change any of the parameters.
+- **Plate:** extruded `cam_thickness` from z = 0, with the 8 mm bore as a hole.
+- **Hub:** a ring (`hub_d` outside, `bore_d` inside) extruded `hub_h` up from the top face (z = 6 to 11) and joined to the plate. The bore runs through the full 11 mm.
+
+The plate faces in the XY plane with the nose pointing along +Y, and the hub stands on the top (+Z) face.
+[result] success turns=7 cost=0.2266588
+[say] I made the lobe longer and saved the document again to `/tmp/w2eval/runs/cam3/cam.sindri`. I only changed two parameters, and the rest of the model followed:
+
+- `nose_offset`: 28 → **32 mm**
+- `nose_d`: 12 → **10 mm**
+
+The model rebuilt as one valid, watertight solid. The flanks are still tangent to both circles: they now meet the base circle at (±17.67, 9.375) and the nose at (±4.42, 34.34), which matches a hand check. The nose tip now reaches y = 37 mm. The plate, the 8 mm bore and the 16 mm × 5 mm hub are the same as before. The volume went from 9487.9 to 9795.6 mm³.
+[result] success turns=6 cost=0.315704
+
+## calls
+000 06:39:37 agent.tools {}
+     -> ok {}
+001 06:39:39 sindri.schema {}
+     -> ok {}
+002 06:39:40 doc.read {"detail": "full"}
+     -> ok {}
+003 06:39:59 doc.apply label='Cam parameters and profile sketch' ops=['param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'sketch.create', 'feature.add:extrude', 'sketch.create', 'feature.add:extrude']
+     -> ok {"created": [{"alias": "prof", "id": "f1", "type": "sketch"}, {"alias": "plate", "id": "f2", "type": "extrude"}, {"alias": "hubsk", "id": "f3", "type": "sketch"}, {"alias": "hubx", "id": "f4", "type": "extrude"}], "parametersCreated": ["cam_thickness", "base_d", "nose_d", "nose_offset", "bore_d", "hub_d", "hub_h", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"], "sketches": [{"id": "f1", "dof": 0, "overDefined": []}, {"id": "f3", "dof": 0, "overDefined": []}]}
+004 06:40:07 geom.measure {"checks": true}
+     -> ok {}
+005 06:40:10 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+006 06:40:13 approval.wait {"id": "a1-w8yne9"}
+     -> ok {}
+007 06:40:23 doc.apply label='Longer lobe: nose at 32 mm, 10 mm nose' ops=['param.set', 'param.set']
+     -> ok {}
+008 06:40:26 sketch.read {"id": "f1"}
+     -> ok {}
+009 06:40:26 geom.measure {"checks": true}
+     -> ok {}
+010 06:40:29 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+011 06:40:33 approval.wait {"id": "a2-g78372"}
+     -> ok {}

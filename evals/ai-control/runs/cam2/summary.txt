@@ -1,0 +1,65 @@
+# cam2: 18 broker calls
+## the model's words (in order)
+[say] Splitting into two steps.
+[say] The cylinder's `z` turned out to be its centre, not its base, so the hub sits too low and the bore doesn't go all the way through. I'll fix both.
+[say] The volume is 9487.9 mm³, which matches my hand calculation (≈9488), and the part spans z 0–11. Saving now.
+[say] I built the cam and saved it to `/tmp/w2eval/runs/cam2/cam.sindri`. It's one solid with no gaps in its surface, and its volume of 9487.9 mm³ matches my hand calculation of about 9488 mm³.
+
+**Named parameters:** `base_d` = 40, `nose_d` = 12, `nose_dist` = 28, `thickness` = 6, `bore_d` = 8, `hub_d` = 16, `hub_h` = 5. Every dimension follows these.
+
+**How it's built:**
+- **Outline sketch:** drawn on the XY plane as one closed loop: a 240° arc of the base circle, the two straight flanks, and a 120° arc of the nose. The flanks are constrained tangent to both arcs, and the sketch is fully defined. With these numbers the flanks touch the base circle at ±60°.
+- **Plate:** the outline extruded `thickness` (6 mm), from z = 0 to 6.
+- **Hub:** a 16 mm cylinder standing 5 mm proud of the top face, joined to the plate. The part's total height is 11 mm.
+- **Bore:** an 8 mm cylinder cut through the plate and the hub, running 1 mm past each end.
+
+**A fix during the build:** the hub ended up too low at first and the bore didn't go all the way through. That's because a cylinder's `z` setting is its centre, not its base. I corrected both positions with formulas that follow the parameters.
+
+**Extra parameters:** the document also has entries named `d1`–`d10`. The app creates these on its own to hold the formulas typed into fields, such as `base_d/2`. Leave them in place, because the dimensions use them.
+[result] success turns=13 cost=0.3478416
+[say] The geometry checks out, so I'm saving.
+[say] The nose centre is now 32 mm from the cam's centre and the nose is 10 mm across. I made the change by setting two parameters, `nose_dist` = 32 and `nose_d` = 10, and saved the document to `/tmp/w2eval/runs/cam2/cam.sindri`.
+
+- **Profile:** the flanks are still tangent to both arcs and the sketch is still fully defined. They now touch the base circle at ±62.0°, and each flank is 28.27 mm long.
+- **Size:** the lobe tip now reaches x = 37 mm; before it reached 34 mm.
+- **Check:** the part is still one solid with no gaps in its surface. Its volume is 9795.6 mm³, which matches my hand calculation (≈9796 mm³).
+- **Unchanged:** the plate thickness, hub and bore are the same as before.
+[result] success turns=6 cost=0.44641879999999995
+
+## calls
+000 06:37:08 agent.tools {}
+     -> ok {}
+001 06:37:10 sindri.schema {}
+     -> ok {}
+002 06:37:10 doc.read {"detail": "full"}
+     -> ok {}
+003 06:37:27 doc.apply label='Cam parameters and profile sketch' ops=['param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'sketch.create', 'feature.add:extrude', 'feature.add:cylinder', 'feature.add:combine', 'feature.add:cylinder', 'feature.add:combine']
+     -> REFUSED unknownBody: ops[10].feature.target: there is no body "body1" in the model as built now (a body this batch makes gets its id from the build after it, so use it in a second doc_apply)
+004 06:37:37 doc.apply label='Cam parameters, profile, plate, hub and bore tool' ops=['param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'sketch.create', 'feature.add:extrude', 'feature.add:cylinder', 'feature.add:cylinder']
+     -> ok {"created": [{"alias": "prof", "id": "f1", "type": "sketch"}, {"alias": "plate", "id": "f2", "type": "extrude"}, {"alias": "hub", "id": "f3", "type": "cylinder"}, {"alias": "bore", "id": "f4", "type": "cylinder"}], "parametersCreated": ["base_d", "nose_d", "nose_dist", "thickness", "bore_d", "hub_d", "hub_h", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9"], "sketches": [{"id": "f1", "dof": 0, "overDefined": []}]}
+005 06:37:41 doc.apply label='Join hub and cut bore' ops=['feature.add:combine', 'feature.add:combine']
+     -> ok {"created": [{"id": "f5", "type": "combine"}, {"id": "f6", "type": "combine"}]}
+006 06:37:41 doc.read {"detail": "full", "features": ["f2", "f3", "f4"]}
+     -> ok {}
+007 06:37:47 geom.measure {"checks": true}
+     -> ok {}
+008 06:37:55 doc.apply label='Fix hub and bore placement' ops=['param.set', 'feature.set:f4']
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+009 06:37:58 approval.wait {"id": "a1-egqcw8"}
+     -> ok {"parametersCreated": ["d10"]}
+010 06:37:59 geom.measure {}
+     -> ok {}
+011 06:38:01 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+012 06:38:05 approval.wait {"id": "a2-ga14l3"}
+     -> ok {}
+013 06:38:16 doc.apply label='Longer lobe: nose at 32 mm, 10 mm nose' ops=['param.set', 'param.set']
+     -> ok {}
+014 06:38:20 geom.measure {"checks": true}
+     -> ok {}
+015 06:38:20 sketch.read {"id": "f1"}
+     -> ok {}
+016 06:38:23 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+017 06:38:25 approval.wait {"id": "a3-bb25lc"}
+     -> ok {}

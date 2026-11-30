@@ -1,0 +1,249 @@
+{
+ "doc": "/tmp/w2eval/runs/cam2/build.json",
+ "phase": "build",
+ "pass": true,
+ "failing": [],
+ "checks": [
+  {
+   "check": "oneValidSolid",
+   "ok": true,
+   "detail": "1 visible bodies; body1: solids=1 valid=True watertight=True"
+  },
+  {
+   "check": "noErrors",
+   "ok": true,
+   "detail": "{\"error\": null, \"featureErrors\": [], \"red\": []}"
+  },
+  {
+   "check": "noAmber",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "check": "thickness",
+   "ok": true,
+   "detail": "plate 6.0, want 6.0 +/-0.05"
+  },
+  {
+   "check": "outlineShape",
+   "ok": true,
+   "detail": "2 arcs, 2 lines, other [] (want 2 arcs + 2 lines)"
+  },
+  {
+   "check": "baseCircle",
+   "ok": true,
+   "detail": "r 20.0000, want 20.0 +/-0.05"
+  },
+  {
+   "check": "nose",
+   "ok": true,
+   "detail": "r 6.0000 at 28.0000 from the centre, want r 6.0 at 28.0 +/-0.05"
+  },
+  {
+   "check": "flanksTangent",
+   "ok": true,
+   "detail": "line 20.0000 from the base centre, 6.0000 from the nose centre; line 20.0000 from the base centre, 6.0000 from the nose centre"
+  },
+  {
+   "check": "bore",
+   "ok": true,
+   "detail": "1 holes in the plate: [(4.0, 1.086686296503e-12)]; want one, r 4.0 on the axis"
+  },
+  {
+   "check": "hub",
+   "ok": true,
+   "detail": "hub height 5.0, outer [{'r': 8.0, 'cx': -1.086686296503e-12, 'cy': -5.170560629666528e-29, 'len': 50.26548245743669}], other +Z faces []"
+  },
+  {
+   "check": "boreThroughHub",
+   "ok": true,
+   "detail": "hub holes [(4.0, 1.086686296503e-12)]"
+  },
+  {
+   "check": "param:thickness",
+   "ok": true,
+   "detail": "thickness"
+  },
+  {
+   "check": "param:baseDiameter",
+   "ok": true,
+   "detail": "base_d"
+  },
+  {
+   "check": "param:noseDiameter",
+   "ok": true,
+   "detail": "nose_d"
+  },
+  {
+   "check": "param:noseDistance",
+   "ok": true,
+   "detail": "nose_dist"
+  }
+ ],
+ "problems": [],
+ "paramEffects": [
+  {
+   "param": "base_d",
+   "dT": 0.0,
+   "dBase": 0.4999999999990017,
+   "dNoseR": -1.000088900582341e-12,
+   "dNoseDist": 2.0321522242738865e-12
+  },
+  {
+   "param": "nose_d",
+   "dT": 0.0,
+   "dBase": -9.983125437429408e-13,
+   "dNoseR": 0.5,
+   "dNoseDist": 1.0480505352461478e-12
+  },
+  {
+   "param": "nose_dist",
+   "dT": 0.0,
+   "dBase": -9.983125437429408e-13,
+   "dNoseR": -1.000088900582341e-12,
+   "dNoseDist": 1.0000000000020854
+  },
+  {
+   "param": "thickness",
+   "dT": 1.0000000000000009,
+   "dBase": 0.0,
+   "dNoseR": 0.0,
+   "dNoseDist": 0.0
+  },
+  {
+   "param": "bore_d",
+   "dT": 0.0,
+   "dBase": 0.0,
+   "dNoseR": 0.0,
+   "dNoseDist": 0.0
+  },
+  {
+   "param": "hub_d",
+   "dT": 0.0,
+   "dBase": 0.0,
+   "dNoseR": 0.0,
+   "dNoseDist": 0.0
+  },
+  {
+   "param": "hub_h",
+   "dT": 0.0,
+   "dBase": 0.0,
+   "dNoseR": 0.0,
+   "dNoseDist": 0.0
+  }
+ ],
+ "measured": {
+  "notes": [],
+  "bbox": [
+   -20.000000000001,
+   -20.000000000001,
+   0.0,
+   33.99999999999891,
+   20.000000000001002,
+   11.0
+  ],
+  "thickness": 6.0,
+  "hubTop": 11.0,
+  "hubH": 5.0,
+  "extraUpFaces": [],
+  "plateSectionFaces": 1,
+  "outline": {
+   "arcs": [
+    {
+     "r": 6.000000000001,
+     "cx": 27.999999999997915,
+     "cy": -3.521700468900685e-32,
+     "len": 12.566370614360634
+    },
+    {
+     "r": 20.000000000001,
+     "cx": 0.0,
+     "cy": 0.0,
+     "len": 83.77580409574418
+    }
+   ],
+   "lines": [
+    {
+     "a": [
+      30.999999999997918,
+      5.196152422708002
+     ],
+     "b": [
+      10.000000000004817,
+      17.3205080756923
+     ],
+     "len": 24.248711305959382
+    },
+    {
+     "a": [
+      10.000000000002915,
+      -17.320508075680003
+     ],
+     "b": [
+      30.999999999992117,
+      -5.196152422697953
+     ],
+     "len": 24.248711305954885
+    }
+   ],
+   "other": []
+  },
+  "plateHoles": [
+   {
+    "arcs": [
+     {
+      "r": 4.0,
+      "cx": -1.086686296503e-12,
+      "cy": -5.170560629666528e-29,
+      "len": 25.132741228718345
+     }
+    ],
+    "lines": [],
+    "other": []
+   }
+  ],
+  "base": {
+   "r": 20.000000000001,
+   "off": 0.0
+  },
+  "nose": {
+   "r": 6.000000000001,
+   "dist": 27.999999999997915
+  },
+  "flanks": [
+   {
+    "toBase": 20.00000000000546,
+    "toNose": 6.000000000001188
+   },
+   {
+    "toBase": 19.999999999993864,
+    "toNose": 5.999999999989585
+   }
+  ],
+  "hubSectionFaces": 1,
+  "hub": {
+   "outer": [
+    {
+     "r": 8.0,
+     "cx": -1.086686296503e-12,
+     "cy": -5.170560629666528e-29,
+     "len": 50.26548245743669
+    }
+   ],
+   "holes": [
+    {
+     "arcs": [
+      {
+       "r": 4.0,
+       "cx": -1.086686296503e-12,
+       "cy": -5.170560629666528e-29,
+       "len": 25.132741228718345
+      }
+     ],
+     "lines": [],
+     "other": []
+    }
+   ]
+  }
+ }
+}
