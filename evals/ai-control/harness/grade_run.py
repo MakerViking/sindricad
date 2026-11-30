@@ -11,7 +11,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 phase0 = __import__("json").load(open(f"{sys.argv[1]}/phase.json"))
-CHK = os.path.join(HERE, "../checker/" + ("check_cam.py" if phase0.get("task") == "cam.md" else "check_enclosure.py"))
+CHK = os.path.join(HERE, "../checker/" + {"cam.md": "check_cam.py", "panel.md": "check_panel.py"}.get(phase0.get("task"), "check_enclosure.py"))
 PY = os.path.join(HERE, "../../../sidecar/.venv/bin/python")
 D = sys.argv[1]
 URL = sys.argv[2] if len(sys.argv) > 2 else "http://localhost:5471"

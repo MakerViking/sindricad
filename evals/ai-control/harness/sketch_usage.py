@@ -34,6 +34,10 @@ for d in sys.argv[1:]:
     ex = [o for o in b if o.get("op") == "feature.add" and (o.get("feature") or {}).get("type") in ("extrude", "revolve")]
     row = {"run": d.rstrip("/").split("/")[-1], "usesSketches": bool(sk) and bool(ex),
            "sketches": len(sk), "onFace": sum(1 for o in sk if isinstance(o.get("on"), dict)),
+           # a sketch on a construction plane (datum id or alias), not a world plane or a face
+           "onDatum": sum(1 for o in sk if isinstance(o.get("on"), str) and o["on"] not in ("XY", "YZ", "XZ")),
+           "datumPlanes": sum(1 for o in b if o.get("op") == "feature.add" and (o.get("feature") or {}).get("type") == "datumPlane"),
+           "faceSketchExtruded": bool([o for o in sk if isinstance(o.get("on"), dict)]) and bool(ex),
            "extrudeRevolve": len(ex)}
     if "change" in ph:
         c = landed_ops(calls, ph["change"]["start"], ph["change"]["end"])
