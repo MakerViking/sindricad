@@ -18,5 +18,10 @@ echo "$S $V" > "$DIR/stack.pids"
 trap 'kill -- -$S -$V 2>/dev/null; kill $S $V 2>/dev/null' EXIT INT TERM
 for i in $(seq 1 120); do grep -q "LISTENING $SP" "$DIR/sidecar.log" 2>/dev/null && break; sleep 1; done
 for i in $(seq 1 60); do curl -s -o /dev/null "http://127.0.0.1:$VP/" && break; sleep 1; done
+# up means OUR two processes are alive and ours listened: a port another
+# process already held answers the curl above too
+if ! kill -0 $S 2>/dev/null || ! kill -0 $V 2>/dev/null || ! grep -q "LISTENING $SP" "$DIR/sidecar.log"; then
+  echo "STACK FAILED (port taken, or a process died; see $DIR)"; exit 1
+fi
 echo "STACK UP sidecar=$SP vite=$VP"
 wait
