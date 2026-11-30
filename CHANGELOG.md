@@ -32,6 +32,10 @@ This file starts on 2026-08-03. For anything before that, see the
   origin") instead of point numbers, the closed areas the sketch makes with what bounds
   each, and how many degrees of freedom are left.
 
+### Documents
+
+- **A sketch on the outside wall of a shelled box no longer goes amber.** On each of the four outer walls it said its face reference "no longer identifies one face" and stayed where it was drawn instead of following the wall, because the spot you clicked also lines up with the inside of the opposite wall. The face the click is on now wins.
+
 ## 0.1.296 (2026-11-29)
 
 ### Documents
