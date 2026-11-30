@@ -224,7 +224,7 @@ def param_roles(base_m, app):
     return roles, rows
 
 
-def edit_checks(before_doc, after_app, calls_path, since):
+def edit_checks(before_doc, after_app, calls_path, since, until=None):
     c = []
     add = lambda name, ok, detail="": c.append({"check": name, "ok": bool(ok), "detail": detail})
     bf = {f["id"]: f["type"] for f in before_doc["features"]}
@@ -242,7 +242,7 @@ def edit_checks(before_doc, after_app, calls_path, since):
     if calls_path and os.path.exists(calls_path):
         for line in open(calls_path):
             e = json.loads(line)
-            if since and e["at"] < since:
+            if (since and e["at"] < since) or (until and e["at"] > until):
                 continue
             ok = e.get("reply", {}).get("ok") is True
             res = e.get("reply", {}).get("result", {}) if ok else {}
@@ -280,6 +280,7 @@ def main():
     ap.add_argument("--prior-work")
     ap.add_argument("--calls")
     ap.add_argument("--since")
+    ap.add_argument("--until", help="end of the change phase (a log shared by several controls)")
     a = ap.parse_args()
 
     os.makedirs(a.work, exist_ok=True)
@@ -295,7 +296,7 @@ def main():
         b_op = opening_of(bm["box"])[0] if bm else None
         if b_op and bm:
             expect["cutoutRelY"] = None  # replaced below once the side is known
-        extra += edit_checks(before_doc, app, a.calls, a.since)
+        extra += edit_checks(before_doc, app, a.calls, a.since, a.until)
         # taller by 8, and the cutout 10 along its wall
         if bm and m:
             dH = m["box"]["outer"]["H"] - bm["box"]["outer"]["H"]

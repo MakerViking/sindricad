@@ -34,7 +34,7 @@ prior = f"{D}/build.json" if os.path.exists(f"{D}/build.json") else f"{D}/build.
 prior_work = f"{D}/grade/build" if os.path.exists(f"{D}/build.json") else f"{D}/grade/build-live"
 if "change" in phase and os.path.exists(f"{D}/change.json"):
     out["change"] = check(["--phase", "change", "--doc", f"{D}/change.json", "--prior", prior, "--prior-work", prior_work,
-                           "--calls", f"{D}/calls.jsonl", "--since", phase["change"]["start"]], f"{D}/grade/change")
+                           "--calls", f"{D}/calls.jsonl", "--since", phase["change"]["start"], "--until", phase["change"]["end"]], f"{D}/grade/change")
 else:
     out["change"] = {"pass": False, "failing": ["saved"], "note": "no save in the change phase" if "change" in phase else "the change request was never sent"}
 

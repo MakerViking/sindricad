@@ -177,6 +177,14 @@ this diagnostic counts as a FAIL, reported as this product bug. A red test for i
 written and is NOT part of the runs' tree. Measured on the current code, all four outer walls of a
 shelled box hit it, every time, so it does not depend on face order after all.
 
+**Note, 2026-11-30 06:45 CET, after the batch:** the lead's approval of the fix had been sent but reached
+me only after runs 1-5 had finished and been graded on the unfixed tree (our messages crossed). The fix
+then landed on its own (ec6ce22, sidecar + test only), red-first, with the test showing the face-order
+dependence directly (refused in one order, bound in the other). The batch above is NOT re-graded and
+stands as the pre-registered result. No run in it met the issue: none sketched. On the fixed tree the
+`ref` control (cutout sketched on the wall face) passes both phases. Any run on the fixed tree is a
+separate, labelled batch, reported next to this one, never in its place. The bar does not change.
+
 The smoke run (not counted) passed build and change. It used box primitives and Combine, with no sketch
 on a face, so it never met this issue. It showed no harness defect.
 

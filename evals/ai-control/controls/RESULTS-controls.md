@@ -23,6 +23,10 @@ phases; the measured numbers are exact (cavity 62.000 x 42.000, walls 2.000, hol
 cutout 9.000 x 3.500 at 5.000 above the board, lip gap 0.200, common volume 0.0, fillets r1.000, height
 25.600 -> 33.600, cutout +10.000 along the wall).
 
+After the resolver fix (ec6ce22), regraded on the fixed tree: `ref` PASSES build and change (`noAmber`
+clean). The change regrade needed `--until`: the controls share one broker log, and without an end bound
+the later `neg_redraw` deletes of the same reused ids f6/f7 were read as `ref`'s.
+
 Two findings the controls produced:
 
 1. **`ref` goes amber.** Sketched on the +X wall's outer face, the sketch's stored anchor
