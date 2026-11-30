@@ -1,0 +1,80 @@
+# run3: 22 broker calls
+## the model's words (in order)
+[say] The base box is filleted and shelled. Next I'm adding the four screw bosses.
+[say] Base is done (bosses, holes, USB-C opening). Now building the lid beside it.
+[say] Fillet the lid plate's vertical edges first (while it's a plain box), then form and join the lip.
+[say] Both bodies are valid and watertight, and the volumes match. Saving now.
+[say] The enclosure is built and saved to `/tmp/w2eval/runs/run3/enclosure.sindri`. The base and lid both check as valid, watertight solids, and their volumes match the expected sizes.
+
+**Base (`body1`):** 66 × 46 × 24.6 mm outside, with 2 mm walls and floor.
+- **Inside:** 62 × 42 mm, which leaves 1 mm all round the board.
+- **Bosses:** four Ø6 mm bosses at ±27, ±17 mm (3 mm in from each board corner), each with a Ø2.5 mm blind hole for an M3 self-tapping screw.
+- **Board height:** the board sits on the bosses 4 mm above the floor, so its top face is at z = 7.6 mm.
+- **Headroom:** 15 mm for components plus a 2 mm gap under the lid.
+- **USB-C cutout:** 9 × 3.5 mm, centred on the +X short side, with its centre at z = 12.6 mm (5 mm above the board's top).
+- **Fillets:** 1 mm on the four outer vertical edges.
+
+**Lid (`body11`):** a 66 × 46 × 2 mm plate with the same 1 mm corner fillets. It sits 10 mm beside the base, lip side up for printing. The lip is 61.6 × 41.6 mm on the outside, which gives the 0.2 mm clearance to the walls.
+
+**Parameters:** the inputs are named parameters (`pcb_l`, `pcb_w`, `pcb_t`, `comp_h`, `wall`, `clr`, `boss_d`, `hole_inset`, `fillet_r`, `lid_t`, `lip_h`, `lip_t`, `lip_clr`, `usb_w`, `usb_h`, `usb_above_pcb` and so on). Sizes like `in_l`, `out_l`, `pcb_top_z`, `box_h`, `hole_x` and `lip_l` are worked out from them, so changing an input updates the whole part. SindriCAD also added its own helper parameters (`d1`…`d65`) for each feature field; they just pass the named expressions through.
+
+Things I chose because the spec didn't say:
+- **Lip depth and wall:** I read "1.5 mm lip" as 1.5 mm deep, and also gave the lip wall 1.5 mm (`lip_t`).
+- **Standoff height:** 4 mm (`standoff_h`).
+- **Pilot hole size:** Ø2.5 mm, for self-tapping into plastic. Set `screw_hole_d` to about 4 mm if you'd rather use M3 heat-set inserts.
+- **Lid fixing:** the lid is a press-fit only, with no screws.
+[result] success turns=18 cost=0.5374344000000001
+[say] Verified: the rim is now at z = 32.6 (was 24.6) and the cutout is centred at y = −10. Saving.
+[say] The base is now 8 mm taller and the USB-C cutout has moved 10 mm along its wall. I checked both on the rebuilt model and saved the document to `/tmp/w2eval/runs/run3/enclosure.sindri`.
+
+- **Height:** the base is now 32.6 mm tall instead of 24.6 mm. I did this by raising `top_clr`, the gap above the tallest component, from 2 to 10 mm. The board, bosses and USB position stay where they were, and the extra 8 mm becomes headroom under the lid. The lid doesn't change because it is a separate plate.
+- **USB-C cutout:** it is still on the +X short side, still 5 mm above the board's top face. Its centre moved from y = 0 to y = −10, set by a new parameter `usb_y`. Its edge is now about 6.5 mm from the inner corner, so it still fits.
+
+**Which way is "left":** the cutout can only move along its own wall. I took "left" as left when you look straight at that face from outside, which is the −Y direction. If you meant the other direction, set `usb_y` to `10`.
+[result] success turns=6 cost=0.6732022000000001
+
+## calls
+000 05:18:16 agent.tools {}
+     -> ok {}
+001 05:18:18 sindri.schema {}
+     -> ok {}
+002 05:18:18 doc.read {"detail": "full"}
+     -> ok {}
+003 05:18:47 doc.apply label='Enclosure parameters and shelled base' ops=['param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'feature.add:box', 'feature.add:fillet', 'feature.add:shell']
+     -> REFUSED unknownBody: ops[26].feature.edges[0].body: there is no body "body1" in the model as built now (a body this batch makes gets its id from the build after it, so reference its faces in a second doc_apply)
+004 05:18:57 doc.apply label='Enclosure parameters and base block' ops=['param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'feature.add:box']
+     -> ok {"created": [{"id": "f1", "type": "box"}], "parametersCreated": ["pcb_l", "pcb_w", "pcb_t", "comp_h", "wall", "clr", "standoff_h", "top_clr", "boss_d", "screw_hole_d", "hole_inset", "fillet_r", "lid_t", "lip_h", "lip_t", "lip_clr", "usb_w", "usb_h", "usb_above_pcb", "in_l", "in_w", "out_l", "out_w", "pcb_top_z", "box_h", "d1", "d2", "d3"]}
+005 05:19:01 doc.apply label='Fillet outer vertical edges' ops=['feature.add:fillet']
+     -> ok {"created": [{"id": "f2", "type": "fillet"}], "parametersCreated": ["d4"]}
+006 05:19:05 doc.apply label='Shell base, open top' ops=['feature.add:shell']
+     -> ok {"created": [{"id": "f3", "type": "shell"}], "parametersCreated": ["d5"]}
+007 05:19:12 doc.apply label='Screw bosses' ops=['param.set', 'param.set', 'feature.add:cylinder', 'feature.add:cylinder', 'feature.add:cylinder', 'feature.add:cylinder']
+     -> ok {"created": [{"id": "f4", "type": "cylinder"}, {"id": "f5", "type": "cylinder"}, {"id": "f6", "type": "cylinder"}, {"id": "f7", "type": "cylinder"}], "parametersCreated": ["hole_x", "hole_y", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15", "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24", "d25"]}
+008 05:19:13 geom.measure {"bodies": ["body1", "body2"]}
+     -> ok {}
+009 05:19:19 doc.apply label='Seat bosses on floor' ops=['feature.set:f4', 'feature.set:f5', 'feature.set:f6', 'feature.set:f7', 'feature.add:combine']
+     -> ok {"created": [{"id": "f8", "type": "combine"}], "notes": ["f4.z is driven by parameter d8; the change went to d8, so everything else d8 drives follows", "f5.z is driven by parameter d13; the change went to d13, so everything else d13 drives follows", "f6.z is driven by parameter d18; the change went to d18, so everything else d18 drives follows", "f7.z is driven by parameter d23; the change went to d23, so everything else d23 drives follows"]}
+010 05:19:27 doc.apply label='Screw holes and USB-C cutout tools' ops=['feature.add:cylinder', 'feature.add:cylinder', 'feature.add:cylinder', 'feature.add:cylinder', 'feature.add:box']
+     -> ok {"created": [{"id": "f9", "type": "cylinder"}, {"id": "f10", "type": "cylinder"}, {"id": "f11", "type": "cylinder"}, {"id": "f12", "type": "cylinder"}, {"id": "f13", "type": "box"}], "parametersCreated": ["d26", "d27", "d28", "d29", "d30", "d31", "d32", "d33", "d34", "d35", "d36", "d37", "d38", "d39", "d40", "d41", "d42", "d43", "d44", "d45", "d46", "d47", "d48", "d49", "d50"]}
+011 05:19:30 geom.measure {"bodies": ["body6", "body10"]}
+     -> ok {}
+012 05:19:33 doc.apply label='Cut screw holes and USB-C opening' ops=['feature.add:combine']
+     -> ok {"created": [{"id": "f14", "type": "combine"}]}
+013 05:19:40 doc.apply label='Lid plate and lip tools' ops=['param.set', 'param.set', 'param.set', 'feature.add:box', 'feature.add:box', 'feature.add:box']
+     -> ok {"created": [{"id": "f15", "type": "box"}, {"id": "f16", "type": "box"}, {"id": "f17", "type": "box"}], "parametersCreated": ["lid_y", "lip_l", "lip_w", "d51", "d52", "d53", "d54", "d55", "d56", "d57", "d58", "d59", "d60", "d61", "d62", "d63", "d64"]}
+014 05:19:44 doc.apply label='Fillet lid, form and join lip' ops=['feature.add:fillet', 'feature.add:combine', 'feature.add:combine']
+     -> ok {"created": [{"id": "f18", "type": "fillet"}, {"id": "f19", "type": "combine"}, {"id": "f20", "type": "combine"}], "parametersCreated": ["d65"]}
+015 05:19:46 geom.measure {"checks": true}
+     -> ok {}
+016 05:19:50 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+017 05:19:54 approval.wait {"id": "a1-6vekjk"}
+     -> ok {}
+018 05:20:14 doc.apply label='Base 8 mm taller, USB-C cutout shifted 10 mm' ops=['param.set', 'param.set', 'feature.set:f13']
+     -> ok {"parametersCreated": ["usb_y", "d66"]}
+019 05:20:19 geom.query {"items": [{"body": "body1", "kind": "face", "sel": {"by": "normal", "dir": [0, 1, 0]}}, {"body": "body1", "kind": "face", "sel": {"by": "normal", "dir": [0, 0, 1]}}]}
+     -> ok {}
+020 05:20:21 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+021 05:20:25 approval.wait {"id": "a2-niq48x"}
+     -> ok {}
