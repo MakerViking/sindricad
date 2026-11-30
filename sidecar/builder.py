@@ -30135,6 +30135,12 @@ def query_geometry(document, items, prefix=False, strict=True):
                     if cyl is not None:
                         ent["radius"] = cyl[0]
                         ent["external"] = cyl[1]
+                    # a point ON the face, for anchoring a sketch or a plane to
+                    # it (geom_select.face_point_on); asked for, never default
+                    if item.get("onFace") is True:
+                        from geom_select import face_point_on
+
+                        ent["onFace"] = face_point_on(e)
                 ents.append(ent)
             budget_left[0] -= len(ents)
             rec["entities"] = ents

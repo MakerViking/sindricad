@@ -18,7 +18,7 @@ os.environ.setdefault("SINDRI_DISK_CACHE", "0")
 from build123d import Box, Cylinder, Pos, Rot, Sphere  # noqa: E402
 
 from builder import query_geometry, rebuild  # noqa: E402
-from geom_select import _edge_radius, resolve_edges  # noqa: E402
+from geom_select import _edge_radius, resolve_edges, resolve_faces  # noqa: E402
 
 PASS = "  ok"
 
@@ -590,6 +590,68 @@ def test_a_range_predicate_in_the_wrong_shape_is_refused():
     print(PASS, "a range predicate that is not {min,max} is refused, not read as no match")
 
 
+# An open-topped box: its top is a RING (the rim), whose centroid lies in the
+# hole, over the cavity floor.
+OPEN_BOX = _doc(
+    {"id": "b1", "type": "box", "length": 40, "width": 30, "height": 20, "z": 10},
+    {"id": "sh", "type": "shell", "thickness": 2,
+     "faces": [{"kind": "face", "by": "normal", "dir": [0, 0, 1]}]},
+)
+
+
+def test_on_face_is_a_point_on_the_face_even_when_its_centroid_is_in_a_hole():
+    """`onFace: true` adds a point lying ON each face found: what a sketch or a
+    construction plane stored on that face follows it by (resolve_face_on_plane
+    reads a point picked ON the face, the way a click picks one). The centroid
+    will not do: the rim's lies in the hole, over the cavity floor, which is
+    co-normal and would take the anchor."""
+    from build123d import Vector
+
+    res = _q(OPEN_BOX, {"id": "q", "kind": "face", "sel": {"by": "normal", "dir": [0, 0, 1]},
+                        "onFace": True})[0]
+    assert res["ok"] and res["count"] == 2, res
+    _part, _e, bodies = rebuild(OPEN_BOX)
+    shape = bodies[0]["shape"]
+    for ent in res["entities"]:
+        p = ent.get("onFace")
+        assert isinstance(p, list) and len(p) == 3, ent
+        hit = resolve_faces(shape, ent["sel"])[0]
+        assert hit.distance_to(Vector(*p)) < 1e-6, (ent["sel"]["fp"], p)
+    rim = next(e for e in res["entities"] if abs(e["sel"]["fp"]["centroid"][2] - 20) < 1e-6)
+    assert math.dist(rim["onFace"][:2], rim["sel"]["fp"]["centroid"][:2]) > 1.0, rim
+    # asked for nothing, nothing extra: the reply is byte-identical to before
+    plain = _q(OPEN_BOX, {"id": "q", "kind": "face", "sel": {"by": "normal", "dir": [0, 0, 1]}})[0]
+    assert all("onFace" not in e for e in plain["entities"]), plain
+    print(PASS, "onFace lies on the face, the rim's off its centroid")
+
+
+def test_a_sketch_anchored_at_on_face_follows_the_rim_not_the_floor():
+    """The point does the job it is for: a sketch whose face anchor is the rim's
+    onFace point follows the rim when the box grows from 20 to 30 tall. Anchored
+    at the rim's CENTROID it binds the cavity floor (2 -> 2), which is the bug a
+    by:"match" centroid would have written."""
+    res = _q(OPEN_BOX, {"id": "q", "kind": "face", "sel": {"by": "normal", "dir": [0, 0, 1]},
+                        "onFace": True})[0]
+    rim = next(e for e in res["entities"] if abs(e["sel"]["fp"]["centroid"][2] - 20) < 1e-6)
+
+    def anchored_z(point, height):
+        doc = _doc(
+            {"id": "b1", "type": "box", "length": 40, "width": 30, "height": height, "z": height / 2},
+            OPEN_BOX["features"][1],
+            {"id": "s1", "type": "sketch",
+             "plane": {"origin": [0, 0, 20], "normal": [0, 0, 1], "xdir": [1, 0, 0]},
+             "face": {"kind": "face", "by": "nearest", "point": point, "body": "body1"},
+             "entities": [{"id": "c", "type": "circle", "radius": 1, "x": 0, "y": 13.5}]},
+        )
+        planes = {}
+        rebuild(doc, planes=planes)
+        return planes["s1"]["origin"][2]
+
+    assert abs(anchored_z(rim["onFace"], 30) - 30) < 1e-6
+    assert abs(anchored_z(rim["sel"]["fp"]["centroid"], 30) - 2) < 1e-6
+    print(PASS, "a sketch on the onFace point follows the rim")
+
+
 def main():
     print("Query-op tests")
     test_a_returned_reference_survives_a_mutation()
@@ -619,6 +681,8 @@ def main():
     test_an_axis_outside_xyz_is_refused_by_name()
     test_a_range_predicate_in_the_wrong_shape_is_refused()
     test_a_zero_direction_and_an_unknown_predicate_are_refused_helpfully()
+    test_on_face_is_a_point_on_the_face_even_when_its_centroid_is_in_a_hole()
+    test_a_sketch_anchored_at_on_face_follows_the_rim_not_the_floor()
     print("ALL PASS")
 
 

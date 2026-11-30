@@ -551,6 +551,50 @@ def edge_fingerprint(e, part):
     return fp
 
 
+def face_point_on(f):
+    """A point lying ON face `f`: inside its boundary and outside its holes.
+
+    What a face-anchored sketch or construction plane stores to follow its face
+    (resolve_face_on_plane reads a point picked ON the face, the way a click
+    picks one), for a face named by reference rather than clicked. The centroid
+    is the answer whenever it lies on the face. It does not on a ring (an open
+    box's rim: the centroid is in the hole, right over the co-normal cavity
+    floor, which would then take the anchor) or an L, so then the UV domain is
+    sampled and the sample furthest from every edge wins: a point near an edge
+    is the one a later resize is most likely to leave behind. Never raises; the
+    centroid when nothing better is found."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepClass import BRepClass_FaceClassifier
+    from OCP.BRepTools import BRepTools
+    from OCP.gp import gp_Pnt, gp_Pnt2d
+    from OCP.TopAbs import TopAbs_IN, TopAbs_ON
+
+    c = _face_centroid(f)
+    try:
+        if BRepClass_FaceClassifier(f.wrapped, gp_Pnt(c.X, c.Y, c.Z), 1e-7).State() in (TopAbs_IN, TopAbs_ON) \
+                and f.distance_to(c) < 1e-7:
+            return [c.X, c.Y, c.Z]
+        u0, u1, v0, v1 = BRepTools.UVBounds_s(f.wrapped)
+        surf = BRepAdaptor_Surface(f.wrapped)
+        rim = [p for e in f.edges() for p in e.positions([i / 24 for i in range(25)])]
+        best, best_d = None, -1.0
+        n = 24
+        for i in range(1, n):
+            for j in range(1, n):
+                u, v = u0 + (u1 - u0) * i / n, v0 + (v1 - v0) * j / n
+                if BRepClass_FaceClassifier(f.wrapped, gp_Pnt2d(u, v), 1e-7).State() != TopAbs_IN:
+                    continue
+                q = surf.Value(u, v)
+                d = min((q.X() - p.X) ** 2 + (q.Y() - p.Y) ** 2 + (q.Z() - p.Z) ** 2 for p in rim) if rim else 0.0
+                if d > best_d:
+                    best, best_d = [q.X(), q.Y(), q.Z()], d
+        if best is not None:
+            return best
+    except Exception:
+        pass
+    return [c.X, c.Y, c.Z]
+
+
 def face_fingerprint(f, part):
     """Author a face selector fingerprint. `part` is accepted for symmetry with
     edge_fingerprint and future concentric-face rank support (unused today).
