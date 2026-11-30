@@ -212,10 +212,15 @@ const BODY_IDS: JsonSchema = { type: "array", items: ID, maxItems: 500 };
 export const AGENT_FEATURE: JsonSchema = {
   oneOf: [
     feature("box", { length: NUM, width: NUM, height: NUM, ...PLACE }, ["length", "width", "height"],
-      "a new box body, length along X, width along Y. Centred on x,y (default 0,0); without z it rests on the grid (its base at z=0, following its height)"),
+      "a new box body, length along X, width along Y, height along Z. x, y, z place its CENTRE, z included: it spans " +
+      "z-height/2 to z+height/2 (default x,y 0,0). Without z it rests on the grid: base at z=0, centre at height/2, following its height. " +
+      "To stand it on a top face at z=T, give z = T + height/2"),
     feature("cylinder", { radius: NUM, height: NUM, ...PLACE }, ["radius", "height"],
-      "a new cylinder body along Z, centred on x,y; without z it rests on the grid"),
-    feature("sphere", { radius: NUM, ...PLACE }, ["radius"], "a new sphere body; without z it rests on the grid"),
+      "a new cylinder body, axis along Z. x, y, z place its CENTRE, z included: it spans z-height/2 to z+height/2, " +
+      "NOT z to z+height (default x,y 0,0). Without z it rests on the grid: base at z=0, centre at height/2, following its height. " +
+      "To stand it on a top face at z=T, give z = T + height/2"),
+    feature("sphere", { radius: NUM, ...PLACE }, ["radius"],
+      "a new sphere body. x, y, z place its CENTRE (default x,y 0,0). Without z it rests on the grid: centre at z=radius, following its radius"),
     feature("move", { bodies: { type: "array", items: ID, minItems: 1, maxItems: 500 }, dx: NUM, dy: NUM, dz: NUM, rx: NUM, ry: NUM, rz: NUM }, ["bodies"],
       "move and rotate bodies (mm, degrees about each world axis); bodies are ids from doc_read"),
     feature("fillet", { edges: REFS("edges to round"), radius: NUM }, ["edges", "radius"], "round edges"),
