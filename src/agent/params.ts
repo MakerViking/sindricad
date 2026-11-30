@@ -10,7 +10,7 @@
 import type { CadDocument, ParamDef } from "../types";
 import * as params from "../params/engine";
 import type { FieldKind } from "../document/numFields";
-import type { OpContext } from "./context";
+import { noteParamRename, ownsParam, type OpContext } from "./context";
 import { refuse } from "./result";
 import { t } from "../i18n";
 
@@ -23,7 +23,7 @@ const kindOf = (unit: ParamDef["unit"] | undefined): FieldKind =>
   unit === "deg" ? "angle" : unit === "count" ? "count" : "length";
 
 /** A parameter this client may change without asking: one it made this run. */
-const owns = (ctx: OpContext, name: string) => ctx.session.params.has(name) || ctx.paramsCreated.includes(name);
+const owns = ownsParam;
 
 export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpContext): void {
   const defs = params.defsOf(draft);
@@ -89,6 +89,7 @@ export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpC
       const bad = params.validateName(defs, o.to);
       if (bad) refuse("badName", `ops[${i}].to: ${bad}`, { at: { op: i, path: `ops[${i}].to` } });
       if (!owns(ctx, o.from)) ctx.asks.push(t("agent.ask.paramRename", { from: o.from, to: o.to }));
+      noteParamRename(ctx, o.from, o.to);
       params.commitRenameParam(draft, o.from, o.to);
       const made = ctx.paramsCreated.indexOf(o.from);
       if (made >= 0) ctx.paramsCreated[made] = o.to;

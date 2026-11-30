@@ -42,7 +42,7 @@ import { isDimConstraint, noteConstraintId, noteEntityId } from "../sketch/id";
 import { planeFromFace, SketchPlane } from "../sketch/plane";
 import type { ResolvedEntity } from "../sketch/snap";
 import { isDriven } from "../types";
-import { featureAt, featureWords, nextIdIn, ownsFeature, type OpContext } from "./context";
+import { featureAt, featureWords, nextIdIn, noteParamRename, ownsFeature, ownsParam, type OpContext } from "./context";
 import { toSelector, type AgentRef } from "./refs";
 import { envelope } from "./untrusted";
 import { refuse } from "./result";
@@ -757,9 +757,12 @@ function profileUsers(draft: CadDocument, sketchId: string, eid: string): string
 
 /** A dimension's new value, through its parameter when one drives it (the
  *  feature.set rule: a number on a plain-number parameter changes the
- *  parameter, a number on an expression-bound one is refused). */
-function setValue(draft: CadDocument, target: ParamTarget, kind: FieldKind, holder: Record<string, unknown>, field: string, raw: unknown, op: number, path: string, ctx: OpContext, rule: "positive" | "nonNegative" | "any"): boolean {
+ *  parameter, a number on an expression-bound one is refused). "theirs": the
+ *  change went to a parameter this client did not make, which asks as
+ *  param.set on it would. */
+function setValue(draft: CadDocument, target: ParamTarget, kind: FieldKind, holder: Record<string, unknown>, field: string, raw: unknown, op: number, path: string, ctx: OpContext, rule: "positive" | "nonNegative" | "any"): false | "own" | "theirs" {
   const bound = params.boundParam(draft, target);
+  const changed = bound !== null && !ownsParam(ctx, bound) ? "theirs" : "own";
   if (typeof raw === "number" || isPlainNumber(raw)) {
     const n = valueOf(draft, raw, kind, op, path, rule).value;
     if (bound) {
@@ -773,11 +776,11 @@ function setValue(draft: CadDocument, target: ParamTarget, kind: FieldKind, hold
       def.expr = String(n);
       def.value = n;
       ctx.notes.push(`${path} is driven by parameter ${bound}; the change went to ${bound}, so everything else ${bound} drives follows`);
-      return true;
+      return changed;
     }
     if (holder[field] === n) return false;
     holder[field] = n;
-    return true;
+    return "own";
   }
   if (typeof raw !== "string" || !raw.trim()) refuse("badRequest", `${path} takes a number or an expression`, { at: { op, path } });
   const c = params.classifyExprInput(draft, (raw as string).trim(), kind, bound);
@@ -785,11 +788,12 @@ function setValue(draft: CadDocument, target: ParamTarget, kind: FieldKind, hold
   if (c.ok) {
     valueOf(draft, c.value, kind, op, path, rule);
     if (!c.name && bound && params.defsOf(draft)[bound]!.expr === c.expr) return false;
+    if (c.name && bound) noteParamRename(ctx, bound, c.name);
     if (c.name) params.commitNamedFieldExpr(draft, target, c.name, c.expr, kind);
     else params.commitFieldExpr(draft, target, c.expr, kind);
     holder[field] = c.value;
   }
-  return true;
+  return changed;
 }
 
 async function editSketch(draft: CadDocument, o: Extract<SketchOp, { op: "sketch.edit" }>, i: number, ctx: OpContext): Promise<void> {
@@ -837,12 +841,13 @@ async function editSketch(draft: CadDocument, o: Extract<SketchOp, { op: "sketch
   }
   draft.features[index] = sk;
 
-  // values
+  // values; one a parameter of the USER's drives asks, as param.set on it does
+  let theirs = false;
   for (const [key, raw] of Object.entries(o.values ?? {})) {
     const path = `ops[${i}].values.${key}`;
     const cid = ctx.dimAliases.get(sk.id)?.get(key) ?? key;
     const con = (sk.constraints ?? []).find((c) => isDimConstraint(c) && (c as { id?: string }).id === cid);
-    let changed: boolean;
+    let changed: false | "own" | "theirs";
     if (con) {
       if (isDriven(con)) refuse("badRequest", `${path}: ${cid} is a reference dimension; it measures and drives nothing`, { at: { op: i, path } });
       const rule = con.type === "p2pDistanceX" || con.type === "p2pDistanceY" || con.type === "angle" ? "any" : con.type === "distance" || con.type === "p2pDistance" || con.type === "diameter" || con.type === "radius" ? "positive" : "nonNegative";
@@ -860,6 +865,7 @@ async function editSketch(draft: CadDocument, o: Extract<SketchOp, { op: "sketch
       }
       changed = setValue(draft, { kind: "entity", sketch: sk.id, entity: eid, field }, "length", ent as unknown as Record<string, unknown>, field, raw, i, path, ctx, "positive");
     }
+    if (changed === "theirs") theirs = true;
     if (changed) changes.push(t("agent.ask.sketchValue", { dimension: key, to: String(raw) }));
   }
 
@@ -872,7 +878,7 @@ async function editSketch(draft: CadDocument, o: Extract<SketchOp, { op: "sketch
   }
   const fresh = freshLabels(sk, built);
   const r = await solveInDraft(draft, sk, ctx, i, fresh);
-  if (!ownsFeature(ctx, sk.id)) ctx.asks.push(t("agent.ask.change", { feature: featureWords(sk, index), changes: changes.join("; ") }));
+  if (!ownsFeature(ctx, sk.id) || theirs) ctx.asks.push(t("agent.ask.change", { feature: featureWords(sk, index), changes: changes.join("; ") }));
   ctx.touched.add(sk.id);
   ctx.sketches.push(report(sk, i, undefined, r, fresh, added, ctx, planeOf(sk, ctx.planes as Record<string, PlaneDef> | undefined, draft.features)));
 }

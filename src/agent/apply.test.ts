@@ -921,6 +921,109 @@ describe("what the cold agent found (run 4)", () => {
   });
 });
 
+// The cam batch (cam2): param.set on d7, the auto parameter the agent's own
+// earlier batch made for an expression field, asked the user, while the same
+// change through feature.set on that field did not (cam1, cam5). The rule both
+// routes now share: a parameter is the agent's when it made it, by name or by
+// writing an expression; one the user made asks, whichever route reaches it.
+describe("a parameter is the agent's own when it made it, by either route", () => {
+  const ok = async (r: Rig, ops: unknown[], label = "x", client?: string) => r.call("doc.apply", { label, ops }, client ? { client } : {});
+  const asking = (res: ToolResult) => (res as { error: { details: { asking: string[] } } }).error.details.asking;
+  /** The parameter an expression made for `feature`.`field`. */
+  const boundTo = (s: DocumentStore, feature: string, field: string) =>
+    Object.entries(s.document.paramDefs ?? {}).find(([, d]) => d.target?.kind === "feature" && d.target.feature === feature && d.target.field === field)?.[0];
+
+  /** The agent adds a hub whose z is an expression: an auto parameter (dN). */
+  async function hub(r: Rig) {
+    const res = await ok(r, [
+      { op: "param.set", name: "thickness", expr: 4 },
+      { op: "feature.add", feature: { type: "cylinder", radius: 5, height: 10, z: "thickness + 5" } },
+    ], "hub");
+    expect(code(res), JSON.stringify(res)).toBe("ok");
+    const id = r.store.document.features.at(-1)!.id;
+    const auto = boundTo(r.store, id, "z")!;
+    expect(auto).toMatch(/^d\d+$/);
+    expect((res as { result: { parametersCreated: string[] } }).result.parametersCreated).toContain(auto);
+    return { id, auto };
+  }
+
+  it("param.set on an auto parameter its own earlier batch made is free", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const { auto } = await hub(r);
+    const res = await ok(r, [{ op: "param.set", name: auto, expr: "thickness + 6" }]);
+    expect(code(res), JSON.stringify(res)).toBe("ok");
+    expect(r.store.document.paramDefs![auto]!.expr).toBe("thickness + 6");
+    // and through the field, as cam1 and cam5 did: free as well
+    expect(code(await ok(r, [{ op: "feature.set", id: r.store.document.features.at(-1)!.id, fields: { z: "thickness + 7" } }]))).toBe("ok");
+    expect(r.store.document.paramDefs![auto]!.expr).toBe("thickness + 7");
+  });
+
+  it("another client did not make that auto parameter, so it asks", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const { auto } = await hub(r);
+    expect(code(await ok(r, [{ op: "param.set", name: auto, expr: "thickness + 6" }], "x", "other"))).toBe("approvalRequired");
+  });
+
+  it("param.set on the user's parameters still asks, a named one and an auto one", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await hub(r);
+    expect(code(await ok(r, [{ op: "param.set", name: "height", expr: 28 }]))).toBe("approvalRequired");
+    expect(code(await ok(r, [{ op: "param.set", name: "d1", expr: "height + 1" }]))).toBe("approvalRequired");
+    expect(r.store.document.paramDefs!.height!.expr).toBe("20");
+    expect(r.store.document.paramDefs!.d1!.expr).toBe("height");
+  });
+
+  it("feature.set on the agent's own feature asks when the field is driven by the user's parameter, as param.set does", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const { id } = await hub(r);
+    // the user names the hub's height in the inspector: `hub_h` is THEIR parameter
+    expect(r.store.setTargetExpr({ kind: "feature", feature: id, field: "height" }, "hub_h=12", "length")).toBeNull();
+    await settle();
+    expect(r.store.document.paramDefs!.hub_h!.expr).toBe("12");
+    const before = snapshot(r.store);
+
+    const viaParam = await ok(r, [{ op: "param.set", name: "hub_h", expr: 14 }]);
+    expect(code(viaParam)).toBe("approvalRequired");
+    const viaField = await ok(r, [{ op: "feature.set", id, fields: { height: 14 } }]);
+    expect(code(viaField)).toBe("approvalRequired");
+    expect(asking(viaField).join(" ")).toContain("hub_h");
+    // an expression into that field rewrites hub_h too, and asks the same
+    expect(code(await ok(r, [{ op: "feature.set", id, fields: { height: "thickness * 3" } }]))).toBe("approvalRequired");
+    // and naming it anew renames the user's parameter, which asks as param.rename does
+    expect(code(await ok(r, [{ op: "feature.set", id, fields: { height: "boss=14" } }]))).toBe("approvalRequired");
+    expect(code(await ok(r, [{ op: "param.rename", from: "hub_h", to: "boss" }]))).toBe("approvalRequired");
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
+  it("a parameter the agent named through a field stays its own", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const { id, auto } = await hub(r);
+    expect(code(await ok(r, [{ op: "feature.set", id, fields: { z: "hub_z=thickness + 5" } }]))).toBe("ok");
+    expect(r.store.document.paramDefs![auto]).toBeUndefined();
+    expect(code(await ok(r, [{ op: "param.set", name: "hub_z", expr: "thickness + 8" }]))).toBe("ok");
+  });
+
+  it("a user's parameter renamed through a field with their approval stays theirs", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const { id } = await hub(r);
+    expect(r.store.setTargetExpr({ kind: "feature", feature: id, field: "height" }, "hub_h=12", "length")).toBeNull();
+    await settle();
+    const res = await ok(r, [{ op: "feature.set", id, fields: { height: "boss=14" } }]);
+    expect(code(res)).toBe("approvalRequired");
+    const aid = (res as { error: { details: { approvalId: string } } }).error.details.approvalId;
+    await agentState(r.deps).approvals.decide(aid, "allow");
+    expect(code(await r.call("approval.wait", { id: aid }))).toBe("ok");
+    expect(r.store.document.paramDefs!.boss!.expr).toBe("14");
+    expect(code(await ok(r, [{ op: "param.set", name: "boss", expr: 16 }]))).toBe("approvalRequired");
+  });
+});
+
 describe("a build that does not offer agent edits (AGENT_WRITES_AVAILABLE false)", () => {
   it("lists the read tools only, and a write says this version does not edit rather than pointing at a hidden switch", async () => {
     const r = rig(humanDoc());

@@ -218,6 +218,7 @@ function maybeAsk(deps: WriteDeps, s: AgentSession, kind: ApprovalKind, lines: s
 /** Run every op of a batch on `draft`. Throws OpRefusal on the first refusal. */
 async function runOps(deps: WriteDeps, draft: CadDocument, args: ApplyArgs, ctx: OpContext): Promise<void> {
   const isSuppressed = (id: string) => deps.store.isSuppressed(id);
+  ctx.paramsAtStart = new Set(Object.keys(draft.paramDefs ?? {}));
   for (let i = 0; i < args.ops.length; i++) {
     const o = args.ops[i]!;
     if (o.op.startsWith("param.")) applyParamOp(draft, o as ParamOp, i, ctx);
@@ -449,6 +450,14 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
   const parametersCreated = Object.keys(store.document.paramDefs ?? {}).filter((n) => !(n in paramsBefore) && !renamedTo.has(n));
   for (const name of c?.paramsCreated ?? []) s.params.add(name);
   for (const [from, to] of c?.paramsRenamed ?? []) if (s.params.delete(from)) s.params.add(to);
+  // ...and everything else the batch brought into the table that is not a
+  // user's parameter under a new name: the dN an expression field made, a
+  // name given through `name=expr`. All of it is the agent's to change later
+  // without asking, by param.set as by the field (the cam batch: d7 asked
+  // through one route and not the other).
+  const now = store.document.paramDefs ?? {};
+  for (const name of Object.keys(now)) if (!(name in paramsBefore) && !c?.paramsForeign.has(name)) s.params.add(name);
+  for (const name of [...s.params]) if (!(name in now)) s.params.delete(name);
 
   const settled = args.wait === "none" ? "timeout" : await store.awaitSettled(r.generation, BUILD_WAIT_MS);
   if (deps.stopEpoch() !== epoch) {

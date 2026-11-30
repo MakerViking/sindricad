@@ -488,6 +488,28 @@ describe("sketch.edit and sketch_read", () => {
     expect(snapshot(r.store)).toEqual(before);
   });
 
+  it("a dimension of its own sketch that the user's parameter drives asks, as param.set on it does; its own parameter is free", async () => {
+    const r = rig(empty());
+    await settle();
+    const { res, sk } = await make(r, [{ type: "rectangle", as: "base", corner: [0, 0], width: 40, height: 20 }], [{ type: "coincident", a: "base.bl", b: "origin" }]);
+    expect(code(res)).toBe("ok");
+    const rep = (res as Ok).result.sketches[0]!;
+    const width = rep.dimensionIds["base.width"]!;
+    const height = rep.dimensionIds["base.height"]!;
+    // the agent's own expression on the height: an auto parameter, its own
+    expect(code(await r.call("doc.apply", { label: "h", ops: [{ op: "sketch.edit", id: sk.id, values: { [height]: "hh=20" } }] }))).toBe("ok");
+    expect(code(await r.call("doc.apply", { label: "h", ops: [{ op: "param.set", name: "hh", expr: 22 }] }))).toBe("ok");
+    expect(code(await r.call("doc.apply", { label: "h", ops: [{ op: "sketch.edit", id: sk.id, values: { [height]: 24 } }] }))).toBe("ok");
+    // the user names the width in the editor: `w` is THEIR parameter
+    expect(r.store.setTargetExpr({ kind: "constraint", sketch: sk.id, constraint: width }, "w=40", "length")).toBeNull();
+    await settle();
+    expect(r.store.document.paramDefs!.w!.expr).toBe("40");
+    const before = snapshot(r.store);
+    expect(code(await r.call("doc.apply", { label: "w", ops: [{ op: "param.set", name: "w", expr: 50 }] }))).toBe("approvalRequired");
+    expect(code(await r.call("doc.apply", { label: "w", ops: [{ op: "sketch.edit", id: sk.id, values: { [width]: 50 } }] }))).toBe("approvalRequired");
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
   it("will not remove an entity an extrude's profile is bounded by", async () => {
     const r = rig(empty());
     await settle();

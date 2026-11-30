@@ -38,6 +38,13 @@ export interface OpContext {
    *  the session once it lands. */
   paramsCreated: string[];
   paramsRenamed: [string, string][];
+  /** The parameters the draft had before the first op (runOps sets it). One
+   *  that appears during the batch is the agent's: it named it, or wrote the
+   *  expression an auto-named one (d1, d2...) holds. Unset: none is assumed. */
+  paramsAtStart?: ReadonlySet<string>;
+  /** New names this batch gave parameters it does NOT own (a rename of the
+   *  user's, by op or by `name=expr` in a field): still the user's. */
+  paramsForeign: Set<string>;
   /** Feature id -> the op that added it, in this call. */
   createdAt: Map<string, number>;
   /** Things the agent should know about what an op did beyond what it asked
@@ -95,6 +102,7 @@ export function newContext(base: ContextBase): OpContext {
     noops: [],
     paramsCreated: [],
     paramsRenamed: [],
+    paramsForeign: new Set(),
     notes: [],
     createdAt: new Map(),
   };
@@ -116,6 +124,22 @@ export function featureAt(draft: CadDocument, ctx: OpContext, idOrAlias: string,
 /** Did THIS client make the feature (its provenance, or this very batch)? */
 export function ownsFeature(ctx: OpContext, id: string): boolean {
   return ctx.madeBy(id) === ctx.client || ctx.created.some((c) => c.id === id);
+}
+
+/** Did THIS client make parameter `name`: in an earlier batch this run
+ *  (session.params, which holds the auto-named ones its expressions made too),
+ *  or in this batch? The ONE rule every route that changes a parameter asks
+ *  by: param.set/delete/rename, and a feature or sketch field it drives. */
+export function ownsParam(ctx: OpContext, name: string): boolean {
+  if (ctx.paramsForeign.has(name)) return false;
+  if (ctx.session.params.has(name) || ctx.paramsCreated.includes(name)) return true;
+  return ctx.paramsAtStart !== undefined && !ctx.paramsAtStart.has(name);
+}
+
+/** `from` is now called `to` (an op, or `name=expr` in a field): it stays
+ *  whoever's it was. */
+export function noteParamRename(ctx: OpContext, from: string, to: string): void {
+  if (!ownsParam(ctx, from)) ctx.paramsForeign.add(to);
 }
 
 /** A feature as the user knows it: its type and its place in the timeline. */
