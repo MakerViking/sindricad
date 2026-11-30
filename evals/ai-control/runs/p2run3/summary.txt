@@ -1,0 +1,52 @@
+# p2run3: 15 broker calls
+## the model's words (in order)
+[say] Block and hex pocket are built; checking the volume before saving.
+[say] Volume is exactly 48000 − 346.41 (hex area 86.60 × 4 deep), so the geometry checks out. Saving:
+[say] The sloped control-panel block with the hex pocket is built and saved to `/tmp/w2eval/runs/p2run3/panel2.sindri`.
+
+- **Block:** 60 mm wide along X and 40 mm deep along Y, centred on the origin. It is 10 mm tall at the front (y = −20) and 30 mm tall at the back (y = +20), so the top slopes up at about 26.6°.
+- **Pocket:** a hexagon 10 mm across flats, cut 4 mm deep. I drew it in a sketch on the sloped face itself, so the depth is measured square to the slope. Its centre is at the middle of the sloped face, (0, 0, 20). Two of its flats run parallel to the front edge.
+- **Check:** the body is valid and watertight. Its volume is 47,653.59 mm³, which matches the solid block (48,000 mm³) minus the pocket (86.60 mm² × 4 mm = 346.41 mm³).
+
+The sizes are parameters: `W`, `D`, `Hf` and `Hb` for the block, and `hexAF` and `pocketDepth` for the pocket. The pocket's position is worked out from the block's parameters, so it stays in the middle of the slope if you resize the block.
+[result] success turns=10 cost=0.2658782
+[say] Checks out (62,400 − 169.74 × 4 = 61,721.04 mm³; pocket centre lands at (0, 0, 26), the middle of the slope). Saving:
+[say] I made the block 6 mm taller and the hex 14 mm across flats, and saved the document to `/tmp/w2eval/runs/p2run3/panel2.sindri`.
+
+- **Block:** 16 mm tall at the front and 36 mm at the back, still 60 × 40 mm. Both ends went up by the same amount, so the slope is unchanged at about 26.6°.
+- **Pocket:** 14 mm across flats, still 4 mm deep measured square to the slope. Two flats are still parallel to the front edge.
+- **Position:** the pocket moved with the block and sits in the middle of the raised slope, at (0, 0, 26).
+- **Check:** the volume is 61,721.04 mm³. That matches the solid block (62,400 mm³) minus the pocket (169.74 mm² × 4 mm = 678.96 mm³).
+[result] success turns=6 cost=0.357893
+
+## calls
+000 07:40:50 agent.tools {}
+     -> ok {}
+001 07:40:53 sindri.schema {}
+     -> ok {}
+002 07:40:53 doc.read {"detail": "full"}
+     -> ok {}
+003 07:41:04 doc.apply label='Sloped panel block' ops=['param.set', 'param.set', 'param.set', 'param.set', 'sketch.create', 'feature.add:extrude']
+     -> ok {"created": [{"alias": "prof", "id": "f1", "type": "sketch"}, {"id": "f2", "type": "extrude"}], "parametersCreated": ["W", "D", "Hf", "Hb", "d1", "d2", "d3", "d4"], "sketches": [{"id": "f1", "dof": 0, "overDefined": ["ops[4].constraints[8]"]}]}
+004 07:41:09 geom.query {"items": [{"kind": "face", "sel": {"by": "normal", "deg": 5, "dir": [0, -0.447, 0.894]}}]}
+     -> ok {}
+005 07:41:15 doc.apply label='Hex pocket sketch' ops=['param.set', 'param.set', 'sketch.create']
+     -> ok {"created": [{"alias": "hs", "id": "f3", "type": "sketch"}], "parametersCreated": ["hexAF", "pocketDepth", "d5"], "sketches": [{"id": "f3", "dof": 3, "overDefined": []}]}
+006 07:41:26 doc.apply label='Hex pocket sketch: orient and centre' ops=['sketch.edit:f3', 'feature.add:extrude']
+     -> ok {"created": [{"id": "f4", "type": "extrude"}], "parametersCreated": ["d6", "d7", "d8"], "sketches": [{"id": "f3", "dof": 0, "overDefined": []}]}
+007 07:41:29 geom.measure {"checks": true}
+     -> ok {}
+008 07:41:32 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+009 07:41:36 approval.wait {"id": "a1-3b7h1q"}
+     -> ok {}
+010 07:41:47 doc.apply label='Block 6 mm taller, hex 14 mm across flats' ops=['param.set', 'param.set', 'param.set']
+     -> ok {}
+011 07:41:50 sketch.read {"id": "f3"}
+     -> ok {}
+012 07:41:51 geom.measure {}
+     -> ok {}
+013 07:41:55 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+014 07:41:57 approval.wait {"id": "a2-iwjfna"}
+     -> ok {}

@@ -1,0 +1,62 @@
+# p2run1: 18 broker calls
+## the model's words (in order)
+[say] The block and hex pocket are built. I'm checking the volume now, then I'll save.
+[say] Volume matches exactly: 48000 − 86.60×4 = 47653.59 mm³. Saving.
+[say] I built the sloped control-panel block with its hex pocket and saved it to `/tmp/w2eval/runs/p2run1/panel2.sindri`.
+
+- **Block:** 60 mm wide (X) and 40 mm deep (Y). The front face is at Y = −20 and is 10 mm tall; the back face is at Y = +20 and is 30 mm tall. The top is one flat slope rising toward the back.
+- **Hex pocket:** It's centred on the sloped face, 10 mm across flats and cut 4 mm deep square to the slope, not straight down. Two of its flats run along X, parallel to the front edge.
+- **Check:** The volume is 47,653.59 mm³, exactly the solid block (48,000) minus the hex prism (86.60 mm² × 4 mm). The model is a single valid, watertight solid.
+
+The main sizes are parameters you can change: `W`, `D`, `Hf`, `Hb`, `hexAF` and `pocketDepth`. One limit: the pocket's position on the slope is a fixed number, not a formula. If you change `D`, `Hf` or `Hb`, the pocket won't stay centred, and its offset in the "Hex pocket" sketch would need updating.
+[result] success turns=10 cost=0.261004
+[say] I set the wrong auto-parameter: `d5` was the hex size, not its position, so the hex came out too big. Fixing that now.
+[say] Volume checks out (62,400 − 169.74×4 = 61,721.04 mm³), and the hex centre sits at world (0, 0, 26), which is the middle of the slope. Saving.
+[say] I made the block 6 mm taller and the hex 14 mm across flats, with the pocket still in the middle of the slope, and saved it to `/tmp/w2eval/runs/p2run1/panel2.sindri`.
+
+- **Block:** It's now 16 mm tall at the front and 36 mm at the back. Width (60 mm) and depth (40 mm) are unchanged, and so is the slope angle.
+- **Hex pocket:** It's 14 mm across flats and still 4 mm deep, measured square to the slope. Two flats still run parallel to the front edge, and its centre is at the middle of the sloped face (X 0, Y 0, Z 26).
+- **Check:** The volume is 61,721.04 mm³, which is the block (62,400) minus the hex prism (169.74 mm² × 4 mm). The model is a single valid, watertight solid.
+
+On my first try I changed the wrong internal setting, which made the hex about 20 mm across. I caught it when I checked and fixed it before saving.
+
+The pocket's position on the slope is now a formula based on `D`, `Hf` and `Hb`, so it stays centred if you change those sizes later. That fixes the limit I mentioned last time.
+[result] success turns=9 cost=0.4185456
+
+## calls
+000 07:35:31 agent.tools {}
+     -> ok {}
+001 07:35:34 sindri.schema {}
+     -> ok {}
+002 07:35:34 doc.read {}
+     -> ok {}
+003 07:35:48 doc.apply label='Sloped panel block' ops=['param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'sketch.create', 'feature.add:extrude']
+     -> ok {"created": [{"alias": "prof", "id": "f1", "type": "sketch"}, {"alias": "blk", "id": "f2", "type": "extrude"}], "parametersCreated": ["W", "D", "Hf", "Hb", "hexAF", "pocketDepth", "d1", "d2", "d3", "d4"], "sketches": [{"id": "f1", "dof": 0, "overDefined": ["ops[6].constraints[4]"]}]}
+004 07:35:53 geom.query {"items": [{"kind": "face", "sel": {"by": "normal", "deg": 3, "dir": [0, -0.4472, 0.8944]}}]}
+     -> ok {}
+005 07:36:00 doc.apply label='Hex pocket sketch on slope' ops=['sketch.create']
+     -> ok {"created": [{"alias": "hs", "id": "f3", "type": "sketch"}], "sketches": [{"id": "f3", "dof": 2, "overDefined": []}]}
+006 07:36:11 doc.apply label='Hex pocket' ops=['sketch.edit:f3', 'feature.add:extrude']
+     -> ok {"created": [{"id": "f4", "type": "extrude"}], "parametersCreated": ["d5", "d6"], "sketches": [{"id": "f3", "dof": 0, "overDefined": []}]}
+007 07:36:17 geom.measure {"checks": true}
+     -> ok {}
+008 07:36:21 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+009 07:36:24 approval.wait {"id": "a1-zd0zfg"}
+     -> ok {}
+010 07:36:41 doc.apply label='Taller block, 14 mm hex, pocket centred on slope' ops=['param.set', 'param.set', 'param.set', 'param.set']
+     -> ok {}
+011 07:36:45 sketch.read {"id": "f3"}
+     -> ok {}
+012 07:36:45 geom.measure {}
+     -> ok {}
+013 07:36:51 doc.apply label='Fix hex size; tie pocket position to mid-slope' ops=['param.set', 'param.set', 'sketch.edit:f3']
+     -> ok {"parametersCreated": ["slopeMid", "d7"], "sketches": [{"id": "f3", "dof": 0, "overDefined": []}]}
+014 07:36:56 sketch.read {"id": "f3"}
+     -> ok {}
+015 07:36:56 geom.measure {"checks": true}
+     -> ok {}
+016 07:37:01 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+017 07:37:05 approval.wait {"id": "a2-2mnsth"}
+     -> ok {}
