@@ -1626,6 +1626,21 @@ def resolve_face_on_plane(part, sel, normal, label, diag=None, feature_id=None):
     scored = sorted(((dist_of(f), i) for i, f in enumerate(cands)), key=lambda t: t[0])
     best_d, best_i = scored[0]
 
+    # THE POINT IS ON IT. Of the candidates that contain the point in-plane, the
+    # ones that never moved hold the stored point itself, and that settles it.
+    # A shelled box's outer wall is the plain case: the point projects onto the
+    # opposite wall's INNER face too (same normal, in-plane distance 0), so the
+    # two tie exactly, and which one sorted first used to decide between a clean
+    # bind and an amber refusal. This is the override below made independent of
+    # face order; when the point lies on NO candidate (the face really moved),
+    # nothing here applies and the travel logic below runs unchanged.
+    if best_d <= PLANE_COPLANAR_TOL:
+        on = [(dd, i) for dd, i in scored
+              if dd <= PLANE_COPLANAR_TOL and _travel(cands[i]) <= PLANE_COPLANAR_TOL]
+        if on:
+            scored = on
+            best_d, best_i = scored[0]
+
     # THE UNMOVED-FACE OVERRIDE. Two stories can explain a winner that contains
     # the point but sits off the saved plane: the anchored face MOVED there, or a
     # cut removed the material under the point and this is the floor of that

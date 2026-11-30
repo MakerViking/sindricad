@@ -431,6 +431,72 @@ def test_the_opposite_face_of_the_body_is_never_the_anchor():
     print(PASS, "the opposite face never wins, however far the body moves")
 
 
+def test_the_outer_wall_of_a_shelled_box_is_not_ambiguous():
+    """A sketch on the OUTSIDE of a shelled box's wall (the AI-control W2
+    enclosure: a USB cutout on the short wall). The stored point projects onto
+    the opposite wall's INNER face too, which faces the same way, so both
+    candidates sit at in-plane distance 0. The anchored face never moved and the
+    point is ON it, the unmoved-face story at its plainest; but the override only
+    ran when the FIRST-sorted winner had moved, and the outer face sorted first on
+    all four walls, so every one went amber ("no longer identifies one face") and
+    the sketch kept its saved plane instead of following. Taller (the walls grow,
+    their planes stay) must not change that either."""
+    walls = {"+X": ([1, 0, 0], [33, 0, 0], [0, 0, 1]), "-X": ([-1, 0, 0], [-33, 0, 0], [0, 0, 1]),
+             "+Y": ([0, 1, 0], [0, 23, 0], [1, 0, 0]), "-Y": ([0, -1, 0], [0, -23, 0], [1, 0, 0])}
+    for height in (25.6, 33.6):
+        for side, (n, pt, xd) in walls.items():
+            doc = {"parameters": {}, "features": [
+                {"id": "b1", "type": "box", "length": 66, "width": 46, "height": height},
+                {"id": "sh", "type": "shell", "thickness": 2,
+                 "openFaces": [{"kind": "face", "by": "nearest", "point": [0, 0, height / 2], "body": "body1"}]},
+                {"id": "s1", "type": "sketch", "plane": {"origin": pt, "normal": n, "xdir": xd},
+                 "face": _anchor(pt), "entities": copy.deepcopy(CIRCLE)},
+            ]}
+            _part, errors, diag, planes = _build(doc)
+            assert errors == [] and diag == [], (side, height, errors, diag)
+            assert _same_plane(planes["s1"], {"origin": pt, "normal": n, "xdir": xd}), (side, height, planes["s1"])
+    print(PASS, "a sketch on a shelled box's outer wall binds that wall, taller or not")
+
+
+class _FacesInOrder:
+    """A part whose faces() comes back in a chosen order: the resolver must not
+    care which co-normal candidate it happens to see first."""
+
+    def __init__(self, part, reverse):
+        self._part, self._reverse = part, reverse
+
+    def faces(self):
+        fs = list(self._part.faces())
+        return fs[::-1] if self._reverse else fs
+
+
+def test_the_wall_tie_does_not_depend_on_face_order():
+    """The same shelled-box wall tie, resolved directly in BOTH candidate orders.
+    Before the fix the outcome was decided by which face sorted first: the outer
+    face first refused (amber), the inner face of the opposite wall first was
+    rescued by the moved-winner override. The face the point lies ON must win
+    either way, and nothing may be recorded."""
+    from geom_select import resolve_face_on_plane
+    doc = {"parameters": {}, "features": [
+        {"id": "b1", "type": "box", "length": 66, "width": 46, "height": 25.6},
+        {"id": "sh", "type": "shell", "thickness": 2,
+         "openFaces": [{"kind": "face", "by": "nearest", "point": [0, 0, 12.8], "body": "body1"}]},
+    ]}
+    part, errors, _diag, _planes = _build(doc)
+    assert errors == [], errors
+    for n, pt in (([1, 0, 0], [33, 0, 0]), ([-1, 0, 0], [-33, 0, 0]),
+                  ([0, 1, 0], [0, 23, 0]), ([0, -1, 0], [0, -23, 0])):
+        for reverse in (False, True):
+            diag = []
+            face = resolve_face_on_plane(_FacesInOrder(part, reverse), _anchor(pt), n,
+                                         "Sketch", diag=diag, feature_id="s1")
+            assert diag == [] and face is not None, (n, reverse, diag)
+            c = face.center()
+            off = c.X * n[0] + c.Y * n[1] + c.Z * n[2]
+            assert abs(off - (pt[0] * n[0] + pt[1] * n[1])) < 1e-6, (n, reverse, tuple(c))
+    print(PASS, "the wall the point lies on wins in either candidate order")
+
+
 def _step_doc(boss_height):
     """Plate 40x20x5 with a 20x20 boss joined on its +x half, a sketch anchored
     on the BOSS TOP where it stood at boss_height=10, and a 3 mm pocket."""
@@ -764,6 +830,8 @@ def main():
     test_a_tie_across_distinct_planes_still_refuses()
     test_the_anchor_binds_to_its_own_body()
     test_the_opposite_face_of_the_body_is_never_the_anchor()
+    test_the_outer_wall_of_a_shelled_box_is_not_ambiguous()
+    test_the_wall_tie_does_not_depend_on_face_order()
     test_a_parallel_sibling_face_does_not_steal_the_anchor()
     test_a_face_left_at_the_saved_height_elsewhere_does_not_steal_the_anchor()
     test_a_missing_body_is_an_error_not_a_fallback()
