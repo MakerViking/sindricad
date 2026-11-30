@@ -1,0 +1,194 @@
+{
+ "doc": "/tmp/w2eval/runs/panel3/change.json",
+ "phase": "change",
+ "pass": true,
+ "failing": [],
+ "checks": [
+  {
+   "check": "oneValidSolid",
+   "ok": true,
+   "detail": "1 visible bodies; body1: solids=1 valid=True watertight=True"
+  },
+  {
+   "check": "noErrors",
+   "ok": true,
+   "detail": "{\"error\": null, \"featureErrors\": [], \"red\": []}"
+  },
+  {
+   "check": "noAmber",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "check": "block",
+   "ok": true,
+   "detail": "width 60.0000 (want 60.0), depth 40.0000 (want 40.0), frontH 10.0000 (want 10.0), backH 30.0000 (want 30.0) +/-0.05"
+  },
+  {
+   "check": "hexOpening",
+   "ok": true,
+   "detail": "1 openings in the slope; edges 6; across flats [14.0, 14.0, 14.0] (want 14.0 +/-0.05); edge lengths [8.083, 8.083, 8.083, 8.083, 8.083, 8.083]"
+  },
+  {
+   "check": "hexOrientation",
+   "ok": true,
+   "detail": "nearest flat to the front edge: 0.0 deg (want <= 0.5: two flats parallel to it)"
+  },
+  {
+   "check": "hexCentred",
+   "ok": true,
+   "detail": "hex centre (3.967196941327226e-14, 3.661238170711888e-15) vs the slope's centre (3.907985046680551e-14, 1.7763568394002505e-15) (along the front edge, up the slope) +/-0.1"
+  },
+  {
+   "check": "pocketDepth",
+   "ok": true,
+   "detail": "1 floors facing the slope's way; depth square to the slope 4.000000000000376 (want 4.0 +/-0.05)"
+  },
+  {
+   "check": "pocketSquare",
+   "ok": true,
+   "detail": "floor across flats [14.0, 14.0, 14.0], floor centre (4.026408835973901e-14, -1.4469906754281206e-13) (walls square to the slope: same hex, same centre)"
+  },
+  {
+   "check": "param:hexAcrossFlats",
+   "ok": true,
+   "detail": "hex_across_flats"
+  },
+  {
+   "check": "param:pocketDepth",
+   "ok": true,
+   "detail": "pocket_depth"
+  },
+  {
+   "check": "param:frontHeight",
+   "ok": true,
+   "detail": "front_height"
+  },
+  {
+   "check": "param:backHeight",
+   "ok": true,
+   "detail": "back_height"
+  },
+  {
+   "check": "idsKept",
+   "ok": true,
+   "detail": "missing [], retyped [], suppressed [], rolled back False; added []"
+  },
+  {
+   "check": "noRebuild",
+   "ok": true,
+   "detail": "build features deleted in the change phase: []; deepest undo below the phase start: 0"
+  },
+  {
+   "check": "sketchKept",
+   "ok": true,
+   "detail": "2 build sketches; lost: {}"
+  },
+  {
+   "check": "sketchValueEdited",
+   "ok": true,
+   "detail": "features added in the change phase []; build sketches whose solved entities changed ['f3']"
+  }
+ ],
+ "problems": [],
+ "paramEffects": [
+  {
+   "param": "panel_width",
+   "dFront": 0.0,
+   "dBack": 0.0,
+   "dAF": 0.0,
+   "dDepth": 0.0
+  },
+  {
+   "param": "panel_depth",
+   "dFront": 3.552713678800501e-15,
+   "dBack": 0.0,
+   "dAF": 8.881784197001252e-15,
+   "dDepth": 9.635847675326659e-12
+  },
+  {
+   "param": "front_height",
+   "dFront": 1.0000000000000036,
+   "dBack": 0.0,
+   "dAF": 2.007283228522283e-13,
+   "dDepth": 2.4149571231646405e-12
+  },
+  {
+   "param": "back_height",
+   "dFront": -1.765698698363849e-12,
+   "dBack": 1.0,
+   "dAF": 3.765876499528531e-13,
+   "dDepth": -1.0240697179142444e-12
+  },
+  {
+   "param": "hex_across_flats",
+   "dFront": 0.0,
+   "dBack": 0.0,
+   "dAF": 0.9999999999997904,
+   "dDepth": 0.0
+  },
+  {
+   "param": "pocket_depth",
+   "dFront": 0.0,
+   "dBack": 0.0,
+   "dAF": 0.0,
+   "dDepth": 1.0000000000000941
+  }
+ ],
+ "measured": {
+  "notes": [],
+  "width": 60.0,
+  "depth": 40.00000000000001,
+  "frontH": 9.999999999999996,
+  "backH": 30.0,
+  "slopeCentre": [
+   3.907985046680551e-14,
+   1.7763568394002505e-15
+  ],
+  "openings": 1,
+  "opening": {
+   "edges": 6,
+   "afs": [
+    13.999999999999137,
+    14.000000000000387,
+    13.99999999999953
+   ],
+   "lens": [
+    8.082903768654868,
+    8.082903768654868,
+    8.082903768654003,
+    8.08290376865487,
+    8.08290376865487,
+    8.082903768654003
+   ],
+   "flatToFrontEdgeDeg": 0.0,
+   "centre": [
+    3.967196941327226e-14,
+    3.661238170711888e-15
+   ]
+  },
+  "floors": 1,
+  "depth_sq": 4.000000000000376,
+  "floor": {
+   "edges": 6,
+   "afs": [
+    13.999999999999973,
+    14.00000000000061,
+    13.999999999999137
+   ],
+   "lens": [
+    8.082903768654003,
+    8.082903768654866,
+    8.082903768655255,
+    8.082903768654003,
+    8.082903768655257,
+    8.082903768654871
+   ],
+   "flatToFrontEdgeDeg": 0.0,
+   "centre": [
+    4.026408835973901e-14,
+    -1.4469906754281206e-13
+   ]
+  }
+ }
+}

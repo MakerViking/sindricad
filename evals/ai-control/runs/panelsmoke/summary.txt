@@ -1,0 +1,69 @@
+# panelsmoke: 18 broker calls
+## the model's words (in order)
+[say] The sketch landed on the slope, but its frame runs differently from what I expected: local x goes up the slope. I'm fixing the hex position and orientation to match.
+[say] The volume checks out at 48000 − 346.41 = 47653.59 mm³. Next I'm checking for a leftover parameter, then saving.
+[say] I built the panel block and saved it to `/tmp/w2eval/runs/panelsmoke/panel.sindri`.
+
+**What's in the model**
+- **Block:** a side profile (sketched on the YZ plane) extruded 60 mm across X, centred on the origin. The front edge is at Y=0 and 10 mm tall; the back is at Y=40 and 30 mm tall.
+- **Pocket:** the hex is sketched directly on the sloped face and cut 4 mm into it, square to the slope. It is 10 mm across flats, centred on the slope, with two flats parallel to the front edge.
+
+**Check:** the solid is valid and watertight. Its volume is 47,653.59 mm³, which matches the expected value exactly: the 48,000 mm³ block minus the 86.60 mm² hexagon × 4 mm (346.41 mm³).
+
+**Parameters**
+
+| Name | Value |
+|---|---|
+| `panel_width` | 60 |
+| `panel_depth` | 40 |
+| `front_height` | 10 |
+| `back_height` | 30 |
+| `hex_across_flats` | 10 |
+| `pocket_depth` | 4 |
+| `slope_length` | worked out from depth and heights (44.72) |
+| `hex_center_on_slope` | worked out from the above, keeps the hex centred (26.83) |
+
+The hex sketch is fixed to the sloped face. Its centre position is a formula of the other parameters, so changing the width, depth, heights or pocket size keeps the hex centred on the slope. SindriCAD also added helper parameters `d1`–`d8`, which hold the expressions typed into the fields. Leave them in place.
+[result] success turns=14 cost=0.35868360000000005
+[say] The hex pocket is now 14 mm across flats, and I saved the document to `/tmp/w2eval/runs/panelsmoke/panel.sindri`.
+
+I made the change by setting the `hex_across_flats` parameter to 14. The model rebuilt without errors. The new volume is 47,321.04 mm³, which matches the expected value exactly: the 48,000 mm³ block minus a 169.74 mm² hexagon × 4 mm deep. The pocket is still centred on the slope, 4 mm deep and with two flats parallel to the front edge. It fits on the face with plenty of room to spare.
+[result] success turns=5 cost=0.4256012
+
+## calls
+000 07:04:09 agent.tools {}
+     -> ok {}
+001 07:04:12 sindri.schema {}
+     -> ok {}
+002 07:04:13 doc.read {"detail": "full"}
+     -> ok {}
+003 07:04:26 doc.apply label='Sloped panel block' ops=['param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'sketch.create', 'feature.add:extrude']
+     -> ok {"created": [{"alias": "prof", "id": "f1", "type": "sketch"}, {"alias": "blk", "id": "f2", "type": "extrude"}], "parametersCreated": ["panel_width", "panel_depth", "front_height", "back_height", "hex_across_flats", "pocket_depth", "d1", "d2", "d3", "d4"], "sketches": [{"id": "f1", "dof": 0, "overDefined": []}]}
+004 07:04:31 geom.query {"items": [{"body": "body1", "kind": "face", "sel": {"by": "normal", "dir": [0, -0.4472136, 0.8944272]}}]}
+     -> ok {}
+005 07:04:46 doc.apply label='Hex pocket sketch on slope' ops=['param.set', 'sketch.create']
+     -> ok {"created": [{"alias": "hs", "id": "f3", "type": "sketch"}], "parametersCreated": ["slope_length", "d5", "d6"], "sketches": [{"id": "f3", "dof": 0, "overDefined": []}]}
+006 07:04:49 sketch.read {"id": "f3"}
+     -> ok {}
+007 07:04:56 doc.apply label='Orient hex pocket sketch' ops=['param.set', 'sketch.edit:f3']
+     -> ok {"parametersCreated": ["hex_center_on_slope", "d7"], "sketches": [{"id": "f3", "dof": 0, "overDefined": []}]}
+008 07:04:59 doc.apply label='Cut hex pocket' ops=['feature.add:extrude']
+     -> ok {"created": [{"id": "f4", "type": "extrude"}], "parametersCreated": ["d8"]}
+009 07:04:59 sketch.read {"id": "f3"}
+     -> ok {}
+010 07:05:03 geom.measure {"bodies": ["body1"], "checks": true}
+     -> ok {}
+011 07:05:07 doc.read {"detail": "full", "features": ["f3"]}
+     -> ok {}
+012 07:05:11 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+013 07:05:14 approval.wait {"id": "a1-16mfqw"}
+     -> ok {}
+014 07:05:25 doc.apply label='Hex pocket 14 mm across flats' ops=['param.set']
+     -> ok {}
+015 07:05:28 geom.measure {"bodies": ["body1"]}
+     -> ok {}
+016 07:05:28 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+017 07:05:31 approval.wait {"id": "a2-gmgr8v"}
+     -> ok {}
