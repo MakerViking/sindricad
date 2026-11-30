@@ -3,7 +3,7 @@ MCP server (the real sindri-mcp shim), against an isolated app instance (see
 cold_app.cjs). Message 1 is the task, message 2 the change request, in one
 session (stream-json input). Nothing else is said to the model.
 
-Usage: python3 -I run_cold.py <run name> <sidecar port> <vite port> <ctl port> [--model M]
+Usage: python3 -I run_cold.py <run name> <sidecar port> <vite port> <ctl port> [--model M] [--task cam.md]
 Writes /tmp/w2eval/runs/<name>/: transcript.jsonl (Claude's stream-json),
 calls.jsonl (every call the broker carried, with its answer), approvals.jsonl,
 saves/NN.json, build.json / change.json (the last save of each phase),
@@ -23,7 +23,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 WT = os.path.abspath(os.path.join(HERE, "../../.."))
 SHIM = os.path.join(WT, "src-tauri/sindri-mcp/target/release/sindri-mcp")
-TASK = os.path.join(HERE, "../enclosure.md")
+TASK = os.path.join(HERE, "../" + (sys.argv[sys.argv.index("--task") + 1] if "--task" in sys.argv else "enclosure.md"))
 PHASE_CAP_S = 120 * 60  # PREREG: a phase that runs past 120 minutes is stopped and graded as it stands
 
 name, sp, vp, cp = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
@@ -92,7 +92,7 @@ try:
     if not wait_for(f"{D}/stack.out", r"STACK UP", 240):
         raise SystemExit("stack did not come up")
     # 2. the app: an empty document whose file is enclosure.sindri
-    save_path = f"{D}/enclosure.sindri"
+    save_path = f"{D}/{os.path.splitext(os.path.basename(TASK))[0]}.sindri"
     app = subprocess.Popen(["node", f"{HERE}/cold_app.cjs", "--url", f"http://localhost:{vp}", "--token", "evaltok",
                             "--sock", f"{D}/agent.sock", "--handshake", f"{D}/handshake.json", "--log", D,
                             "--save", save_path, "--ctl", str(cp)],
@@ -120,7 +120,7 @@ try:
     procs.append(cl)
     tr = open(f"{D}/transcript.jsonl", "w", buffering=1)
     m1, m2 = task_texts(save_path)
-    phases = {}
+    phases = {"task": os.path.basename(TASK)}
 
     def saves():
         return sorted(os.listdir(f"{D}/saves")) if os.path.isdir(f"{D}/saves") else []

@@ -183,9 +183,10 @@ CONTROLS = {
 }
 del CONTROLS["neg_literals"]
 
-for name, fn in CONTROLS.items():
-    if ONLY and name not in ONLY:
-        continue
-    t0 = time.time()
-    fn()
-    print(f"built {name} in {time.time() - t0:.0f}s", flush=True)
+if __name__ == "__main__":
+    for name, fn in CONTROLS.items():
+        if ONLY and name not in ONLY:
+            continue
+        t0 = time.time()
+        fn()
+        print(f"built {name} in {time.time() - t0:.0f}s", flush=True)
