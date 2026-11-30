@@ -1,0 +1,1274 @@
+{
+  "parameters": {
+    "pcb_l": 60,
+    "pcb_w": 40,
+    "pcb_t": 1.6,
+    "comp_h": 15,
+    "wall": 2,
+    "clearance": 1,
+    "boss_h": 4,
+    "boss_d": 6,
+    "hole_d": 2.5,
+    "hole_inset": 3,
+    "height": 33.6,
+    "fillet_r": 1,
+    "inner_l": 62,
+    "inner_w": 42,
+    "outer_l": 66,
+    "outer_w": 46,
+    "usb_w": 9,
+    "usb_h": 3.5,
+    "usb_above": 5,
+    "usb_shift": 10,
+    "lid_t": 2,
+    "lip_t": 1.5,
+    "lip_h": 3,
+    "lid_gap": 0.2,
+    "d1": 33.6,
+    "d2": 66,
+    "d3": 46,
+    "d4": 1,
+    "d5": 2,
+    "d6": 6,
+    "d7": 2.5,
+    "d8": 6,
+    "d9": 2.5,
+    "d10": 6,
+    "d11": 2.5,
+    "d12": 6,
+    "d13": 2.5,
+    "d14": 27,
+    "d15": 17,
+    "d16": -27,
+    "d17": 17,
+    "d18": -27,
+    "d19": -17,
+    "d20": 27,
+    "d21": -17,
+    "d22": 4,
+    "d23": 9,
+    "d24": 3.5,
+    "d25": 10,
+    "d26": -4.200000000000001,
+    "d27": 3,
+    "d28": 30.5,
+    "d29": 2,
+    "d30": 66,
+    "d31": 46,
+    "d32": 17.8,
+    "d33": 61.6,
+    "d34": 41.6,
+    "d35": 58.6,
+    "d36": 38.6,
+    "d37": 3
+  },
+  "features": [
+    {
+      "id": "f1",
+      "type": "box",
+      "length": 66,
+      "width": 46,
+      "height": 33.6,
+      "x": 0,
+      "y": 0,
+      "z": 0
+    },
+    {
+      "id": "f2",
+      "type": "fillet",
+      "edges": [
+        {
+          "kind": "edge",
+          "by": "match",
+          "fp": {
+            "mid": [
+              -33,
+              -23,
+              0
+            ],
+            "dir": [
+              0,
+              0,
+              1
+            ],
+            "length": 33.6,
+            "curve": "line",
+            "adj": [
+              [
+                -1,
+                0,
+                0
+              ],
+              [
+                0,
+                -1,
+                0
+              ]
+            ]
+          },
+          "body": "body1"
+        },
+        {
+          "kind": "edge",
+          "by": "match",
+          "fp": {
+            "mid": [
+              -33,
+              23,
+              0
+            ],
+            "dir": [
+              0,
+              0,
+              1
+            ],
+            "length": 33.6,
+            "curve": "line",
+            "adj": [
+              [
+                -1,
+                0,
+                0
+              ],
+              [
+                0,
+                1,
+                0
+              ]
+            ]
+          },
+          "body": "body1"
+        },
+        {
+          "kind": "edge",
+          "by": "match",
+          "fp": {
+            "mid": [
+              33,
+              -23,
+              0
+            ],
+            "dir": [
+              0,
+              0,
+              1
+            ],
+            "length": 33.6,
+            "curve": "line",
+            "adj": [
+              [
+                0,
+                -1,
+                0
+              ],
+              [
+                1,
+                0,
+                0
+              ]
+            ]
+          },
+          "body": "body1"
+        },
+        {
+          "kind": "edge",
+          "by": "match",
+          "fp": {
+            "mid": [
+              33,
+              23,
+              0
+            ],
+            "dir": [
+              0,
+              0,
+              1
+            ],
+            "length": 33.6,
+            "curve": "line",
+            "adj": [
+              [
+                0,
+                1,
+                0
+              ],
+              [
+                1,
+                0,
+                0
+              ]
+            ]
+          },
+          "body": "body1"
+        }
+      ],
+      "radius": 1
+    },
+    {
+      "id": "f3",
+      "type": "shell",
+      "thickness": 2,
+      "faces": [
+        {
+          "kind": "face",
+          "by": "match",
+          "fp": {
+            "centroid": [
+              0,
+              0,
+              16.800000000000008
+            ],
+            "normal": [
+              0,
+              0,
+              1
+            ],
+            "area": 3035.1415926535897,
+            "surface": "plane"
+          },
+          "body": "body1"
+        }
+      ]
+    },
+    {
+      "id": "f4",
+      "type": "sketch",
+      "plane": {
+        "origin": [
+          0,
+          0,
+          -10.8
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "xdir": [
+          1,
+          0,
+          0
+        ]
+      },
+      "face": {
+        "kind": "face",
+        "by": "nearest",
+        "point": [
+          0,
+          0,
+          -10.8
+        ],
+        "body": "body1"
+      },
+      "entities": [
+        {
+          "type": "circle",
+          "id": "e0",
+          "radius": 3,
+          "x": 27,
+          "y": 17
+        },
+        {
+          "type": "circle",
+          "id": "e1",
+          "radius": 1.25,
+          "x": 27,
+          "y": 17
+        },
+        {
+          "type": "circle",
+          "id": "e2",
+          "radius": 3,
+          "x": -27,
+          "y": 17
+        },
+        {
+          "type": "circle",
+          "id": "e3",
+          "radius": 1.25,
+          "x": -27,
+          "y": 17
+        },
+        {
+          "type": "circle",
+          "id": "e4",
+          "radius": 3,
+          "x": -27,
+          "y": -17
+        },
+        {
+          "type": "circle",
+          "id": "e5",
+          "radius": 1.25,
+          "x": -27,
+          "y": -17
+        },
+        {
+          "type": "circle",
+          "id": "e6",
+          "radius": 3,
+          "x": 27,
+          "y": -17
+        },
+        {
+          "type": "circle",
+          "id": "e7",
+          "radius": 1.25,
+          "x": 27,
+          "y": -17
+        }
+      ],
+      "name": "bosses",
+      "constraints": [
+        {
+          "type": "diameter",
+          "circle": "e0",
+          "value": 6,
+          "id": "c0"
+        },
+        {
+          "type": "diameter",
+          "circle": "e1",
+          "value": 2.5,
+          "id": "c1"
+        },
+        {
+          "type": "diameter",
+          "circle": "e2",
+          "value": 6,
+          "id": "c2"
+        },
+        {
+          "type": "diameter",
+          "circle": "e3",
+          "value": 2.5,
+          "id": "c3"
+        },
+        {
+          "type": "diameter",
+          "circle": "e4",
+          "value": 6,
+          "id": "c4"
+        },
+        {
+          "type": "diameter",
+          "circle": "e5",
+          "value": 2.5,
+          "id": "c5"
+        },
+        {
+          "type": "diameter",
+          "circle": "e6",
+          "value": 6,
+          "id": "c6"
+        },
+        {
+          "type": "diameter",
+          "circle": "e7",
+          "value": 2.5,
+          "id": "c7"
+        },
+        {
+          "type": "concentric",
+          "c1": "e0",
+          "c2": "e1"
+        },
+        {
+          "type": "p2pDistanceX",
+          "e1": "__origin__",
+          "p1": 0,
+          "e2": "e0",
+          "p2": 0,
+          "value": 27,
+          "id": "c8"
+        },
+        {
+          "type": "p2pDistanceY",
+          "e1": "__origin__",
+          "p1": 0,
+          "e2": "e0",
+          "p2": 0,
+          "value": 17,
+          "id": "c9"
+        },
+        {
+          "type": "concentric",
+          "c1": "e2",
+          "c2": "e3"
+        },
+        {
+          "type": "p2pDistanceX",
+          "e1": "__origin__",
+          "p1": 0,
+          "e2": "e2",
+          "p2": 0,
+          "value": -27,
+          "id": "c10"
+        },
+        {
+          "type": "p2pDistanceY",
+          "e1": "__origin__",
+          "p1": 0,
+          "e2": "e2",
+          "p2": 0,
+          "value": 17,
+          "id": "c11"
+        },
+        {
+          "type": "concentric",
+          "c1": "e4",
+          "c2": "e5"
+        },
+        {
+          "type": "p2pDistanceX",
+          "e1": "__origin__",
+          "p1": 0,
+          "e2": "e4",
+          "p2": 0,
+          "value": -27,
+          "id": "c12"
+        },
+        {
+          "type": "p2pDistanceY",
+          "e1": "__origin__",
+          "p1": 0,
+          "e2": "e4",
+          "p2": 0,
+          "value": -17,
+          "id": "c13"
+        },
+        {
+          "type": "concentric",
+          "c1": "e6",
+          "c2": "e7"
+        },
+        {
+          "type": "p2pDistanceX",
+          "e1": "__origin__",
+          "p1": 0,
+          "e2": "e6",
+          "p2": 0,
+          "value": 27,
+          "id": "c14"
+        },
+        {
+          "type": "p2pDistanceY",
+          "e1": "__origin__",
+          "p1": 0,
+          "e2": "e6",
+          "p2": 0,
+          "value": -17,
+          "id": "c15"
+        }
+      ]
+    },
+    {
+      "id": "f5",
+      "type": "extrude",
+      "sketch": "f4",
+      "distance": 4,
+      "operation": "join",
+      "regions": [
+        [
+          29.7,
+          17,
+          -10.8
+        ],
+        [
+          -24.3,
+          17,
+          -10.8
+        ],
+        [
+          -24.3,
+          -17,
+          -10.8
+        ],
+        [
+          29.7,
+          -17,
+          -10.8
+        ]
+      ],
+      "regionEntities": [
+        [
+          "e0"
+        ],
+        [
+          "e2"
+        ],
+        [
+          "e4"
+        ],
+        [
+          "e6"
+        ]
+      ],
+      "regionHoleEntities": [
+        [
+          [
+            "e1"
+          ]
+        ],
+        [
+          [
+            "e3"
+          ]
+        ],
+        [
+          [
+            "e5"
+          ]
+        ],
+        [
+          [
+            "e7"
+          ]
+        ]
+      ],
+      "hiddenBodies": [],
+      "separateBodies": true,
+      "joinTouchingOnly": true
+    },
+    {
+      "id": "f6",
+      "type": "sketch",
+      "plane": "YZ",
+      "entities": [
+        {
+          "type": "rectangle",
+          "id": "e0",
+          "width": 9,
+          "height": 3.4999999999999996,
+          "x": 10,
+          "y": -4.200000000000002
+        }
+      ],
+      "name": "usb",
+      "constraints": [
+        {
+          "type": "distance",
+          "line": "e0~0",
+          "value": 9,
+          "id": "c0"
+        },
+        {
+          "type": "distance",
+          "line": "e0~3",
+          "value": 3.5,
+          "id": "c1"
+        },
+        {
+          "type": "p2pDistanceX",
+          "e1": "__origin__",
+          "p1": 0,
+          "e2": "e0",
+          "p2": 4,
+          "value": 10,
+          "id": "c2"
+        },
+        {
+          "type": "p2pDistanceY",
+          "e1": "__origin__",
+          "p1": 0,
+          "e2": "e0",
+          "p2": 4,
+          "value": -4.200000000000001,
+          "id": "c3"
+        }
+      ]
+    },
+    {
+      "id": "f7",
+      "type": "extrude",
+      "sketch": "f6",
+      "distance": 3,
+      "operation": "cut",
+      "regions": [
+        [
+          0,
+          8.5,
+          -3.616666666666668
+        ]
+      ],
+      "regionEntities": [
+        [
+          "e0"
+        ]
+      ],
+      "regionHoleEntities": [
+        []
+      ],
+      "startOffset": 30.5,
+      "hiddenBodies": [],
+      "separateBodies": true,
+      "joinTouchingOnly": true
+    },
+    {
+      "id": "f8",
+      "type": "box",
+      "length": 66,
+      "width": 46,
+      "height": 2,
+      "x": 0,
+      "y": 0,
+      "z": 17.8
+    },
+    {
+      "id": "f9",
+      "type": "sketch",
+      "plane": {
+        "origin": [
+          0,
+          0,
+          12.8
+        ],
+        "normal": [
+          0,
+          0,
+          -1
+        ],
+        "xdir": [
+          1,
+          0,
+          0
+        ]
+      },
+      "face": {
+        "kind": "face",
+        "by": "nearest",
+        "point": [
+          0,
+          0,
+          12.8
+        ],
+        "body": "body3"
+      },
+      "entities": [
+        {
+          "type": "rectangle",
+          "id": "e0",
+          "width": 61.6,
+          "height": 41.6,
+          "x": 0,
+          "y": 0
+        },
+        {
+          "type": "rectangle",
+          "id": "e1",
+          "width": 58.6,
+          "height": 38.6,
+          "x": 0,
+          "y": 0
+        }
+      ],
+      "name": "lip",
+      "constraints": [
+        {
+          "type": "distance",
+          "line": "e0~0",
+          "value": 61.6,
+          "id": "c0"
+        },
+        {
+          "type": "distance",
+          "line": "e0~3",
+          "value": 41.6,
+          "id": "c1"
+        },
+        {
+          "type": "distance",
+          "line": "e1~0",
+          "value": 58.6,
+          "id": "c2"
+        },
+        {
+          "type": "distance",
+          "line": "e1~3",
+          "value": 38.6,
+          "id": "c3"
+        },
+        {
+          "type": "coincident",
+          "e1": "e0",
+          "p1": 4,
+          "e2": "__origin__",
+          "p2": 0
+        },
+        {
+          "type": "coincident",
+          "e1": "e1",
+          "p1": 4,
+          "e2": "__origin__",
+          "p2": 0
+        }
+      ]
+    },
+    {
+      "id": "f10",
+      "type": "extrude",
+      "sketch": "f9",
+      "distance": 3,
+      "operation": "join",
+      "regions": [
+        [
+          -30.05,
+          0,
+          12.8
+        ]
+      ],
+      "regionEntities": [
+        [
+          "e0"
+        ]
+      ],
+      "regionHoleEntities": [
+        [
+          [
+            "e1"
+          ]
+        ]
+      ],
+      "hiddenBodies": [
+        "body2"
+      ],
+      "separateBodies": true,
+      "joinTouchingOnly": true
+    }
+  ],
+  "paramDefs": {
+    "pcb_l": {
+      "expr": "60",
+      "value": 60,
+      "unit": "mm"
+    },
+    "pcb_w": {
+      "expr": "40",
+      "value": 40,
+      "unit": "mm"
+    },
+    "pcb_t": {
+      "expr": "1.6",
+      "value": 1.6,
+      "unit": "mm"
+    },
+    "comp_h": {
+      "expr": "15",
+      "value": 15,
+      "unit": "mm"
+    },
+    "wall": {
+      "expr": "2",
+      "value": 2,
+      "unit": "mm"
+    },
+    "clearance": {
+      "expr": "1",
+      "value": 1,
+      "unit": "mm"
+    },
+    "boss_h": {
+      "expr": "4",
+      "value": 4,
+      "unit": "mm"
+    },
+    "boss_d": {
+      "expr": "6",
+      "value": 6,
+      "unit": "mm"
+    },
+    "hole_d": {
+      "expr": "2.5",
+      "value": 2.5,
+      "unit": "mm"
+    },
+    "hole_inset": {
+      "expr": "3",
+      "value": 3,
+      "unit": "mm"
+    },
+    "height": {
+      "expr": "wall + boss_h + pcb_t + comp_h + 3 + 8",
+      "value": 33.6,
+      "unit": "mm"
+    },
+    "fillet_r": {
+      "expr": "1",
+      "value": 1,
+      "unit": "mm"
+    },
+    "inner_l": {
+      "expr": "pcb_l + 2*clearance",
+      "value": 62,
+      "unit": "mm"
+    },
+    "inner_w": {
+      "expr": "pcb_w + 2*clearance",
+      "value": 42,
+      "unit": "mm"
+    },
+    "outer_l": {
+      "expr": "inner_l + 2*wall",
+      "value": 66,
+      "unit": "mm"
+    },
+    "outer_w": {
+      "expr": "inner_w + 2*wall",
+      "value": 46,
+      "unit": "mm"
+    },
+    "usb_w": {
+      "expr": "9",
+      "value": 9,
+      "unit": "mm"
+    },
+    "usb_h": {
+      "expr": "3.5",
+      "value": 3.5,
+      "unit": "mm"
+    },
+    "usb_above": {
+      "expr": "5",
+      "value": 5,
+      "unit": "mm"
+    },
+    "usb_shift": {
+      "expr": "10",
+      "value": 10,
+      "unit": "mm"
+    },
+    "lid_t": {
+      "expr": "2",
+      "value": 2,
+      "unit": "mm"
+    },
+    "lip_t": {
+      "expr": "1.5",
+      "value": 1.5,
+      "unit": "mm"
+    },
+    "lip_h": {
+      "expr": "3",
+      "value": 3,
+      "unit": "mm"
+    },
+    "lid_gap": {
+      "expr": "0.2",
+      "value": 0.2,
+      "unit": "mm"
+    },
+    "d1": {
+      "expr": "height",
+      "value": 33.6,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f1",
+        "field": "height"
+      }
+    },
+    "d2": {
+      "expr": "outer_l",
+      "value": 66,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f1",
+        "field": "length"
+      }
+    },
+    "d3": {
+      "expr": "outer_w",
+      "value": 46,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f1",
+        "field": "width"
+      }
+    },
+    "d4": {
+      "expr": "fillet_r",
+      "value": 1,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f2",
+        "field": "radius"
+      }
+    },
+    "d5": {
+      "expr": "wall",
+      "value": 2,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f3",
+        "field": "thickness"
+      }
+    },
+    "d6": {
+      "expr": "boss_d",
+      "value": 6,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c0"
+      }
+    },
+    "d7": {
+      "expr": "hole_d",
+      "value": 2.5,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c1"
+      }
+    },
+    "d8": {
+      "expr": "boss_d",
+      "value": 6,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c2"
+      }
+    },
+    "d9": {
+      "expr": "hole_d",
+      "value": 2.5,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c3"
+      }
+    },
+    "d10": {
+      "expr": "boss_d",
+      "value": 6,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c4"
+      }
+    },
+    "d11": {
+      "expr": "hole_d",
+      "value": 2.5,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c5"
+      }
+    },
+    "d12": {
+      "expr": "boss_d",
+      "value": 6,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c6"
+      }
+    },
+    "d13": {
+      "expr": "hole_d",
+      "value": 2.5,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c7"
+      }
+    },
+    "d14": {
+      "expr": "(pcb_l/2 - hole_inset)",
+      "value": 27,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c8"
+      }
+    },
+    "d15": {
+      "expr": "(pcb_w/2 - hole_inset)",
+      "value": 17,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c9"
+      }
+    },
+    "d16": {
+      "expr": "-(pcb_l/2 - hole_inset)",
+      "value": -27,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c10"
+      }
+    },
+    "d17": {
+      "expr": "(pcb_w/2 - hole_inset)",
+      "value": 17,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c11"
+      }
+    },
+    "d18": {
+      "expr": "-(pcb_l/2 - hole_inset)",
+      "value": -27,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c12"
+      }
+    },
+    "d19": {
+      "expr": "-(pcb_w/2 - hole_inset)",
+      "value": -17,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c13"
+      }
+    },
+    "d20": {
+      "expr": "(pcb_l/2 - hole_inset)",
+      "value": 27,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c14"
+      }
+    },
+    "d21": {
+      "expr": "-(pcb_w/2 - hole_inset)",
+      "value": -17,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f4",
+        "constraint": "c15"
+      }
+    },
+    "d22": {
+      "expr": "boss_h",
+      "value": 4,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f5",
+        "field": "distance"
+      }
+    },
+    "d23": {
+      "expr": "usb_w",
+      "value": 9,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f6",
+        "constraint": "c0"
+      }
+    },
+    "d24": {
+      "expr": "usb_h",
+      "value": 3.5,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f6",
+        "constraint": "c1"
+      }
+    },
+    "d25": {
+      "expr": "usb_shift",
+      "value": 10,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f6",
+        "constraint": "c2"
+      }
+    },
+    "d26": {
+      "expr": "-height/2 + wall + boss_h + pcb_t + usb_above",
+      "value": -4.200000000000001,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f6",
+        "constraint": "c3"
+      }
+    },
+    "d27": {
+      "expr": "wall + 1",
+      "value": 3,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f7",
+        "field": "distance"
+      }
+    },
+    "d28": {
+      "expr": "outer_l/2 - wall - 0.5",
+      "value": 30.5,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f7",
+        "field": "startOffset"
+      }
+    },
+    "d29": {
+      "expr": "lid_t",
+      "value": 2,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f8",
+        "field": "height"
+      }
+    },
+    "d30": {
+      "expr": "outer_l",
+      "value": 66,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f8",
+        "field": "length"
+      }
+    },
+    "d31": {
+      "expr": "outer_w",
+      "value": 46,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f8",
+        "field": "width"
+      }
+    },
+    "d32": {
+      "expr": "height/2 + lid_t/2",
+      "value": 17.8,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f8",
+        "field": "z"
+      }
+    },
+    "d33": {
+      "expr": "inner_l - 2*lid_gap",
+      "value": 61.6,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f9",
+        "constraint": "c0"
+      }
+    },
+    "d34": {
+      "expr": "inner_w - 2*lid_gap",
+      "value": 41.6,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f9",
+        "constraint": "c1"
+      }
+    },
+    "d35": {
+      "expr": "inner_l - 2*lid_gap - 2*lip_t",
+      "value": 58.6,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f9",
+        "constraint": "c2"
+      }
+    },
+    "d36": {
+      "expr": "inner_w - 2*lid_gap - 2*lip_t",
+      "value": 38.6,
+      "unit": "mm",
+      "target": {
+        "kind": "constraint",
+        "sketch": "f9",
+        "constraint": "c3"
+      }
+    },
+    "d37": {
+      "expr": "lip_h",
+      "value": 3,
+      "unit": "mm",
+      "target": {
+        "kind": "feature",
+        "feature": "f10",
+        "field": "distance"
+      }
+    }
+  },
+  "agentProvenance": {
+    "f1": {
+      "client": "eval-harness",
+      "at": "2026-11-30T04:32:20.191Z"
+    },
+    "f2": {
+      "client": "eval-harness",
+      "at": "2026-11-30T04:32:20.349Z"
+    },
+    "f3": {
+      "client": "eval-harness",
+      "at": "2026-11-30T04:32:20.518Z"
+    },
+    "f4": {
+      "client": "eval-harness",
+      "at": "2026-11-30T04:32:20.735Z"
+    },
+    "f5": {
+      "client": "eval-harness",
+      "at": "2026-11-30T04:32:20.735Z"
+    },
+    "f6": {
+      "client": "eval-harness",
+      "at": "2026-11-30T04:32:20.991Z"
+    },
+    "f7": {
+      "client": "eval-harness",
+      "at": "2026-11-30T04:32:20.991Z"
+    },
+    "f8": {
+      "client": "eval-harness",
+      "at": "2026-11-30T04:32:21.299Z"
+    },
+    "f9": {
+      "client": "eval-harness",
+      "at": "2026-11-30T04:32:21.598Z"
+    },
+    "f10": {
+      "client": "eval-harness",
+      "at": "2026-11-30T04:32:21.598Z"
+    }
+  },
+  "version": 7
+}
