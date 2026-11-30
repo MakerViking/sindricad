@@ -402,7 +402,7 @@ function addFeature(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.add
   if (o.as && draft.features.some((f) => f.id === o.as)) {
     refuse("badRequest", `ops[${i}].as ${JSON.stringify(o.as)} is already a feature id; pick another alias`, { at: at(i, `ops[${i}].as`) });
   }
-  const id = nextIdIn(draft);
+  const id = nextIdIn(draft, ctx);
   const { f, pending } = translate(draft, id, o.feature, ctx, i, index);
   draft.features.splice(index, 0, f);
   ctx.createdAt.set(id, i);

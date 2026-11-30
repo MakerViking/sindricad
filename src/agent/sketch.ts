@@ -722,7 +722,7 @@ async function createSketch(draft: CadDocument, o: Extract<SketchOp, { op: "sket
   if (o.as && draft.features.some((f) => f.id === o.as)) refuse("badRequest", `ops[${i}].as ${JSON.stringify(o.as)} is already a feature id; pick another alias`, { at: { op: i, path: `ops[${i}].as` } });
   if (!o.entities.length) refuse("badRequest", `ops[${i}].entities is empty: a sketch needs something drawn in it`, { at: { op: i, path: `ops[${i}].entities` } });
   const where = placeOn(draft, o.on, ctx, i);
-  const id = nextIdIn(draft);
+  const id = nextIdIn(draft, ctx);
   const sk: SketchFeature = {
     id, type: "sketch", plane: where.plane,
     ...(where.planeId ? { planeId: where.planeId } : {}),

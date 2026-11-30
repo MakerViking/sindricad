@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DocumentStore } from "../document/store";
 import type { GeometryBackend } from "../geometry/client";
-import type { CadDocument, Feature, RebuildReply } from "../types";
+import type { CadDocument, Feature, RebuildReply, ResolveDiag } from "../types";
 import { handleTool, type BridgeDeps, type ToolResult } from "./bridge";
 import { solveSketchFeature } from "../sketch/headlessSolve";
 
@@ -36,7 +36,7 @@ interface Rig {
   call(tool: string, params?: Record<string, unknown>): Promise<ToolResult>;
 }
 
-function rig(doc: CadDocument): Rig {
+function rig(doc: CadDocument, diagsFor: (d: CadDocument) => ResolveDiag[] = () => []): Rig {
   const r = {} as Rig;
   r.rebuilds = [];
   r.queries = [];
@@ -51,6 +51,7 @@ function rig(doc: CadDocument): Rig {
           edges: [],
           bbox: { min: [0, 0, 0], max: [1, 1, 1] },
           bodies: solids.map((_, i) => ({ id: `body${i + 1}`, name: `Body${i + 1}`, faceStart: 0, faceCount: 6 })),
+          diagnostics: diagsFor(d),
         },
       } as RebuildReply;
     },
@@ -518,5 +519,37 @@ describe("construction planes made with Midplane", () => {
     expect(f.between).toEqual((mid as unknown as { between: unknown }).between);
     const read = await r2.call("doc.read", { detail: "full" });
     expect(JSON.stringify(read)).toContain("off that halfway plane");
+  });
+});
+
+// --- a redrawn sketch is a new feature, under a new id ---------------------------
+
+describe("a sketch deleted and redrawn in one call", () => {
+  // Every sketch goes amber, as a sketch on an ambiguous face does. The redrawn
+  // sketch's amber is NEW (the user has a new feature with a problem), but when
+  // it took the deleted sketch's id its diagnostic matched the deleted one's
+  // exactly, and the answer told the agent nothing.
+  const amber = (d: CadDocument): ResolveDiag[] => d.features.filter((f) => f.type === "sketch").map((f) => ({
+    feature_id: f.id, kind: "face", resolved: 0, confidence: 0, lossy: false, code: "ambiguousReference",
+    reason: "Sketch: this sketch's face reference no longer identifies one face. The sketch stayed at its saved position. Re-pick the face.",
+  }));
+  const circle = [{ type: "circle", as: "c", center: [0, 0], radius: 3 }];
+
+  it("reports the redrawn sketch's diagnostic, and gives it an id of its own", async () => {
+    const r = rig(empty(), amber);
+    await settle();
+    const first = await make(r, circle);
+    expect(code(first.res)).toBe("ok");
+    const oldId = first.sk.id;
+    await settle();
+    const res = await r.call("doc.apply", {
+      label: "redraw",
+      ops: [{ op: "feature.delete", id: oldId }, { op: "sketch.create", as: "s2", on: "XY", entities: circle }],
+    });
+    expect(code(res)).toBe("ok");
+    const out = (res as { result: { created: { id: string }[]; build: { newDiagnostics: { feature_id: string | null; code: string | null }[] } } }).result;
+    const newId = out.created[0]!.id;
+    expect(newId).not.toBe(oldId);
+    expect(out.build.newDiagnostics).toContainEqual(expect.objectContaining({ feature_id: newId, code: "ambiguousReference" }));
   });
 });

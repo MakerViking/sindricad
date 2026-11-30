@@ -6,6 +6,7 @@ import type { AgentSession } from "./session";
 import type { IssuedRefs, UsedRef } from "./refs";
 import type { SketchReport, SketchSolver } from "./sketch";
 import { refuse } from "./result";
+import { nextFeatureId } from "../document/featureIds";
 import { FEATURE_META } from "../ui/featureMeta";
 import { t } from "../i18n";
 
@@ -18,6 +19,9 @@ export interface OpContext {
   bodies: ReadonlySet<string>;
   /** Which agent made feature `id`, when one did (the document's provenance). */
   madeBy: (id: string) => string | undefined;
+  /** New feature ids go past this (DocumentStore.featureIdFloor), so a
+   *  feature deleted and redrawn in one call gets a new id. */
+  idFloor: number;
   /** Aliases named by `as`, to the ids they got, in this call only. */
   aliases: Map<string, string>;
   /** Every reference the batch stores, for the pre-flight. */
@@ -69,7 +73,7 @@ export interface FacePoint {
 }
 
 type ContextBase = Pick<OpContext, "client" | "session" | "issued" | "bodies" | "madeBy" | "solve">
-  & Partial<Pick<OpContext, "facePoints" | "hiddenBodies" | "planes" | "openSketchId">>;
+  & Partial<Pick<OpContext, "facePoints" | "hiddenBodies" | "planes" | "openSketchId" | "idFloor">>;
 
 export function newContext(base: ContextBase): OpContext {
   return {
@@ -77,6 +81,7 @@ export function newContext(base: ContextBase): OpContext {
     hiddenBodies: [],
     planes: undefined,
     openSketchId: null,
+    idFloor: 0,
     entityAliases: new Map(),
     dimAliases: new Map(),
     added: new Map(),
@@ -119,10 +124,11 @@ export function featureWords(f: Feature, index: number): string {
   return t("agent.ask.feature", { type: meta?.label ?? f.type, index: index + 1 });
 }
 
-/** The next unused feature id in `draft` (DocumentStore.nextId's rule). */
-export function nextIdIn(draft: CadDocument): string {
-  const ids = new Set(draft.features.map((f) => f.id));
-  let n = ids.size + 1;
-  while (ids.has(`f${n}`)) n++;
-  return `f${n}`;
+/** The next unused feature id in `draft` (DocumentStore.nextId's rule): past
+ *  every id the document has used, and past every id this call already used,
+ *  so a feature deleted earlier in the batch does not hand its id on. */
+export function nextIdIn(draft: CadDocument, ctx: OpContext): string {
+  const id = nextFeatureId(draft.features, ctx.idFloor);
+  ctx.idFloor = Number(id.slice(1));
+  return id;
 }

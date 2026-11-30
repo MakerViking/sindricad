@@ -1213,8 +1213,9 @@ export interface CadDocument {
   /** Which features an AI agent made (feature id → who and when), for the
    *  "made by" badge. Display only: the build never reads it. Kept IN the
    *  document like viewOverrides rather than in a store overlay, so undo takes
-   *  it back with its feature: feature ids are reused (DocumentStore.nextId),
-   *  and an overlay would badge the human's next feature as the agent's. */
+   *  it back with its feature: feature ids come back after a reopen
+   *  (DocumentStore.nextId only avoids the ones used this session), and an
+   *  overlay would badge the human's next feature as the agent's. */
   agentProvenance?: Record<string, AgentProvenance>;
 }
 

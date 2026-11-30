@@ -237,6 +237,41 @@ describe("undoAndForget", () => {
   });
 });
 
+describe("feature ids", () => {
+  // A delete-and-redraw must not look like an edit: an id once used in this
+  // session is never handed to a different feature, through delete or undo.
+  it("are not handed out again after a delete or an undo", () => {
+    const store = new DocumentStore(promptBackend(), { parameters: {}, features: [] });
+    store.addFeature(box(store.nextId()));
+    store.addFeature(box(store.nextId()));
+    expect(ids(store.document)).toEqual(["f1", "f2"]);
+    store.removeFeature("f2");
+    expect(store.nextId()).toBe("f3");
+    store.undo(); // f2 back
+    store.undo(); // f2 never added
+    expect(store.nextId()).toBe("f3");
+    store.addFeature(box(store.nextId()));
+    expect(ids(store.document)).toEqual(["f1", "f3"]);
+  });
+
+  it("ask twice without adding and get the same id (a tool's preview keeps it)", () => {
+    const store = new DocumentStore(promptBackend(), { parameters: {}, features: [] });
+    expect(store.nextId()).toBe(store.nextId());
+  });
+
+  it("start again on a new or opened document, which saves nothing new", () => {
+    const store = new DocumentStore(promptBackend(), { parameters: {}, features: [box("f1"), box("f2")] });
+    store.removeFeature("f2");
+    expect(store.nextId()).toBe("f3");
+    const saved = JSON.parse(store.toJSON());
+    expect(Object.keys(saved).sort()).toEqual(Object.keys(JSON.parse(new DocumentStore(promptBackend(), { parameters: {}, features: [box("f1")] }).toJSON())).sort());
+    store.load(store.toJSON());
+    expect(store.nextId()).toBe("f2");
+    store.newDocument();
+    expect(store.nextId()).toBe("f1");
+  });
+});
+
 describe("agent provenance", () => {
   it("records which features an agent made, and not what the human made", async () => {
     const store = new DocumentStore(promptBackend(), { parameters: {}, features: [] });
@@ -264,9 +299,10 @@ describe("agent provenance", () => {
     await store.transact("add", "agent:t", (d) => void d.features.push(box(store.nextId())));
     expect(store.featureProvenance("f1")?.client).toBe("t");
     store.undo();
-    store.addFeature(box(store.nextId())); // the human's feature takes the id f1 again
-    expect(ids(store.document)).toEqual(["f1"]);
+    store.addFeature(box(store.nextId())); // the human's feature gets an id of its own
+    expect(ids(store.document)).toEqual(["f2"]);
     expect(store.featureProvenance("f1")).toBeUndefined();
+    expect(store.featureProvenance("f2")).toBeUndefined();
   });
 
   it("goes when its feature is deleted, for the same reason", async () => {

@@ -5,6 +5,7 @@
 
 import { isDriven, TRIMMED_AWAY } from "../types";
 import type { AgentProvenance, CadDocument, CanvasRef, DimField, Feature, ParamDef, ParamTarget, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, RegionPointRefresh, Selector, SelectorUpgrade, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
+import { highestFeatureNumber, nextFeatureId } from "./featureIds";
 import type { BuildStall, GeometryBackend, ImportPreview, ImportStall, ProjectionRequest, ProjectionResult, QueryResult } from "../geometry/client";
 import { featureErrorText } from "../geometry/featureErrorText";
 import { migrateDocument, savedVersion } from "./migrate";
@@ -579,6 +580,7 @@ export class DocumentStore {
   ) {
     this.doc = clone(initial);
     migrateDocument(this.doc); // the seed doc skips load(); normalize it the same way
+    this.idFloor = highestFeatureNumber(this.doc.features);
     // long-rebuild progress frames -> live "building 57/103" in the timeline
     geometry.onProgress?.((feature, meshed, meshTotal, stalled) => {
       if (!this.build.building) return;
@@ -907,6 +909,7 @@ export class DocumentStore {
     this.undoStack = [];
     this.redoStack = [];
     this.doc = clone(EMPTY_DOCUMENT);
+    this.idFloor = 0; // a new document starts its ids again
     this.rollback = null;
     this.rearmProjectionValve(); // valve state must never cross documents
     this.suppressed.clear();
@@ -931,6 +934,7 @@ export class DocumentStore {
    *  counting it made an agent's `ifGeneration` stale with nobody editing. */
   private emitDoc(derived = false) {
     if (!derived) this.gen++;
+    this.idFloor = Math.max(this.idFloor, highestFeatureNumber(this.doc.features));
     // No repaint of its own: every document change that moves a carried colour
     // schedules a rebuild, and that build's emit repaints.
     if (this.placeCarriedColors()) this.markDirty();
@@ -2514,12 +2518,20 @@ export class DocumentStore {
     }, true);
   }
 
-  /** next unused feature id (f1, f2, ...) */
+  /** next unused feature id (f1, f2, ...), never one this document has used
+   *  since it was opened or made (see `idFloor`) */
   nextId(): string {
-    const ids = new Set(this.doc.features.map((f) => f.id));
-    let n = ids.size + 1;
-    while (ids.has(`f${n}`)) n++;
-    return `f${n}`;
+    return nextFeatureId(this.doc.features, this.idFloor);
+  }
+
+  /** The highest fN this document has held since it was opened or made, the
+   *  undo and redo history included: a deleted or undone feature's id is never
+   *  handed to a different feature in the same session. Not saved, so the file
+   *  format is unchanged: after a reopen the ids of features that are gone can
+   *  come back. An agent's draft allocates past it too (OpContext.idFloor). */
+  private idFloor = 0;
+  get featureIdFloor(): number {
+    return this.idFloor;
   }
 
   removeFeature(id: string) {
@@ -3138,6 +3150,7 @@ export class DocumentStore {
     this.carried.clear(); // before the overlay is replaced: see `carried`
     for (const { overlay, mapValue } of this.overlays) overlay.loadFrom(parsed as unknown as Record<string, unknown>, mapValue);
     this.palette = savedPalette(parsed);
+    this.idFloor = 0; // an opened document starts from its own ids (emitDoc)
     this.doc = {
       parameters: parsed.parameters ?? {},
       ...(parsed.paramDefs ? { paramDefs: parsed.paramDefs } : {}),
