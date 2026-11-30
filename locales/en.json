@@ -17,6 +17,7 @@
     "ask": {
       "change": "change {feature}: {changes}",
       "delete": "delete {feature}",
+      "drives": "{ask}, which drives {features}",
       "export": "export {what} as {format} to {path}, replacing that file if it exists",
       "exportBody": "the body {body}",
       "exportSeparate": "each visible body as its own file, in a new folder named after",
@@ -26,6 +27,7 @@
       "fieldChangeParam": "{field} {from} to {to}, by changing parameter {param}",
       "insert": "insert a {type} before {before}",
       "move": "move {feature} to place {to} in the timeline",
+      "moves": "{ask}, which moves {features}",
       "paramDelete": "delete parameter {name}",
       "paramDeleteDriving": "delete parameter {name} (the dimension it drives stays at {value} and stops following a parameter)",
       "paramRename": "rename parameter {from} to {to}",

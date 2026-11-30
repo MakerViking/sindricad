@@ -6,6 +6,7 @@ import type { AgentSession } from "./session";
 import type { IssuedRefs, UsedRef } from "./refs";
 import type { SketchReport, SketchSolver } from "./sketch";
 import { refuse } from "./result";
+import * as params from "../params/engine";
 import { nextFeatureId } from "../document/featureIds";
 import { FEATURE_META } from "../ui/featureMeta";
 import { t } from "../i18n";
@@ -134,6 +135,36 @@ export function ownsParam(ctx: OpContext, name: string): boolean {
   if (ctx.paramsForeign.has(name)) return false;
   if (ctx.session.params.has(name) || ctx.paramsCreated.includes(name)) return true;
   return ctx.paramsAtStart !== undefined && !ctx.paramsAtStart.has(name);
+}
+
+/** The features NOT this client's that move when parameter `name` changes
+ *  (a field bound to it, or to a parameter whose expression uses it), as the
+ *  user knows them. Changing such a parameter moves the user's geometry, so
+ *  it asks even when the parameter is the agent's own. */
+export function userWorkDrivenBy(draft: CadDocument, ctx: OpContext, name: string): string[] {
+  const ids = new Set<string>();
+  for (const tg of params.drivenTargets(draft, name)) ids.add(tg.kind === "feature" ? tg.feature : tg.sketch);
+  const out: string[] = [];
+  draft.features.forEach((f, i) => {
+    if (ids.has(f.id) && !ownsFeature(ctx, f.id)) out.push(featureWords(f, i));
+  });
+  return out;
+}
+
+/** Whether changing parameter `name` needs the user's consent: the ONE test
+ *  param.set/delete/rename and a feature or sketch field driven by a
+ *  parameter all ask by. `moves`, set only for the agent's OWN parameter: the
+ *  user's features that make it ask, for the request to name (a user's
+ *  parameter asks for being theirs, and the request names it already). */
+export function paramConsent(draft: CadDocument, ctx: OpContext, name: string): { ask: boolean; moves: string[] } {
+  if (!ownsParam(ctx, name)) return { ask: true, moves: [] };
+  const moves = userWorkDrivenBy(draft, ctx, name);
+  return { ask: moves.length > 0, moves };
+}
+
+/** An approval line, with the user's features it moves named after it. */
+export function withMoves(line: string, moves: string[], key: "agent.ask.moves" | "agent.ask.drives" = "agent.ask.moves"): string {
+  return moves.length ? t(key, { ask: line, features: moves.join(", ") }) : line;
 }
 
 /** `from` is now called `to` (an op, or `name=expr` in a field): it stays

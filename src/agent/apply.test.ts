@@ -1022,6 +1022,79 @@ describe("a parameter is the agent's own when it made it, by either route", () =
     expect(r.store.document.paramDefs!.boss!.expr).toBe("14");
     expect(code(await ok(r, [{ op: "param.set", name: "boss", expr: 16 }]))).toBe("approvalRequired");
   });
+
+  // The agent's own parameter, bound into the USER's feature (an approved edit
+  // did it, or the user typed its name into a field): changing it moves the
+  // user's geometry, so it asks, and the request says which feature moves.
+  describe("its own parameter asks once the user's feature follows it", () => {
+    /** The agent's `len`, bound (with the user's approval) to the user's Box #1 length. */
+    async function bindIntoUsersBox(r: Rig) {
+      const res = await ok(r, [{ op: "feature.set", id: "f1", fields: { length: "len=40" } }]);
+      expect(code(res)).toBe("approvalRequired");
+      const aid = (res as { error: { details: { approvalId: string } } }).error.details.approvalId;
+      await agentState(r.deps).approvals.decide(aid, "allow");
+      expect(code(await r.call("approval.wait", { id: aid }))).toBe("ok");
+      expect(r.store.document.paramDefs!.len!.target).toEqual({ kind: "feature", feature: "f1", field: "length" });
+    }
+
+    it("param.set, param.delete and param.rename ask, naming the user's feature", async () => {
+      const r = rig(humanDoc());
+      await settle();
+      await bindIntoUsersBox(r);
+      const before = snapshot(r.store);
+      const set = await ok(r, [{ op: "param.set", name: "len", expr: 50 }]);
+      expect(code(set)).toBe("approvalRequired");
+      expect(asking(set)).toEqual(["change parameter len from 40 to 50, which moves Box #1"]);
+      const del = await ok(r, [{ op: "param.delete", name: "len" }]);
+      expect(code(del)).toBe("approvalRequired");
+      expect(asking(del).join(" ")).toContain("Box #1");
+      const ren = await ok(r, [{ op: "param.rename", from: "len", to: "span" }]);
+      expect(code(ren)).toBe("approvalRequired");
+      expect(asking(ren).join(" ")).toContain("Box #1");
+      // through the user's box itself: asked for the box, and the box is not named twice
+      const viaBox = await ok(r, [{ op: "feature.set", id: "f1", fields: { length: 50 } }]);
+      expect(asking(viaBox)).toEqual(["change Box #1: length 40 to 50, by changing parameter len"]);
+      expect(snapshot(r.store)).toEqual(before);
+    });
+
+    it("through another parameter too: the user's field uses the agent's parameter in its expression", async () => {
+      const r = rig(humanDoc());
+      await settle();
+      const { id } = await hub(r);
+      // the user types an expression over the agent's `thickness` into their box's width
+      expect(r.store.setTargetExpr({ kind: "feature", feature: "f1", field: "width" }, "thickness * 8", "length")).toBeNull();
+      await settle();
+      const set = await ok(r, [{ op: "param.set", name: "thickness", expr: 5 }]);
+      expect(code(set)).toBe("approvalRequired");
+      expect(asking(set)).toEqual(["change parameter thickness from 4 to 5, which moves Box #1"]);
+      // the hub's own z uses thickness as well, and is the agent's: only Box #1 is named
+      expect(asking(set).join(" ")).not.toContain("Cylinder");
+      // and feature.set on the agent's own hub, into an expression over thickness, does not move the box: free
+      expect(code(await ok(r, [{ op: "feature.set", id, fields: { z: "thickness + 9" } }]))).toBe("ok");
+    });
+
+    it("feature.set on the agent's own feature asks when its parameter also drives the user's", async () => {
+      const r = rig(humanDoc());
+      await settle();
+      expect(code(await ok(r, [{ op: "feature.add", feature: { type: "sphere", radius: 3 } }]))).toBe("ok");
+      const sid = r.store.document.features.at(-1)!.id;
+      expect(code(await ok(r, [{ op: "feature.set", id: sid, fields: { radius: "r2=3" } }]))).toBe("ok");
+      expect(r.store.setTargetExpr({ kind: "feature", feature: "f1", field: "width" }, "r2 * 10", "length")).toBeNull();
+      await settle();
+      const set = await ok(r, [{ op: "feature.set", id: sid, fields: { radius: 4 } }]);
+      expect(code(set)).toBe("approvalRequired");
+      expect(asking(set)[0]).toContain("by changing parameter r2");
+      expect(asking(set)[0]).toContain("which moves Box #1");
+    });
+
+    it("a parameter of its own that drives only its own features stays free", async () => {
+      const r = rig(humanDoc());
+      await settle();
+      const { id } = await hub(r);
+      expect(code(await ok(r, [{ op: "param.set", name: "thickness", expr: 5 }]))).toBe("ok");
+      expect(code(await ok(r, [{ op: "feature.set", id, fields: { height: 12 } }]))).toBe("ok");
+    });
+  });
 });
 
 describe("a build that does not offer agent edits (AGENT_WRITES_AVAILABLE false)", () => {

@@ -250,6 +250,27 @@ export function validateName(defs: Record<string, ParamDef>, name: string): stri
   return null;
 }
 
+/** Every field that moves when parameter `name` changes: its own target and
+ *  the target of every parameter whose expression uses it, however
+ *  indirectly. */
+export function drivenTargets(doc: CadDocument, name: string): ParamTarget[] {
+  const defs = defsOf(doc);
+  const users = new Map<string, string[]>();
+  for (const [n, def] of Object.entries(defs)) {
+    for (const ref of refsOf(def, defs)) users.set(ref, [...(users.get(ref) ?? []), n]);
+  }
+  const seen = new Set<string>([name]);
+  const queue = [name];
+  const out: ParamTarget[] = [];
+  while (queue.length) {
+    const n = queue.shift()!;
+    const target = defs[n]?.target;
+    if (target) out.push(target);
+    for (const u of users.get(n) ?? []) if (!seen.has(u)) (seen.add(u), queue.push(u));
+  }
+  return out;
+}
+
 /** The param bound to `target`, if any. */
 export function boundParam(doc: CadDocument, target: ParamTarget): string | null {
   for (const [name, def] of Object.entries(defsOf(doc))) {

@@ -15,7 +15,7 @@ import * as params from "../params/engine";
 import { extractRefs, isNumericLiteral } from "../params/parse";
 import { FEATURE_NUM_FIELDS, INT_FIELDS, releaseFromGrid, writeTarget, type FieldKind } from "../document/numFields";
 import { planeFromFace } from "../sketch/plane";
-import { featureAt, featureWords, nextIdIn, noteParamRename, ownsFeature, ownsParam, type OpContext } from "./context";
+import { featureAt, featureWords, nextIdIn, noteParamRename, ownsFeature, paramConsent, withMoves, type OpContext } from "./context";
 import { resolveProfiles, type AgentProfile } from "./profiles";
 import { toSelector, type AgentRef } from "./refs";
 import { refuse } from "./result";
@@ -77,16 +77,19 @@ const at = (op: number, path: string) => ({ op, path });
 
 /** What setDimension did: nothing, a write to the field itself, or a change
  *  to the parameter that drives it (named, because the user's parameter table
- *  changed and both they and the agent are told). `theirs`: that parameter
- *  is one this client did not make, so the change asks as param.set would. */
-type DimChange = false | { via: string | null; theirs: boolean };
+ *  changed and both they and the agent are told). `theirs`: changing that
+ *  parameter needs consent (paramConsent: not this client's, or it moves the
+ *  user's features, listed in `moves`), so the change asks as param.set would. */
+type DimChange = false | { via: string | null; theirs: boolean; moves: string[] };
 
 /** A numeric field's new value: written directly, or bound to an expression
  *  the way the inspector binds one (a model parameter for the field). */
 function setDimension(draft: CadDocument, f: Feature, field: string, kind: FieldKind, value: unknown, op: number, path: string, ctx: OpContext): DimChange {
   const target: ParamTarget = { kind: "feature", feature: f.id, field };
   const bound = params.boundParam(draft, target);
-  const theirs = bound !== null && !ownsParam(ctx, bound);
+  const consent = bound !== null ? paramConsent(draft, ctx, bound) : { ask: false, moves: [] };
+  const theirs = consent.ask;
+  const moves = consent.moves;
   const raw = typeof value === "string" ? value.trim() : value;
   if (typeof raw === "number" || isPlainNumber(raw)) {
     const n = Number(raw);
@@ -106,13 +109,13 @@ function setDimension(draft: CadDocument, f: Feature, field: string, kind: Field
       // inspector's setTargetValue), so the binding survives
       if (Number(def.expr) === n) return false;
       def.expr = String(n);
-      return { via: bound, theirs };
+      return { via: bound, theirs, moves };
     }
     const was = (f as unknown as Record<string, unknown>)[field];
     if (was === n) return false;
     releaseFromGrid(draft, target);
     writeTarget(draft, target, n);
-    return { via: null, theirs: false };
+    return { via: null, theirs: false, moves: [] };
   }
   if (typeof raw !== "string" || !raw) refuse("badRequest", `${path} takes a number or an expression`, { at: at(op, path) });
   // An expression on a field a parameter drives redefines THAT parameter: one
@@ -134,7 +137,7 @@ function setDimension(draft: CadDocument, f: Feature, field: string, kind: Field
   if (c.ok && c.name && bound) noteParamRename(ctx, bound, c.name);
   if (c.ok && c.name) params.commitNamedFieldExpr(draft, target, c.name, c.expr, kind);
   else if (c.ok) params.commitFieldExpr(draft, target, c.expr, kind);
-  return { via: c.ok && c.name ? c.name : bound, theirs };
+  return { via: c.ok && c.name ? c.name : bound, theirs, moves };
 }
 
 /** A string that IS a plain number ("28", "-1.5"). "90 deg" is a literal to
@@ -429,6 +432,7 @@ function setFields(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.set"
   // a field a parameter of the USER's drives: the change is to their
   // parameter, which asks however the agent reaches it (param.set does)
   let theirs = false;
+  const moves: string[] = [];
   for (const key of keys) {
     const path = `ops[${i}].fields.${key}`;
     const s = spec[key];
@@ -447,6 +451,7 @@ function setFields(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.set"
       changed = d !== false;
       via = d ? d.via : null;
       if (d && d.theirs) theirs = true;
+      if (d) for (const m of d.moves) if (!moves.includes(m)) moves.push(m);
       if (via) ctx.notes.push(`${o.id}.${key} is driven by parameter ${via}; the change went to ${via}, so everything else ${via} drives follows`);
     } else if (s === "edges" || s === "faces") {
       // a shell may be closed (no open faces); a fillet needs an edge
@@ -485,7 +490,11 @@ function setFields(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.set"
     ctx.noops.push(i);
     return;
   }
-  if (!ownsFeature(ctx, f.id) || theirs) ctx.asks.push(t("agent.ask.change", { feature: featureWords(f, index), changes: changes.join("; ") }));
+  if (!ownsFeature(ctx, f.id) || theirs) {
+    // the request is about this feature already: name the OTHER ones that move
+    const self = featureWords(f, index);
+    ctx.asks.push(withMoves(t("agent.ask.change", { feature: self, changes: changes.join("; ") }), moves.filter((m) => m !== self)));
+  }
   ctx.touched.add(f.id);
 }
 

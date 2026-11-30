@@ -10,7 +10,7 @@
 import type { CadDocument, ParamDef } from "../types";
 import * as params from "../params/engine";
 import type { FieldKind } from "../document/numFields";
-import { noteParamRename, ownsParam, type OpContext } from "./context";
+import { noteParamRename, paramConsent, withMoves, type OpContext } from "./context";
 import { refuse } from "./result";
 import { t } from "../i18n";
 
@@ -21,9 +21,6 @@ export type ParamOp =
 
 const kindOf = (unit: ParamDef["unit"] | undefined): FieldKind =>
   unit === "deg" ? "angle" : unit === "count" ? "count" : "length";
-
-/** A parameter this client may change without asking: one it made this run. */
-const owns = ownsParam;
 
 export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpContext): void {
   const defs = params.defsOf(draft);
@@ -42,7 +39,8 @@ export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpC
         }
         const v = params.validateExpr(draft, o.name, expr, kindOf(def.unit));
         if (!v.ok) refuse("badExpression", `ops[${i}].expr: ${v.error}`, { at: { op: i, path: `ops[${i}].expr` } });
-        if (!owns(ctx, o.name)) ctx.asks.push(t("agent.ask.paramSet", { name: o.name, from: def.expr, to: expr }));
+        const consent = paramConsent(draft, ctx, o.name);
+        if (consent.ask) ctx.asks.push(withMoves(t("agent.ask.paramSet", { name: o.name, from: def.expr, to: expr }), consent.moves));
         params.commitParamExpr(draft, o.name, expr);
         // its value now, for the later ops of this call that evaluate it (the
         // full recompute runs once, after the batch)
@@ -72,10 +70,11 @@ export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpC
         const where = drives.kind === "feature" ? `${drives.feature}.${drives.field}` : `a dimension in sketch ${drives.sketch}`;
         ctx.notes.push(`${o.name} drove ${where}; that field keeps its value ${defs[o.name]!.value} and no longer follows a parameter`);
       }
-      if (!owns(ctx, o.name)) {
-        ctx.asks.push(drives
+      const consent = paramConsent(draft, ctx, o.name);
+      if (consent.ask) {
+        ctx.asks.push(withMoves(drives
           ? t("agent.ask.paramDeleteDriving", { name: o.name, value: defs[o.name]!.value })
-          : t("agent.ask.paramDelete", { name: o.name }));
+          : t("agent.ask.paramDelete", { name: o.name }), consent.moves, "agent.ask.drives"));
       }
       params.commitDeleteParam(draft, o.name);
       return;
@@ -88,7 +87,8 @@ export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpC
       }
       const bad = params.validateName(defs, o.to);
       if (bad) refuse("badName", `ops[${i}].to: ${bad}`, { at: { op: i, path: `ops[${i}].to` } });
-      if (!owns(ctx, o.from)) ctx.asks.push(t("agent.ask.paramRename", { from: o.from, to: o.to }));
+      const consent = paramConsent(draft, ctx, o.from);
+      if (consent.ask) ctx.asks.push(withMoves(t("agent.ask.paramRename", { from: o.from, to: o.to }), consent.moves, "agent.ask.drives"));
       noteParamRename(ctx, o.from, o.to);
       params.commitRenameParam(draft, o.from, o.to);
       const made = ctx.paramsCreated.indexOf(o.from);

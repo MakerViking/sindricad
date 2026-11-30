@@ -510,6 +510,26 @@ describe("sketch.edit and sketch_read", () => {
     expect(snapshot(r.store)).toEqual(before);
   });
 
+  it("a dimension whose parameter of its own also drives the user's box asks, naming the box", async () => {
+    const human: CadDocument = { parameters: {}, features: [{ id: "f1", type: "box", length: 40, width: 30, height: 20, x: 0, y: 0, z: 10 } as Feature] };
+    const r = rig(human);
+    await settle();
+    const { res, sk } = await make(r, [{ type: "rectangle", as: "base", corner: [0, 0], width: 40, height: 20 }], [{ type: "coincident", a: "base.bl", b: "origin" }]);
+    expect(code(res)).toBe("ok");
+    const height = (res as Ok).result.sketches[0]!.dimensionIds["base.height"]!;
+    expect(code(await r.call("doc.apply", { label: "h", ops: [{ op: "sketch.edit", id: sk.id, values: { [height]: "hh=20" } }] }))).toBe("ok");
+    // the user's box height follows the agent's hh
+    expect(r.store.setTargetExpr({ kind: "feature", feature: "f1", field: "height" }, "hh", "length")).toBeNull();
+    await settle();
+    const before = snapshot(r.store);
+    const edit = await r.call("doc.apply", { label: "h", ops: [{ op: "sketch.edit", id: sk.id, values: { [height]: 24 } }] });
+    expect(code(edit)).toBe("approvalRequired");
+    expect((edit as { error: { details: { asking: string[] } } }).error.details.asking.join(" ")).toContain("which moves Box #1");
+    const set = await r.call("doc.apply", { label: "h", ops: [{ op: "param.set", name: "hh", expr: 24 }] });
+    expect(code(set)).toBe("approvalRequired");
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
   it("will not remove an entity an extrude's profile is bounded by", async () => {
     const r = rig(empty());
     await settle();
