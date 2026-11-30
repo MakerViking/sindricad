@@ -179,6 +179,17 @@ let saves = 0;
             s.markSaved(savePath);
             return { ok: true, features: s.document.features.length };
           }, SAVE);
+        } else if (req.url === "/load") {
+          // controls only: replace the document with a hand-edited one (the
+          // "sketch left behind" negative strips a sketch's face anchor), same save path
+          out = await page.evaluate(async ([text, savePath]) => {
+            const s = window.__sindri.store;
+            s.load(text);
+            s.markSaved(savePath);
+            const g = s.generation;
+            await window.__sindri.agent.call("build.status", { waitFor: g });
+            return { ok: true, features: s.document.features.length };
+          }, [body, SAVE]);
         } else if (req.url === "/call") {
           const { tool, args } = JSON.parse(body || "{}");
           const t0 = Date.now();

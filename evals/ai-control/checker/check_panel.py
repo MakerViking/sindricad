@@ -26,7 +26,8 @@ DEPTH = 4.0
 T_DIM, T_POS, T_DEG = 0.05, 0.1, 0.5
 
 
-def check_part(m, app, af):
+def check_part(m, app, af, block=None):
+    block = block or BLOCK
     c = []
     add = lambda name, ok, detail="": c.append({"check": name, "ok": bool(ok), "detail": detail})
     vis = [b for b in app["bodies"] if b["visible"]]
@@ -41,8 +42,8 @@ def check_part(m, app, af):
     if m is None or "frontH" not in m:
         add("measured", False, "could not find the block's slope, sides and base" + ("" if m is None else f": {m.get('notes')}"))
         return c
-    add("block", all(near(m[k], v, T_DIM) for k, v in BLOCK.items()),
-        ", ".join(f"{k} {m[k]:.4f} (want {v})" for k, v in BLOCK.items()) + f" +/-{T_DIM}")
+    add("block", all(near(m[k], v, T_DIM) for k, v in block.items()),
+        ", ".join(f"{k} {m[k]:.4f} (want {v})" for k, v in block.items()) + f" +/-{T_DIM}")
     op = m.get("opening") or {}
     ok_hex = m.get("openings") == 1 and op.get("edges") == 6 and len(op.get("afs", [])) == 3
     add("hexOpening", ok_hex and all(near(a, af, T_DIM) for a in op["afs"]) and max(op["lens"]) - min(op["lens"]) <= T_DIM,

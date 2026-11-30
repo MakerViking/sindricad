@@ -44,4 +44,12 @@ for d in sys.argv[1:]:
         row["changeOps"] = sorted({o.get("op") + (":" + o["feature"]["type"] if o.get("feature") else "") for o in c})
         row["changeVia"] = "sketch.edit" if any(o.get("op") == "sketch.edit" for o in c) else (
             "param.set" if any(o.get("op") == "param.set" for o in c) else "other")
+        # which sketch ids sit on a body face (from the build-phase save, else the live snapshot)
+        import os
+        bdoc = f"{d}/build.json" if os.path.exists(f"{d}/build.json") else f"{d}/build.live.json"
+        face_ids = {f["id"] for f in json.load(open(bdoc))["features"] if f.get("type") == "sketch" and f.get("face")}
+        edits = [o for o in c if o.get("op") == "sketch.edit"]
+        row["changeSketchEdits"] = len(edits)
+        row["changeSketchEditOnFaceSketch"] = any(o.get("id") in face_ids for o in edits)
+        row["changeSketchEditValues"] = any(o.get("values") for o in edits)
     print(json.dumps(row))
