@@ -587,7 +587,9 @@ export function schemaDoc(): unknown {
         "parameter changes the parameter (the answer's notes say so, and everything else it drives follows); a field " +
         "bound to an expression refuses a number (fieldBound names the parameter).",
       "Writing an expression into a dimension field binds it the way the inspector does, which can add auto-named " +
-        "parameters (d1, d2...): doc_apply's parametersCreated lists every parameter a batch added.",
+        "parameters (d1, d2...): doc_apply's parametersCreated lists every parameter a batch added. A dN is simply " +
+        "where a typed expression lives, the same as when the user types one into a field: it is normal, needs no " +
+        "explaining to the user, and must not be deleted while its field uses it.",
       "A feature that now acts on nothing (a Combine whose tool body is gone) builds without an error; doc_apply " +
         "reports it under build.brokenReferences and takes the batch back unless keepOnError.",
       "Stored references in doc_read (a feature's edges/faces) are shown as the document keeps them, which may be " +
