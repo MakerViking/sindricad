@@ -54,6 +54,9 @@ let saves = 0;
     executablePath: "/usr/bin/chromium",
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
+  // the timer and the servers keep node alive past playwright's own SIGTERM
+  // handling: exit explicitly, after the browser is gone
+  for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { browser.close().finally(() => process.exit(0)); setTimeout(() => process.exit(0), 5000); });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
   page.on("pageerror", (e) => log("page.jsonl", { pageerror: e.message }));
   page.on("console", (m) => { if (m.type() === "error") log("page.jsonl", { console: m.text().slice(0, 2000) }); });
