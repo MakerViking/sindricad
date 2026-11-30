@@ -1,0 +1,71 @@
+# b2run2: 19 broker calls
+## the model's words (in order)
+[say] The base checks out: its measured volume matches my hand calculation exactly. Next I'm building the lid.
+[say] Both parts match. Saving now.
+[say] I've built the enclosure and saved it to `/tmp/w2eval/runs/b2run2/enclosure.sindri`. For both parts the kernel-measured volume matches my hand calculation exactly (base 16,649.5 mm³, lid 6,521.2 mm³), and the lid passed the validity and watertightness check. I didn't run that check on the base.
+
+**Base (66 × 46 × 25.6 mm outside)**
+- **Walls and floor:** 2 mm walls and a 2 mm floor, with a 62 × 42 mm cavity (1 mm clearance around the board).
+- **Fillets:** 1 mm on the four outer vertical edges.
+- **Bosses:** four M3 bosses at (±27, ±17), 3 mm in from each board corner. They are Ø6 mm and 5 mm tall, so the PCB's underside sits at z = 7. Each has a Ø2.5 mm blind pilot hole, so the floor stays solid.
+- **USB-C cutout:** 9 × 3.5 mm, centred on the +X short wall. Its centre is at z = 13.6, which is 5 mm above the board's top face.
+
+**Lid** (placed 10 mm beside the base, lip facing up for printing)
+- 66 × 46 × 2 mm plate with the same 1 mm corner fillets.
+- 1.5 mm deep lip that fits inside the walls with 0.2 mm clearance per side (61.6 × 41.6 mm outside).
+
+**Choices I made where the brief didn't say:**
+- **Boss size:** I assumed 5 mm standoffs, Ø6 mm bosses and Ø2.5 mm holes, which suit M3 self-tapping screws. For heat-set inserts, set `boss_hole_d` to about 4 and `boss_d` to about 7.
+- **Lip shape:** I read "1.5 mm lip" as the lip's depth. I made it a hollow ring 1.5 mm wide (`lip_w`) rather than solid.
+- **Wall height:** I added 2 mm of headroom above the tallest components (`top_clr = lip_h + 0.5`) so the lip can't hit them. That sets the wall height to 25.6 mm.
+- **Lid fixing:** the lid has no screw holes; it's held only by the friction of the lip.
+
+Every dimension comes from a named parameter, and the derived sizes update when you change one. The basic ones are `pcb_l`, `pcb_w`, `pcb_t`, `comp_h`, `wall`, `floor_t`, `clr`, `standoff`, `boss_d`, `boss_hole_d`, `hole_inset`, `lid_t`, `lip_h`, `lip_w`, `lip_clr`, `usb_w`, `usb_h`, `usb_z_off`, `fillet_r` and `lid_gap`; 
+[result] success turns=13 cost=0.48373599999999994
+[say] The base is now 8 mm taller and the USB-C cutout is 10 mm off-centre. The document is saved.
+
+- **Height:** the base now stands 33.6 mm tall instead of 25.6 mm. I added a new parameter `extra_h = 8` to the height formula `box_h` and left `comp_h` at 15 mm, so the extra height is just more headroom above the board. The lid didn't change. The new volume (20,098.7 mm³) matches what I expected from adding 8 mm of wall, and the base passed the validity and watertightness check.
+- **USB-C cutout:** it now sits at y = −10 instead of being centred on the short +X wall (it spans y = −14.5 to −5.5), set by a new parameter `usb_y_off = −10`. I checked the position on the actual model. Its height didn't change: the centre is still 5 mm above the board's top face (z = 13.6). It stays clear of the nearest boss.
+
+"Left" was ambiguous, so I took it as your left when you face the USB wall from outside the box. If you meant the other way, set `usb_y_off` to `10`.
+[result] success turns=7 cost=0.6275582
+
+## calls
+000 05:55:48 agent.tools {}
+     -> ok {}
+001 05:55:51 sindri.schema {}
+     -> ok {}
+002 05:55:51 doc.read {"detail": "full"}
+     -> ok {}
+003 05:56:26 doc.apply label='Enclosure parameters and outer block' ops=['param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'feature.add:box']
+     -> ok {"created": [{"alias": "base", "id": "f1", "type": "box"}], "parametersCreated": ["pcb_l", "pcb_w", "pcb_t", "comp_h", "wall", "floor_t", "clr", "standoff", "boss_d", "boss_hole_d", "hole_inset", "lid_t", "lip_h", "lip_w", "lip_clr", "top_clr", "usb_w", "usb_h", "usb_z_off", "fillet_r", "lid_gap", "in_l", "in_w", "out_l", "out_w", "board_z", "box_h", "usb_z", "lid_y", "d1", "d2", "d3"]}
+004 05:56:30 doc.apply label='Fillet outer vertical edges' ops=['feature.add:fillet']
+     -> ok {"created": [{"id": "f2", "type": "fillet"}], "parametersCreated": ["d4"]}
+005 05:56:30 doc.read {"detail": "full"}
+     -> ok {}
+006 05:56:45 doc.apply label='Cavity, M3 bosses and USB-C cutout' ops=['sketch.create', 'feature.add:extrude', 'sketch.create', 'feature.add:extrude', 'sketch.create', 'feature.add:extrude', 'sketch.create', 'feature.add:extrude']
+     -> ok {"created": [{"alias": "s_cav", "id": "f3", "type": "sketch"}, {"id": "f4", "type": "extrude"}, {"alias": "s_boss", "id": "f5", "type": "sketch"}, {"id": "f6", "type": "extrude"}, {"alias": "s_hole", "id": "f7", "type": "sketch"}, {"id": "f8", "type": "extrude"}, {"alias": "s_usb", "id": "f9", "type": "sketch"}, {"id": "f10", "type": "extrude"}], "parametersCreated": ["d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15", "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24", "d25", "d26", "d27", "d28", "d29"], "sketches": [{"id": "f3", "dof": 0, "overDefined": []}, {"…
+007 05:56:49 geom.measure {}
+     -> ok {}
+008 05:56:55 doc.apply label='Lid plate' ops=['sketch.create', 'feature.add:extrude']
+     -> ok {"created": [{"alias": "s_lid", "id": "f11", "type": "sketch"}, {"id": "f12", "type": "extrude"}], "parametersCreated": ["d30", "d31", "d32", "d33"], "sketches": [{"id": "f11", "dof": 0, "overDefined": []}]}
+009 05:57:01 doc.apply label='Lid fillets and lip' ops=['feature.add:fillet', 'sketch.create', 'feature.add:extrude']
+     -> ok {"created": [{"id": "f13", "type": "fillet"}, {"alias": "s_lip", "id": "f14", "type": "sketch"}, {"id": "f15", "type": "extrude"}], "parametersCreated": ["d34", "d35", "d36", "d37", "d38", "d39", "d40", "d41"], "sketches": [{"id": "f14", "dof": 0, "overDefined": []}]}
+010 05:57:04 geom.measure {"bodies": ["body4"], "checks": true}
+     -> ok {}
+011 05:57:06 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+012 05:57:08 approval.wait {"id": "a1-453y3t"}
+     -> ok {}
+013 05:57:26 sketch.read {"id": "f9"}
+     -> ok {}
+014 05:57:30 doc.apply label='8 mm taller; USB-C cutout 10 mm off-centre' ops=['param.set', 'param.set', 'param.set', 'sketch.edit:f9']
+     -> ok {"parametersCreated": ["extra_h", "usb_y_off", "d42"], "sketches": [{"id": "f9", "dof": 0, "overDefined": []}]}
+015 05:57:34 geom.measure {"bodies": ["body2"], "checks": true}
+     -> ok {}
+016 05:57:35 geom.query {"items": [{"body": "body2", "kind": "face", "sel": {"by": "normal", "dir": [0, 1, 0]}, "where": {}}]}
+     -> ok {}
+017 05:57:37 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+018 05:57:40 approval.wait {"id": "a2-9z8ct3"}
+     -> ok {}

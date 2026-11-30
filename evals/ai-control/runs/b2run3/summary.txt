@@ -1,0 +1,83 @@
+# b2run3: 24 broker calls
+## the model's words (in order)
+[say] Base shelled; checking it, then adding the bosses.
+[say] Bosses joined and cut tools verified; now cutting the pilot holes and USB-C opening.
+[say] Both bodies are valid and watertight, and the volumes match the hand calculations. Saving now.
+[say] I built the enclosure and the lid and saved them to `/tmp/w2eval/runs/b2run3/enclosure.sindri`. Both bodies came out valid and watertight, and their volumes match what I worked out by hand.
+
+**Base (body1)**, 66 × 46 × 26.1 mm outside:
+- **Walls and floor:** 2 mm thick, made by hollowing a block and leaving the top open. The inside is 62 × 42 mm, which gives the board 1 mm clearance on every side.
+- **Fillets:** 1 mm on the four outer vertical edges.
+- **Screw bosses:** four, 6 mm across and 5 mm tall, at ±27, ±17 mm from the centre. That puts them on the board's mounting holes, 3 mm in from each corner. The board sits with its underside at z = 7 and its top face at z = 8.6.
+- **Screw holes:** 2.5 mm pilot holes, 4.5 mm deep, sized for M3 self-tapping screws. They are blind, so the floor stays closed.
+- **USB-C cutout:** 9 × 3.5 mm through the +X short wall, centred side to side. Its centre is at z = 13.6, which is 5 mm above the board's top face.
+- **Height:** there is 1 mm of headroom above the 15 mm components, so the bottom of the lid's lip stays clear of them.
+
+**Lid (body5)**, placed 10 mm beside the base with the lip facing up, ready to print:
+- **Plate:** 66 × 46 × 2 mm, with the same 1 mm corner fillets.
+- **Lip:** 61.6 × 41.6 mm outside, which leaves 0.2 mm clearance per side inside the 62 × 42 opening. It goes 1.5 mm deep, and I made its wall 1.5 mm thick.
+
+**Parameters you can change:** `pcb_l`, `pcb_w`, `pcb_t`, `comp_h`, `wall`, `clr`, `standoff`, `top_gap`, `boss_d`, `hole_d`, `hole_inset`, `lid_t`, `lip_h`, `lip_wall`, `lip_clr`, `usb_w`, `usb_h`, `usb_off`, `fillet_r` and `lid_gap`. The overall sizes are worked out from these (`in_l`, `in_w`, `out_l`, `out_w`, `pcb_top_z`, `box_h`).
+
+**Things I chose that you didn't specify:**
+- **Extra parameters:** SindriCAD also added its own `d1`…`d40` when I typed formulas into the shape fields. They just pass the named parameters through, so change the named ones rather than the `d` ones.
+- **Boss height (5 mm
+[result] success turns=20 cost=0.5614708000000002
+[say] Rim now at z = 34.1 (was 26.1) and the cutout centred at y = −10, still at z = 13.6. Saving.
+[say] The base is now 8 mm taller and the USB-C cutout has moved 10 mm along its wall. The model rebuilt without errors, I checked both changes on the finished part, and the document is saved.
+
+- **Height:** the base is now 34.1 mm tall, up from 26.1. The new `extra_h = 8` parameter adds the height, so you can adjust or undo it there. The board, bosses and lid are unchanged, so the extra space is all above the components.
+- **USB-C cutout:** its centre moved from y = 0 to y = −10, set by the new `usb_y` parameter. Its height didn't change: the centre is still 5 mm above the board's top face. It still goes cleanly through the wall and doesn't touch the nearby screw boss.
+
+I took "left" to mean the left side when you look at the USB wall from outside. If you meant the other direction, set `usb_y = 10`.
+[result] success turns=5 cost=0.6901846000000003
+
+## calls
+000 05:58:52 agent.tools {}
+     -> ok {}
+001 05:58:54 sindri.schema {}
+     -> ok {}
+002 05:58:54 doc.read {"detail": "full"}
+     -> ok {}
+003 05:59:24 doc.apply label='Enclosure parameters and shelled base' ops=['param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'feature.add:box', 'feature.add:fillet', 'feature.add:shell']
+     -> REFUSED unknownBody: ops[27].feature.edges[0].body: there is no body "body1" in the model as built now (a body this batch makes gets its id from the build after it, so reference its faces in a second doc_apply)
+004 05:59:34 doc.apply label='Enclosure parameters and base block' ops=['param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'param.set', 'feature.add:box']
+     -> ok {"created": [{"alias": "base", "id": "f1", "type": "box"}], "parametersCreated": ["pcb_l", "pcb_w", "pcb_t", "comp_h", "wall", "clr", "standoff", "top_gap", "boss_d", "hole_d", "hole_inset", "lid_t", "lip_h", "lip_wall", "lip_clr", "usb_w", "usb_h", "usb_off", "fillet_r", "in_l", "in_w", "out_l", "out_w", "pcb_top_z", "box_h", "lid_gap", "d1", "d2", "d3"]}
+005 05:59:37 doc.apply label='Fillet outer vertical edges' ops=['feature.add:fillet']
+     -> ok {"created": [{"id": "f2", "type": "fillet"}], "parametersCreated": ["d4"]}
+006 05:59:40 doc.apply label='Shell base, open top' ops=['feature.add:shell']
+     -> ok {"created": [{"id": "f3", "type": "shell"}], "parametersCreated": ["d5"]}
+007 05:59:43 geom.measure {}
+     -> ok {}
+008 05:59:47 doc.apply label='Screw bosses' ops=['feature.add:cylinder', 'feature.add:patternRect']
+     -> ok {"created": [{"id": "f4", "type": "cylinder"}, {"id": "f5", "type": "patternRect"}], "parametersCreated": ["d6", "d7", "d8", "d9", "d10", "d11", "d12"]}
+009 05:59:49 geom.measure {"bodies": ["body2"]}
+     -> ok {}
+010 05:59:54 doc.apply label='Place bosses on floor' ops=['feature.set:f4']
+     -> ok {"notes": ["f4.height is driven by parameter d6; the change went to d6, so everything else d6 drives follows", "f4.z is driven by parameter d8; the change went to d8, so everything else d8 drives follows"]}
+011 06:00:00 doc.apply label='Join bosses, add pilot holes and USB-C cutout tools' ops=['feature.add:combine', 'feature.add:cylinder', 'feature.add:patternRect', 'feature.add:box']
+     -> ok {"created": [{"id": "f6", "type": "combine"}, {"id": "f7", "type": "cylinder"}, {"id": "f8", "type": "patternRect"}, {"id": "f9", "type": "box"}], "parametersCreated": ["d13", "d14", "d15", "d16", "d17", "d18", "d19", "d20", "d21", "d22", "d23", "d24"]}
+012 06:00:02 geom.measure {"bodies": ["body3", "body4"]}
+     -> ok {}
+013 06:00:06 doc.apply label='Cut pilot holes and USB-C opening' ops=['feature.add:combine']
+     -> ok {"created": [{"id": "f10", "type": "combine"}]}
+014 06:00:13 doc.apply label='Lid plate' ops=['feature.add:box']
+     -> ok {"created": [{"id": "f11", "type": "box"}], "parametersCreated": ["d25", "d26", "d27", "d28", "d29"]}
+015 06:00:17 doc.apply label='Lid: fillet corners, add lip' ops=['feature.add:fillet', 'feature.add:box', 'feature.add:box']
+     -> ok {"created": [{"id": "f12", "type": "fillet"}, {"id": "f13", "type": "box"}, {"id": "f14", "type": "box"}], "parametersCreated": ["d30", "d31", "d32", "d33", "d34", "d35", "d36", "d37", "d38", "d39", "d40"]}
+016 06:00:20 doc.apply label='Lid: hollow lip and join to plate' ops=['feature.add:combine', 'feature.add:combine']
+     -> ok {"created": [{"id": "f15", "type": "combine"}, {"id": "f16", "type": "combine"}]}
+017 06:00:23 geom.measure {"checks": true}
+     -> ok {}
+018 06:00:26 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+019 06:00:30 approval.wait {"id": "a1-cdwemy"}
+     -> ok {}
+020 06:00:52 doc.apply label='Base 8 mm taller; USB-C cutout 10 mm to the left' ops=['param.set', 'param.set', 'param.set', 'feature.set:f9']
+     -> ok {"parametersCreated": ["extra_h", "usb_y", "d41"]}
+021 06:00:55 geom.query {"items": [{"body": "body1", "kind": "face", "sel": {"by": "normal", "dir": [0, 1, 0]}, "where": {}}, {"body": "body1", "kind": "face", "sel": {"by": "normal", "dir": [0, 0, 1]}}]}
+     -> ok {}
+022 06:00:57 doc.save {}
+     -> REFUSED approvalRequired: this needs the user's approval; they have been asked on screen
+023 06:01:00 approval.wait {"id": "a2-hsw77s"}
+     -> ok {}

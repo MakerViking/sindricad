@@ -1,0 +1,101 @@
+{
+ "build": {
+  "start": "2026-11-30T06:02:12.823Z",
+  "savesBefore": 0,
+  "end": "2026-11-30T06:03:50.840Z",
+  "seconds": 98.0,
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 15,
+  "total_cost_usd": 0.5307584000000001,
+  "duration_ms": 97724,
+  "usage": {
+   "input_tokens": 28,
+   "cache_creation_input_tokens": 29098,
+   "cache_read_input_tokens": 648512,
+   "output_tokens": 8408,
+   "output_tokens_details": {
+    "thinking_tokens": 2845
+   },
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 29098,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "global",
+   "iterations": [
+    {
+     "input_tokens": 2,
+     "output_tokens": 980,
+     "cache_read_input_tokens": 57176,
+     "cache_creation_input_tokens": 90,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 90
+     },
+     "type": "message"
+    }
+   ],
+   "speed": "standard",
+   "fallback_credit": null
+  },
+  "final": "The enclosure is built and saved to `/tmp/w2eval/runs/b2run4/enclosure.sindri`. Both bodies are valid and watertight, and their volumes match a hand calculation (16 218 mm\u00b3 for the base, 6 972 mm\u00b3 for the lid).\n\n**Base (body1)**\n- Inside: 62 \u00d7 42 mm (board plus 1 mm clearance all round). Outside: 66 \u00d7 46 \u00d7 24.6 mm, with 2 mm walls and a 2 mm floor.\n- 1 mm fillets on the four outer vertical edges.\n- Four \u00d86 mm bosses at \u00b127, \u00b117 (3 mm in from the board corners). They're 5 mm tall, so the board's underside sits at z = 7 and its top face at z = 8.6.\n- \u00d82.5 mm blind holes, 5 mm deep, in the bosses.\n- USB-C cutout, 9 \u00d7 3.5 mm, through the +X short wall. It's centred across the wall, with its centre at z = 13.6 (5 mm above the board's top face).\n- The total height leaves room for 15 mm components plus 1 mm below the lid.\n\n**Lid (body12)**\n- A 66 \u00d7 46 \u00d7 2 mm plate with the same 1 mm corner fillets. It sits 10 mm beside the base, with the lip facing up so it prints flat.\n- The lip is 61.6 \u00d7 41.6 mm on the outside, which gives 0.2 mm clearance per side inside the walls. Its walls are 1.5 mm thick and it's 3 mm tall.\n\n**Parameters:** Every dimension comes from named parameters, starting with `pcb_l`, `pcb_w`, `pcb_t`, `comp_h`, `wall` and `clr`. The rest: `top_clr`, `boss_h`, `boss_d`, `hole_d`, `hole_inset`, `fillet_r`, `lid_t`, `lip_t`, `lip_h`, `lip_clr`, `usb_w`, `usb_h`, `usb_z` and `lid_gap`. The calculated sizes are `in_l`, `in_w`, `out_l`, `out_w`, `pcb_z` and `base_h`, and each has a comment saying what it is. SindriCAD also added automatic link parameters (`d1`\u2026`d65`) that tie each feature to those expressions. Change the named ones, not the `d` ones.\n\n**Values you didn't specify, which I chose:**\n- Boss height 5 mm and boss diameter 6 mm.\n- Holes at \u00d82.5 mm, sized for self-tapping M3 screws. Set `hole_d` = 3.2 if you'd rather use clearance holes with nuts.\n- 1 mm gap between the top of the components and the lid, and a 3 mm lip height.\n- The lid has no screw holes, so it stays on by friction from the lip.",
+  "saves": [
+   "01.json"
+  ]
+ },
+ "change": {
+  "start": "2026-11-30T06:03:50.860Z",
+  "savesBefore": 1,
+  "end": "2026-11-30T06:04:17.304Z",
+  "seconds": 26.4,
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 5,
+  "total_cost_usd": 0.6433522,
+  "duration_ms": 26438,
+  "usage": {
+   "input_tokens": 12,
+   "cache_creation_input_tokens": 3142,
+   "cache_read_input_tokens": 295249,
+   "output_tokens": 1418,
+   "output_tokens_details": {
+    "thinking_tokens": 653
+   },
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 3142,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "global",
+   "iterations": [
+    {
+     "input_tokens": 2,
+     "output_tokens": 293,
+     "cache_read_input_tokens": 60319,
+     "cache_creation_input_tokens": 89,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 89
+     },
+     "type": "message"
+    }
+   ],
+   "speed": "standard",
+   "fallback_credit": null
+  },
+  "final": "I made both changes and saved the document. The base is still valid and watertight.\n\n- **8 mm taller:** I added a parameter `extra_h` = 8 to the base height, so the base is now 32.6 mm tall instead of 24.6 mm. The floor and board position stay where they were, so the extra 8 mm is all headroom above the components. The lid hasn't changed and still fits.\n- **USB-C moved 10 mm:** I added a parameter `usb_y` = \u221210, so the cutout's centre is now 10 mm off-centre along the short wall. Its height is unchanged, still 5 mm above the board's top face.\n\nI read \"left\" as your left when you face that short wall from outside, which is the \u2212Y direction. If you meant the other way, set `usb_y` = 10. The cutout can't move toward the opposite short end without leaving its wall, so I took \"toward the left side\" to mean along the wall.",
+  "saves": [
+   "02.json"
+  ]
+ },
+ "exit": 0
+}

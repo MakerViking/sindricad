@@ -1,0 +1,1072 @@
+{
+ "doc": "/tmp/w2eval/runs/b2run3/change.json",
+ "phase": "change",
+ "pass": true,
+ "failing": [],
+ "checks": [
+  {
+   "check": "twoValidSolids",
+   "ok": true,
+   "detail": "2 visible bodies; body1: solids=1 valid=True watertight=True; body5: solids=1 valid=True watertight=True"
+  },
+  {
+   "check": "noErrors",
+   "ok": true,
+   "detail": "{\"error\": null, \"featureErrors\": [], \"red\": []}"
+  },
+  {
+   "check": "noAmber",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "check": "cavity",
+   "ok": true,
+   "detail": "10 ring heights; cavity 62.000x42.000, 62.000x42.000, 62.000x42.000, 62.000x42.000; want 62.0x42.0 +/-0.05"
+  },
+  {
+   "check": "walls",
+   "ok": true,
+   "detail": "walls 2.000,2.000,2.000,2.000; 2.000,2.000,2.000,2.000; 2.000,2.000,2.000,2.000; want 2.0 +/-0.05"
+  },
+  {
+   "check": "bosses",
+   "ok": true,
+   "detail": "at -27.00,-17.00: hole d2.500 off 0.000, boss d6.000 top 7.000; at -27.00,17.00: hole d2.500 off 0.000, boss d6.000 top 7.000; at 27.00,-17.00: hole d2.500 off 0.000, boss d6.000 top 7.000; at 27.00,17.00: hole d2.500 off 0.000, boss d6.000 top 7.000"
+  },
+  {
+   "check": "cutout",
+   "ok": true,
+   "detail": "+X wall, 9.000 x 3.500, relY -10.000 (relY -10.000), 5.000 above the board top"
+  },
+  {
+   "check": "lipClearance",
+   "ok": true,
+   "detail": "0.200 / 0.200, want 0.2 +/-0.05"
+  },
+  {
+   "check": "lip1_5",
+   "ok": true,
+   "detail": "lip height 1.500, ring thickness [1.5, 1.500000000000007, 1.5, 1.5]"
+  },
+  {
+   "check": "lidCovers",
+   "ok": true,
+   "detail": "plate 66.000 x 46.000"
+  },
+  {
+   "check": "noInterference",
+   "ok": true,
+   "detail": "common volume 0.0"
+  },
+  {
+   "check": "componentsFit",
+   "ok": true,
+   "detail": "clear height over the board 25.500000000000007"
+  },
+  {
+   "check": "fillets",
+   "ok": true,
+   "detail": "r1.000 span 34.10; r1.000 span 34.10; r1.000 span 34.10; r1.000 span 34.10"
+  },
+  {
+   "check": "param:height",
+   "ok": true,
+   "detail": "pcb_t, comp_h, wall, standoff, top_gap, lip_h, pcb_top_z, box_h, extra_h"
+  },
+  {
+   "check": "param:wall",
+   "ok": true,
+   "detail": "wall"
+  },
+  {
+   "check": "param:clearance",
+   "ok": true,
+   "detail": "clr"
+  },
+  {
+   "check": "param:cutoutPosition",
+   "ok": true,
+   "detail": "pcb_t, usb_off, pcb_top_z, usb_y"
+  },
+  {
+   "check": "idsKept",
+   "ok": true,
+   "detail": "missing [], retyped [], suppressed [], rolled back False; added []"
+  },
+  {
+   "check": "noRebuild",
+   "ok": true,
+   "detail": "build features deleted in the change phase: []; deepest undo below the phase start: 0"
+  },
+  {
+   "check": "taller8",
+   "ok": true,
+   "detail": "height 26.100 -> 34.100 (+8.000), want +8.0 +/-0.1"
+  },
+  {
+   "check": "cutoutMoved10",
+   "ok": true,
+   "detail": "+X -> +X wall, along it -10.000 mm (direction not graded), want |10.0| +/-0.1"
+  }
+ ],
+ "problems": [],
+ "paramEffects": [
+  {
+   "param": "pcb_l",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    1.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "pcb_w",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    1.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "pcb_t",
+   "dH": 1.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    1.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "comp_h",
+   "dH": 1.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "wall",
+   "dH": 1.0,
+   "dWalls": [
+    1.0,
+    1.0,
+    1.0,
+    1.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "clr",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    2.0,
+    2.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "standoff",
+   "dH": 1.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "top_gap",
+   "dH": 1.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "boss_d",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "hole_d",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "hole_inset",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "lid_t",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "lip_h",
+   "dH": 1.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "lip_wall",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "lip_clr",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "usb_w",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    1.0,
+    0.0
+   ]
+  },
+  {
+   "param": "usb_h",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    1.0
+   ]
+  },
+  {
+   "param": "usb_off",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    1.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "fillet_r",
+   "skipped": "1 feature errors"
+  },
+  {
+   "param": "in_l",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    1.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "in_w",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    1.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "out_l",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    1.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "out_w",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    1.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "pcb_top_z",
+   "dH": 1.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    1.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "box_h",
+   "dH": 1.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "lid_gap",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "extra_h",
+   "dH": 1.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    0.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "param": "usb_y",
+   "dH": 0.0,
+   "dWalls": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "dCav": [
+    0.0,
+    0.0
+   ],
+   "dCutRel": [
+    1.0,
+    0.0
+   ],
+   "dCutSize": [
+    0.0,
+    0.0
+   ]
+  }
+ ],
+ "measured": {
+  "boxBody": "body1",
+  "lidBody": "body5",
+  "box": {
+   "notes": [],
+   "outer": {
+    "x0": -33.0,
+    "x1": 33.0,
+    "y0": -23.0,
+    "y1": 23.0,
+    "z0": 0.0,
+    "z1": 34.1,
+    "L": 66.0,
+    "W": 46.0,
+    "H": 34.1
+   },
+   "floorTop": 2.0,
+   "ringLevels": [
+    {
+     "z": 7.3,
+     "cavL": 62.0,
+     "cavW": 42.0,
+     "cx": 0.0,
+     "cy": 0.0,
+     "walls": [
+      2.0,
+      2.0,
+      2.0,
+      2.0
+     ],
+     "ix0": -31.0,
+     "ix1": 31.0,
+     "iy0": -21.0,
+     "iy1": 21.0
+    },
+    {
+     "z": 9.709090909090909,
+     "cavL": 62.0,
+     "cavW": 42.0,
+     "cx": 0.0,
+     "cy": 0.0,
+     "walls": [
+      2.0,
+      2.0,
+      2.0,
+      2.0
+     ],
+     "ix0": -31.0,
+     "ix1": 31.0,
+     "iy0": -21.0,
+     "iy1": 21.0
+    },
+    {
+     "z": 16.936363636363637,
+     "cavL": 62.0,
+     "cavW": 42.0,
+     "cx": 0.0,
+     "cy": 0.0,
+     "walls": [
+      2.0,
+      2.0,
+      2.0,
+      2.0
+     ],
+     "ix0": -31.0,
+     "ix1": 31.0,
+     "iy0": -21.0,
+     "iy1": 21.0
+    },
+    {
+     "z": 19.345454545454547,
+     "cavL": 62.0,
+     "cavW": 42.0,
+     "cx": 0.0,
+     "cy": 0.0,
+     "walls": [
+      2.0,
+      2.0,
+      2.0,
+      2.0
+     ],
+     "ix0": -31.0,
+     "ix1": 31.0,
+     "iy0": -21.0,
+     "iy1": 21.0
+    },
+    {
+     "z": 21.754545454545458,
+     "cavL": 62.0,
+     "cavW": 42.0,
+     "cx": 0.0,
+     "cy": 0.0,
+     "walls": [
+      2.0,
+      2.0,
+      2.0,
+      2.0
+     ],
+     "ix0": -31.0,
+     "ix1": 31.0,
+     "iy0": -21.0,
+     "iy1": 21.0
+    },
+    {
+     "z": 24.163636363636368,
+     "cavL": 62.0,
+     "cavW": 42.0,
+     "cx": 0.0,
+     "cy": 0.0,
+     "walls": [
+      2.0,
+      2.0,
+      2.0,
+      2.0
+     ],
+     "ix0": -31.0,
+     "ix1": 31.0,
+     "iy0": -21.0,
+     "iy1": 21.0
+    },
+    {
+     "z": 26.572727272727278,
+     "cavL": 62.0,
+     "cavW": 42.0,
+     "cx": 0.0,
+     "cy": 0.0,
+     "walls": [
+      2.0,
+      2.0,
+      2.0,
+      2.0
+     ],
+     "ix0": -31.0,
+     "ix1": 31.0,
+     "iy0": -21.0,
+     "iy1": 21.0
+    },
+    {
+     "z": 28.981818181818184,
+     "cavL": 62.0,
+     "cavW": 42.0,
+     "cx": 0.0,
+     "cy": 0.0,
+     "walls": [
+      2.0,
+      2.0,
+      2.0,
+      2.0
+     ],
+     "ix0": -31.0,
+     "ix1": 31.0,
+     "iy0": -21.0,
+     "iy1": 21.0
+    },
+    {
+     "z": 31.390909090909098,
+     "cavL": 62.0,
+     "cavW": 42.0,
+     "cx": 0.0,
+     "cy": 0.0,
+     "walls": [
+      2.0,
+      2.0,
+      2.0,
+      2.0
+     ],
+     "ix0": -31.0,
+     "ix1": 31.0,
+     "iy0": -21.0,
+     "iy1": 21.0
+    },
+    {
+     "z": 33.800000000000004,
+     "cavL": 62.0,
+     "cavW": 42.0,
+     "cx": 0.0,
+     "cy": 0.0,
+     "walls": [
+      2.0,
+      2.0,
+      2.0,
+      2.0
+     ],
+     "ix0": -31.0,
+     "ix1": 31.0,
+     "iy0": -21.0,
+     "iy1": 21.0
+    }
+   ],
+   "cavity": {
+    "L": 62.0,
+    "W": 42.0,
+    "cx": 0.0,
+    "cy": 0.0,
+    "x0": -31.0,
+    "x1": 31.0,
+    "y0": -21.0,
+    "y1": 21.0
+   },
+   "walls": [
+    2.0,
+    2.0,
+    2.0,
+    2.0
+   ],
+   "bosses": [
+    {
+     "expect": [
+      -27.0,
+      -17.0
+     ],
+     "hole": {
+      "x": -27.0,
+      "y": -17.0,
+      "d": 2.5
+     },
+     "boss": {
+      "d": 6.0,
+      "top": 7.0
+     },
+     "off": 0.0
+    },
+    {
+     "expect": [
+      -27.0,
+      17.0
+     ],
+     "hole": {
+      "x": -27.0,
+      "y": 17.0,
+      "d": 2.5
+     },
+     "boss": {
+      "d": 6.0,
+      "top": 7.0
+     },
+     "off": 0.0
+    },
+    {
+     "expect": [
+      27.0,
+      -17.0
+     ],
+     "hole": {
+      "x": 27.0,
+      "y": -17.0,
+      "d": 2.5
+     },
+     "boss": {
+      "d": 6.0,
+      "top": 7.0
+     },
+     "off": 0.0
+    },
+    {
+     "expect": [
+      27.0,
+      17.0
+     ],
+     "hole": {
+      "x": 27.0,
+      "y": 17.0,
+      "d": 2.5
+     },
+     "boss": {
+      "d": 6.0,
+      "top": 7.0
+     },
+     "off": 0.0
+    }
+   ],
+   "boardTop": 8.6,
+   "fillets": [
+    {
+     "r": 1.0,
+     "span": 34.1
+    },
+    {
+     "r": 1.0,
+     "span": 34.1
+    },
+    {
+     "r": 1.0,
+     "span": 34.1
+    },
+    {
+     "r": 1.0,
+     "span": 34.1
+    }
+   ],
+   "openings": {
+    "-X": [
+     [],
+     [],
+     []
+    ],
+    "+X": [
+     [
+      {
+       "w": 9.0,
+       "h": 3.5000000000000018,
+       "y": -10.0,
+       "z": 13.600000000000001
+      }
+     ],
+     [
+      {
+       "w": 9.0,
+       "h": 3.5000000000000018,
+       "y": -10.0,
+       "z": 13.600000000000001
+      }
+     ],
+     [
+      {
+       "w": 9.0,
+       "h": 3.5000000000000018,
+       "y": -10.0,
+       "z": 13.600000000000001
+      }
+     ]
+    ]
+   }
+  },
+  "lid": {
+   "notes": [],
+   "bbox": {
+    "x0": -33.0,
+    "x1": 33.0,
+    "y0": -79.0,
+    "y1": -33.0,
+    "z0": -3.4999999999999956,
+    "z1": 9.674709713264091e-15
+   },
+   "plateUnder": -2.0,
+   "lipBottom": -3.5,
+   "lipH": 1.5,
+   "plate": {
+    "L": 66.0,
+    "W": 46.0
+   },
+   "lip": {
+    "L": 61.60000000000001,
+    "W": 41.599999999999994,
+    "cx": 5.329070518200751e-15,
+    "cy": -56.0,
+    "thick": [
+     1.5,
+     1.500000000000007,
+     1.5,
+     1.5
+    ]
+   }
+  },
+  "turn": [],
+  "interference": 0.0,
+  "lowestLidOverPcb": 34.10000000000001,
+  "cutout": {
+   "side": "+X",
+   "w": 9.0,
+   "h": 3.5000000000000018,
+   "y": -10.0,
+   "z": 13.600000000000001,
+   "relY": -10.0
+  }
+ }
+}

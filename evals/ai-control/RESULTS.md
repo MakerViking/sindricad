@@ -115,13 +115,43 @@ checker's measurements. The saved file was compared with the live document at ea
   `newDiagnostics` (the old feature with that id had the same one), so the agent was told nothing.
   Seen once while building the controls, not in a run.
 
+## Batch 2: the same protocol on the fixed tree (labelled, NOT a replacement)
+
+The fix for the wall-face anchor tie landed after the batch above (ec6ce22, sidecar + test only; the
+selector-survival v2_rate was 0.990909, i.e. 218/220, before and after). The lead had asked for the runs
+on the fixed tree. So a second batch, `b2run1`..`b2run5`, ran on fa330c0 with the same harness, prompt,
+model, cap and checker. It ran from a clean detached worktree (`../ai-w2-evalrun`), because another
+session was editing `ai-w2` live and vite serves the working tree. Batch 1 above stays the pre-registered
+result.
+
+| run | build | change | build: calls / turns / min / USD | change: calls / turns / min / USD | refusals by code | approvals |
+|---|---|---|---|---|---|---|
+| b2run1 | PASS | PASS | 14 / 14 / 1.5 / 0.48 | 5 / 6 / 0.4 / 0.13 | approvalRequired 2 | 2 |
+| b2run2 | PASS | PASS | 13 / 13 / 1.5 / 0.48 | 6 / 7 / 0.4 / 0.14 | approvalRequired 2 | 2 |
+| b2run3 | PASS | PASS | 20 / 20 / 1.8 / 0.56 | 4 / 5 / 0.4 / 0.13 | approvalRequired 2, unknownBody 1 | 2 |
+| b2run4 | PASS | PASS | 15 / 15 / 1.6 / 0.53 | 4 / 5 / 0.4 / 0.11 | approvalRequired 2, unknownBody 1 | 2 |
+| b2run5 | PASS | PASS | 15 / 15 / 1.7 / 0.49 | 4 / 5 / 0.4 / 0.12 | approvalRequired 2, unknownBody 1 | 2 |
+
+**5/5 build, 5/5 change, 0 silent failures.** The hunt was the same as batch 1's. Saved == live in all
+10 phases, and every volume a model quoted matches the checker's (e.g. b2run2 16,649.5 / 6,521.2, then
+20,098.7). The three `unknownBody` refusals were the same model mistake as in batch 1, and each was
+retried right.
+
+**This time two of five sketched.** b2run1 and b2run2 drew their bosses, cavity and lid lip on `XY`
+and the USB cutout on `YZ` (8 sketch.create, 9 extrude, all fully defined, dof 0). They did the change
+with `sketch.edit`, binding the cutout's position dimension (`c2`) to a new parameter. That is the W2
+sketch layer, used cold, building and editing correctly. Still, no model sketched ON A FACE, so neither
+batch had a cold model exercise the fixed case. Only the unit tests and the `ref` control (which now
+passes both phases) cover it.
+
 ## Recommendation
 
-W2 meets decision 15 **as written and pre-registered**: 5/5 build, 5/5 change, suite green, no silent
-failure found. I would not read it as clearance for agent sketch authoring, because no cold model used
-it. Before writes go to a public beta on this evidence, I recommend:
+W2 meets decision 15 **as written and pre-registered**: batch 1 went 5/5 build, 5/5 change, with the
+suite green and no silent failure found. Batch 2, on the fixed tree, went 5/5 and 5/5 again. Two of its
+runs authored and edited sketches cold, and both passed. What is still unshown is a cold model sketching
+on a body face, the path the resolver fix repaired. Before writes go to a public beta, I recommend:
 
-1. Approve and land the `resolve_face_on_plane` fix (users hit it too; the red test is ready).
-2. A second pre-registered batch on a task that needs sketches (a profile no box or cylinder union
-   makes, a cutout sketched on a face), on the fixed tree, same harness and checker approach.
+1. Take ec6ce22 to main on its own (users hit the wall-face amber too).
+2. A pre-registered task that needs a sketch on a face (or a profile no primitive union makes), using
+   the same harness. This batch shows a model will not choose face sketches unless the task needs them.
 3. One launch of the real Tauri shell with the shim (plan 6.5), for the items this harness skips.
