@@ -115,9 +115,13 @@ checker's measurements. The saved file was compared with the live document at ea
   `newDiagnostics` (the old feature with that id had the same one), so the agent was told nothing.
   Seen once while building the controls, not in a run.
 
-## Batch 2: the same protocol on the fixed tree (labelled, NOT a replacement)
+## Enclosure, fixed resolver (b2run1-5; labelled, NOT a replacement, and NOT the sketch-task batch)
 
-The fix for the wall-face anchor tie landed after the batch above (ec6ce22, sidecar + test only; the
+Tree fa330c0: it has the resolver fix (ec6ce22's code) but NOT the stable feature-id fix (1b98b44) or
+the dN schema sentence (8a9cbea), which landed on feat/ai-w2 later. The sketch-requiring batch the lead
+asked for is a separate task (`cam.md`, `PREREG-cam.md`).
+
+The fix for the wall-face anchor tie landed after batch 1 (ec6ce22, sidecar + test only; the
 selector-survival v2_rate was 0.990909, i.e. 218/220, before and after). The lead had asked for the runs
 on the fixed tree. So a second batch, `b2run1`..`b2run5`, ran on fa330c0 with the same harness, prompt,
 model, cap and checker. It ran from a clean detached worktree (`../ai-w2-evalrun`), because another
