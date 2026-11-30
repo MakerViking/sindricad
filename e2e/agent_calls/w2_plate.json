@@ -1,0 +1,1 @@
+{"version": 9, "parameters": {"h": 10}, "paramDefs": {"h": {"expr": "10", "value": 10, "unit": "mm", "target": {"kind": "feature", "feature": "f1", "field": "height"}}}, "features": [{"id": "f1", "type": "box", "length": 60, "width": 40, "height": 10, "x": 0, "y": 0, "z": 5, "onGrid": true}]}

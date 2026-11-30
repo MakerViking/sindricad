@@ -14,7 +14,8 @@
 //   {"step": name, "user": "<js>"}                     (the user's own edit, through the store)
 // Any call step may carry "snapshot": name, which keeps the document as it was
 // BEFORE the step, for a later effect "sameDocAs": name.
-// A string "$var" or "$var.path" anywhere in params is replaced by a capture.
+// A string "$var" or "$var.path" anywhere in params (a value or an object key)
+// is replaced by a capture.
 // Effects (all measured, none trusted from the answer):
 //   unchanged: document bytes, undo depth and generation all as before the step
 //   undoDelta: n                       undo depth moved by n
@@ -52,7 +53,15 @@ const check = (label, ok, extra) => {
   if (!ok) fails++;
 };
 
-const get = (obj, p) => p.split(".").reduce((o, k) => (o == null ? undefined : o[/^\d+$/.test(k) ? Number(k) : k]), obj);
+/** obj at path `p` ("a.0.b"). A key that itself contains a dot (a sketch's
+ *  dimension name, "pocket.width") is found whole before the path is split. */
+const get = (obj, p) => {
+  if (obj == null) return undefined;
+  if (Object.prototype.hasOwnProperty.call(obj, p)) return obj[p];
+  const i = p.indexOf(".");
+  const key = (k) => (/^\d+$/.test(k) ? Number(k) : k);
+  return i < 0 ? obj[key(p)] : get(obj[key(p.slice(0, i))], p.slice(i + 1));
+};
 
 /** Replace "$var" / "$var.path" strings with captured values; {{tmp}} with the scratch dir. */
 function fill(v, vars) {
@@ -65,7 +74,8 @@ function fill(v, vars) {
     return v.replace("{{tmp}}", SCRATCH);
   }
   if (Array.isArray(v)) return v.map((x) => fill(x, vars));
-  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fill(x, vars)]));
+  // a "$var" KEY is filled too: sketch.edit's values are keyed by dimension id
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k.startsWith("$") ? fill(k, vars) : k, fill(x, vars)]));
   return v;
 }
 
