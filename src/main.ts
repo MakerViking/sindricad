@@ -8,8 +8,6 @@ import { ENGINE_DOWN, sidecarDeathMessage, type SidecarDeathPayload } from "./ge
 import { AGENT_WRITES_AVAILABLE, agentState, answer, installAgentBridge, type BridgeDeps } from "./agent/bridge";
 import { tauriAuditSink } from "./agent/audit";
 import { AgentChips } from "./ui/agentChips";
-import { compileAndSolve } from "./sketch/sketchSolve";
-import { resolveRealEntities } from "./sketch/resolve";
 import { buildErrorStatus, featureErrorText } from "./geometry/featureErrorText";
 import { TauriGeometry } from "./geometry/tauriClient";
 import { listen } from "@tauri-apps/api/event";
@@ -341,10 +339,6 @@ const agentDeps: BridgeDeps = {
   files: {
     save: () => saveToCurrentPath(store),
     export: (path, fmt, opts) => exportVisibleTo(store, geometry, path, fmt, opts),
-  },
-  solveSketch: async (f, parameters) => {
-    const r = await compileAndSolve(resolveRealEntities(f, parameters), f.constraints ?? []);
-    return { dof: r.dof, ok: r.ok, conflicts: r.conflicts };
   },
   ...("__TAURI_INTERNALS__" in window ? { audit: tauriAuditSink(), stopBroker: () => invoke<void>("agent_stop") } : {}),
 };

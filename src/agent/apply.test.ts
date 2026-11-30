@@ -82,7 +82,7 @@ function rig(doc: CadDocument, opts: { busy?: boolean; errors?: (d: CadDocument)
     async init() {},
     onStatus() { return () => {}; },
     connected: true,
-    async queryForAgent(_d: CadDocument, items: { kind: string; body?: string; sel: { by: string } }[]) {
+    async queryForAgent(_d: CadDocument, items: { kind: string; body?: string; sel: { by: string; fp?: { centroid?: number[] } }; onFace?: boolean }[]) {
       return {
         ok: true,
         result: {
@@ -91,7 +91,8 @@ function rig(doc: CadDocument, opts: { busy?: boolean; errors?: (d: CadDocument)
             : {
                 index, ok: true,
                 count: it.sel.by === "normal" || it.sel.by === "all" ? 2 : 1,
-                entities: [{ body: it.body ?? "body1", sel: it.sel }],
+                // a point ON the face, when asked: the stand-in takes its centroid
+                entities: [{ body: it.body ?? "body1", sel: it.sel, ...(it.onFace ? { onFace: it.sel.fp?.centroid } : {}) }],
                 diagnostics: r.lossy && it.sel.by === "match" ? [{ kind: "edge", lossy: true, resolved: 1, confidence: 0.2 }] : [],
               }),
         },
@@ -245,7 +246,13 @@ describe("the silent-failure classes are refused by path, with nothing written",
     ["a field the feature does not have", { label: "x", ops: [{ op: "feature.set", id: "f2", fields: { distance: 3 } }] }, "unknownField", "ops[0].fields.distance"],
     ["a feature that does not exist", { label: "x", ops: [{ op: "feature.set", id: "f9", fields: { radius: 3 } }] }, "unknownFeature", "ops[0].id"],
     ["a body that does not exist", { label: "x", ops: [{ op: "feature.add", feature: { type: "move", bodies: ["body7"], dx: 5 } }] }, "unknownBody", "ops[0].feature.bodies"],
-    ["a sketch-based feature", { label: "x", ops: [{ op: "feature.add", feature: { type: "extrude", sketch: "s1", distance: 5 } }] }, "badRequest", "ops[0].feature.type"],
+    // W2 takes extrude and revolve; a sketch-based op still refuses by name
+    // when it is malformed or names what is not there
+    ["an extrude without its profiles", { label: "x", ops: [{ op: "feature.add", feature: { type: "extrude", sketch: "s1", distance: 5 } }] }, "badRequest", "ops[0].feature.profiles"],
+    ["an extrude of a sketch that does not exist", { label: "x", ops: [{ op: "feature.add", feature: { type: "extrude", sketch: "s9", profiles: "all", distance: 5 } }] }, "unknownFeature", "ops[0].feature.sketch"],
+    ["an extrude of a feature that is not a sketch", { label: "x", ops: [{ op: "feature.add", feature: { type: "extrude", sketch: "f1", profiles: "all", distance: 5 } }] }, "badRequest", "ops[0].feature.sketch"],
+    ["a sketch-based feature agents cannot make", { label: "x", ops: [{ op: "feature.add", feature: { type: "loft", sketches: ["s1"] } }] }, "badRequest", "ops[0].feature.type"],
+    ["a sketch with nothing in it", { label: "x", ops: [{ op: "sketch.create", on: "XY", entities: [] }] }, "badRequest", "ops[0].entities"],
     ["a missing label", { ops: [{ op: "param.set", name: "a", expr: 1 }] }, "badRequest", "label"],
     ["a count that is not whole", { label: "x", ops: [{ op: "feature.add", feature: { type: "patternRect", countX: 2.5, countY: 1, spacingX: 10, spacingY: 10 } }] }, "badRequest", "ops[0].feature.countX"],
     ["a new parameter with an auto name", { label: "x", ops: [{ op: "param.set", name: "d7", expr: 1 }] }, "badName", "ops[0].name"],
@@ -841,15 +848,21 @@ describe("what the cold agent found (run 4)", () => {
     expect((done as { result: { notes: string[] } }).result.notes.join(" ")).toContain("no longer follows a parameter");
   });
 
-  it("a plane from a face is placed, not tied to a face reference it cannot follow", async () => {
+  // W1 placed a plane from a face and did not tie it (the anchor needs a
+  // point ON the face, which a by:"match" reference does not carry). W2 asks
+  // the sidecar for one, so the plane follows its face the way a click's does.
+  it("a plane from a face follows the face, anchored at a point the sidecar found ON it", async () => {
     const r = rig(humanDoc());
     await settle();
     await issue(r);
     const res = await ok(r, [{ op: "feature.add", feature: { type: "datumPlane", from: { face: { body: "body1", sel: { kind: "face", by: "match", fp: FP_TOP } } }, offset: 5 } }]);
     expect(code(res)).toBe("ok");
-    const dp = r.store.document.features.at(-1) as { face?: unknown; plane: { origin: number[] } };
-    expect(dp.face).toBeUndefined();
+    const dp = r.store.document.features.at(-1) as { face?: unknown; offset: number; plane: { origin: number[]; normal: number[] } };
+    // the face's own plane, with the offset on top (Offset Plane's shape)
+    expect(dp.face).toEqual({ kind: "face", by: "nearest", point: FP_TOP.centroid, body: "body1" });
     expect(dp.plane.origin[2]).toBeCloseTo(20);
+    expect(dp.plane.normal).toEqual([0, 0, 1]);
+    expect(dp.offset).toBe(5);
   });
 
   it("build_status says building straight after a wait:none edit, before its build has begun", async () => {

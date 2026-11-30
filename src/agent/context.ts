@@ -1,9 +1,10 @@
 // i18n-ignore-file the refusal messages here are read by an agent over MCP; what the user reads goes through t()
 /** What a batch's ops share while they run against one draft document. */
 
-import type { CadDocument, Feature } from "../types";
+import type { CadDocument, Feature, PlaneDef, Vec3 } from "../types";
 import type { AgentSession } from "./session";
 import type { IssuedRefs, UsedRef } from "./refs";
+import type { SketchReport, SketchSolver } from "./sketch";
 import { refuse } from "./result";
 import { FEATURE_META } from "../ui/featureMeta";
 import { t } from "../i18n";
@@ -38,10 +39,48 @@ export interface OpContext {
   /** Things the agent should know about what an op did beyond what it asked
    *  (a field change that went to the parameter driving it). */
   notes: string[];
+  // --- sketches (W2) ---
+  /** A point ON each planar face a sketch or a plane is put on, keyed by the
+   *  JSON path of its reference (`ops[0].on.face`): what the stored face
+   *  anchor follows, resolved by the sidecar before the batch runs. */
+  facePoints: ReadonlyMap<string, FacePoint>;
+  /** Bodies hidden right now: a new extrude or revolve leaves them alone, as
+   *  the tools stamp it. */
+  hiddenBodies: readonly string[];
+  /** Where face-anchored sketches and planes sit after the last build. */
+  planes: Readonly<Record<string, PlaneDef>> | undefined;
+  /** The sketch open in the editor, which nothing may change. */
+  openSketchId: string | null;
+  solve: SketchSolver;
+  /** Per sketch: entity alias -> entity id, for this call. */
+  entityAliases: Map<string, Map<string, string>>;
+  /** Per sketch: dimension name (an `as`, or "<entity>.width") -> constraint id. */
+  dimAliases: Map<string, Map<string, string>>;
+  /** Per sketch: how many entities and constraints this call added (the caps). */
+  added: Map<string, { entities: number; constraints: number }>;
+  sketches: SketchReport[];
 }
 
-export function newContext(base: Pick<OpContext, "client" | "session" | "issued" | "bodies" | "madeBy">): OpContext {
+/** A planar face, resolved for anchoring: a point on it, its normal, its body. */
+export interface FacePoint {
+  point: Vec3;
+  normal: Vec3;
+  body: string;
+}
+
+type ContextBase = Pick<OpContext, "client" | "session" | "issued" | "bodies" | "madeBy" | "solve">
+  & Partial<Pick<OpContext, "facePoints" | "hiddenBodies" | "planes" | "openSketchId">>;
+
+export function newContext(base: ContextBase): OpContext {
   return {
+    facePoints: new Map(),
+    hiddenBodies: [],
+    planes: undefined,
+    openSketchId: null,
+    entityAliases: new Map(),
+    dimAliases: new Map(),
+    added: new Map(),
+    sketches: [],
     ...base,
     aliases: new Map(),
     used: [],

@@ -28,10 +28,11 @@ import type { GeometryBackend } from "../geometry/client";
 import type { CadDocument, ExportFormat, FeatureError, ResolveDiag } from "../types";
 import { envelope } from "./untrusted";
 import { featureErrorText } from "../geometry/featureErrorText";
-import { newContext, type OpContext } from "./context";
+import { newContext, type FacePoint, type OpContext } from "./context";
 import { applyParamOp, type ParamOp } from "./params";
 import { applyFeatureOp, POSITIVE, type FeatureOp } from "./features";
-import { preflight, type IssuedRefs, type Resolved } from "./refs";
+import { applySketchOp, solveAgentSketch, type SketchOp, type SketchSolver } from "./sketch";
+import { preflight, toSelector, type AgentRef, type IssuedRefs, type Resolved } from "./refs";
 import type { AgentSession, Sessions } from "./session";
 import type { Approvals, ApprovalKind } from "./policy";
 import { fail, OpRefusal, refuse, refused, type ToolResult } from "./result";
@@ -65,9 +66,11 @@ export interface WriteDeps {
   /** Bumped by Stop. A batch that sees it move stops before it lands, or is
    *  taken back if it already had. */
   stopEpoch: () => number;
+  /** The sketch solver (the editor's planegcs, headless); tests may pass another. */
+  solve?: SketchSolver;
 }
 
-type Op = ParamOp | FeatureOp;
+type Op = ParamOp | FeatureOp | SketchOp;
 
 export interface ApplyArgs {
   ops: Op[];
@@ -213,13 +216,63 @@ function maybeAsk(deps: WriteDeps, s: AgentSession, kind: ApprovalKind, lines: s
 // --- doc_apply -----------------------------------------------------------------
 
 /** Run every op of a batch on `draft`. Throws OpRefusal on the first refusal. */
-function runOps(deps: WriteDeps, draft: CadDocument, args: ApplyArgs, ctx: OpContext): void {
+async function runOps(deps: WriteDeps, draft: CadDocument, args: ApplyArgs, ctx: OpContext): Promise<void> {
   const isSuppressed = (id: string) => deps.store.isSuppressed(id);
-  args.ops.forEach((o, i) => {
+  for (let i = 0; i < args.ops.length; i++) {
+    const o = args.ops[i]!;
     if (o.op.startsWith("param.")) applyParamOp(draft, o as ParamOp, i, ctx);
+    else if (o.op.startsWith("sketch.")) await applySketchOp(draft, o as SketchOp, i, ctx);
     else applyFeatureOp(draft, o as FeatureOp, i, ctx, isSuppressed);
-  });
+  }
   checkCounts(draft);
+}
+
+/** Every planar face a batch puts a sketch or a construction plane on, with
+ *  a point ON it: what the stored anchor follows the face by
+ *  (geom_select.resolve_face_on_plane reads a point a click would have
+ *  picked; a face's centroid is not one on a ring or an L). Asked of the
+ *  sidecar before the batch runs, since the ops themselves never wait on it.
+ *  Only issued by:"match" references, judged strictly, as the pre-flight does. */
+async function facePoints(deps: WriteDeps, args: ApplyArgs): Promise<Map<string, FacePoint>> {
+  const wanted: { path: string; op: number; ref: AgentRef }[] = [];
+  args.ops.forEach((o, i) => {
+    if (o.op === "sketch.create" && typeof o.on === "object" && "face" in o.on) wanted.push({ path: `ops[${i}].on.face`, op: i, ref: o.on.face });
+    if (o.op === "feature.add" && o.feature.type === "datumPlane") {
+      const from = (o.feature as { from?: unknown }).from;
+      if (from && typeof from === "object" && "face" in from) wanted.push({ path: `ops[${i}].feature.from.face`, op: i, ref: (from as { face: AgentRef }).face });
+    }
+  });
+  const out = new Map<string, FacePoint>();
+  if (!wanted.length) return out;
+  const bodies = new Set((deps.store.buildState.result?.bodies ?? []).map((b) => b.id));
+  const items = wanted.map((w, k) => {
+    const sel = toSelector(w.ref, "face", deps.issued, w.op, w.path, bodies) as { body?: string; kind: string; by: string };
+    if (sel.by !== "match") {
+      refuse("badRequest", `${w.path} must name ONE face: a by:"match" reference from geom_query`, { at: { op: w.op, path: w.path } });
+    }
+    const { body, ...rest } = sel;
+    return { id: `face${k}`, kind: "face", body, sel: rest, onFace: true };
+  });
+  if (!deps.geometry.queryForAgent) refuse("unsupported", "this geometry backend cannot resolve faces (VITE_GEOM=rust)");
+  const r = await deps.geometry.queryForAgent!(deps.store.buildDocument(), items);
+  if (!r.ok) refuse(r.code ?? "queryFailed", `a face could not be resolved: ${r.message ?? "query failed"}`);
+  const results = (r.result as { results?: { ok?: boolean; count?: number; code?: string; error?: string; diagnostics?: { lossy?: boolean }[]; entities?: { body: string; sel: { fp?: { surface?: string; normal?: number[] } }; onFace?: number[] }[] }[] }).results ?? [];
+  wanted.forEach((w, k) => {
+    const res = results[k];
+    const at = { op: w.op, path: w.path };
+    if (!res?.ok) refuse(res?.code === "matchImplausible" ? "matchImplausible" : (res?.code ?? "unknownReference"), `${w.path} does not resolve plausibly on the model as it is now: ${res?.error ?? "no answer"}`, { at });
+    if ((res!.diagnostics ?? []).some((d) => d.lossy)) {
+      refuse("staleReference", `${w.path} was taken from the model before it changed, and now only resolves to its nearest candidate`, { at, fix: "call geom_query again and pass the reference it returns now" });
+    }
+    const ent = res!.entities?.[0];
+    const fp = ent?.sel.fp;
+    if (res!.count !== 1 || !ent) refuse("unknownReference", `${w.path} matches ${res!.count ?? 0} faces, not one`, { at });
+    if (fp?.surface !== "plane" || !fp.normal || !ent!.onFace) {
+      refuse("notPlanar", `${w.path} is a ${fp?.surface ?? "non-planar"} face; a sketch or a plane needs a planar one`, { at });
+    }
+    out.set(w.path, { point: ent!.onFace as [number, number, number], normal: fp!.normal as [number, number, number], body: ent!.body });
+  });
+  return out;
 }
 
 /** What a parameter drives must still make sense. A number written straight
@@ -248,13 +301,19 @@ function checkCounts(draft: CadDocument): void {
   }
 }
 
-function contextFor(deps: WriteDeps, s: AgentSession): OpContext {
+function contextFor(deps: WriteDeps, s: AgentSession, faces: ReadonlyMap<string, FacePoint>): OpContext {
+  const planes = deps.store.buildState.result?.planes;
   return newContext({
     client: s.client,
     session: s,
     issued: deps.issued,
     bodies: new Set((deps.store.buildState.result?.bodies ?? []).map((b) => b.id)),
     madeBy: (id) => deps.store.featureProvenance(id)?.client,
+    solve: deps.solve ?? solveAgentSketch,
+    facePoints: faces,
+    hiddenBodies: deps.store.hiddenBodyIds(),
+    ...(planes ? { planes } : {}),
+    openSketchId: deps.store.openSketchId?.() ?? null,
   });
 }
 
@@ -327,9 +386,10 @@ export async function docApply(deps: WriteDeps, s: AgentSession, args: ApplyArgs
     });
   }
   // the dry run: every refusal a batch can earn from the document alone, on a copy
-  const ctx = contextFor(deps, s);
+  let ctx: OpContext;
   try {
-    runOps(deps, structuredClone(deps.store.document), args, ctx);
+    ctx = contextFor(deps, s, await facePoints(deps, args));
+    await runOps(deps, structuredClone(deps.store.document), args, ctx);
   } catch (e) {
     if (e instanceof OpRefusal) return refused(e.refusal);
     throw e;
@@ -360,9 +420,11 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
   let ctx: OpContext | null = null;
   let r;
   try {
-    r = await store.transact(args.label, `agent:${s.client}`, (draft) => {
-      const c = contextFor(deps, s);
-      runOps(deps, draft, args, c);
+    // the faces again: an approval may have waited while the model changed
+    const faces = await facePoints(deps, args);
+    r = await store.transact(args.label, `agent:${s.client}`, async (draft) => {
+      const c = contextFor(deps, s, faces);
+      await runOps(deps, draft, args, c);
       if (deps.stopEpoch() !== epoch) throw new OpRefusal({ code: "stopped", message: "the user stopped agent access before this landed; nothing was changed" });
       ctx = c;
     }, args.ifGeneration !== undefined ? { ifGeneration: args.ifGeneration } : {});
@@ -416,6 +478,7 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
       revision: await revisionOf(store.buildDocument()),
       undo: { label: args.label },
       created: c?.created ?? [],
+      ...(c?.sketches.length ? { sketches: c.sketches } : {}),
       ...(parametersCreated.length ? { parametersCreated } : {}),
       ...(c?.noops.length ? { noops: c.noops } : {}),
       resolved,

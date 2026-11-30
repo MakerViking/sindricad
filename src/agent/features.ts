@@ -16,6 +16,7 @@ import { extractRefs, isNumericLiteral } from "../params/parse";
 import { FEATURE_NUM_FIELDS, INT_FIELDS, releaseFromGrid, writeTarget, type FieldKind } from "../document/numFields";
 import { planeFromFace } from "../sketch/plane";
 import { featureAt, featureWords, nextIdIn, ownsFeature, type OpContext } from "./context";
+import { resolveProfiles, type AgentProfile } from "./profiles";
 import { toSelector, type AgentRef } from "./refs";
 import { refuse } from "./result";
 import { t } from "../i18n";
@@ -269,22 +270,23 @@ function translate(draft: CadDocument, id: string, a: AgentFeature, ctx: OpConte
       const name = typeof a.name === "string" ? { name: a.name } : {};
       const offset = typeof a.offset === "number" ? a.offset : 0;
       if (typeof from === "string") return { f: { id, type: "datumPlane", plane: from as "XY", offset, ...name }, pending };
-      const ref = from.face;
-      if (ref.sel.by !== "match") {
-        refuse("badRequest", `${base}.from.face must name ONE face (a by:"match" reference from geom_query)`, { at: { op, path: `${base}.from.face` } });
-      }
-      const face = toSelector(ref, "face", ctx.issued, op, `${base}.from.face`, ctx.bodies);
-      const fp = ref.sel.fp as { surface?: string; normal?: [number, number, number]; centroid?: [number, number, number] };
-      if (fp.surface !== "plane" || !fp.normal || !fp.centroid) {
-        refuse("notPlanar", `${base}.from.face is a ${fp.surface ?? "non-planar"} face; a plane needs a planar one`, { at: { op, path: `${base}.from.face` } });
-      }
-      ctx.used.push({ op, field: `${base}.from.face`, sel: face });
-      // Placed where the face IS, and not tied to it: the face-following
-      // resolver (geom_select.resolve_face_on_plane) reads a picked POINT on
-      // the face, which a by:"match" reference does not carry, so a stored
-      // `face` here reported the face gone on every build and the plane
-      // never moved (cold run 4). Following a face is W2's sketch-on-face.
-      return { f: { id, type: "datumPlane", plane: planeFromFace(fp.normal!, fp.centroid!), offset, ...name }, pending };
+      const where = `${base}.from.face`;
+      const face = toSelector(from.face, "face", ctx.issued, op, where, ctx.bodies);
+      ctx.used.push({ op, field: where, sel: face });
+      // resolved before the batch ran, with a point ON the face (apply.ts
+      // facePoints): the anchor the plane follows, as a click stores it
+      const fp = ctx.facePoints.get(where);
+      if (!fp) refuse("unknownReference", `${where} could not be resolved`, { at: { op, path: where } });
+      // `plane` is the face's own plane and `offset` rides on top, the way
+      // Offset Plane from a face stores it (featureStarters.offsetPlane): the
+      // sidecar re-derives the face's plane every build, then offsets it
+      return {
+        f: {
+          id, type: "datumPlane", plane: planeFromFace(fp.normal, fp.point), offset, ...name,
+          face: { kind: "face", by: "nearest", point: fp.point, body: fp.body } as Selector,
+        },
+        pending,
+      };
     }
     case "mirror": {
       const plane = a.plane as string;
@@ -298,6 +300,54 @@ function translate(draft: CadDocument, id: string, a: AgentFeature, ctx: OpConte
       return { f: { id, type: "patternRect", countX: num("countX")!, countY: num("countY")!, spacingX: num("spacingX")!, spacingY: num("spacingY")! }, pending };
     case "patternCircular":
       return { f: { id, type: "patternCircular", count: num("count")!, angle: num("angle", 360)!, axis: a.axis as "X" | "Y" | "Z" }, pending };
+    case "extrude": {
+      const sk = sketchBefore(draft, a.sketch, ctx, op, `${base}.sketch`, at0);
+      const areas = resolveProfiles(draft, sk, a.profiles as "all" | AgentProfile[], ctx, op, `${base}.profiles`);
+      if (a.upTo !== undefined && a.upToPlane !== undefined) {
+        refuse("badRequest", `${base}: upTo and upToPlane do not go together; an extrude stops at one target`, { at: { op, path: `${base}.upToPlane` } });
+      }
+      const target = a.upTo !== undefined || a.upToPlane !== undefined;
+      if (a.symmetric === true && target) refuse("badRequest", `${base}.symmetric: a symmetric extrude runs a distance, not up to a target`, { at: { op, path: `${base}.symmetric` } });
+      if (!target && a.distance === undefined) refuse("badRequest", `${base} needs a distance, or upTo / upToPlane`, { at: { op, path: `${base}.distance` } });
+      const distance = num("distance", 0)!;
+      if (!target && distance === 0) refuse("badRequest", `${base}.distance must not be 0`, { at: { op, path: `${base}.distance` } });
+      let upTo: Selector | undefined;
+      if (a.upTo !== undefined) {
+        upTo = toSelector(a.upTo as AgentRef, "face", ctx.issued, op, `${base}.upTo`, ctx.bodies);
+        ctx.used.push({ op, field: `${base}.upTo`, sel: upTo });
+      }
+      const upToPlane = a.upToPlane === undefined ? undefined : planeBefore(draft, a.upToPlane as string, ctx, op, `${base}.upToPlane`, at0);
+      const startOffset = num("startOffset");
+      const taper = num("taper");
+      return {
+        f: {
+          id, type: "extrude", sketch: sk.id, distance, operation: (a.operation as "new") ?? "new",
+          ...areas,
+          ...(upTo ? { upTo } : {}),
+          ...(upToPlane ? { upToPlane } : {}),
+          ...(startOffset !== undefined ? { startOffset } : {}),
+          ...(taper !== undefined ? { taper } : {}),
+          ...(a.symmetric === true ? { symmetric: true } : {}),
+          hiddenBodies: leftAlone(a.excludeBodies, ctx, op, `${base}.excludeBodies`),
+          // as every NEW extrude the tool makes (ExtrudeTool.buildFeature)
+          separateBodies: true,
+          joinTouchingOnly: true,
+        },
+        pending,
+      };
+    }
+    case "revolve": {
+      const sk = sketchBefore(draft, a.sketch, ctx, op, `${base}.sketch`, at0);
+      resolveProfiles(draft, sk, "all", ctx, op, `${base}.sketch`); // refuses a sketch with nothing closed
+      return {
+        f: {
+          id, type: "revolve", sketch: sk.id, axis: a.axis as "X", angle: num("angle", 360)!, operation: (a.operation as "new") ?? "new",
+          hiddenBodies: leftAlone(a.excludeBodies, ctx, op, `${base}.excludeBodies`),
+          joinTouchingOnly: true,
+        },
+        pending,
+      };
+    }
     case "combine": {
       const target = needBodies(a.target, ctx, op, `${base}.target`)[0]!;
       const tools = needBodies(a.tools, ctx, op, `${base}.tools`);
@@ -310,6 +360,32 @@ function translate(draft: CadDocument, id: string, a: AgentFeature, ctx: OpConte
     }
   }
   return refuse("unsupportedFeature", `${base}.type ${JSON.stringify(a.type)} cannot be added by an agent yet`, { at: { op, path: `${base}.type` } });
+}
+
+/** A sketch earlier in the timeline than `at0`, by id or by an alias this
+ *  call gave it. */
+function sketchBefore(draft: CadDocument, ref: unknown, ctx: OpContext, op: number, path: string, at0: number): Extract<Feature, { type: "sketch" }> {
+  const { f, index } = featureAt(draft, ctx, String(ref), op, path);
+  if (f.type !== "sketch") refuse("badRequest", `${path}: ${f.id} is a ${f.type}, not a sketch`, { at: { op, path } });
+  if (index >= at0) refuse("badRequest", `${path}: sketch ${f.id} comes after this point in the timeline`, { at: { op, path } });
+  return f as Extract<Feature, { type: "sketch" }>;
+}
+
+/** "XY", "XZ", "YZ", or a construction plane earlier than `at0`. */
+function planeBefore(draft: CadDocument, ref: string, ctx: OpContext, op: number, path: string, at0: number): string {
+  if (ref === "XY" || ref === "XZ" || ref === "YZ") return ref;
+  const id = ctx.aliases.get(ref) ?? ref;
+  if (!draft.features.slice(0, at0).some((f) => f.id === id && f.type === "datumPlane")) {
+    refuse("unknownPlane", `${path}: ${JSON.stringify(ref)} is not XY, XZ, YZ or a construction plane before this point in the timeline`, { at: { op, path } });
+  }
+  return id;
+}
+
+/** The bodies a new join or cut leaves alone: those hidden now (as the tools
+ *  stamp it, so a later eye toggle changes nothing) and the ones named. */
+function leftAlone(names: unknown, ctx: OpContext, op: number, path: string): string[] {
+  const named = names === undefined ? [] : needBodies(names, ctx, op, path);
+  return [...new Set([...ctx.hiddenBodies, ...named])];
 }
 
 function addFeature(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.add" }>, i: number, ctx: OpContext) {

@@ -25,7 +25,6 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import type { DocumentStore } from "../document/store";
 import type { GeometryBackend } from "../geometry/client";
-import type { Feature, Params } from "../types";
 import { envelope } from "./untrusted";
 import { validate } from "./validate";
 import { mcpTools, schemaDoc, toolDef } from "./schema";
@@ -35,6 +34,7 @@ import { Sessions, type AgentSession } from "./session";
 import { Approvals, WAIT_MS } from "./policy";
 import type { AuditRecord, AuditSink } from "./audit";
 import { agentField, settableFields } from "./features";
+import { describeSketch, solveAgentSketch, type SketchSolver } from "./sketch";
 import {
   BUILD_WAIT_MS, docApply, docExport, docSave, docUndoRedo, flatRefRefusal, gate, nearestRefusal, revisionOf, unresolved,
   type AgentFiles, type ApplyArgs, type WriteDeps, type WriteTrace,
@@ -77,8 +77,9 @@ export interface BridgeDeps {
   busyTool?: () => string | null;
   view?: ViewHost;
   files?: AgentFiles;
-  /** Headless solve of a sketch for sketch_read's degrees of freedom. */
-  solveSketch?: (sketch: Extract<Feature, { type: "sketch" }>, params: Params) => Promise<{ dof: number; ok: boolean; conflicts: string[] } | null>;
+  /** The sketch solver for sketch authoring and sketch_read: the editor's
+   *  planegcs, headless, when absent (tests may pass another). */
+  solve?: SketchSolver;
   audit?: AuditSink;
   /** Whether this build offers agent edits; AGENT_WRITES_AVAILABLE when absent. */
   writesAvailable?: boolean;
@@ -144,6 +145,7 @@ export class AgentState {
       sessions: this.sessions,
       approvals: this.approvals,
       ...(this.deps.files ? { files: this.deps.files } : {}),
+      ...(this.deps.solve ? { solve: this.deps.solve } : {}),
       stopEpoch: () => this.epoch,
     };
   }
@@ -274,7 +276,13 @@ function docRead(store: DocumentStore, detail: "summary" | "full" = "summary", o
         ...(store.isSuppressed(f.id) ? { suppressed: true } : {}),
         ...(i >= store.rollbackIndex ? { rolledBack: true } : {}),
         ...(made ? { madeBy: envelope(made.client, "client") } : {}),
-        ...(f.type === "sketch" ? { entityCount: f.entities.length, constraintCount: f.constraints?.length ?? 0 } : {}),
+        ...(f.type === "sketch" ? { entityCount: f.entities.length, constraintCount: f.constraints?.length ?? 0, editWith: "sketch_read, then doc_apply sketch.edit" } : {}),
+        // a stored face anchor: the build re-derives the plane from that face
+        // every time, so `plane` is only where it sat at the last build
+        ...((f.type === "sketch" || f.type === "datumPlane") && f.face ? { followsFace: true } : {}),
+        ...(f.type === "datumPlane" && f.between
+          ? { midplane: "halfway between the two references in `between`, re-derived every build (`plane` is only where it last sat); `offset` moves it off that halfway plane along its normal" }
+          : {}),
       };
     });
   const parameters = Object.entries(defs).map(([name, d]) => ({
@@ -289,29 +297,12 @@ function docRead(store: DocumentStore, detail: "summary" | "full" = "summary", o
 }
 
 async function sketchRead(deps: BridgeDeps, id: string): Promise<ToolResult> {
-  const f = deps.store.document.features.find((x) => x.id === id);
+  const doc = deps.store.document;
+  const f = doc.features.find((x) => x.id === id);
   if (!f) return fail("unknownFeature", `there is no feature ${JSON.stringify(id)}`, { fix: "call doc_read for the feature ids" });
   if (f.type !== "sketch") return fail("badRequest", `${id} is a ${f.type}, not a sketch`);
-  const plane = f.plane;
-  const frame = typeof plane === "string"
-    ? { plane }
-    : { origin: plane.origin, normal: plane.normal, xdir: plane.xdir };
-  const solved = deps.solveSketch ? await deps.solveSketch(f, deps.store.document.parameters ?? {}).catch(() => null) : null;
-  return {
-    ok: true,
-    result: {
-      id: f.id,
-      ...(f.name ? { name: envelope(f.name, "name") } : {}),
-      frame,
-      ...(f.planeId ? { planeId: f.planeId } : {}),
-      followsFace: !!f.face,
-      entities: f.entities.map((e) => (e.type === "text" ? { ...e, text: envelope(e.text, "text") } : e)),
-      constraints: f.constraints ?? [],
-      ...(f.patterns?.length ? { patterns: f.patterns } : {}),
-      ...(solved ? { dof: solved.dof, solves: solved.ok && !solved.conflicts.length, conflicts: solved.conflicts } : { dof: null }),
-      ...(deps.store.openSketchId?.() === f.id ? { openInEditor: true } : {}),
-    },
-  };
+  const open = deps.store.openSketchId?.() === f.id;
+  return { ok: true, result: await describeSketch(f, doc, deps.store.buildState.result?.planes, deps.solve ?? solveAgentSketch, open) };
 }
 
 /**

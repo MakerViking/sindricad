@@ -41,6 +41,9 @@
       },
       "rename": "rename {feature} to {name}",
       "save": "save the document to {path}",
+      "sketchAdd": "add to it: entities {entities}, constraints {constraints}",
+      "sketchRemove": "remove from it: entities {entities}, constraints {constraints}",
+      "sketchValue": "dimension {dimension} to {to}",
       "undo": {
         "one": "undo {count} step, made by you",
         "other": "undo {count} steps, {theirs} of them made by you"

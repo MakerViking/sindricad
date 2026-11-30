@@ -26,6 +26,11 @@ This file starts on 2026-08-03. For anything before that, see the
   can list the features and bodies, measure exact volume and area, and find faces and edges,
   but it cannot change anything. Names that came from a file arrive marked as untrusted. On
   Windows only your own user account can open the connection.
+- **An agent reads a sketch the way it would draw one.** Asked about a sketch, it now gets
+  every named point where the solver put it (a rectangle's four corners and centre, a
+  circle's centre, an arc's ends), the constraints in those names ("this corner on the
+  origin") instead of point numbers, the closed areas the sketch makes with what bounds
+  each, and how many degrees of freedom are left.
 
 ## 0.1.296 (2026-11-29)
 
