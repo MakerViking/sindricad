@@ -95,3 +95,7 @@ The same method as `RESULTS.md`:
 There were 0 silent failures in 20 counted runs. The open items: the real Tauri shell (plan 6.5), and
 the two cam findings (primitive `z` is the centre, undocumented; approval on an agent's own `dN` depends
 on the route).
+
+## Note added 2026-11-30 (lead)
+
+The runs' tree was feat/ai-w2 b726ac2. It did NOT include 7eabeff (schema: primitive x, y, z are the centre) or dbf5977 (one ownsParam rule for approvals), which landed on feat/ai-w2 while this batch was being prepared. Neither changes the sketch-on-face path; dbf5977 changes when an agent is asked before touching a user's parameter.
