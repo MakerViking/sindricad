@@ -168,7 +168,17 @@ it is fixed before run 1 is recorded in the next section; if it is not fixed, a 
 
 ## Decision on the known issue
 
-(filled in, with its own commit, before run 1)
+**Not fixed before run 1** (decided 2026-11-30 06:10 CET, after the smoke run). The fix is a
+geometry-backend change, and the standing rule is plan-first with the owner's approval. The fix was
+proposed to the lead at about 05:30 and again at 05:54, with 15 minutes to answer, and no approval
+came. So the runs use the tree as it is, and the rule above applies: a run that fails ONLY `noAmber` from
+this diagnostic counts as a FAIL, reported as this product bug. A red test for it
+(`test_the_outer_wall_of_a_shelled_box_is_not_ambiguous` in `sidecar/test_sketch_on_face.py`) is
+written and is NOT part of the runs' tree. Measured on the current code, all four outer walls of a
+shelled box hit it, every time, so it does not depend on face order after all.
+
+The smoke run (not counted) passed build and change. It used box primitives and Combine, with no sketch
+on a face, so it never met this issue. It showed no harness defect.
 
 ## Recorded per run (RESULTS.md)
 
