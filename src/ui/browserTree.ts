@@ -426,7 +426,7 @@ export class BrowserTree {
         return nodes ? `${f.id}#${nodes.map((n) => n.name).join("")}` : "";
       })
       .join("");
-    const canvases = this.store.canvases;
+    const canvases = this.store.canvases ?? []; // (a test's stand-in store may have none)
     const editingCanvas = this.editingCanvas?.() ?? null;
     const cLabels = canvases
       .map((c) => `${c.id}=${c.name}${c.hidden ? ":h" : ""}${c.locked ? ":l" : ""}${this.canvasProblem?.(c.id) ? ":x" : ""}`)

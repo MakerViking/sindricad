@@ -65,8 +65,9 @@ export const TOOL_BUSY_MESSAGE = t("feature.starters.toolBusy");
 export interface PickedPlaneMore {
   sketchId?: string;
   unanchoredFace?: boolean;
-  /** where on a body face the click landed (world mm): a canvas is centred
-   *  there, since a face plane's origin can lie well off the face */
+  /** where on a body face the click landed (world mm), for a caller that asks
+   *  (`clickPoint`): a canvas is centred there, since a face plane's origin can
+   *  lie well off the face */
   at?: [number, number, number];
 }
 
@@ -276,7 +277,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     promptText: string,
     onPick: (spec: PlaneSpec, face?: Selector, planeId?: string, more?: PickedPlaneMore) => void,
     unanchoredNote: string | null = CURVED_FACE_NOTE,
-    { datums = false, sketches = false }: { datums?: boolean; sketches?: boolean } = {},
+    { datums = false, sketches = false, clickPoint = false }: { datums?: boolean; sketches?: boolean; clickPoint?: boolean } = {},
   ) {
     if (busy()) return;
     setPlanePick(true);
@@ -358,7 +359,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       cleanup();
       const unanchoredFace = !!facePlane && !anchor;
       let at: [number, number, number] | undefined;
-      if (facePlane) {
+      if (facePlane && clickPoint) {
         const sp = new SketchPlane(facePlane);
         const ray = viewport.rayFrom(e.clientX, e.clientY).ray;
         const dist = ray.distanceToPlane(sp.plane);
@@ -1456,7 +1457,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
           return;
         }
         onPick(spec, face, planeId, more?.at);
-      }, null, { datums: true });
+      }, null, { datums: true, clickPoint: true });
     ask();
   }
 

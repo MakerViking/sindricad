@@ -98,6 +98,8 @@ appear on the release itself.
 - **References that survive edits**: geometry is picked by queryable descriptors (an
   axis, a face normal, the nearest point), never by a topology index. Change an
   upstream parameter and a downstream fillet still lands on the right edge.
+- **Canvases**: a reference image on a plane or a face to trace over, calibrated
+  from two points of known distance, and lockable (see Sketching below).
 - **Measure and section tools** for checking a part before it prints.
 - **A print pipeline** for the Snapmaker U1 (see below).
 
@@ -156,6 +158,13 @@ consistent as you edit. Equal, parallel, perpendicular, concentric and the usual
 of constraints render as glyphs you can click, and a reference dimension measures
 without driving. Conflicting and over-defined constraints are called out rather than
 silently ignored.
+
+To trace a part from a photo or a drawing, **Insert > Canvas** puts a reference image
+(PNG, JPEG or WebP, up to 25 MB) on an origin plane, a construction plane or a flat
+face. Calibrate it by clicking two points on the image and typing the real distance
+between them, then move, rotate, flip or fade it, and lock it once it sits right.
+Clicks pass through it to the model and the sketch, a canvas on a face follows that
+face, and the image is saved inside the `.sindri` file. Exports leave canvases out.
 
 ## Surface textures
 
