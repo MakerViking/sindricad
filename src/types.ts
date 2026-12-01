@@ -1206,6 +1206,50 @@ export interface CadDocument {
   palette?: { name: string; color: string; material?: string }[];
   /** per-body palette-slot assignment (body id → slot index into `palette`). */
   bodyColors?: Record<string, number>;
+  /** Reference images placed on a plane to trace over (src/document/canvas.ts).
+   *  Display only: never part of what is built (effectiveDoc leaves them out),
+   *  and the image itself is not in here, only its content hash. */
+  canvases?: CanvasRef[];
+}
+
+/** The image formats a canvas takes, by the suffix its bytes are stored under
+ *  (the bytes decide: canvasImages.sniffImage). */
+export type CanvasImageExt = "png" | "jpg" | "webp";
+
+/** One canvas: a reference image lying on a plane.
+ *
+ *  Placement is in the PLANE's own 2D coordinates (SketchPlane u/v, mm), so
+ *  the same numbers mean the same thing on a tilted face as on XY, and a canvas
+ *  that follows a face or a datum moves with it without any of these changing.
+ *  The plane is found the way a sketch's is: `face` (a flat body face it
+ *  follows), else `planeId` (a datum plane it follows), else `plane`, which is
+ *  also the cache the other two fall back to. */
+export interface CanvasRef {
+  id: string;
+  name: string;
+  /** sha256 of the stored image bytes, the suffix they are stored under, and
+   *  the image's size in pixels (its aspect ratio, kept so the canvas keeps its
+   *  shape even when the image itself cannot be loaded). */
+  image: { hash: string; ext: CanvasImageExt; width: number; height: number };
+  plane: PlaneSpec;
+  planeId?: string;
+  face?: Selector;
+  /** centre of the image on the plane, mm */
+  x: number;
+  y: number;
+  /** degrees, counter-clockwise about the plane normal */
+  rotation: number;
+  /** mm across the image's own width; the height follows the aspect ratio */
+  width: number;
+  flipX?: true;
+  flipY?: true;
+  /** 0..1 */
+  opacity: number;
+  /** drawn over the bodies instead of being hidden behind them */
+  onTop?: true;
+  /** placement cannot change until unlocked */
+  locked?: true;
+  hidden?: true;
 }
 
 // A machine-readable classification on an error or a diagnostic. Prose is for

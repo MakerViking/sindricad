@@ -35,7 +35,13 @@ export type PanelRow =
   // `group`, when set, renders as that option's <optgroup> label; consecutive
   // options sharing a group are nested under one. Ungrouped options render flat.
   | { kind: "select"; id: string; label: string; options: { value: string; label: string; group?: string }[] }
-  | { kind: "pick"; id: string; label: string; clearTitle: string };
+  | { kind: "pick"; id: string; label: string; clearTitle: string }
+  // independent on/off chips, any number on at once (a canvas's two flips)
+  | { kind: "toggles"; id: string; label: string; options: { value: string; label: string; title?: string }[] }
+  // a slider, `format` writing the value shown beside it (a canvas's opacity)
+  | { kind: "range"; id: string; label: string; min: number; max: number; step: number; format: (v: number) => string }
+  // one button that runs something without closing the panel (Calibrate)
+  | { kind: "button"; id: string; label: string; iconName: IconName; title?: string };
 
 export interface ToolPanelHandlers {
   /** Typed into a number row: its value in mm (a length) or as typed (an angle
@@ -47,6 +53,11 @@ export interface ToolPanelHandlers {
   /** a pick box was clicked: make it the active one */
   onPick?: (id: string) => void;
   onClear?: (id: string) => void;
+  /** a toggles chip was clicked: `value` asks to flip */
+  onToggle?: (id: string, value: string) => void;
+  /** a range row moved (fires while dragging) */
+  onRange?: (id: string, value: number) => void;
+  onButton?: (id: string) => void;
   onOk: () => void;
   onCancel: () => void;
 }
@@ -73,7 +84,24 @@ interface PickEls {
   value: HTMLSpanElement;
   clear: HTMLButtonElement;
 }
-type RowEls = NumberEls | ChoiceEls | SelectEls | PickEls;
+interface TogglesEls {
+  kind: "toggles";
+  row: HTMLElement;
+  chips: Map<string, HTMLButtonElement>;
+}
+interface RangeEls {
+  kind: "range";
+  row: HTMLElement;
+  input: HTMLInputElement;
+  out: HTMLSpanElement;
+  format: (v: number) => string;
+}
+interface ButtonEls {
+  kind: "button";
+  row: HTMLElement;
+  button: HTMLButtonElement;
+}
+type RowEls = NumberEls | ChoiceEls | SelectEls | PickEls | TogglesEls | RangeEls | ButtonEls;
 
 export class ToolPanel {
   private root: HTMLDivElement;
@@ -87,10 +115,14 @@ export class ToolPanel {
   private warnEl: HTMLDivElement | null = null;
   private cancelBtn: HTMLButtonElement | null = null;
 
-  /** `className` is added beside `tool-panel`, for a tool's own styling hook. */
-  constructor(className = "") {
+  /** `className` is added beside `tool-panel`, for a tool's own styling hook.
+   *  `panelId`, when given, is written as data-panel: a stable handle for
+   *  scripts that drive the UI (e2e, tutorial recordings), as every row's
+   *  data-row and every chip's data-value are. */
+  constructor(className = "", panelId?: string) {
     this.root = document.createElement("div");
     this.root.className = className ? `tool-panel ${className}` : "tool-panel";
+    if (panelId) this.root.setAttribute("data-panel", panelId);
     Object.assign(this.root.style, {
       top: "60px", right: "16px", display: "none",
       width: "270px", maxWidth: "calc(100vw - 24px)",
@@ -131,7 +163,11 @@ export class ToolPanel {
       if (def.kind === "number") this.rows.set(def.id, this.numberRow(def, h));
       else if (def.kind === "choice") this.rows.set(def.id, this.choiceRow(def, h));
       else if (def.kind === "select") this.rows.set(def.id, this.selectRow(def, h));
+      else if (def.kind === "toggles") this.rows.set(def.id, this.togglesRow(def, h));
+      else if (def.kind === "range") this.rows.set(def.id, this.rangeRow(def, h));
+      else if (def.kind === "button") this.rows.set(def.id, this.buttonRow(def, h));
       else this.rows.set(def.id, this.pickRow(def, h));
+      this.rows.get(def.id)!.row.setAttribute("data-row", def.id);
     }
 
     this.warnEl = document.createElement("div");
@@ -142,8 +178,10 @@ export class ToolPanel {
     const btns = document.createElement("div");
     btns.className = "tool-panel-buttons";
     const ok = panelButton(t("common.ok"), "confirm", "check");
+    ok.setAttribute("data-panel-action", "ok");
     ok.addEventListener("click", () => h.onOk());
     const no = panelButton(t("common.cancel"), "cancel", "close");
+    no.setAttribute("data-panel-action", "cancel");
     no.addEventListener("click", () => h.onCancel());
     btns.appendChild(ok);
     btns.appendChild(no);
@@ -197,6 +235,7 @@ export class ToolPanel {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "tool-chip";
+      b.setAttribute("data-value", o.value);
       b.textContent = o.label;
       if (o.title) b.title = o.title;
       b.addEventListener("click", () => h.onChoice?.(def.id, o.value));
@@ -241,6 +280,75 @@ export class ToolPanel {
     this.root.appendChild(row);
     this.focusable.add(select);
     return { kind: "select", row, select };
+  }
+
+  private togglesRow(def: Extract<PanelRow, { kind: "toggles" }>, h: ToolPanelHandlers): TogglesEls {
+    // the choice row's look, with every chip its own switch
+    const row = document.createElement("div");
+    row.className = "tool-panel-choice";
+    const label = document.createElement("span");
+    label.className = "tool-panel-label";
+    label.textContent = def.label;
+    const set = document.createElement("div");
+    set.className = "tool-panel-chips";
+    const chips = new Map<string, HTMLButtonElement>();
+    for (const o of def.options) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "tool-chip";
+      b.setAttribute("data-value", o.value);
+      b.textContent = o.label;
+      b.setAttribute("aria-pressed", "false");
+      if (o.title) b.title = o.title;
+      b.addEventListener("click", () => h.onToggle?.(def.id, o.value));
+      chips.set(o.value, b);
+      set.appendChild(b);
+      this.focusable.add(b);
+    }
+    row.appendChild(label);
+    row.appendChild(set);
+    this.root.appendChild(row);
+    return { kind: "toggles", row, chips };
+  }
+
+  private rangeRow(def: Extract<PanelRow, { kind: "range" }>, h: ToolPanelHandlers): RangeEls {
+    const row = document.createElement("label");
+    row.className = "tool-panel-row";
+    const label = document.createElement("span");
+    label.className = "tool-panel-label";
+    label.textContent = def.label;
+    const input = document.createElement("input");
+    input.type = "range";
+    input.className = "tool-panel-range";
+    input.min = String(def.min);
+    input.max = String(def.max);
+    input.step = String(def.step);
+    const out = document.createElement("span");
+    out.className = "tool-panel-hint";
+    input.addEventListener("input", () => {
+      const v = Number(input.value);
+      out.textContent = def.format(v);
+      h.onRange?.(def.id, v);
+    });
+    row.appendChild(label);
+    row.appendChild(input);
+    row.appendChild(out);
+    this.root.appendChild(row);
+    this.focusable.add(input);
+    return { kind: "range", row, input, out, format: def.format };
+  }
+
+  private buttonRow(def: Extract<PanelRow, { kind: "button" }>, h: ToolPanelHandlers): ButtonEls {
+    const row = document.createElement("div");
+    row.className = "tool-panel-row";
+    const button = panelButton(def.label, "confirm", def.iconName);
+    button.classList.add("tool-panel-action");
+    if (def.title) button.title = def.title;
+    button.addEventListener("click", () => h.onButton?.(def.id));
+    row.appendChild(button);
+    this.root.appendChild(row);
+    this.focusable.add(button);
+    return { kind: "button", row, button };
   }
 
   private pickRow(def: Extract<PanelRow, { kind: "pick" }>, h: ToolPanelHandlers): PickEls {
@@ -305,6 +413,54 @@ export class ToolPanel {
     const r = this.rows.get(id);
     if (r?.kind !== "choice") return;
     for (const [v, b] of r.chips) b.classList.toggle("on", v === value);
+  }
+
+  /** Which chips of a toggles row are on. */
+  setToggles(id: string, on: readonly string[]) {
+    const r = this.rows.get(id);
+    if (r?.kind !== "toggles") return;
+    for (const [v, b] of r.chips) {
+      b.classList.toggle("on", on.includes(v));
+      b.setAttribute("aria-pressed", on.includes(v) ? "true" : "false");
+    }
+  }
+
+  setRange(id: string, value: number) {
+    const r = this.rows.get(id);
+    if (r?.kind !== "range") return;
+    r.input.value = String(value);
+    r.out.textContent = r.format(value);
+  }
+
+  /** A row that cannot be used right now: a number field, toggles chip, slider
+   *  or button disabled, with `reason` as its tooltip. Null enables it. */
+  setDisabled(id: string, reason: string | null) {
+    const r = this.rows.get(id);
+    if (!r) return;
+    const els: (HTMLInputElement | HTMLButtonElement)[] =
+      r.kind === "number" || r.kind === "range" ? [r.input]
+      : r.kind === "toggles" || r.kind === "choice" ? [...r.chips.values()]
+      : r.kind === "button" ? [r.button] : [];
+    for (const el of els) {
+      el.disabled = reason !== null;
+      el.title = reason ?? "";
+    }
+  }
+
+  /** The id of the row `target` belongs to (its field, chip or button), or null. */
+  rowIdOf(target: EventTarget | null): string | null {
+    if (!(target instanceof Node)) return null;
+    for (const [id, r] of this.rows) if (r.row.contains(target)) return id;
+    return null;
+  }
+
+  /** Put the caret in a number row (selecting what is there, so typing
+   *  replaces it). */
+  focusNumber(id: string) {
+    const r = this.rows.get(id);
+    if (r?.kind !== "number") return;
+    r.input.focus();
+    r.input.select();
   }
 
   setSelect(id: string, value: string) {

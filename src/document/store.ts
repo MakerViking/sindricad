@@ -4,7 +4,7 @@
 // listeners (viewport, timeline, tree).
 
 import { isDriven, TRIMMED_AWAY } from "../types";
-import type { CadDocument, DimField, Feature, ParamDef, ParamTarget, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, RegionPointRefresh, Selector, SelectorUpgrade, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
+import type { CadDocument, CanvasRef, DimField, Feature, ParamDef, ParamTarget, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, RegionPointRefresh, Selector, SelectorUpgrade, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
 import type { BuildStall, GeometryBackend, ImportPreview, ImportStall, ProjectionRequest, ProjectionResult, QueryResult } from "../geometry/client";
 import { featureErrorText } from "../geometry/featureErrorText";
 import { migrateDocument, savedVersion } from "./migrate";
@@ -28,6 +28,7 @@ import { applyPointCarry, type PointCarry } from "./pointCarry";
 import { sketchLabel } from "./sketchLabel";
 import { copySketch, moveSketchPlane, ownDatumOf, type SketchPlaneMove, type SketchTarget } from "./sketchPlaneEdits";
 import { t } from "../i18n";
+import { sanitizeCanvases, type CanvasPatch } from "./canvas";
 
 /** Area references of the extrudes built on a sketch, re-pointed by an edit
  *  inside it (SketchMode.carryRegionRefs): extrude id, then index into its
@@ -281,6 +282,13 @@ function sameValue(a: unknown, b: unknown): boolean {
 }
 
 export const EMPTY_DOCUMENT: CadDocument = { parameters: {}, features: [] };
+
+/** What addCanvas hands back for withdrawCanvas: the undo snapshot the insert
+ *  pushed, and whether the document was unsaved before it. */
+export interface CanvasInsert {
+  addedAt: CadDocument;
+  wasDirty: boolean;
+}
 
 /** Feature types besides extrude whose join/cut participants are captured
  *  when they are made (`hiddenBodies`, see types.ts). */
@@ -2446,26 +2454,131 @@ export class DocumentStore {
     }, true);
   }
 
+  // --- canvases (reference images; document/canvas.ts) ---
+  /** The document's canvases, in the order they were inserted. */
+  get canvases(): readonly CanvasRef[] {
+    return this.doc.canvases ?? [];
+  }
+  canvas(id: string): CanvasRef | undefined {
+    return this.doc.canvases?.find((c) => c.id === id);
+  }
+  /** A canvas edit is an undo step like any other, and NEVER a rebuild: a
+   *  canvas is display only, it is not in what is built (effectiveDoc), so
+   *  rebuilding for one would spend a sidecar round trip to get back exactly the
+   *  model already on screen. */
+  private mutateCanvases(fn: (list: CanvasRef[]) => CanvasRef[] | void) {
+    this.pushUndo();
+    this.redoStack = [];
+    const list = this.doc.canvases ? [...this.doc.canvases] : [];
+    const next = fn(list) ?? list;
+    if (next.length) this.doc.canvases = next;
+    else delete this.doc.canvases;
+    this.markDirty();
+    this.emitDoc();
+  }
+  /** Add a canvas as an undo step. The handle it returns is what
+   *  withdrawCanvas needs to take the insert back without a trace. */
+  addCanvas(c: CanvasRef): CanvasInsert {
+    const wasDirty = this.isDirty;
+    this.mutateCanvases((list) => void list.push(structuredClone(c)));
+    return { addedAt: this.undoStack[this.undoStack.length - 1]!, wasDirty };
+  }
+  /** Take back a canvas this session just inserted (its editor was
+   *  cancelled), as if it had never been inserted: out of the document with no
+   *  undo step of its own, and out of every undo and redo snapshot taken since,
+   *  the way withdrawFeature takes back a cancelled feature. A document that
+   *  was clean before the insert, with nothing done since, is clean again.
+   *  False when the insert's snapshot has left the undo stack (the cap), and
+   *  the caller then removes the canvas as an ordinary step. */
+  withdrawCanvas(id: string, ins: CanvasInsert): boolean {
+    const at = this.undoStack.indexOf(ins.addedAt);
+    if (at < 0 || !this.canvas(id)) return false;
+    const strip = (d: CadDocument) => {
+      if (!d.canvases) return;
+      d.canvases = d.canvases.filter((c) => c.id !== id);
+      if (!d.canvases.length) delete d.canvases;
+    };
+    const last = at === this.undoStack.length - 1;
+    this.undoStack.splice(at, 1);
+    for (const d of this.undoStack.slice(at)) strip(d);
+    for (const d of this.redoStack) strip(d);
+    strip(this.doc);
+    if (last && !ins.wasDirty) {
+      this.isDirty = false;
+      this.emitMeta();
+    } else this.markDirty();
+    this.emitDoc();
+    return true;
+  }
+  /** Patch canvas `id`. A key set to undefined in `patch` is removed (a flag
+   *  turned off is absent, never `false`, so files stay clean). A patch that
+   *  changes nothing records nothing. */
+  updateCanvas(id: string, patch: CanvasPatch) {
+    const cur = this.canvas(id);
+    if (!cur) return;
+    const next = { ...cur, ...structuredClone(patch) } as Record<string, unknown>;
+    for (const k of Object.keys(next)) if (next[k] === undefined) delete next[k];
+    if (sameValue(next, cur)) return;
+    this.mutateCanvases((list) => list.map((c) => (c.id === id ? (next as unknown as CanvasRef) : c)));
+  }
+  removeCanvas(id: string) {
+    if (!this.canvas(id)) return;
+    this.mutateCanvases((list) => list.filter((c) => c.id !== id));
+  }
+
+  /** Write where face canvases' faces were last found into their cached
+   *  `plane` (canvasTool.refreshFacePlanes). Derived from the build, like a
+   *  selector refresh: no undo step, no rebuild, and a clean document stays
+   *  clean, so opening a file never marks it unsaved by itself. What it buys is
+   *  a reopened document drawing the canvas in the right place before its
+   *  first build, and a face that later goes missing leaving the canvas where
+   *  it last was rather than where it was inserted. */
+  setCanvasPlaneCaches(planes: ReadonlyMap<string, PlaneDef>) {
+    const list = this.doc.canvases;
+    if (!list) return;
+    let changed = false;
+    const next = list.map((c) => {
+      const p = planes.get(c.id);
+      if (!p || !c.face || sameValue(c.plane, p)) return c;
+      changed = true;
+      return { ...c, plane: structuredClone(p) };
+    });
+    if (!changed) return;
+    this.doc.canvases = next;
+    this.emitDoc();
+  }
+
+  /** True when two documents differ in nothing the build reads, so stepping
+   *  between them (an undo of a canvas edit) needs no rebuild. Compared on the
+   *  build's own inputs rather than tracked per step, because a derived commit
+   *  (a selector upgrade) can land between a canvas edit and its undo without
+   *  an undo step of its own. */
+  private sameBuildInputs(a: CadDocument, b: CadDocument): boolean {
+    return sameValue(a.features, b.features) && sameValue(a.parameters, b.parameters) && sameValue(a.paramDefs ?? null, b.paramDefs ?? null);
+  }
+
   // --- undo / redo ---
   undo() {
     const prev = this.undoStack.pop();
     if (!prev) return;
+    const was = this.doc;
     this.redoStack.push(clone(this.doc));
     this.doc = prev;
     this.rearmProjectionValve();
     this.markDirty();
     this.emitDoc();
-    this.scheduleRebuild(true);
+    if (!this.sameBuildInputs(was, prev)) this.scheduleRebuild(true);
   }
   redo() {
     const next = this.redoStack.pop();
     if (!next) return;
+    const was = this.doc;
     this.pushUndo();
     this.doc = next;
     this.rearmProjectionValve();
     this.markDirty();
     this.emitDoc();
-    this.scheduleRebuild(true);
+    if (!this.sameBuildInputs(was, next)) this.scheduleRebuild(true);
   }
   get canUndo() {
     return this.undoStack.length > 0;
@@ -2793,7 +2906,7 @@ export class DocumentStore {
     // restores the full session. Empty state is omitted to keep files clean.
     // v6 only when it uses what v6 adds, so an older build opens the rest
     // without a warning (migrate.ts, v5 → v6)
-    const out: CadDocument = { ...this.doc, version: savedVersion(this.doc.features) };
+    const out: CadDocument = { ...this.doc, version: savedVersion(this.doc.features, this.doc.canvases?.length ?? 0) };
     if (this.suppressed.size) out.suppressed = [...this.suppressed];
     if (this.rollback !== null) out.rollback = this.rollback;
     for (const { overlay } of this.overlays) overlay.writeJSON(out as unknown as Record<string, unknown>);
@@ -2833,6 +2946,9 @@ export class DocumentStore {
       features: parsed.features ?? [],
       ...(parsed.viewOverrides ? { viewOverrides: parsed.viewOverrides } : {}),
     };
+    // A file from someone else is untrusted: only well-formed canvases survive.
+    const canvases = sanitizeCanvases(parsed.canvases);
+    if (canvases.length) this.doc.canvases = canvases;
     stampCapturedVisibility(this.doc.features);
     this.markDirty(); // openDocument clears this via markSaved() once the path is known
     this.discardModelForReplacement();

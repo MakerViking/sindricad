@@ -138,6 +138,7 @@ export interface CtxItem {
   danger?: boolean; // destructive action (red)
   swatch?: string; // small color chip before the label (palette flyouts)
   children?: CtxItem[]; // one-level flyout submenu, opens on hover
+  action?: string; // stable id written as data-action, for scripts that drive the UI (e2e, tutorials)
 }
 
 // the currently-open context menu's close(), so tools can dismiss it on exit
@@ -206,6 +207,7 @@ export function contextMenu(x: number, y: number, items: CtxItem[]): void {
     }
     const el = document.createElement("div");
     el.className = "ctx-item";
+    if (it.action) el.dataset.action = it.action;
     if (it.danger) el.classList.add("danger");
     if (it.disabled) el.classList.add("disabled");
     if (it.swatch) {

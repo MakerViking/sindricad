@@ -107,8 +107,9 @@ describe("migrateDocument", () => {
     // stamps too, each only on a document that uses it. v8 (two-point
     // alignments) rewrites only zero X/Y distances, and v9 (points on the
     // origin) only adds a join for a point lying on the origin, which this
-    // document has none of.
-    expect(FORMAT_VERSION).toBe(9);
+    // document has none of. v10 (canvases) migrates nothing: it is stamped
+    // only on a document that holds a canvas.
+    expect(FORMAT_VERSION).toBe(10);
     const doc = v1({
       version: 3,
       features: [{ id: "f1", type: "sketch", plane: "XY", entities: [

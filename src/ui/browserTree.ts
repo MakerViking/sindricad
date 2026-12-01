@@ -286,6 +286,18 @@ export class BrowserTree {
   /** Items a sketch row's right-click menu adds ahead of Edit / Rename /
    *  Delete (Copy sketch to plane, Move sketch plane). */
   sketchMenu: ((id: string) => CtxItem[]) | null = null;
+  // canvases (reference images, features/canvasTool.ts): the Canvases folder
+  onEditCanvas: ((id: string) => void) | null = null;
+  onToggleCanvas: ((id: string) => void) | null = null;
+  onLockCanvas: ((id: string, locked: boolean) => void) | null = null;
+  onRenameCanvas: ((id: string, name: string) => void) | null = null;
+  onDeleteCanvas: ((id: string) => void) | null = null;
+  /** why a canvas's image is not on screen, or null */
+  canvasProblem: ((id: string) => string | null) | null = null;
+  /** why a canvas is not following its face (amber, like a lost reference), or null */
+  canvasWarning: ((id: string) => string | null) | null = null;
+  /** the canvas open in the editor, if any */
+  editingCanvas: (() => string | null) | null = null;
 
   constructor(container: HTMLElement, private store: DocumentStore) {
     this.el = container;
@@ -416,7 +428,12 @@ export class BrowserTree {
         return nodes ? `${f.id}#${nodes.map((n) => n.name).join("")}` : "";
       })
       .join("");
-    const sig = `${sLabels}|${pLabels}|${bLabels}|${palSig}|${treeSig}|${errId}|${this.selectedId}|${[...this.collapsed].join(",")}|${this.printerOnline}|${[...this.staleSlots].join(",")}`;
+    const canvases = this.store.canvases ?? []; // (a test's stand-in store may have none)
+    const editingCanvas = this.editingCanvas?.() ?? null;
+    const cLabels = canvases
+      .map((c) => `${c.id}=${c.name}${c.hidden ? ":h" : ""}${c.locked ? ":l" : ""}${this.canvasProblem?.(c.id) ? ":x" : ""}${this.canvasWarning?.(c.id) ? ":w" : ""}`)
+      .join(",");
+    const sig = `${cLabels}|${editingCanvas}|${sLabels}|${pLabels}|${bLabels}|${palSig}|${treeSig}|${errId}|${this.selectedId}|${[...this.collapsed].join(",")}|${this.printerOnline}|${[...this.staleSlots].join(",")}`;
     if (sig === this.lastSig) return;
     this.lastSig = sig;
     this.renameHooks.clear(); // rebuilt below with the fresh rows
@@ -561,6 +578,44 @@ export class BrowserTree {
       toggleSketches,
       anySketchVisible,
     );
+
+    // --- Canvases (reference images; only when present) ---
+    if (canvases.length) {
+      this.folder(
+        "Canvases",
+        t("browser.folder.canvases"),
+        "canvas",
+        canvases.map((c) => {
+          const problem = this.canvasProblem?.(c.id) ?? null;
+          const warning = this.canvasWarning?.(c.id) ?? null;
+          return {
+            id: c.id,
+            kind: "canvas",
+            label: c.name,
+            icon: "canvas" as const,
+            selected: editingCanvas === c.id,
+            error: !!problem,
+            warn: !problem && !!warning,
+            visible: !c.hidden,
+            // no single-click action: the editor is a tool (it holds the app),
+            // so it opens on a deliberate double-click or Edit, never on a stray click
+            onEdit: () => this.onEditCanvas?.(c.id),
+            onToggleVis: this.onToggleCanvas ? () => this.onToggleCanvas!(c.id) : undefined,
+            extraMenu: [
+              {
+                label: c.locked ? t("browser.canvas.unlock") : t("browser.canvas.lock"),
+                action: c.locked ? "canvas-unlock" : "canvas-lock",
+                onClick: () => this.onLockCanvas?.(c.id, !c.locked),
+              },
+            ],
+            rename: this.onRenameCanvas ? (name: string) => this.onRenameCanvas!(c.id, name) : undefined,
+            onDelete: this.onDeleteCanvas ? () => this.onDeleteCanvas!(c.id) : undefined,
+            title: problem ?? warning ?? (c.locked ? t("browser.canvas.titleLocked") : t("browser.canvas.title")),
+          };
+        }),
+        t("browser.empty.canvases"),
+      );
+    }
 
     if (scroll) this.el.scrollTop = scroll;
   }
@@ -758,6 +813,8 @@ export class BrowserTree {
       rename?: ((name: string) => void) | undefined; // "Rename" — also double-click when there's no onEdit
       onDelete?: (() => void) | undefined; // "Delete" action
       extraMenu?: CtxItem[]; // prepended menu items (e.g. Cut all bodies, Color ▸)
+      kind?: string;
+      warn?: boolean;
     }[],
     emptyText?: string,
     onToggleVis?: (() => void) | undefined,
@@ -861,6 +918,7 @@ export class BrowserTree {
     // caret became an icon.
     head.setAttribute("role", "button");
     head.setAttribute("aria-expanded", String(!collapsed));
+    head.dataset.folder = key; // "f:Canvases", "f:Bodies"...: a stable handle for UI scripts
     if (depth > 0) head.style.paddingLeft = `${BrowserTree.indent(depth, 8)}px`;
     // esc() on the LABEL: assembly node labels are product names read straight out
     // of an untrusted STEP file. The icon needs no escaping — it is trusted markup
@@ -908,6 +966,8 @@ export class BrowserTree {
       rename?: ((name: string) => void) | undefined;
       onDelete?: (() => void) | undefined;
       extraMenu?: CtxItem[];
+      kind?: string; // written as data-row-kind ("canvas"), a stable handle for UI scripts
+      warn?: boolean; // amber: needs attention but still works (a canvas whose face is lost)
     },
     depth: number,
   ) {
@@ -917,8 +977,10 @@ export class BrowserTree {
       if (depth > 0) row.style.paddingLeft = `${BrowserTree.indent(depth, 26)}px`;
       if (it.selected) row.classList.add("selected");
       if (it.id) row.dataset.rowId = it.id;
+      if (it.kind) row.dataset.rowKind = it.kind;
       if (it.id && it.id === this.flashId) row.classList.add("find-flash");
       if (it.error) row.classList.add("error");
+      if (it.warn) row.classList.add("warn");
       if (it.dim) row.style.opacity = "0.7";
       if (it.title) row.title = it.title;
       const hidden = it.onToggleVis && it.visible === false;
@@ -942,9 +1004,9 @@ export class BrowserTree {
       // structured right-click menu: [extra…] · Edit · Rename · Delete
       const menu: CtxItem[] = [];
       if (it.extraMenu) menu.push(...it.extraMenu);
-      if (it.onEdit) menu.push({ label: t("common.edit"), onClick: it.onEdit });
-      if (startRename) menu.push({ label: t("common.rename"), onClick: startRename });
-      if (it.onDelete) menu.push({ label: t("common.delete"), onClick: it.onDelete });
+      if (it.onEdit) menu.push({ label: t("common.edit"), action: "row-edit", onClick: it.onEdit });
+      if (startRename) menu.push({ label: t("common.rename"), action: "row-rename", onClick: startRename });
+      if (it.onDelete) menu.push({ label: t("common.delete"), action: "row-delete", onClick: it.onDelete });
 
       if (it.onClick) row.addEventListener("click", (e) => it.onClick!(e));
       // double-click: Edit if available, else Rename

@@ -143,6 +143,9 @@ const ARGS: Record<string, unknown[]> = {
   // a sketch's right-click entries name the sketch; f1 is the sketch in WORLDS
   copySketchToPlane: ["f1"],
   moveSketchPlane: ["f1"],
+  // Insert > Canvas hands the picked plane to the canvas tool; the callback is
+  // the tool's, so a no-op stands in for it (the pick itself is what answers)
+  pickCanvasPlane: [() => {}],
 };
 
 interface World {

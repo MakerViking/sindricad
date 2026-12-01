@@ -1859,8 +1859,18 @@ export class Viewport {
     // are off screen reaches for Fit, and Fit is the one command that knows
     // where "here" is. rig.fit() already answers an empty box with a
     // human-scale view of the origin, so hand it one rather than returning.
-    this.rig.fit(this.model ? this.fitTarget(this.model) : new THREE.Box3(), true);
+    const box = this.model ? this.fitTarget(this.model) : new THREE.Box3();
+    // Visible canvases too (the reference images being traced): with no model
+    // yet, a canvas is the only thing on screen, and Fit has to find it.
+    const extra = this.fitExtra?.();
+    if (extra && !extra.isEmpty()) box.union(extra);
+    this.rig.fit(box, true);
   }
+
+  /** More for the Fit command to frame beside the visible bodies: the visible
+   *  canvases' box (main.ts wires it to the canvas layer). Only the command
+   *  reads it, not the load fit or the resize re-fit, which frame the model. */
+  fitExtra: (() => THREE.Box3 | null) | null = null;
 
   /** What every Fit frames (the command, Home/F6, the SpaceMouse button, the
    *  load fit and the resize re-fit): the VISIBLE bodies, so Fit after Isolate
