@@ -105,8 +105,9 @@ export const IMPORT_RESULT_KEYS = ["geom", "solid", "meshOnly", "keepCavities", 
  *  geometry anyway; the blobs are already bytes on disk. */
 async function writeContainer(store: DocumentStore, path: string): Promise<string | null> {
   const { invoke } = await import("@tauri-apps/api/core");
+  let report: { skippedCanvases?: string[] } | null;
   try {
-    await invoke("container_save", {
+    report = await invoke<{ skippedCanvases?: string[] } | null>("container_save", {
       path,
       documentJson: store.toJSON(),
       hashes: referencedHashes(store),
@@ -114,10 +115,21 @@ async function writeContainer(store: DocumentStore, path: string): Promise<strin
       sources: referencedSources(store),
       canvases: referencedCanvasImages(store),
     });
-    return null;
   } catch (e) {
     return errMsg(e);
   }
+  // Saved, but without some canvas images (missing or damaged in the local
+  // store): Rust kept going rather than fail the save. Say which canvases.
+  const skipped = new Set(report?.skippedCanvases ?? []);
+  if (skipped.size) {
+    const names = store.canvases.filter((c) => skipped.has(c.image.hash)).map((c) => c.name);
+    const { toast } = await import("../ui/toast");
+    toast(t("canvas.notSaved", {
+      count: names.length,
+      names: new Intl.ListFormat(localeTag(), { type: "conjunction" }).format(names),
+    }), { kind: "warning" });
+  }
+  return null;
 }
 
 /** Save: write to the current path if known, else behave like Save As. */

@@ -139,6 +139,11 @@ const CANVAS_EXTS: [&str; 3] = ["png", "jpg", "webp"];
 /// bounds what a hostile file can make us inflate and decode.
 pub const MAX_CANVAS_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
+/// The most canvas images a container carries or an open reads, like the other
+/// caps: a file listing thousands is cut to this many. Matches the frontend's
+/// MAX_CANVASES (src/document/canvas.ts).
+pub const MAX_CANVASES: usize = 64;
+
 fn is_canvas_ext(e: &str) -> bool {
     CANVAS_EXTS.contains(&e)
 }
@@ -511,7 +516,7 @@ pub fn write_container_full(
         });
     }
     for (h, (ext, src)) in canvas_paths {
-        if !is_sha256_hex(h) || !is_canvas_ext(ext) {
+        if !is_sha256_hex(h) || !is_canvas_ext(ext) || manifest.canvases.len() >= MAX_CANVASES {
             continue;
         }
         let bytes = match std::fs::metadata(src) {
@@ -769,9 +774,11 @@ fn read_container_capped(
         }
     }
 
-    if let Some(dir) = canvas_dir {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        for row in &manifest.canvases {
+    // A canvas store that cannot be made costs the canvases' images, never the
+    // open: the document is whole without them.
+    if let Some(dir) = canvas_dir.filter(|d| std::fs::create_dir_all(d).is_ok()) {
+        // at most MAX_CANVASES, whatever the manifest lists
+        for row in manifest.canvases.iter().take(MAX_CANVASES) {
             if !is_sha256_hex(&row.hash) || !is_canvas_ext(&row.ext) {
                 continue;
             }
@@ -938,7 +945,7 @@ pub async fn container_save(
     mesh_keys: Vec<String>,
     sources: Option<Vec<SourceRef>>,
     canvases: Option<Vec<CanvasRef>>,
-) -> Result<(), String> {
+) -> Result<SaveReport, String> {
     let blobs_root = blob_dir(&app)?;
     let meshes_root = mesh_dir(&app)?;
 
@@ -991,21 +998,17 @@ pub async fn container_save(
         }
     }
 
-    // Canvas images: carried when present in the canvas store, skipped when
-    // not, exactly like sources. A missing image never stops a save.
-    let mut canvas_paths = BTreeMap::new();
-    if let Some(list) = canvases {
-        let canvas_root = canvas_dir(&app)?;
-        for c in list {
-            if !is_sha256_hex(&c.hash) || !is_canvas_ext(&c.ext) {
-                continue;
-            }
-            let p = canvas_root.join(format!("{}.{}", c.hash, c.ext));
-            if p.exists() {
-                canvas_paths.insert(c.hash, (c.ext, p));
-            }
+    // Canvas images: never a reason to fail the save. One that is missing,
+    // unreadable, or no longer the bytes its hash names is left out, and the
+    // save goes on; the reply says which, so the user is told.
+    let requested = canvases.unwrap_or_default();
+    let (canvas_paths, skipped_canvases) = match canvas_dir(&app) {
+        Ok(root) => select_canvas_images(&root, &requested),
+        Err(e) => {
+            eprintln!("container_save: no canvas store: {e}");
+            (BTreeMap::new(), requested.iter().map(|c| c.hash.clone()).collect())
         }
-    }
+    };
 
     let app_version = app.package_info().version.to_string();
     write_container_full(
@@ -1019,11 +1022,53 @@ pub async fn container_save(
         },
         &app_version,
     )
-    .map(|_| ())
+    .map(|_| SaveReport { skipped_canvases })
+}
+
+/// What `container_save` reports back beside success: the canvas images (by
+/// sha256) that could not go into the file. The frontend names the canvases.
+#[derive(Serialize, Debug, Default)]
+pub struct SaveReport {
+    #[serde(rename = "skippedCanvases")]
+    pub skipped_canvases: Vec<String>,
+}
+
+/// The canvas images a save can carry, checked BEFORE the archive is started
+/// (its manifest is written first, so an image that failed half way would fail
+/// the whole save): each must be a sha256/ext the format allows, exist in
+/// `root`, be within the size cap, read through completely, hash to its name
+/// and be the image type its suffix says. The rest come back as skipped
+/// hashes, once each. At most MAX_CANVASES are carried.
+pub fn select_canvas_images(
+    root: &Path,
+    requested: &[CanvasRef],
+) -> (BTreeMap<String, (String, PathBuf)>, Vec<String>) {
+    let mut ok = BTreeMap::new();
+    let mut skipped = Vec::new();
+    for c in requested {
+        if ok.contains_key(&c.hash) || skipped.contains(&c.hash) {
+            continue;
+        }
+        let good = ok.len() < MAX_CANVASES
+            && is_sha256_hex(&c.hash)
+            && is_canvas_ext(&c.ext)
+            && read_canvas_image(root, &c.hash, &c.ext)
+                .map(|bytes| {
+                    use sha2::Sha256;
+                    hex(&Sha256::digest(&bytes)) == c.hash
+                })
+                .unwrap_or(false);
+        if good {
+            ok.insert(c.hash.clone(), (c.ext.clone(), root.join(format!("{}.{}", c.hash, c.ext))));
+        } else {
+            skipped.push(c.hash.clone());
+        }
+    }
+    (ok, skipped)
 }
 
 /// One canvas image the frontend asks a save to carry: its sha256 and ext, as
-/// `canvas_image_import` returned them.
+/// `canvas_image_pick` returned them.
 #[derive(Deserialize, Debug, Clone)]
 pub struct CanvasRef {
     pub hash: String,
@@ -1792,6 +1837,91 @@ mod tests {
         assert_eq!(sniff_image(&[0xFF, 0xD8]), None);
         assert_eq!(sniff_image(b"RIFF\0\0\0\0WEB"), None);
         assert_eq!(sniff_image(b""), None);
+    }
+
+    /// A save never fails over a canvas image: a missing file, a file whose
+    /// bytes no longer hash to its name, an unsafe ref or one that is not an
+    /// image are skipped and reported, each once, and the good one is carried.
+    #[test]
+    fn a_save_skips_bad_canvas_images_and_reports_them() {
+        let dir = tmpdir("selcanvas");
+        let good = png_bytes(1000);
+        let gh = sha256_hex(&good);
+        std::fs::write(dir.join(format!("{gh}.png")), &good).unwrap();
+        // right name, wrong bytes (a damaged store file)
+        let other = png_bytes(2000);
+        let bad_hash = sha256_hex(&png_bytes(3000));
+        std::fs::write(dir.join(format!("{bad_hash}.png")), &other).unwrap();
+        let missing = "c".repeat(64);
+        let r = |hash: &str, ext: &str| CanvasRef { hash: hash.to_string(), ext: ext.to_string() };
+        let req = vec![r(&gh, "png"), r(&bad_hash, "png"), r(&missing, "jpg"), r("../../x", "png"), r(&gh, "png"), r(&missing, "jpg")];
+        let (ok, skipped) = select_canvas_images(&dir, &req);
+        assert_eq!(ok.keys().cloned().collect::<Vec<_>>(), vec![gh.clone()]);
+        assert_eq!(skipped, vec![bad_hash, missing, "../../x".to_string()]);
+        // and the file that is written carries the good one
+        let dest = dir.join("doc.sindri");
+        let m = write_container_full(&dest, "{}", &BTreeMap::new(), &WriteSections {
+            mesh_paths: &BTreeMap::new(), source_paths: &BTreeMap::new(), canvas_paths: &ok,
+        }, "t").unwrap();
+        assert_eq!(m.canvases.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No more than MAX_CANVASES are carried, or read back from a file that
+    /// lists more.
+    #[test]
+    fn canvas_entries_are_capped_both_ways() {
+        let dir = tmpdir("capcanvas");
+        let mut paths = BTreeMap::new();
+        let mut req = Vec::new();
+        for i in 0..(MAX_CANVASES + 6) {
+            let b = png_bytes(100 + i);
+            let h = sha256_hex(&b);
+            let p = dir.join(format!("{h}.png"));
+            std::fs::write(&p, &b).unwrap();
+            req.push(CanvasRef { hash: h.clone(), ext: "png".into() });
+            paths.insert(h, ("png".to_string(), p));
+        }
+        let (ok, skipped) = select_canvas_images(&dir, &req);
+        assert_eq!(ok.len(), MAX_CANVASES);
+        assert_eq!(skipped.len(), 6);
+        // a writer handed more still writes no more than the cap
+        let dest = dir.join("many.sindri");
+        let m = write_container_full(&dest, "{}", &BTreeMap::new(), &WriteSections {
+            mesh_paths: &BTreeMap::new(), source_paths: &BTreeMap::new(), canvas_paths: &paths,
+        }, "t").unwrap();
+        assert_eq!(m.canvases.len(), MAX_CANVASES);
+        // a hand-made file listing more: only the first MAX_CANVASES are read
+        let forged = dir.join("forged.sindri");
+        {
+            let mut src = zip::ZipArchive::new(File::open(&dest).unwrap()).unwrap();
+            let mut man: Manifest = serde_json::from_reader(src.by_name(MANIFEST_NAME).unwrap()).unwrap();
+            let extra: Vec<(String, Vec<u8>)> = (0..6).map(|i| { let b = png_bytes(5000 + i); (sha256_hex(&b), b) }).collect();
+            for (h, b) in &extra {
+                man.canvases.push(CanvasRow { entry: format!("canvas/{h}.png"), hash: h.clone(), ext: "png".into(), bytes: b.len() as u64 });
+            }
+            let mut z = zip::ZipWriter::new(File::create(&forged).unwrap());
+            z.start_file(MANIFEST_NAME, SimpleFileOptions::default()).unwrap();
+            z.write_all(serde_json::to_string(&man).unwrap().as_bytes()).unwrap();
+            for i in 0..src.len() {
+                let mut e = src.by_index(i).unwrap();
+                let name = e.name().to_string();
+                if name == MANIFEST_NAME { continue; }
+                let mut buf = Vec::new();
+                e.read_to_end(&mut buf).unwrap();
+                z.start_file(name, SimpleFileOptions::default()).unwrap();
+                z.write_all(&buf).unwrap();
+            }
+            for (h, b) in &extra {
+                z.start_file(format!("canvas/{h}.png"), SimpleFileOptions::default()).unwrap();
+                z.write_all(b).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let out = dir.join("out");
+        read_container_full(&forged, &dir.join("blobs"), ReadDirs { canvas_dir: Some(&out), ..Default::default() }).unwrap();
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), MAX_CANVASES);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

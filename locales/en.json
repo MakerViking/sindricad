@@ -95,17 +95,23 @@
       "y": "Y offset"
     },
     "filter": "Images",
+    "finishFirst": "Finish or cancel the canvas you're editing first",
     "flipHorizontal": "Horizontal",
     "flipVertical": "Vertical",
     "imageNotShown": "Canvas \"{name}\" has no image to show: {reason}.",
     "lockTitle": "Stops any move, rotation, resize or flip until unlocked",
     "locked": "Locked",
     "lockedReason": "This canvas is locked. Unlock it to move or resize it.",
+    "notSaved": {
+      "one": "Saved, but the image of canvas {names} could not be put in the file: it is missing or damaged on this computer.",
+      "other": "Saved, but the images of canvases {names} could not be put in the file: they are missing or damaged on this computer."
+    },
     "panelTitle": "Canvas: {name}",
     "pickImage": "Choose an image (PNG, JPEG or WebP)",
     "pickPlane": "Click a plane or a flat face to put the canvas on",
     "showThrough": "Show through bodies",
-    "showThroughTitle": "Draw the image on top of the model instead of hiding it behind bodies"
+    "showThroughTitle": "Draw the image on top of the model instead of hiding it behind bodies",
+    "tooMany": "A document holds at most {max} canvases. Delete one to add another."
   },
   "bug": {
     "button": "Report a bug",
