@@ -80,6 +80,7 @@
       "too_large": "the image is larger than {limit} MB",
       "unreadable": "the file could not be read"
     },
+    "faceLost": "The face this canvas sat on was not found after the last change, so it stays where it was. It follows the face again when the face is back.",
     "faceNotFollowed": "The canvas is on this face, but it will not follow the face if the model changes.",
     "field": {
       "calDistance": "Distance",

@@ -1580,6 +1580,10 @@ button.active {
 .feature-row.error {
   color: var(--error);
 }
+/* amber: still works, needs a look (a canvas whose face was not found) */
+.feature-row.warn {
+  color: var(--warn);
+}
 .feature-icon {
   width: 16px;
   height: 16px;

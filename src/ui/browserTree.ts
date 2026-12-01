@@ -294,6 +294,8 @@ export class BrowserTree {
   onDeleteCanvas: ((id: string) => void) | null = null;
   /** why a canvas's image is not on screen, or null */
   canvasProblem: ((id: string) => string | null) | null = null;
+  /** why a canvas is not following its face (amber, like a lost reference), or null */
+  canvasWarning: ((id: string) => string | null) | null = null;
   /** the canvas open in the editor, if any */
   editingCanvas: (() => string | null) | null = null;
 
@@ -429,7 +431,7 @@ export class BrowserTree {
     const canvases = this.store.canvases ?? []; // (a test's stand-in store may have none)
     const editingCanvas = this.editingCanvas?.() ?? null;
     const cLabels = canvases
-      .map((c) => `${c.id}=${c.name}${c.hidden ? ":h" : ""}${c.locked ? ":l" : ""}${this.canvasProblem?.(c.id) ? ":x" : ""}`)
+      .map((c) => `${c.id}=${c.name}${c.hidden ? ":h" : ""}${c.locked ? ":l" : ""}${this.canvasProblem?.(c.id) ? ":x" : ""}${this.canvasWarning?.(c.id) ? ":w" : ""}`)
       .join(",");
     const sig = `${cLabels}|${editingCanvas}|${sLabels}|${pLabels}|${bLabels}|${palSig}|${treeSig}|${errId}|${this.selectedId}|${[...this.collapsed].join(",")}|${this.printerOnline}|${[...this.staleSlots].join(",")}`;
     if (sig === this.lastSig) return;
@@ -585,6 +587,7 @@ export class BrowserTree {
         "canvas",
         canvases.map((c) => {
           const problem = this.canvasProblem?.(c.id) ?? null;
+          const warning = this.canvasWarning?.(c.id) ?? null;
           return {
             id: c.id,
             kind: "canvas",
@@ -592,6 +595,7 @@ export class BrowserTree {
             icon: "canvas" as const,
             selected: editingCanvas === c.id,
             error: !!problem,
+            warn: !problem && !!warning,
             visible: !c.hidden,
             // no single-click action: the editor is a tool (it holds the app),
             // so it opens on a deliberate double-click or Edit, never on a stray click
@@ -606,7 +610,7 @@ export class BrowserTree {
             ],
             rename: this.onRenameCanvas ? (name: string) => this.onRenameCanvas!(c.id, name) : undefined,
             onDelete: this.onDeleteCanvas ? () => this.onDeleteCanvas!(c.id) : undefined,
-            title: problem ?? (c.locked ? t("browser.canvas.titleLocked") : t("browser.canvas.title")),
+            title: problem ?? warning ?? (c.locked ? t("browser.canvas.titleLocked") : t("browser.canvas.title")),
           };
         }),
         t("browser.empty.canvases"),
@@ -810,6 +814,7 @@ export class BrowserTree {
       onDelete?: (() => void) | undefined; // "Delete" action
       extraMenu?: CtxItem[]; // prepended menu items (e.g. Cut all bodies, Color ▸)
       kind?: string;
+      warn?: boolean;
     }[],
     emptyText?: string,
     onToggleVis?: (() => void) | undefined,
@@ -962,6 +967,7 @@ export class BrowserTree {
       onDelete?: (() => void) | undefined;
       extraMenu?: CtxItem[];
       kind?: string; // written as data-row-kind ("canvas"), a stable handle for UI scripts
+      warn?: boolean; // amber: needs attention but still works (a canvas whose face is lost)
     },
     depth: number,
   ) {
@@ -974,6 +980,7 @@ export class BrowserTree {
       if (it.kind) row.dataset.rowKind = it.kind;
       if (it.id && it.id === this.flashId) row.classList.add("find-flash");
       if (it.error) row.classList.add("error");
+      if (it.warn) row.classList.add("warn");
       if (it.dim) row.style.opacity = "0.7";
       if (it.title) row.title = it.title;
       const hidden = it.onToggleVis && it.visible === false;

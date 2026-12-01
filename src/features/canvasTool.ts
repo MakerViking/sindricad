@@ -74,6 +74,9 @@ type Calib = { p1: [number, number] | null; p2: [number, number] | null };
 export class CanvasTool {
   readonly layer: CanvasLayer;
   private facePlanes = new Map<string, PlaneDef>();
+  /** Face canvases whose face the last build could not find: drawn at their
+   *  last placement and flagged amber in the Browser, never moved silently. */
+  private lostFaces = new Set<string>();
   private faceEpoch = 0;
   private lastResult: unknown = null;
   private images = new Map<string, DecodedImage>();
@@ -117,6 +120,7 @@ export class CanvasTool {
       // a newly opened document may have just brought missing images into the
       // store (container_open extracts them before load)
       this.facePlanes.clear();
+      this.lostFaces.clear();
       this.failed.clear();
       this.told.clear();
       forgetFailedCanvasImages();
@@ -135,6 +139,13 @@ export class CanvasTool {
   imageProblem(id: string): string | null {
     const c = this.deps.store.canvas(id);
     return c ? (this.failed.get(keyOf(c)) ?? null) : null;
+  }
+
+  /** Why a face canvas is not following its face, or null: the face it sat on
+   *  was not found on the last build (deleted, rolled back, changed past
+   *  recognition). It stays where it was last placed until the face is back. */
+  faceProblem(id: string): string | null {
+    return this.lostFaces.has(id) ? t("canvas.faceLost") : null;
   }
 
   /** The canvas as it is drawn right now: the draft while it is being edited. */
@@ -206,10 +217,13 @@ export class CanvasTool {
     const list = store.canvases.filter((c) => c.face && typeof c.plane !== "string");
     const epoch = ++this.faceEpoch;
     if (!list.length || !geometry.query) {
+      // No face canvas, or an engine that cannot look faces up (the in-process
+      // Rust backend): nothing to follow, and nothing known to be lost.
       if (this.facePlanes.size) {
         this.facePlanes.clear();
         this.sync();
       }
+      this.setLost(new Set());
       return;
     }
     let res;
@@ -224,16 +238,34 @@ export class CanvasTool {
     }
     if (epoch !== this.faceEpoch) return;
     const next = new Map<string, PlaneDef>();
+    // Every canvas asked about counts as lost until its answer says otherwise:
+    // a missing answer is no more a found face than a refusal is.
+    const lost = new Set(list.map((c) => c.id));
     for (const r of res) {
       const c = list[r.index];
       const ent = r.ok && r.count === 1 ? r.entities[0] : undefined;
       const sel = ent?.sel;
       if (!c || !sel || sel.kind !== "face" || sel.by !== "match") continue;
       const p = refacedPlane(c.plane as PlaneDef, sel.fp.centroid, sel.fp.normal);
-      if (p) next.set(c.id, p);
+      if (!p) continue; // the face turned on edge to its old plane: no frame to keep
+      next.set(c.id, p);
+      lost.delete(c.id);
+    }
+    // A lost face keeps the canvas at its LAST placement (the last good
+    // re-find this session, else the cached plane), not wherever it is now.
+    for (const id of lost) {
+      const prev = this.facePlanes.get(id);
+      if (prev) next.set(id, prev);
     }
     this.facePlanes = next;
+    this.setLost(lost);
     this.sync();
+  }
+
+  private setLost(lost: Set<string>) {
+    const same = lost.size === this.lostFaces.size && [...lost].every((id) => this.lostFaces.has(id));
+    this.lostFaces = lost;
+    if (!same) this.onStateChange?.();
   }
 
   // --- insert ------------------------------------------------------------
@@ -365,6 +397,7 @@ export class CanvasTool {
       onCancel: () => this.cancel(),
     });
     this.refreshPanel(true);
+    this.panel.setWarning(this.faceProblem(ed.id));
   }
 
   /** Write the draft back into the panel. `all` also rewrites the number
@@ -632,7 +665,8 @@ export class CanvasTool {
         planeSpec: c.plane,
         planeId: c.planeId ?? null,
         face: c.face ?? null,
-        followsFace: this.facePlanes.has(c.id),
+        followsFace: this.facePlanes.has(c.id) && !this.lostFaces.has(c.id),
+        faceLost: this.lostFaces.has(c.id),
         x: c.x,
         y: c.y,
         rotation: c.rotation,

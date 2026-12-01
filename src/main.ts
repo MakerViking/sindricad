@@ -911,6 +911,7 @@ canvasTool = new CanvasTool({
   // the tree's signature reads both, and neither is a document change: repaint
   // when the editor opens or closes and when an image turns out to be missing
   ct.onStateChange = () => tree.refresh();
+  tree.canvasWarning = (id) => ct.faceProblem(id);
 }
 
 /** A datum plane's world placement, against the LAST build's resolved planes.
