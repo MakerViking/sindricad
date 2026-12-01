@@ -160,6 +160,32 @@ describe("canvases in the store", () => {
     expect((JSON.parse(store.toJSON()) as CadDocument).canvases![0]!.plane).toEqual(at25);
   });
 
+  it("Cancel after Insert takes the insert back: no canvas, no undo step, clean again", () => {
+    store.markSaved("/tmp/x.sindri");
+    const ins = store.addCanvas(canvas());
+    expect(store.dirty).toBe(true);
+    expect(store.withdrawCanvas("cv1", ins)).toBe(true);
+    expect(store.canvases).toEqual([]);
+    expect(store.document.canvases).toBeUndefined();
+    expect(store.canUndo).toBe(false);
+    expect(store.dirty).toBe(false);
+  });
+
+  it("a withdrawn insert is struck from snapshots taken after it, and other steps stay", async () => {
+    store.addCanvas(canvas({ id: "cv0" }));
+    const ins = store.addCanvas(canvas());
+    store.addFeature({ id: "s2", type: "sketch", plane: "XZ", entities: [] } as Feature);
+    expect(store.withdrawCanvas("cv1", ins)).toBe(true);
+    expect(store.canvases.map((c) => c.id)).toEqual(["cv0"]);
+    expect(store.dirty).toBe(true); // other work happened after it
+    store.undo(); // the sketch, and the canvas does NOT come back with it
+    expect(store.document.features.map((f) => f.id)).toEqual(["s1"]);
+    expect(store.canvases.map((c) => c.id)).toEqual(["cv0"]);
+    store.undo(); // cv0's insert
+    expect(store.canvases).toEqual([]);
+    expect(store.canUndo).toBe(false);
+  });
+
   it("New clears them", () => {
     store.addCanvas(canvas());
     store.newDocument();

@@ -283,6 +283,13 @@ function sameValue(a: unknown, b: unknown): boolean {
 
 export const EMPTY_DOCUMENT: CadDocument = { parameters: {}, features: [] };
 
+/** What addCanvas hands back for withdrawCanvas: the undo snapshot the insert
+ *  pushed, and whether the document was unsaved before it. */
+export interface CanvasInsert {
+  addedAt: CadDocument;
+  wasDirty: boolean;
+}
+
 /** Feature types besides extrude whose join/cut participants are captured
  *  when they are made (`hiddenBodies`, see types.ts). */
 const CAPTURES_HIDDEN: ReadonlySet<Feature["type"]> = new Set<Feature["type"]>(["revolve", "loft", "sweep", "thicken"]);
@@ -2469,8 +2476,39 @@ export class DocumentStore {
     this.markDirty();
     this.emitDoc();
   }
-  addCanvas(c: CanvasRef) {
+  /** Add a canvas as an undo step. The handle it returns is what
+   *  withdrawCanvas needs to take the insert back without a trace. */
+  addCanvas(c: CanvasRef): CanvasInsert {
+    const wasDirty = this.isDirty;
     this.mutateCanvases((list) => void list.push(structuredClone(c)));
+    return { addedAt: this.undoStack[this.undoStack.length - 1]!, wasDirty };
+  }
+  /** Take back a canvas this session just inserted (its editor was
+   *  cancelled), as if it had never been inserted: out of the document with no
+   *  undo step of its own, and out of every undo and redo snapshot taken since,
+   *  the way withdrawFeature takes back a cancelled feature. A document that
+   *  was clean before the insert, with nothing done since, is clean again.
+   *  False when the insert's snapshot has left the undo stack (the cap), and
+   *  the caller then removes the canvas as an ordinary step. */
+  withdrawCanvas(id: string, ins: CanvasInsert): boolean {
+    const at = this.undoStack.indexOf(ins.addedAt);
+    if (at < 0 || !this.canvas(id)) return false;
+    const strip = (d: CadDocument) => {
+      if (!d.canvases) return;
+      d.canvases = d.canvases.filter((c) => c.id !== id);
+      if (!d.canvases.length) delete d.canvases;
+    };
+    const last = at === this.undoStack.length - 1;
+    this.undoStack.splice(at, 1);
+    for (const d of this.undoStack.slice(at)) strip(d);
+    for (const d of this.redoStack) strip(d);
+    strip(this.doc);
+    if (last && !ins.wasDirty) {
+      this.isDirty = false;
+      this.emitMeta();
+    } else this.markDirty();
+    this.emitDoc();
+    return true;
   }
   /** Patch canvas `id`. A key set to undefined in `patch` is removed (a flag
    *  turned off is absent, never `false`, so files stay clean). A patch that
