@@ -7,8 +7,8 @@ import { describe, expect, it } from "vitest";
 import * as THREE from "three";
 import type { CanvasRef, Feature, PlaneDef } from "../types";
 import {
-  calibrateCanvas, canvasCorners, canvasHeight, canvasPlaneOf, imageToPlane, movedCanvas, nextCanvasId,
-  onImage, planeToImage, refacedPlane, sanitizeCanvases,
+  MAX_CANVASES, calibrateCanvas, canvasCorners, canvasHeight, canvasPlaneOf, imageToPlane, movedCanvas, nextCanvasId,
+  onImage, pixelToPlane, planeToImage, planeToPixel, refacedPlane, sanitizeCanvases, sanitizeFaceSelector, uprightRotation,
 } from "./canvas";
 import { canvasWorldCorners } from "../viewport/canvasLayer";
 import { SketchPlane } from "../sketch/plane";
@@ -219,5 +219,110 @@ describe("ids and untrusted files", () => {
     expect(dup.map((c) => c.id)).toEqual(["cv1", "cv2"]);
     expect(dup[1]!.opacity).toBe(1);
     expect(dup[1]!.locked).toBeUndefined();
+  });
+});
+
+describe("upright on a wall", () => {
+  /** pickFacePlane's frame for a vertical face: x axis world Z. */
+  const wall = (n: [number, number, number]): PlaneDef => ({ origin: [0, 0, 0], normal: n, xdir: [0, 0, 1] });
+
+  it("turns the picture so its top points to world +Z on every side face", () => {
+    for (const n of [[0, -1, 0], [0, 1, 0], [1, 0, 0], [-1, 0, 0], [0.6, -0.8, 0]] as [number, number, number][]) {
+      const plane = wall(n);
+      const c = canvas({ plane, rotation: uprightRotation(plane) });
+      const [tl, , , bl] = canvasWorldCorners(c, plane, 0);
+      const up = tl!.clone().sub(bl!).normalize();
+      close(up.z, 1, 1e-9); // bottom-left to top-left is straight up
+    }
+  });
+
+  it("CONTROL: without it, the picture on a side face lies on its side", () => {
+    const plane = wall([0, -1, 0]);
+    const [tl, , , bl] = canvasWorldCorners(canvas({ plane }), plane, 0);
+    close(tl!.clone().sub(bl!).normalize().z, 0, 1e-9);
+  });
+
+  it("leaves horizontal planes and the upright origin planes at 0", () => {
+    expect(uprightRotation("XY")).toBe(0);
+    expect(uprightRotation("XZ")).toBe(0);
+    expect(uprightRotation("YZ")).toBe(0);
+    expect(uprightRotation({ origin: [0, 0, 5], normal: [0, 0, -1], xdir: [1, 0, 0] })).toBe(0);
+    expect(uprightRotation(wall([0, -1, 0]))).toBe(-90);
+  });
+
+  it("stands upright on a sloped face too", () => {
+    const n = new THREE.Vector3(0, -1, 1).normalize();
+    const plane: PlaneDef = { origin: [0, 0, 0], normal: [n.x, n.y, n.z], xdir: [1, 0, 0] };
+    const c = canvas({ plane, rotation: uprightRotation(plane) });
+    const [tl, , , bl] = canvasWorldCorners(c, plane, 0);
+    const up = tl!.clone().sub(bl!).normalize();
+    const zOnPlane = new THREE.Vector3(0, 0, 1).projectOnPlane(n).normalize();
+    close(up.dot(zOnPlane), 1, 1e-9);
+  });
+});
+
+describe("calibration points in image pixels", () => {
+  it("pixelToPlane and planeToPixel are each other's inverse", () => {
+    const c = canvas({ x: 3, y: -9, rotation: 33, flipX: true });
+    const [x, y] = pixelToPlane(c, 120, 45);
+    const [px, py] = planeToPixel(c, x, y);
+    close(px, 120, 1e-9);
+    close(py, 45, 1e-9);
+    expect(pixelToPlane(c, 200, 100)).toEqual([3, -9]); // the centre pixel is the centre
+  });
+
+  it("an edit between the clicks and Apply still scales about the clicked spot of the picture", () => {
+    const before = canvas({ width: 100 });
+    // clicked: pixel (100, 60) and (300, 60), 50 mm apart on the picture as it was
+    const p1 = planeToPixel(before, ...pixelToPlane(before, 100, 60));
+    const p2 = planeToPixel(before, ...pixelToPlane(before, 300, 60));
+    // then moved and turned in the panel
+    const edited = { ...before, x: 40, y: 12, rotation: 25 };
+    const next = { ...edited, ...calibrateCanvas(edited, pixelToPlane(edited, ...p1), pixelToPlane(edited, ...p2), 80)! };
+    const a = pixelToPlane(next, 100, 60), b = pixelToPlane(next, 300, 60);
+    close(Math.hypot(b[0] - a[0], b[1] - a[1]), 80, 1e-9);
+    const a0 = pixelToPlane(edited, 100, 60);
+    close(a[0], a0[0], 1e-9); // the first spot stayed where the edited picture had it
+    close(a[1], a0[1], 1e-9);
+  });
+});
+
+describe("sanitising, bounds and the face reference", () => {
+  const face = { kind: "face", by: "match", fp: { centroid: [1, 2, 3], normal: [0, 0, 1], area: 12, surface: "plane" }, body: "body1" };
+
+  it("keeps a well-formed face fingerprint, and only its known fields", () => {
+    const got = sanitizeFaceSelector({ ...face, fp: { ...face.fp, evil: "x" }, extra: { a: 1 } });
+    expect(got).toEqual(face);
+  });
+
+  it("drops a bad face reference but keeps the canvas on its plane", () => {
+    for (const bad of [
+      { ...face, kind: "edge" },
+      { ...face, by: "all" },
+      { ...face, fp: { centroid: [1, 2], normal: [0, 0, 1] } },
+      { ...face, fp: { ...face.fp, normal: [0, 0, Number.NaN] } },
+      { ...face, fp: { ...face.fp, surface: "hyperbolic" } },
+      { ...face, body: "../../etc" },
+      { ...face, nth: -1 },
+      "face",
+    ]) {
+      const [c] = sanitizeCanvases([{ ...canvas(), face: bad }]);
+      expect(c, JSON.stringify(bad)).toBeDefined();
+      expect(c!.face, JSON.stringify(bad)).toBeUndefined();
+    }
+  });
+
+  it("refuses placements past a kilometre, and keeps rotation within a turn", () => {
+    expect(sanitizeCanvases([canvas({ x: 2e6 })])).toEqual([]);
+    expect(sanitizeCanvases([canvas({ width: 5e6 })])).toEqual([]);
+    // a 1000:1 image whose height would be past the bound
+    expect(sanitizeCanvases([canvas({ width: 9e5, image: { hash: HASH, ext: "png", width: 1, height: 1000 } })])).toEqual([]);
+    expect(sanitizeCanvases([canvas({ rotation: 1e12 })])).toEqual([]);
+    expect(sanitizeCanvases([canvas({ rotation: 725 })])[0]!.rotation).toBe(5);
+  });
+
+  it("reads at most MAX_CANVASES", () => {
+    const many = Array.from({ length: MAX_CANVASES + 10 }, (_, i) => canvas({ id: `cv${i + 1}` }));
+    expect(sanitizeCanvases(many)).toHaveLength(MAX_CANVASES);
   });
 });

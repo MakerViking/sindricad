@@ -15,6 +15,17 @@
 
 import type { CanvasRef, Feature, PlaneDef, PlaneSpec } from "../types";
 import { planeOf } from "./planeOf";
+import { SketchPlane } from "../sketch/plane";
+import type { Selector } from "../types";
+
+/** The most canvases a document holds. Matches container.rs MAX_CANVASES: a
+ *  file claiming more is cut to this many, and Insert refuses past it. */
+export const MAX_CANVASES = 64;
+
+/** Placement bounds: a kilometre each way. Generous for any real reference,
+ *  and keeps a hostile file's numbers inside what float32 vertices and the
+ *  camera can hold without turning the view into NaN. */
+const MAX_MM = 1e6;
 
 /** A change to a canvas: a key set to undefined is REMOVED (a flag turned off
  *  is absent, never `false`, so files stay clean). */
@@ -56,6 +67,19 @@ export function planeToImage(c: CanvasRef, x: number, y: number): [number, numbe
   ];
 }
 
+/** Image PIXEL coordinates (0, 0 the picture's top-left corner, (width,
+ *  height) its bottom-right) to the plane's 2D coordinates. Pixels name a spot
+ *  ON THE PICTURE, so a point stored this way stays on the same feature of the
+ *  image whatever the canvas is moved, turned or resized to afterwards. */
+export function pixelToPlane(c: CanvasRef, px: number, py: number): [number, number] {
+  return imageToPlane(c, px / c.image.width - 0.5, 0.5 - py / c.image.height);
+}
+/** The inverse of pixelToPlane. */
+export function planeToPixel(c: CanvasRef, x: number, y: number): [number, number] {
+  const [u, v] = planeToImage(c, x, y);
+  return [(u + 0.5) * c.image.width, (0.5 - v) * c.image.height];
+}
+
 /** True if the plane point lies on the image. */
 export function onImage(c: CanvasRef, x: number, y: number): boolean {
   const [u, v] = planeToImage(c, x, y);
@@ -95,6 +119,19 @@ export function calibrateCanvas(
     y: p1[1] + s * (c.y - p1[1]),
     width: c.width * s,
   };
+}
+
+/** The rotation that stands a new canvas upright: the picture's "up" along
+ *  world +Z as seen on the plane. A vertical face's plane gets its x axis from
+ *  the face pick, which on a side face is world Z, so without this an image put
+ *  on a wall lands turned 90 degrees. Horizontal planes have no up (0), and so
+ *  do XZ and YZ, whose y axis already is +Z (0 there too). */
+export function uprightRotation(plane: PlaneSpec): number {
+  const sp = new SketchPlane(plane);
+  if (Math.abs(sp.n.z) > 0.99) return 0;
+  // world +Z in the plane's own (u, v); image up after a turn by r is (-sin r, cos r)
+  const deg = (Math.atan2(-sp.u.z, sp.v.z) * 180) / Math.PI;
+  return Math.round(deg * 1e6) / 1e6 + 0;
 }
 
 /** Move by a drag on the plane: the image keeps its offset from the point that
@@ -172,6 +209,7 @@ export function nextCanvasId(existing: readonly CanvasRef[]): string {
 export function sanitizeCanvases(raw: unknown): CanvasRef[] {
   if (!Array.isArray(raw)) return [];
   const out: CanvasRef[] = [];
+  const mm = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= MAX_MM;
   const seen = new Set<string>();
   const fin = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
   const vec = (v: unknown): v is [number, number, number] => Array.isArray(v) && v.length === 3 && v.every(fin);
@@ -185,9 +223,15 @@ export function sanitizeCanvases(raw: unknown): CanvasRef[] {
     if (typeof c.id !== "string" || !c.id || seen.has(c.id)) continue;
     if (!img || typeof img.hash !== "string" || !/^[0-9a-f]{64}$/.test(img.hash)) continue;
     if (img.ext !== "png" && img.ext !== "jpg" && img.ext !== "webp") continue;
-    if (!fin(img.width) || !fin(img.height) || img.width <= 0 || img.height <= 0) continue;
+    if (!fin(img.width) || !fin(img.height) || img.width <= 0 || img.height <= 0 || img.width > 1e6 || img.height > 1e6) continue;
     if (!planeOk(c.plane)) continue;
-    if (!fin(c.x) || !fin(c.y) || !fin(c.rotation) || !fin(c.width) || !(c.width > 0)) continue;
+    if (!mm(c.x) || !mm(c.y) || !mm(c.width) || !(c.width > 0)) continue;
+    if (!fin(c.rotation) || Math.abs(c.rotation) > 1e9) continue;
+    if (!mm(canvasHeight({ width: c.width, image: { hash: img.hash, ext: img.ext, width: img.width, height: img.height } }))) continue;
+    if (out.length >= MAX_CANVASES) break;
+    // a face reference goes to the sidecar's query op: only a well-formed face
+    // selector survives; a bad one is dropped and the canvas keeps its plane
+    const face = c.face === undefined ? undefined : sanitizeFaceSelector(c.face);
     seen.add(c.id);
     out.push({
       id: c.id,
@@ -195,10 +239,10 @@ export function sanitizeCanvases(raw: unknown): CanvasRef[] {
       image: { hash: img.hash, ext: img.ext, width: img.width, height: img.height },
       plane: c.plane,
       ...(typeof c.planeId === "string" ? { planeId: c.planeId } : {}),
-      ...(c.face && typeof c.face === "object" ? { face: c.face as NonNullable<CanvasRef["face"]> } : {}),
+      ...(face ? { face } : {}),
       x: c.x,
       y: c.y,
-      rotation: c.rotation,
+      rotation: (c.rotation % 360) + 0,
       width: c.width,
       ...(c.flipX === true ? { flipX: true as const } : {}),
       ...(c.flipY === true ? { flipY: true as const } : {}),
@@ -209,4 +253,40 @@ export function sanitizeCanvases(raw: unknown): CanvasRef[] {
     });
   }
   return out;
+}
+
+/** A face selector read from a file, rebuilt from its known fields only, or
+ *  null when it is not one a canvas could have written. What a canvas stores
+ *  is a by:"match" fingerprint (insert hardens the pick), so that, and the two
+ *  simple face forms, are accepted; anything else, any non-finite number, an
+ *  unknown surface kind or an odd body id, and the reference is dropped. Only
+ *  what is checked here is passed on, so nothing extra rides to the sidecar. */
+export function sanitizeFaceSelector(raw: unknown): Selector | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const fin = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= MAX_MM;
+  const vec = (v: unknown): v is [number, number, number] => Array.isArray(v) && v.length === 3 && v.every(fin);
+  if (r.kind !== "face") return null;
+  const body = r.body === undefined ? undefined
+    : typeof r.body === "string" && /^[A-Za-z0-9_:-]{1,128}$/.test(r.body) ? r.body : null;
+  if (body === null) return null;
+  const withBody = <T extends object>(sel: T) => (body !== undefined ? { ...sel, body } : sel);
+  if (r.by === "nearest" && vec(r.point)) return withBody({ kind: "face" as const, by: "nearest" as const, point: [...r.point] as [number, number, number] });
+  if (r.by === "normal" && vec(r.dir)) return withBody({ kind: "face" as const, by: "normal" as const, dir: [...r.dir] as [number, number, number] });
+  if (r.by !== "match" || !r.fp || typeof r.fp !== "object") return null;
+  const fp = r.fp as Record<string, unknown>;
+  if (!vec(fp.centroid) || !vec(fp.normal)) return null;
+  const SURF = ["plane", "cylinder", "cone", "sphere", "torus", "bspline", "other"];
+  if (fp.area !== undefined && !(fin(fp.area) && fp.area >= 0)) return null;
+  if (fp.radius !== undefined && !(fin(fp.radius) && fp.radius >= 0)) return null;
+  if (fp.surface !== undefined && !(typeof fp.surface === "string" && SURF.includes(fp.surface))) return null;
+  if (r.nth !== undefined && !(Number.isInteger(r.nth) && (r.nth as number) >= 0 && (r.nth as number) < 1e6)) return null;
+  const clean = {
+    centroid: [...fp.centroid] as [number, number, number],
+    normal: [...fp.normal] as [number, number, number],
+    ...(fp.area !== undefined ? { area: fp.area as number } : {}),
+    ...(fp.surface !== undefined ? { surface: fp.surface as NonNullable<import("../types").FaceFingerprint["surface"]> } : {}),
+    ...(fp.radius !== undefined ? { radius: fp.radius as number } : {}),
+  };
+  return withBody({ kind: "face" as const, by: "match" as const, fp: clean, ...(r.nth !== undefined ? { nth: r.nth as number } : {}) });
 }
