@@ -77,3 +77,9 @@ export const OVERHANG_CSS = hex(OVERHANG);
  *  the 3D curve turn the same colour for the same condition. */
 export const CONFLICT = 0xff4444;
 export const CONFLICT_CSS = hex(CONFLICT);
+
+// --- canvases ----------------------------------------------------------------
+
+/** The stand-in drawn where a canvas's image cannot be shown (not in the store,
+ *  or it would not decode): a flat neutral, plainly not part of the picture. */
+export const CANVAS_MISSING = 0x5b6470;

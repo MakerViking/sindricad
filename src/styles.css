@@ -3647,6 +3647,11 @@ button.finish:hover {
 .tool-panel-choice .tool-panel-label { display: block; font-size: 11px; margin-bottom: 2px; }
 .tool-panel-chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .tool-panel-chips .tool-chip { flex: 1 1 auto; white-space: nowrap; }
+.tool-panel-chips .tool-chip:disabled { opacity: 0.5; cursor: default; }
+.tool-panel-range { flex: 1 1 auto; min-width: 0; accent-color: var(--accent); }
+.tool-panel-action { flex: 1 1 auto; justify-content: center; }
+.tool-panel-action:disabled { opacity: 0.5; cursor: default; }
+.tool-panel-note { color: var(--text-dim); font-size: 11px; margin-bottom: 6px; }
 .tool-panel-pick {
   margin-bottom: 6px;
   padding: 4px 6px;

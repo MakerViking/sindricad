@@ -47,6 +47,19 @@ export function referencedSources(store: DocumentStore): { hash: string; format:
   return [...seen].map(([hash, format]) => ({ hash, format }));
 }
 
+/** The canvas images a save carries (container.rs `canvas/`), once each. A
+ *  canvas holds only the sha256 of its image; the bytes are in the app's canvas
+ *  store (io/canvasImages.ts), and Rust copies them into the file. One Rust
+ *  cannot find is skipped rather than failing the save, and that canvas then
+ *  opens as "image missing", never as a broken document. */
+export function referencedCanvasImages(store: DocumentStore): { hash: string; ext: string }[] {
+  const seen = new Map<string, string>();
+  for (const c of store.document.canvases ?? []) {
+    if (!seen.has(c.image.hash)) seen.set(c.image.hash, c.image.ext);
+  }
+  return [...seen].map(([hash, ext]) => ({ hash, ext }));
+}
+
 /** The formats whose source is embedded (sidecar import_source.MESH_FORMATS):
  *  a STEP or BREP is exact already, and a STEP assembly can be huge. */
 export const MESH_IMPORT_FORMATS: ReadonlySet<string> = new Set(["stl", "3mf", "obj", "glb"]);
@@ -99,6 +112,7 @@ async function writeContainer(store: DocumentStore, path: string): Promise<strin
       hashes: referencedHashes(store),
       meshKeys: [],
       sources: referencedSources(store),
+      canvases: referencedCanvasImages(store),
     });
     return null;
   } catch (e) {
@@ -146,7 +160,9 @@ export async function saveDocumentAs(store: DocumentStore) {
   } else {
     // Plain dev browser: no Tauri, so no container. Geometry lives in the
     // sidecar's blob store either way, so this download is the document only —
-    // useful for inspecting a feature tree, NOT a portable file.
+    // useful for inspecting a feature tree, NOT a portable file. Canvas images
+    // likewise stay in this browser's own store (canvasImages.ts, IndexedDB):
+    // the file reopens with them here, and shows them missing anywhere else.
     downloadText(`${store.fileName}.sindri`, store.toJSON());
   }
 }

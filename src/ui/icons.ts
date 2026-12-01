@@ -206,6 +206,9 @@ const PATHS = {
   bug: `<path d="M7 11a5 5 0 0 1 10 0v3a5 5 0 0 1-10 0z" fill="none"/><path d="M9 6.8a3 3 0 0 1 6 0"/><path d="M2.5 12H7M17 12h4.5M3.5 7l3 2M20.5 7l-3 2M3.5 18l3-2M20.5 18l-3-2"/>`,
   randomize: `<rect x="3.5" y="3.5" width="17" height="17" rx="3"/><circle cx="8.4" cy="8.4" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="15.6" cy="15.6" r="1.5" fill="currentColor"/>`,
   // the funding pill: two semicircle lobes over a point
+  // a picture on a tilted plane: the image frame drawn in the plane icon's
+  // perspective, a hill and a sun inside it, so it reads as "image on a plane"
+  canvas: `<path d="M2.5 15.5l4.5-10h14.5l-4.5 10z"/><path d="M5.6 13.6l3.4-3.6 2.6 2.4 2-1.6 2.5 2.8"/><circle cx="15.4" cy="8.1" r="1.2" fill="currentColor"/>`,
   heart: `<path d="M12 20.2l-7.1-7.3a4.6 4.6 0 0 1 6.5-6.5l.6.6.6-.6a4.6 4.6 0 0 1 6.5 6.5z"/>`,
 };
 

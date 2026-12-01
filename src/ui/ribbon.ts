@@ -137,6 +137,7 @@ export const MODEL: Group[] = [
     items: [
       { action: "import", label: t("tool.importMesh"), iconName: "import", hint: t("ribbon.hint.import") },
       { action: "insert-part", label: t("tool.insertPart"), iconName: "assembly", hint: t("ribbon.hint.insertPart") },
+      { action: "insert-canvas", label: t("tool.canvas"), iconName: "canvas", hint: t("ribbon.hint.canvas") },
       { action: "simplify-mesh", label: t("tool.simplifyMesh"), iconName: "simplifyMesh" },
       { action: "clean-up", label: t("tool.cleanUp"), iconName: "cleanUp", key: "U" },
       { action: "compute-all", label: t("tool.computeAll"), iconName: "computeAll" },

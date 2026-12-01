@@ -65,6 +65,9 @@ export const TOOL_BUSY_MESSAGE = t("feature.starters.toolBusy");
 export interface PickedPlaneMore {
   sketchId?: string;
   unanchoredFace?: boolean;
+  /** where on a body face the click landed (world mm): a canvas is centred
+   *  there, since a face plane's origin can lie well off the face */
+  at?: [number, number, number];
 }
 
 /** How near a sketch curve the cursor has to be to pick that sketch's plane:
@@ -354,7 +357,18 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       e.stopImmediatePropagation();
       cleanup();
       const unanchoredFace = !!facePlane && !anchor;
-      requestAnimationFrame(() => onPick(spec, anchor ?? undefined, datum?.id, unanchoredFace ? { unanchoredFace } : undefined));
+      let at: [number, number, number] | undefined;
+      if (facePlane) {
+        const sp = new SketchPlane(facePlane);
+        const ray = viewport.rayFrom(e.clientX, e.clientY).ray;
+        const dist = ray.distanceToPlane(sp.plane);
+        if (dist !== null && Number.isFinite(dist)) {
+          const p = ray.origin.clone().addScaledVector(ray.direction, dist);
+          at = [p.x, p.y, p.z];
+        }
+      }
+      const more: PickedPlaneMore | undefined = unanchoredFace || at ? { ...(unanchoredFace ? { unanchoredFace } : {}), ...(at ? { at } : {}) } : undefined;
+      requestAnimationFrame(() => onPick(spec, anchor ?? undefined, datum?.id, more));
     };
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") cleanup();
@@ -1427,8 +1441,28 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     clearSelectionForCreate();
   }
 
+  /** Insert > Canvas: the plane a reference image goes on. An origin plane, a
+   *  construction plane (followed, like a sketch on it) or a flat body face
+   *  (followed through the face selector, like a sketch on it). A curved face
+   *  is refused and asked for again: a picture on its tangent plane would stay
+   *  where it was put while the face moved, which looks like following until
+   *  it is not. */
+  function pickCanvasPlane(onPick: (spec: PlaneSpec, face?: Selector, planeId?: string, at?: [number, number, number]) => void) {
+    const ask = () =>
+      pickPlaneInteractive(t("canvas.pickPlane"), (spec, face, planeId, more) => {
+        if (more?.unanchoredFace) {
+          toast(t("canvas.curvedFace"), { kind: "warning" });
+          ask();
+          return;
+        }
+        onPick(spec, face, planeId, more?.at);
+      }, null, { datums: true });
+    ask();
+  }
+
   return {
     cancelPlanePick,
+    pickCanvasPlane,
     startFillet,
     startChamfer,
     startPressPull,

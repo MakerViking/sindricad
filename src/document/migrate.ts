@@ -124,18 +124,26 @@ import { t } from "../i18n";
 // join, the v7 files a primitive's placement stamped and the v8 ones the
 // two-point alignments did included: all of them were drawn under the old rule.
 
+// v9 → v10: canvases (2026-12). A document may carry `canvases`, reference
+// images on a plane (types.ts CanvasRef). Nothing to migrate: an older file has
+// none. A document holding one is saved as v10 so that an older build, which
+// keeps only the keys it knows and would drop every canvas on its next save,
+// warns on open instead of losing them silently. One without is saved as before.
+
 /** .sindri file-format version: the newest this build reads (bump when the
  *  on-disk shape changes incompatibly). A document is SAVED as the oldest
  *  version that holds what it uses: savedVersion. */
-export const FORMAT_VERSION = 9;
+export const FORMAT_VERSION = 10;
 
-/** The version a document is saved as: v9 when a sketch has a point lying on
+/** The version a document is saved as: v10 when it holds a canvas (v9 → v10
+ *  above), v9 when a sketch has a point lying on
  *  the origin that nothing holds there (v8 → v9 above), v8 when a sketch holds
  *  a two-point alignment or a zero X/Y distance that is not one (v7 → v8
  *  above), v7 when a primitive is placed off the origin (v6 → v7 above), v6
  *  when a sketch names a shape's corner, centre or side or holds a projected
  *  point (v5 → v6 above), else v5. */
-export function savedVersion(features: readonly Feature[]): number {
+export function savedVersion(features: readonly Feature[], canvases = 0): number {
+  if (canvases > 0) return 10;
   if (features.some((f) => looseOnOrigin(f) !== null)) return 9;
   if (features.some(usesPointAlignments)) return 8;
   if (features.some(usesPrimitiveCentre)) return 7;

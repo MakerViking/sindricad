@@ -286,6 +286,16 @@ export class BrowserTree {
   /** Items a sketch row's right-click menu adds ahead of Edit / Rename /
    *  Delete (Copy sketch to plane, Move sketch plane). */
   sketchMenu: ((id: string) => CtxItem[]) | null = null;
+  // canvases (reference images, features/canvasTool.ts): the Canvases folder
+  onEditCanvas: ((id: string) => void) | null = null;
+  onToggleCanvas: ((id: string) => void) | null = null;
+  onLockCanvas: ((id: string, locked: boolean) => void) | null = null;
+  onRenameCanvas: ((id: string, name: string) => void) | null = null;
+  onDeleteCanvas: ((id: string) => void) | null = null;
+  /** why a canvas's image is not on screen, or null */
+  canvasProblem: ((id: string) => string | null) | null = null;
+  /** the canvas open in the editor, if any */
+  editingCanvas: (() => string | null) | null = null;
 
   constructor(container: HTMLElement, private store: DocumentStore) {
     this.el = container;
@@ -416,7 +426,12 @@ export class BrowserTree {
         return nodes ? `${f.id}#${nodes.map((n) => n.name).join("")}` : "";
       })
       .join("");
-    const sig = `${sLabels}|${pLabels}|${bLabels}|${palSig}|${treeSig}|${errId}|${this.selectedId}|${[...this.collapsed].join(",")}|${this.printerOnline}|${[...this.staleSlots].join(",")}`;
+    const canvases = this.store.canvases;
+    const editingCanvas = this.editingCanvas?.() ?? null;
+    const cLabels = canvases
+      .map((c) => `${c.id}=${c.name}${c.hidden ? ":h" : ""}${c.locked ? ":l" : ""}${this.canvasProblem?.(c.id) ? ":x" : ""}`)
+      .join(",");
+    const sig = `${cLabels}|${editingCanvas}|${sLabels}|${pLabels}|${bLabels}|${palSig}|${treeSig}|${errId}|${this.selectedId}|${[...this.collapsed].join(",")}|${this.printerOnline}|${[...this.staleSlots].join(",")}`;
     if (sig === this.lastSig) return;
     this.lastSig = sig;
     this.renameHooks.clear(); // rebuilt below with the fresh rows
@@ -561,6 +576,40 @@ export class BrowserTree {
       toggleSketches,
       anySketchVisible,
     );
+
+    // --- Canvases (reference images; only when present) ---
+    if (canvases.length) {
+      this.folder(
+        "Canvases",
+        t("browser.folder.canvases"),
+        "canvas",
+        canvases.map((c) => {
+          const problem = this.canvasProblem?.(c.id) ?? null;
+          return {
+            id: c.id,
+            label: c.name,
+            icon: "canvas" as const,
+            selected: editingCanvas === c.id,
+            error: !!problem,
+            visible: !c.hidden,
+            // no single-click action: the editor is a tool (it holds the app),
+            // so it opens on a deliberate double-click or Edit, never on a stray click
+            onEdit: () => this.onEditCanvas?.(c.id),
+            onToggleVis: this.onToggleCanvas ? () => this.onToggleCanvas!(c.id) : undefined,
+            extraMenu: [
+              {
+                label: c.locked ? t("browser.canvas.unlock") : t("browser.canvas.lock"),
+                onClick: () => this.onLockCanvas?.(c.id, !c.locked),
+              },
+            ],
+            rename: this.onRenameCanvas ? (name: string) => this.onRenameCanvas!(c.id, name) : undefined,
+            onDelete: this.onDeleteCanvas ? () => this.onDeleteCanvas!(c.id) : undefined,
+            title: problem ?? (c.locked ? t("browser.canvas.titleLocked") : t("browser.canvas.title")),
+          };
+        }),
+        t("browser.empty.canvases"),
+      );
+    }
 
     if (scroll) this.el.scrollTop = scroll;
   }

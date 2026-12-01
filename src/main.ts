@@ -28,6 +28,7 @@ import { TUTORIALS_URL, GUIDE_URL, openHelp } from "./ui/help";
 import { initSpaceMouse, setSpaceMouseConfig, getSpaceMouseMode, setSpaceMouseMode, setSpaceMouseDevice } from "./input/spacemouse";
 import { SpaceMouseSettings } from "./ui/spaceMouseSettings";
 import { openShortcutSettings } from "./ui/shortcutSettings";
+import { CanvasTool } from "./features/canvasTool";
 import { saveDocument, saveDocumentAs, openDocument, openDocumentAtPath, exportModel, exportBody, exportPrintProject, importModel, insertPartFromFile, confirmDiscardChanges } from "./io/files";
 import { openInOrca, sendToPrinter } from "./print/printFlow";
 import { activePrinterId } from "./print/printerClient";
@@ -320,10 +321,12 @@ void initSolver().then((ok) => {
 // present in a production bundle — Vite drops the branch at build time.
 if (import.meta.env.DEV) {
   (window as any).__sindri = { store, viewport, sketch, handleAction, extrude, overlay, toolBusy, splitTool,
+    get canvasTool() { return canvasTool; },
     busyWhy: () => ({ sketch: sketch.active, extrude: extrude.active, edgeFeature: edgeFeature.active,
       pressPull: pressPull.active, faceOffset: faceOffset.active, loft: loftTool.active,
       planeOffset: planeOffset.active, move: moveTool.active, measure: measure.active,
-      section: section.active, texture: textureTool.active, split: splitTool.active, planePick, choice: isChoiceOpen() }) };
+      section: section.active, texture: textureTool.active, split: splitTool.active, planePick, choice: isChoiceOpen(),
+      canvas: canvasTool?.active ?? false }) };
 }
 void initSpaceMouse(viewport, (pressed) => {
   if (pressed & 1) viewport.fitView(); // button 1 → Fit
@@ -552,6 +555,7 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
       { separator: true, label: "" },
       { label: t("menu.file.importMesh"), onClick: () => void importModel(store, geometry) },
       { label: t("menu.file.insertPart"), onClick: () => insertPart() },
+      { label: t("menu.file.insertCanvas"), onClick: () => handleAction("insert-canvas") },
       { separator: true, label: "" },
       { label: t("menu.file.save"), shortcut: "Ctrl+S", onClick: () => void saveDocument(store) },
       { label: t("menu.file.saveAs"), shortcut: "Ctrl+Shift+S", onClick: () => void saveDocumentAs(store) },
@@ -809,7 +813,7 @@ function startFaceOffset(mode: "offsetFace" | "thicken") {
 // inspector edits the OPEN sketch's dimensions through the session on purpose
 // (store.onSketchDimEdit). Neither are Measure and Section, which write nothing.
 function featureToolActive(): boolean {
-  return extrude.active || edgeFeature.active || pressPull.active || faceOffset.active || loftTool.active || planeOffset.active || moveTool.active || textureTool.active || textOnFaceTool.active || threadTool.active || splitTool.active || planePick;
+  return extrude.active || edgeFeature.active || pressPull.active || faceOffset.active || loftTool.active || planeOffset.active || moveTool.active || textureTool.active || textOnFaceTool.active || threadTool.active || splitTool.active || planePick || (canvasTool?.active ?? false);
 }
 
 // Guard predicates checked at the top of every start* tool + interactive helper:
@@ -824,6 +828,10 @@ function hasBody(): boolean {
 
 // --- interactive plane pick (base plane quad or a planar body face) ---
 let planePick = false;
+// The canvas tool (reference images). A `let` up here, assigned once the
+// starters exist, for the reason the comment below gives about planePick:
+// featureToolActive() reads it inside renders that can run before then.
+let canvasTool: CanvasTool | null = null;
 
 // Wired HERE, below planePick, and not where the inspector is constructed:
 // lockReason runs inside every render, and featureToolActive() reads planePick,
@@ -878,6 +886,28 @@ const starters = createFeatureStarters({
     inspector.refresh();
   },
 });
+
+canvasTool = new CanvasTool({
+  store,
+  viewport,
+  geometry,
+  pickPlane: starters.pickCanvasPlane,
+  busy: toolBusy,
+  refuse: () => setStatus(TOOL_BUSY_MESSAGE, ""),
+});
+{
+  const ct = canvasTool;
+  tree.onEditCanvas = (id) => ct.edit(id);
+  tree.onToggleCanvas = (id) => ct.setHidden(id, !store.canvas(id)?.hidden);
+  tree.onLockCanvas = (id, locked) => ct.setLocked(id, locked);
+  tree.onRenameCanvas = (id, name) => ct.rename(id, name);
+  tree.onDeleteCanvas = (id) => ct.remove(id);
+  tree.canvasProblem = (id) => ct.imageProblem(id);
+  tree.editingCanvas = () => ct.editingId;
+  // the tree's signature reads both, and neither is a document change: repaint
+  // when the editor opens or closes and when an image turns out to be missing
+  ct.onStateChange = () => tree.refresh();
+}
 
 /** A datum plane's world placement, against the LAST build's resolved planes.
  *  The rule itself lives in document/planeOf so it is testable off main.ts. */
@@ -1928,6 +1958,9 @@ function handleAction(action: string) {
       break;
     case "insert-part":
       insertPart();
+      break;
+    case "insert-canvas":
+      canvasTool?.insert();
       break;
     case "save":
       void saveDocument(store);

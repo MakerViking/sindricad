@@ -1,0 +1,633 @@
+// Insert > Canvas, and the canvas editor: a reference image on a plane, for
+// tracing (types.ts CanvasRef, document/canvas.ts for the math).
+//
+// A canvas is display only. Inserting, moving, calibrating or deleting one is an
+// undo step (store.mutateCanvases) and never a rebuild; the only sidecar call a
+// canvas ever causes is a read-only `query` after a build, and only for a canvas
+// on a body face, to find where that face is now (refreshFacePlanes).
+//
+// The editor is a docked panel (X/Y on the plane, rotation, width/height, flips,
+// opacity, show through bodies, lock, Calibrate) plus the picture itself as the
+// handle: drag it to move it. Everything edits a DRAFT that is drawn live; OK
+// writes it as one undo step, Cancel drops it. Lock freezes the placement (X/Y,
+// rotation, size, flips, calibration, the drag); opacity, show-through and
+// visibility stay adjustable on a locked canvas, since none of them moves it.
+
+import * as THREE from "three";
+import type { DocumentStore } from "../document/store";
+import type { Viewport } from "../viewport/viewport";
+import type { GeometryBackend } from "../geometry/client";
+import type { CanvasRef, PlaneDef, PlaneSpec, Selector } from "../types";
+import { SketchPlane } from "../sketch/plane";
+import { CanvasLayer, type CanvasDraw } from "../viewport/canvasLayer";
+import {
+  DEFAULT_CANVAS_OPACITY, type CanvasPatch, calibrateCanvas, canvasHeight, canvasPlaneOf, movedCanvas, nextCanvasId, refacedPlane,
+} from "../document/canvas";
+import { planeDefOf } from "../document/planeOf";
+import {
+  CanvasImageError, canvasImageMessage, canvasImageStore, forgetFailedCanvasImages, loadCanvasImage,
+  type DecodedImage,
+} from "../io/canvasImages";
+import { ToolPanel } from "../ui/toolPanel";
+import { setPrompt } from "../ui/prompt";
+import { toast } from "../ui/toast";
+import { isImeComposing } from "../ui/focus";
+import { fmtLength, niceStep } from "../ui/units";
+import { t } from "../i18n";
+
+export interface CanvasToolDeps {
+  store: DocumentStore;
+  viewport: Viewport;
+  geometry: GeometryBackend;
+  /** featureStarters.pickCanvasPlane */
+  pickPlane: (onPick: (spec: PlaneSpec, face?: Selector, planeId?: string, at?: [number, number, number]) => void) => void;
+  /** another tool owns the app right now */
+  busy: () => boolean;
+  /** say why a command did nothing (the shared "another tool is open" line) */
+  refuse: () => void;
+}
+
+/** The width a new canvas gets: the model's largest dimension when there is
+ *  a model, so the picture lands at a size that can be seen next to it, else
+ *  100 mm. Rounded to a clean number, because the user will calibrate it
+ *  anyway and a clean starting width reads as "a starting size", not as a
+ *  measurement. */
+export function defaultCanvasWidth(box: THREE.Box3 | null): number {
+  if (!box || box.isEmpty()) return 100;
+  const s = box.getSize(new THREE.Vector3());
+  const big = Math.max(s.x, s.y, s.z);
+  if (!(big > 1)) return 100;
+  const step = niceStep(big / 4);
+  return Math.max(step, Math.round(big / step) * step);
+}
+
+/** `c` without its hidden flag. */
+function shown(c: CanvasRef): CanvasRef {
+  const { hidden: _hidden, ...rest } = c;
+  return rest;
+}
+
+const keyOf = (c: CanvasRef) => `${c.image.hash}.${c.image.ext}`;
+
+type Calib = { p1: [number, number] | null; p2: [number, number] | null };
+
+export class CanvasTool {
+  readonly layer: CanvasLayer;
+  private facePlanes = new Map<string, PlaneDef>();
+  private faceEpoch = 0;
+  private lastResult: unknown = null;
+  private images = new Map<string, DecodedImage>();
+  private failed = new Map<string, string>();
+  private loading = new Set<string>();
+  private told = new Set<string>();
+
+  private editing: { id: string; draft: CanvasRef; original: CanvasRef } | null = null;
+  private calib: Calib | null = null;
+  private drag: { from: [number, number]; start: CanvasRef; pointer: number } | null = null;
+  private panel = new ToolPanel("canvas-panel");
+  private inserting = false;
+
+  /** Fired when something the browser tree shows changes without a document
+   *  change: the editor opening or closing, an image failing to load. */
+  onStateChange: (() => void) | null = null;
+
+  private boundDown = (e: PointerEvent) => this.onDown(e);
+  private boundMove = (e: PointerEvent) => this.onMove(e);
+  private boundUp = (e: PointerEvent) => this.onUp(e);
+  private boundKey = (e: KeyboardEvent) => this.onKey(e);
+
+  constructor(private deps: CanvasToolDeps) {
+    this.layer = new CanvasLayer(() => deps.viewport.requestRender());
+    deps.viewport.addToScene(this.layer.group);
+    const { store } = deps;
+    store.onDocChange(() => {
+      // the canvas being edited went away (undo, delete, a document replaced)
+      if (this.editing && !store.canvas(this.editing.id)) this.close();
+      this.sync();
+    });
+    store.onBuild((s) => {
+      if (s.building || !s.result || s.result === this.lastResult) return;
+      this.lastResult = s.result;
+      void this.refreshFacePlanes();
+      this.sync(); // a datum's resolved plane may have moved
+    });
+    store.onReplace(() => {
+      // a newly opened document may have just brought missing images into the
+      // store (container_open extracts them before load)
+      this.facePlanes.clear();
+      this.failed.clear();
+      this.told.clear();
+      forgetFailedCanvasImages();
+      this.lastResult = null;
+    });
+  }
+
+  /** True while the editor is open (part of toolBusy). */
+  get active(): boolean {
+    return this.editing !== null;
+  }
+  get editingId(): string | null {
+    return this.editing?.id ?? null;
+  }
+  /** Why a canvas's image is not on screen, or null when it is (or still loading). */
+  imageProblem(id: string): string | null {
+    const c = this.deps.store.canvas(id);
+    return c ? (this.failed.get(keyOf(c)) ?? null) : null;
+  }
+
+  /** The canvas as it is drawn right now: the draft while it is being edited. */
+  current(id: string): CanvasRef | undefined {
+    return this.editing?.id === id ? this.editing.draft : this.deps.store.canvas(id);
+  }
+
+  /** The plane canvas `id` is drawn on right now. */
+  planeOf(id: string): PlaneSpec | null {
+    const c = this.current(id);
+    if (!c) return null;
+    const { store } = this.deps;
+    return canvasPlaneOf(c, store.buildState.result?.planes, store.document.features, this.facePlanes);
+  }
+
+  /** Redraw every canvas from the document (the draft in place of the one being
+   *  edited), and start loading any image not loaded yet. */
+  sync() {
+    const { store } = this.deps;
+    const draws: CanvasDraw[] = [];
+    for (const saved of store.canvases) {
+      const editing = this.editing?.id === saved.id;
+      const c = editing ? this.editing!.draft : saved;
+      const key = keyOf(c);
+      this.ensureImage(c);
+      draws.push({
+        // a hidden canvas opened for editing is shown while it is edited
+        canvas: editing && c.hidden ? shown(c) : c,
+        plane: canvasPlaneOf(c, store.buildState.result?.planes, store.document.features, this.facePlanes),
+        image: this.images.get(key) ?? null,
+        missing: this.failed.has(key),
+        editing,
+      });
+    }
+    this.layer.set(draws);
+  }
+
+  private ensureImage(c: CanvasRef) {
+    const key = keyOf(c);
+    if (this.images.has(key) || this.failed.has(key) || this.loading.has(key)) return;
+    this.loading.add(key);
+    loadCanvasImage(c.image.hash, c.image.ext).then(
+      (img) => {
+        this.loading.delete(key);
+        this.images.set(key, img);
+        this.sync();
+      },
+      (e) => {
+        this.loading.delete(key);
+        const why = canvasImageMessage(e);
+        this.failed.set(key, why);
+        if (!this.told.has(key)) {
+          this.told.add(key);
+          toast(t("canvas.imageNotShown", { name: c.name, reason: why }), { kind: "warning" });
+        }
+        this.sync();
+        this.onStateChange?.();
+      },
+    );
+  }
+
+  /** Re-find the face each face-anchored canvas sits on, after a build. The
+   *  stored selector is a by:"match" fingerprint (insert hardens the pick), and
+   *  the sidecar's `query` re-finds it on the model just built, the way a
+   *  face-anchored sketch's face is re-found during the build itself. A face
+   *  that no longer resolves leaves the canvas where it was last placed. */
+  private async refreshFacePlanes() {
+    const { store, geometry } = this.deps;
+    const list = store.canvases.filter((c) => c.face && typeof c.plane !== "string");
+    const epoch = ++this.faceEpoch;
+    if (!list.length || !geometry.query) {
+      if (this.facePlanes.size) {
+        this.facePlanes.clear();
+        this.sync();
+      }
+      return;
+    }
+    let res;
+    try {
+      res = await geometry.query(
+        store.buildDocument(),
+        list.map((c) => ({ kind: "face" as const, body: c.face!.body ?? "", sel: c.face! })),
+        false,
+      );
+    } catch {
+      return; // transport failure: keep what is drawn
+    }
+    if (epoch !== this.faceEpoch) return;
+    const next = new Map<string, PlaneDef>();
+    for (const r of res) {
+      const c = list[r.index];
+      const ent = r.ok && r.count === 1 ? r.entities[0] : undefined;
+      const sel = ent?.sel;
+      if (!c || !sel || sel.kind !== "face" || sel.by !== "match") continue;
+      const p = refacedPlane(c.plane as PlaneDef, sel.fp.centroid, sel.fp.normal);
+      if (p) next.set(c.id, p);
+    }
+    this.facePlanes = next;
+    this.sync();
+  }
+
+  // --- insert ------------------------------------------------------------
+
+  /** Insert > Canvas: pick a plane, then an image. */
+  insert() {
+    const { busy, refuse, pickPlane } = this.deps;
+    if (busy() || this.inserting) {
+      refuse();
+      return;
+    }
+    pickPlane((spec, face, planeId, at) => void this.placeOn(spec, face, planeId, at));
+  }
+
+  private async placeOn(spec: PlaneSpec, face: Selector | undefined, planeId: string | undefined, at?: [number, number, number]) {
+    const { store, viewport } = this.deps;
+    this.inserting = true;
+    setPrompt(t("canvas.pickImage"));
+    try {
+      let stored;
+      try {
+        stored = await canvasImageStore().pick();
+      } catch (e) {
+        toast(canvasImageMessage(e), { kind: "error" });
+        return;
+      }
+      if (!stored) return;
+      let img: DecodedImage;
+      try {
+        img = await loadCanvasImage(stored.hash, stored.ext);
+      } catch (e) {
+        toast(canvasImageMessage(e instanceof CanvasImageError ? e : new CanvasImageError("decode_failed")), { kind: "error" });
+        return;
+      }
+      if (this.deps.busy()) {
+        // something else started while the file dialog was open
+        this.deps.refuse();
+        return;
+      }
+      // A face pick arrives as a by:"nearest" point; keep a fingerprint, which
+      // re-finds the face after the model changes. If the engine cannot make
+      // one, the canvas still goes on the face, it just will not follow it.
+      let anchor: Selector | undefined;
+      if (face) {
+        const q = await store.queryReferences([{ kind: "face", body: face.body ?? "", sel: face }], null);
+        const ent = q ? (await q).find((r) => r.ok && r.count === 1)?.entities[0] : undefined;
+        if (ent && ent.sel.kind === "face" && ent.sel.by === "match") anchor = { ...ent.sel, body: ent.body };
+        else toast(t("canvas.faceNotFollowed"), { kind: "warning" });
+      }
+      const plane: PlaneSpec = face ? planeDefOf(spec) : spec;
+      const sp = new SketchPlane(plane);
+      const centre = at ? sp.to2D(new THREE.Vector3(...at)) : null;
+      const c: CanvasRef = {
+        id: nextCanvasId(store.canvases),
+        name: stored.name || t("canvas.defaultName", { n: store.canvases.length + 1 }),
+        image: { hash: stored.hash, ext: stored.ext, width: img.width, height: img.height },
+        plane,
+        ...(planeId && !face ? { planeId } : {}),
+        ...(anchor ? { face: anchor } : {}),
+        x: centre ? centre.x : 0,
+        y: centre ? centre.y : 0,
+        rotation: 0,
+        width: defaultCanvasWidth(viewport.modelBox()),
+        opacity: DEFAULT_CANVAS_OPACITY,
+      };
+      this.images.set(keyOf(c), img);
+      store.addCanvas(c);
+      this.edit(c.id);
+    } finally {
+      this.inserting = false;
+      if (!this.editing) setPrompt(null);
+    }
+  }
+
+  // --- edit --------------------------------------------------------------
+
+  /** Open the editor on canvas `id`. */
+  edit(id: string) {
+    const c = this.deps.store.canvas(id);
+    if (!c) return;
+    if (this.editing?.id === id) return;
+    if (this.editing) this.close();
+    if (this.deps.busy()) {
+      this.deps.refuse();
+      return;
+    }
+    this.editing = { id, draft: structuredClone(c), original: structuredClone(c) };
+    this.calib = null;
+    this.showPanel();
+    const el = this.deps.viewport.domElement;
+    el.addEventListener("pointerdown", this.boundDown, true);
+    window.addEventListener("pointermove", this.boundMove, true);
+    window.addEventListener("pointerup", this.boundUp, true);
+    window.addEventListener("keydown", this.boundKey, true);
+    this.deps.viewport.suspendPicking = true;
+    setPrompt(t("canvas.editPrompt"));
+    this.sync();
+    this.onStateChange?.();
+  }
+
+  private showPanel() {
+    const ed = this.editing!;
+    const pct = (v: number) => `${Math.round(v)}%`;
+    this.panel.show(t("canvas.panelTitle", { name: ed.draft.name }), [
+      { kind: "number", id: "x", label: t("canvas.field.x"), field: "length" },
+      { kind: "number", id: "y", label: t("canvas.field.y"), field: "length" },
+      { kind: "number", id: "rotation", label: t("canvas.field.rotation"), field: "angle" },
+      { kind: "number", id: "width", label: t("canvas.field.width"), field: "length" },
+      { kind: "number", id: "height", label: t("canvas.field.height"), field: "length" },
+      { kind: "toggles", id: "flip", label: t("canvas.field.flip"), options: [
+        { value: "x", label: t("canvas.flipHorizontal") },
+        { value: "y", label: t("canvas.flipVertical") },
+      ] },
+      { kind: "button", id: "calibrate", label: t("canvas.calibrate"), iconName: "measure", title: t("canvas.calibrateTitle") },
+      { kind: "number", id: "calDistance", label: t("canvas.field.calDistance"), field: "length", title: t("canvas.calDistanceTitle") },
+      { kind: "button", id: "calApply", label: t("canvas.calApply"), iconName: "check" },
+      { kind: "range", id: "opacity", label: t("canvas.field.opacity"), min: 5, max: 100, step: 1, format: pct },
+      { kind: "toggles", id: "display", label: t("canvas.field.display"), options: [
+        { value: "onTop", label: t("canvas.showThrough"), title: t("canvas.showThroughTitle") },
+      ] },
+      { kind: "toggles", id: "lock", label: t("canvas.field.lock"), options: [
+        { value: "locked", label: t("canvas.locked"), title: t("canvas.lockTitle") },
+      ] },
+    ], {
+      onNumber: (id, v) => this.onNumber(id, v),
+      onToggle: (id, v) => this.onToggle(id, v),
+      onRange: (_id, v) => this.patch({ opacity: v / 100 }),
+      onButton: (id) => (id === "calibrate" ? this.startCalibrate() : this.applyCalibration()),
+      onOk: () => this.commit(),
+      onCancel: () => this.cancel(),
+    });
+    this.refreshPanel(true);
+  }
+
+  /** Write the draft back into the panel. `all` also rewrites the number
+   *  fields (they are left alone while typing into them, so the caret stays). */
+  private refreshPanel(all: boolean) {
+    const ed = this.editing;
+    if (!ed) return;
+    const c = ed.draft;
+    if (all) {
+      this.panel.setNumber("x", c.x);
+      this.panel.setNumber("y", c.y);
+      this.panel.setNumber("rotation", c.rotation);
+      this.panel.setNumber("width", c.width);
+      this.panel.setNumber("height", canvasHeight(c));
+    }
+    this.panel.setToggles("flip", [c.flipX ? "x" : "", c.flipY ? "y" : ""]);
+    this.panel.setToggles("display", c.onTop ? ["onTop"] : []);
+    this.panel.setToggles("lock", c.locked ? ["locked"] : []);
+    this.panel.setRange("opacity", Math.round(c.opacity * 100));
+    const lock = c.locked ? t("canvas.lockedReason") : null;
+    for (const id of ["x", "y", "rotation", "width", "height", "flip", "calibrate"]) this.panel.setDisabled(id, lock);
+    const ready = !!(this.calib?.p1 && this.calib.p2);
+    this.panel.setVisible("calDistance", ready);
+    this.panel.setVisible("calApply", ready);
+  }
+
+  private patch(p: CanvasPatch, numbers = false) {
+    const ed = this.editing;
+    if (!ed) return;
+    const next = { ...ed.draft, ...p } as Record<string, unknown>;
+    for (const k of Object.keys(next)) if (next[k] === undefined) delete next[k];
+    ed.draft = next as unknown as CanvasRef;
+    this.refreshPanel(numbers);
+    this.sync();
+  }
+
+  private onNumber(id: string, v: number | null) {
+    const ed = this.editing;
+    if (id === "calDistance") {
+      this.calDistance = v;
+      return;
+    }
+    if (!ed || v === null || ed.draft.locked) return;
+    if (id === "x") this.patch({ x: v });
+    else if (id === "y") this.patch({ y: v });
+    else if (id === "rotation") this.patch({ rotation: v });
+    else if (id === "width" && v > 0) {
+      this.patch({ width: v });
+      this.panel.setNumber("height", canvasHeight(ed.draft));
+    } else if (id === "height" && v > 0) {
+      const h = canvasHeight(ed.draft);
+      if (h > 0) this.patch({ width: (ed.draft.width * v) / h });
+      this.panel.setNumber("width", ed.draft.width);
+    }
+  }
+
+  private onToggle(id: string, v: string) {
+    const ed = this.editing;
+    if (!ed) return;
+    const c = ed.draft;
+    if (id === "lock") this.patch({ locked: c.locked ? undefined : true });
+    else if (id === "display") this.patch({ onTop: c.onTop ? undefined : true });
+    else if (id === "flip" && !c.locked) {
+      if (v === "x") this.patch({ flipX: c.flipX ? undefined : true });
+      else this.patch({ flipY: c.flipY ? undefined : true });
+    }
+  }
+
+  // --- calibrate ---------------------------------------------------------
+
+  private startCalibrate() {
+    if (!this.editing || this.editing.draft.locked) return;
+    this.calib = { p1: null, p2: null };
+    this.layer.setMarkers([], 1);
+    this.refreshPanel(false);
+    setPrompt(t("canvas.calibrateFirst"));
+  }
+
+  private markerSize(): number {
+    const c = this.editing?.draft;
+    return c ? Math.max(0.05, Math.min(c.width, canvasHeight(c)) / 120) : 1;
+  }
+
+  private drawMarkers() {
+    const id = this.editing?.id;
+    const plane = id ? this.planeOf(id) : null;
+    if (!plane || !this.calib) {
+      this.layer.setMarkers([], 1);
+      return;
+    }
+    const sp = new SketchPlane(plane);
+    const pts = [this.calib.p1, this.calib.p2].filter((p): p is [number, number] => !!p).map(([x, y]) => sp.to3D(x, y));
+    this.layer.setMarkers(pts, this.markerSize());
+  }
+
+  /** Apply the typed distance: the canvas scales about the first point so the
+   *  two points are that far apart. */
+  private applyCalibration() {
+    const ed = this.editing;
+    const cal = this.calib;
+    if (!ed || !cal?.p1 || !cal.p2 || ed.draft.locked) return;
+    const v = this.calDistance;
+    if (v === null || !(v > 0)) {
+      this.panel.setWarning(t("canvas.calDistanceBad"));
+      return;
+    }
+    const next = calibrateCanvas(ed.draft, cal.p1, cal.p2, v);
+    if (!next) {
+      this.panel.setWarning(t("canvas.calSamePoint"));
+      return;
+    }
+    this.panel.setWarning(null);
+    this.calib = null;
+    this.layer.setMarkers([], 1);
+    this.patch(next, true);
+    setPrompt(t("canvas.calibrated", { distance: fmtLength(v) }));
+  }
+
+  /** The distance typed into the calibration row, in mm (null while unreadable). */
+  private calDistance: number | null = null;
+
+  // --- pointer -----------------------------------------------------------
+
+  private ray(e: PointerEvent): THREE.Ray {
+    return this.deps.viewport.rayFrom(e.clientX, e.clientY).ray;
+  }
+
+  private onDown(e: PointerEvent) {
+    const ed = this.editing;
+    if (!ed || e.button !== 0) return;
+    const hit = this.layer.hit(ed.id, this.ray(e));
+    if (this.calib) {
+      // Calibration clicks must land on the picture; anywhere else is still
+      // the camera's (an orbit to see the picture better).
+      if (!hit) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (!this.calib.p1) {
+        this.calib.p1 = [hit.x, hit.y];
+        setPrompt(t("canvas.calibrateSecond"));
+      } else {
+        this.calib.p2 = [hit.x, hit.y];
+        const measured = Math.hypot(this.calib.p2[0] - this.calib.p1[0], this.calib.p2[1] - this.calib.p1[1]);
+        this.calDistance = measured;
+        this.panel.setNumber("calDistance", measured);
+        setPrompt(t("canvas.calibrateType"));
+        this.refreshPanel(false);
+        this.panel.focusNumber("calDistance");
+      }
+      this.drawMarkers();
+      return;
+    }
+    if (!hit) return; // not on the picture: the camera's
+    if (ed.draft.locked) {
+      // say so, and leave the press to the camera: a locked canvas is not a handle
+      setPrompt(t("canvas.lockedReason"));
+      return;
+    }
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    this.drag = { from: [hit.x, hit.y], start: ed.draft, pointer: e.pointerId };
+  }
+
+  private onMove(e: PointerEvent) {
+    const ed = this.editing;
+    const d = this.drag;
+    if (!ed || !d || e.pointerId !== d.pointer) return;
+    const p = this.layer.planePoint(ed.id, this.ray(e));
+    if (!p) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    this.patch(movedCanvas(d.start, d.from, [p.x, p.y]), true);
+  }
+
+  private onUp(e: PointerEvent) {
+    if (this.drag && e.pointerId === this.drag.pointer) {
+      this.drag = null;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }
+
+  private onKey(e: KeyboardEvent) {
+    if (!this.editing || isImeComposing(e)) return;
+    const inPanel = this.panel.owns(e.target);
+    const inField = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (this.calib) {
+        this.calib = null;
+        this.layer.setMarkers([], 1);
+        this.refreshPanel(false);
+        setPrompt(t("canvas.editPrompt"));
+      } else this.cancel();
+      return;
+    }
+    if (e.key === "Enter" && (inPanel || !inField)) {
+      if (e.target === this.panel.cancelButton) return;
+      e.preventDefault();
+      e.stopPropagation();
+      // Enter in the distance field applies the calibration; anywhere else, OK
+      if (this.calib?.p2 && this.panel.rowIdOf(e.target) === "calDistance") this.applyCalibration();
+      else this.commit();
+    }
+  }
+
+  // --- finish ------------------------------------------------------------
+
+  private commit() {
+    const ed = this.editing;
+    if (!ed) return;
+    const patch: CanvasPatch = {};
+    const draft = ed.draft as unknown as Record<string, unknown>;
+    const orig = ed.original as unknown as Record<string, unknown>;
+    for (const k of new Set([...Object.keys(draft), ...Object.keys(orig)])) {
+      if (k === "id") continue;
+      if (JSON.stringify(draft[k]) !== JSON.stringify(orig[k])) (patch as Record<string, unknown>)[k] = draft[k];
+    }
+    const id = ed.id;
+    this.close();
+    if (Object.keys(patch).length) this.deps.store.updateCanvas(id, patch);
+  }
+
+  cancel() {
+    this.close();
+  }
+
+  private close() {
+    if (!this.editing) return;
+    this.editing = null;
+    this.calib = null;
+    this.drag = null;
+    this.panel.hide();
+    this.layer.setMarkers([], 1);
+    const el = this.deps.viewport.domElement;
+    el.removeEventListener("pointerdown", this.boundDown, true);
+    window.removeEventListener("pointermove", this.boundMove, true);
+    window.removeEventListener("pointerup", this.boundUp, true);
+    window.removeEventListener("keydown", this.boundKey, true);
+    this.deps.viewport.suspendPicking = false;
+    setPrompt(null);
+    this.sync();
+    this.onStateChange?.();
+  }
+
+  // --- browser-tree actions ---------------------------------------------
+
+  setHidden(id: string, hidden: boolean) {
+    this.deps.store.updateCanvas(id, { hidden: hidden ? true : undefined });
+  }
+  setLocked(id: string, locked: boolean) {
+    if (this.editing?.id === id) {
+      this.patch({ locked: locked ? true : undefined });
+      return;
+    }
+    this.deps.store.updateCanvas(id, { locked: locked ? true : undefined });
+  }
+  rename(id: string, name: string) {
+    const n = name.trim();
+    if (n) this.deps.store.updateCanvas(id, { name: n.slice(0, 200) });
+  }
+  remove(id: string) {
+    if (this.editing?.id === id) this.close();
+    this.deps.store.removeCanvas(id);
+  }
+}

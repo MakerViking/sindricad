@@ -6,13 +6,21 @@
   },
   "browser": {
     "bodyTitle": "Click to select (Ctrl+click adds) · double-click to rename · right-click for Color / Rename / Delete · eye to show/hide",
+    "canvas": {
+      "lock": "Lock",
+      "title": "Reference image. Double-click to edit it.",
+      "titleLocked": "Reference image, locked. Double-click to edit it.",
+      "unlock": "Unlock"
+    },
     "empty": {
       "bodies": "No bodies yet",
+      "canvases": "No canvases yet",
       "planes": "No planes yet",
       "sketches": "No sketches yet"
     },
     "folder": {
       "bodies": "Bodies",
+      "canvases": "Canvases",
       "origin": "Origin",
       "palette": "Palette",
       "planes": "Planes",
@@ -48,6 +56,55 @@
     "sketchTitle": "Double-click to edit · right-click for Edit / Rename / Delete · eye to show/hide",
     "title": "Browser",
     "unnamedPart": "Part"
+  },
+  "canvas": {
+    "calApply": "Apply calibration",
+    "calDistanceBad": "Type the real distance between the two points, more than zero.",
+    "calDistanceTitle": "The real distance between the two points you clicked",
+    "calSamePoint": "The two points are in the same place. Click Calibrate and pick two different points.",
+    "calibrate": "Calibrate",
+    "calibrateFirst": "Calibrate: click the first point on the image",
+    "calibrateSecond": "Calibrate: click the second point on the image",
+    "calibrateTitle": "Click two points on the image whose real distance you know, then type that distance",
+    "calibrateType": "Type the real distance between the two points, then press Enter",
+    "calibrated": "Calibrated: the two points are now {distance} apart",
+    "curvedFace": "A canvas needs a flat face, an origin plane or a construction plane. Pick another one.",
+    "defaultName": "Canvas{n}",
+    "editPrompt": "Drag the image to move it, or type values in the panel",
+    "error": {
+      "bad_ref": "the image reference in this file is not valid",
+      "decode_failed": "the image could not be read, it may be damaged",
+      "missing": "the image is not in this file or on this computer",
+      "not_image": "the file is not a PNG, JPEG or WebP image",
+      "store_failed": "the image could not be stored",
+      "too_large": "the image is larger than {limit} MB",
+      "unreadable": "the file could not be read"
+    },
+    "faceNotFollowed": "The canvas is on this face, but it will not follow the face if the model changes.",
+    "field": {
+      "calDistance": "Distance",
+      "display": "Display",
+      "flip": "Flip",
+      "height": "Height",
+      "lock": "Position",
+      "opacity": "Opacity",
+      "rotation": "Rotation",
+      "width": "Width",
+      "x": "X offset",
+      "y": "Y offset"
+    },
+    "filter": "Images",
+    "flipHorizontal": "Horizontal",
+    "flipVertical": "Vertical",
+    "imageNotShown": "Canvas \"{name}\" has no image to show: {reason}.",
+    "lockTitle": "Stops any move, rotation, resize or flip until unlocked",
+    "locked": "Locked",
+    "lockedReason": "This canvas is locked. Unlock it to move or resize it.",
+    "panelTitle": "Canvas: {name}",
+    "pickImage": "Choose an image (PNG, JPEG or WebP)",
+    "pickPlane": "Click a plane or a flat face to put the canvas on",
+    "showThrough": "Show through bodies",
+    "showThroughTitle": "Draw the image on top of the model instead of hiding it behind bodies"
   },
   "bug": {
     "button": "Report a bug",
@@ -1313,6 +1370,7 @@
       "export": "Export…",
       "exportPrint": "Export for Print (3MF)…",
       "importMesh": "Import…",
+      "insertCanvas": "Insert Canvas…",
       "insertPart": "Insert Part from File…",
       "new": "New",
       "open": "Open…",
@@ -1558,6 +1616,7 @@
     },
     "hint": {
       "cancelSketch": "Leave the sketch and discard it. An offset plane you just made stays.",
+      "canvas": "Puts a reference image on a plane or a flat face to trace over. Calibrate it with two points, then lock it.",
       "copySketch": "Duplicates what's selected: click once for the point you're copying from, again for where the copy goes.",
       "datumPlane": "Creates the plane only — no sketch.",
       "import": "Brings in a STEP, STL, 3MF, OBJ or GLB file as a body.",
@@ -2378,6 +2437,7 @@
     "box": "Box",
     "break": "Break",
     "cancelSketch": "Cancel Sketch",
+    "canvas": "Canvas",
     "centerRectangle": "Center Rect",
     "chamfer": "Chamfer",
     "checkSketch": "Check",
