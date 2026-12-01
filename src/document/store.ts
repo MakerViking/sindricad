@@ -2488,6 +2488,28 @@ export class DocumentStore {
     this.mutateCanvases((list) => list.filter((c) => c.id !== id));
   }
 
+  /** Write where face canvases' faces were last found into their cached
+   *  `plane` (canvasTool.refreshFacePlanes). Derived from the build, like a
+   *  selector refresh: no undo step, no rebuild, and a clean document stays
+   *  clean, so opening a file never marks it unsaved by itself. What it buys is
+   *  a reopened document drawing the canvas in the right place before its
+   *  first build, and a face that later goes missing leaving the canvas where
+   *  it last was rather than where it was inserted. */
+  setCanvasPlaneCaches(planes: ReadonlyMap<string, PlaneDef>) {
+    const list = this.doc.canvases;
+    if (!list) return;
+    let changed = false;
+    const next = list.map((c) => {
+      const p = planes.get(c.id);
+      if (!p || !c.face || sameValue(c.plane, p)) return c;
+      changed = true;
+      return { ...c, plane: structuredClone(p) };
+    });
+    if (!changed) return;
+    this.doc.canvases = next;
+    this.emitDoc();
+  }
+
   /** True when two documents differ in nothing the build reads, so stepping
    *  between them (an undo of a canvas edit) needs no rebuild. Compared on the
    *  build's own inputs rather than tracked per step, because a derived commit

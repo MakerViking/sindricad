@@ -145,6 +145,21 @@ describe("canvases in the store", () => {
     expect(store.document.features.map((f) => f.id)).toEqual(["s1"]);
   });
 
+  it("the face plane found after a build is written back with no undo step, and a clean file stays clean", () => {
+    const at10 = { origin: [0, 0, 10] as [number, number, number], normal: [0, 0, 1] as [number, number, number], xdir: [1, 0, 0] as [number, number, number] };
+    const at25 = { ...at10, origin: [0, 0, 25] as [number, number, number] };
+    const face = { kind: "face" as const, by: "match" as const, fp: { centroid: [0, 0, 10] as [number, number, number], normal: [0, 0, 1] as [number, number, number] }, body: "body1" };
+    const doc = { ...seed(), canvases: [canvas({ plane: at10, face }), canvas({ id: "cv2", plane: at10 })] };
+    store.load(JSON.stringify(doc));
+    store.markSaved("/tmp/x.sindri");
+    store.setCanvasPlaneCaches(new Map([["cv1", at25], ["cv2", at25]]));
+    expect(store.canvas("cv1")!.plane).toEqual(at25);
+    expect(store.canvas("cv2")!.plane, "only a face canvas has a face plane to cache").toEqual(at10);
+    expect(store.canUndo).toBe(false);
+    expect(store.dirty).toBe(false);
+    expect((JSON.parse(store.toJSON()) as CadDocument).canvases![0]!.plane).toEqual(at25);
+  });
+
   it("New clears them", () => {
     store.addCanvas(canvas());
     store.newDocument();
