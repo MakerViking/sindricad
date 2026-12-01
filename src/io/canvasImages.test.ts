@@ -2,7 +2,10 @@
 // size cap is enforced before anything is kept. Same table as container.rs
 // sniff_image, which has its own tests on the Rust side.
 import { describe, expect, it } from "vitest";
-import { CanvasImageError, MAX_CANVAS_IMAGE_BYTES, canvasImageMessage, checkImageBytes, sniffImage } from "./canvasImages";
+import {
+  CanvasImageError, MAX_CANVAS_IMAGE_BYTES, canvasImageMessage, checkImageBytes, forgetFailedCanvasImages, loadCanvasImage,
+  setCanvasImageStore, sniffImage,
+} from "./canvasImages";
 
 const PNG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13];
 const JPG = [0xff, 0xd8, 0xff, 0xe0, 0, 0x10];
@@ -51,5 +54,28 @@ describe("checkImageBytes", () => {
   it("turns Rust's error codes into sentences, and anything unknown into 'could not be read'", () => {
     expect(canvasImageMessage("not_image")).toMatch(/PNG, JPEG or WebP/);
     expect(canvasImageMessage(new Error("EACCES: permission denied"))).toBe(canvasImageMessage("unreadable"));
+  });
+});
+
+describe("a failed image load", () => {
+  it("is forgotten AT ONCE, so the redraw right after an Open reads the store afresh", async () => {
+    let reads = 0;
+    setCanvasImageStore({
+      pick: async () => null,
+      read: async () => {
+        reads++;
+        throw new CanvasImageError("missing");
+      },
+    });
+    const h = "d".repeat(64);
+    await expect(loadCanvasImage(h, "png")).rejects.toBeInstanceOf(CanvasImageError);
+    await Promise.resolve(); // let the failure be recorded
+    void loadCanvasImage(h, "png").catch(() => {});
+    expect(reads, "a failure is cached until forgotten").toBe(1);
+    forgetFailedCanvasImages();
+    // no await between: this is what load()'s redraw does right after the Open
+    void loadCanvasImage(h, "png").catch(() => {});
+    expect(reads).toBe(2);
+    setCanvasImageStore(null);
   });
 });

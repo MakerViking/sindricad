@@ -329,12 +329,23 @@ export async function decodeCanvasImage(bytes: Uint8Array, maxSide = MAX_CANVAS_
  *  failure is remembered too, so a broken image is reported once, not on
  *  every redraw. */
 const decoded = new Map<string, Promise<DecodedImage>>();
+/** Keys whose load has FAILED, recorded the moment it fails, so forgetting the
+ *  failures is synchronous. It used to delete them in a .catch() callback, a
+ *  microtask that ran only AFTER store.load()'s own redraw had read the stale
+ *  rejected promise again, so an image that an Open had just put in the store
+ *  stayed "missing" until the next document change. */
+const failedKeys = new Set<string>();
 export function loadCanvasImage(hash: string, ext: CanvasImageExt): Promise<DecodedImage> {
   const key = `${hash}.${ext}`;
   let p = decoded.get(key);
   if (!p) {
-    p = canvasImageStore().read(hash, ext).then((b) => decodeCanvasImage(b));
-    decoded.set(key, p);
+    const mine = canvasImageStore().read(hash, ext).then((b) => decodeCanvasImage(b));
+    p = mine;
+    decoded.set(key, mine);
+    failedKeys.delete(key);
+    mine.catch(() => {
+      if (decoded.get(key) === mine) failedKeys.add(key);
+    });
   }
   return p;
 }
@@ -342,8 +353,13 @@ export function loadCanvasImage(hash: string, ext: CanvasImageExt): Promise<Deco
  *  an Open put it in the store). */
 export function forgetCanvasImage(hash: string, ext: CanvasImageExt) {
   decoded.delete(`${hash}.${ext}`);
+  failedKeys.delete(`${hash}.${ext}`);
 }
-/** Forget every failed decode; the successful ones stay. */
-export function forgetFailedCanvasImages() {
-  for (const [k, p] of decoded) p.catch(() => decoded.delete(k));
+/** Forget every failed load, at once; the successful ones stay. A load that is
+ *  still in flight is forgotten too: it may be about to fail for the same
+ *  reason, and a fresh read now finds what the Open just brought in. */
+export function forgetFailedCanvasImages(inFlight: ReadonlySet<string> = new Set()) {
+  for (const k of failedKeys) decoded.delete(k);
+  for (const k of inFlight) decoded.delete(k);
+  failedKeys.clear();
 }
