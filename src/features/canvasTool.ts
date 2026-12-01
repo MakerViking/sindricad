@@ -21,7 +21,8 @@ import type { CanvasRef, PlaneDef, PlaneSpec, Selector } from "../types";
 import { SketchPlane } from "../sketch/plane";
 import { CANVAS_LIFT_MM, CanvasLayer, canvasWorldCorners, type CanvasDraw } from "../viewport/canvasLayer";
 import {
-  DEFAULT_CANVAS_OPACITY, type CanvasPatch, calibrateCanvas, canvasHeight, canvasPlaneOf, imageToPlane, movedCanvas, nextCanvasId, refacedPlane,
+  DEFAULT_CANVAS_OPACITY, MAX_CANVASES, type CanvasPatch, calibrateCanvas, canvasHeight, canvasPlaneOf, imageToPlane, movedCanvas,
+  nextCanvasId, pixelToPlane, planeToPixel, refacedPlane, uprightRotation,
 } from "../document/canvas";
 import { planeDefOf } from "../document/planeOf";
 import {
@@ -69,6 +70,10 @@ function shown(c: CanvasRef): CanvasRef {
 
 const keyOf = (c: CanvasRef) => `${c.image.hash}.${c.image.ext}`;
 
+/** The two calibration points, in image PIXELS (canvas.pixelToPlane): a field
+ *  edited between the clicks and Apply moves the picture, and a point kept in
+ *  plane coordinates would then sit on a different spot of it, so the scale
+ *  would be about the wrong point and measure the wrong length. */
 type Calib = { p1: [number, number] | null; p2: [number, number] | null };
 
 export class CanvasTool {
@@ -117,13 +122,22 @@ export class CanvasTool {
       this.sync(); // a datum's resolved plane may have moved
     });
     store.onReplace(() => {
-      // a newly opened document may have just brought missing images into the
-      // store (container_open extracts them before load)
+      // New / Open: whatever the editor or an insert was doing belonged to the
+      // document that just went away. Left open, the editor's draft (cv1 of the
+      // OLD document) would be patched into the new one on OK.
+      this.close();
+      this.insertToken++;
+      // A newly opened document may have just brought missing images into the
+      // store (container_open extracts them before load). Forgotten NOW, not in
+      // a microtask: load() redraws right after this, and that redraw must
+      // read the store afresh.
       this.facePlanes.clear();
       this.lostFaces.clear();
       this.failed.clear();
       this.told.clear();
-      forgetFailedCanvasImages();
+      forgetFailedCanvasImages(this.loading);
+      this.loading.clear();
+      this.imageEpoch++;
       this.lastResult = null;
     });
   }
@@ -183,17 +197,24 @@ export class CanvasTool {
     this.layer.set(draws);
   }
 
+  /** Bumped on New / Open: a load started for the previous document reports
+   *  nothing when it settles (its failure may be one the Open just fixed). */
+  private imageEpoch = 0;
+
   private ensureImage(c: CanvasRef) {
     const key = keyOf(c);
     if (this.images.has(key) || this.failed.has(key) || this.loading.has(key)) return;
     this.loading.add(key);
+    const epoch = this.imageEpoch;
     loadCanvasImage(c.image.hash, c.image.ext).then(
       (img) => {
+        if (epoch !== this.imageEpoch) return;
         this.loading.delete(key);
         this.images.set(key, img);
         this.sync();
       },
       (e) => {
+        if (epoch !== this.imageEpoch) return;
         this.loading.delete(key);
         const why = canvasImageMessage(e);
         this.failed.set(key, why);
@@ -259,6 +280,11 @@ export class CanvasTool {
     }
     this.facePlanes = next;
     this.setLost(lost);
+    // Where each found face is now becomes the canvas's cached plane, so a
+    // reopened file (or a face that goes missing later) draws the canvas where
+    // it last was, not where it was inserted. A derived write: no undo step.
+    const found = new Map([...next].filter(([id]) => !lost.has(id)));
+    if (found.size) this.deps.store.setCanvasPlaneCaches(found);
     this.sync();
   }
 
@@ -275,6 +301,10 @@ export class CanvasTool {
     const { busy, refuse, pickPlane } = this.deps;
     if (busy()) {
       refuse();
+      return;
+    }
+    if (this.deps.store.canvases.length >= MAX_CANVASES) {
+      toast(t("canvas.tooMany", { max: MAX_CANVASES }), { kind: "warning" });
       return;
     }
     pickPlane((spec, face, planeId, at) => void this.placeOn(spec, face, planeId, at));
@@ -327,7 +357,8 @@ export class CanvasTool {
         ...(anchor ? { face: anchor } : {}),
         x: centre ? centre.x : 0,
         y: centre ? centre.y : 0,
-        rotation: 0,
+        // upright on a wall: the picture's top toward world +Z
+        rotation: uprightRotation(plane),
         width: defaultCanvasWidth(viewport.modelBox()),
         opacity: DEFAULT_CANVAS_OPACITY,
       };
@@ -346,7 +377,11 @@ export class CanvasTool {
     const c = this.deps.store.canvas(id);
     if (!c) return;
     if (this.editing?.id === id) return;
-    if (this.editing) this.close();
+    if (this.editing) {
+      // never drop a draft the user has not OK'd or cancelled
+      setPrompt(t("canvas.finishFirst"));
+      return;
+    }
     if (this.deps.busy()) {
       this.deps.refuse();
       return;
@@ -432,6 +467,7 @@ export class CanvasTool {
     ed.draft = next as unknown as CanvasRef;
     this.refreshPanel(numbers);
     this.sync();
+    if (this.calib) this.drawMarkers(); // the marks ride on the picture
   }
 
   private onNumber(id: string, v: number | null) {
@@ -489,7 +525,10 @@ export class CanvasTool {
       return;
     }
     const sp = new SketchPlane(plane);
-    const pts = [this.calib.p1, this.calib.p2].filter((p): p is [number, number] => !!p).map(([x, y]) => sp.to3D(x, y));
+    const c = this.editing!.draft;
+    const pts = [this.calib.p1, this.calib.p2]
+      .filter((p): p is [number, number] => !!p)
+      .map(([px, py]) => sp.to3D(...pixelToPlane(c, px, py)));
     this.layer.setMarkers(pts, this.markerSize());
   }
 
@@ -504,7 +543,7 @@ export class CanvasTool {
       this.panel.setWarning(t("canvas.calDistanceBad"));
       return;
     }
-    const next = calibrateCanvas(ed.draft, cal.p1, cal.p2, v);
+    const next = calibrateCanvas(ed.draft, pixelToPlane(ed.draft, ...cal.p1), pixelToPlane(ed.draft, ...cal.p2), v);
     if (!next) {
       this.panel.setWarning(t("canvas.calSamePoint"));
       return;
@@ -535,12 +574,14 @@ export class CanvasTool {
       if (!hit) return;
       e.preventDefault();
       e.stopImmediatePropagation();
+      const px = planeToPixel(ed.draft, hit.x, hit.y);
       if (!this.calib.p1) {
-        this.calib.p1 = [hit.x, hit.y];
+        this.calib.p1 = px;
         setPrompt(t("canvas.calibrateSecond"));
       } else {
-        this.calib.p2 = [hit.x, hit.y];
-        const measured = Math.hypot(this.calib.p2[0] - this.calib.p1[0], this.calib.p2[1] - this.calib.p1[1]);
+        this.calib.p2 = px;
+        const a = pixelToPlane(ed.draft, ...this.calib.p1);
+        const measured = Math.hypot(hit.x - a[0], hit.y - a[1]);
         this.calDistance = measured;
         this.panel.setNumber("calDistance", measured);
         setPrompt(t("canvas.calibrateType"));
@@ -624,6 +665,24 @@ export class CanvasTool {
 
   cancel() {
     this.close();
+  }
+
+  /** Ctrl+Z while the editor is open and the draft has changes: put the draft
+   *  back as it was when the editor opened, and stop there. The changes were
+   *  never committed, so there is nothing in the document's history to undo
+   *  yet; undoing the step BEFORE them (often the insert itself, which made
+   *  the canvas vanish) is not what that Ctrl+Z means. False when there is no
+   *  draft change, and the caller then cancels the editor and undoes as usual. */
+  undoDraft(): boolean {
+    const ed = this.editing;
+    if (!ed || JSON.stringify(ed.draft) === JSON.stringify(ed.original)) return false;
+    ed.draft = structuredClone(ed.original);
+    this.calib = null;
+    this.layer.setMarkers([], 1);
+    this.refreshPanel(true);
+    this.sync();
+    setPrompt(t("canvas.editPrompt"));
+    return true;
   }
 
   private close() {

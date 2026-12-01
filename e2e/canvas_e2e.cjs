@@ -314,6 +314,14 @@ async function dragOnCanvas(page, from, dx, dy) {
   const dxmm = moved.x - saved.x, dymm = moved.y - saved.y;
   check(Math.abs(dxmm - 60 / pxmm) < 1 && Math.abs(dymm + 30 / pxmm) < 1,
     "CONTROL: unlocked, a drag moves the picture by the drag", `dx ${dxmm.toFixed(2)} dy ${dymm.toFixed(2)} mm (expect ${(60 / pxmm).toFixed(2)}, ${(-30 / pxmm).toFixed(2)})`);
+  // Ctrl+Z in the editor puts the draft back and stays in the editor: it does
+  // not undo the step before (the calibration, or the insert itself)
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(200);
+  const afterUndo = await page.evaluate((id) => ({ c: window.__sindri.canvasTool.current(id), open: window.__sindri.canvasTool.active, n: window.__sindri.store.canvases.length }), id);
+  check(afterUndo.open && afterUndo.n === 1 && afterUndo.c.x === saved.x && afterUndo.c.y === saved.y && Math.abs(afterUndo.c.width - saved.width) < 1e-9,
+    "Ctrl+Z in the editor undoes the drag and nothing more", `x ${afterUndo.c.x.toFixed(2)} open=${afterUndo.open} canvases=${afterUndo.n}`);
+  await dragOnCanvas(page, centreS, 60, 30); // the drag again, for the steps below
   await panelButton(page, "ok");
   await page.waitForFunction(() => !window.__sindri.canvasTool.active, null, { timeout: 5000 });
 

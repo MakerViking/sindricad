@@ -670,7 +670,9 @@ const docnameEl = document.getElementById("docname")!;
 // which is why Ctrl+Z used to vaporise it. Hand the request to the sketch, which
 // swallows it whenever it is active (an empty sketch history says so rather than
 // falling through and eating the sketch).
-function doUndo() { cancelModelingTool(); if (!sketch.undoEdit()) store.undo(); }
+// The canvas editor first: with changes not yet OK'd, Ctrl+Z puts its draft
+// back and stops (canvasTool.undoDraft); otherwise it closes like any tool.
+function doUndo() { if (canvasTool?.undoDraft()) return; cancelModelingTool(); if (!sketch.undoEdit()) store.undo(); }
 function doRedo() { cancelModelingTool(); if (!sketch.redoEdit()) store.redo(); }
 
 /** Close any modal 3D tool before an app-level undo/redo.
@@ -693,6 +695,9 @@ function cancelModelingTool() {
   if (textOnFaceTool.active) textOnFaceTool.cancel();
   if (threadTool.active) threadTool.cancel();
   if (splitTool.active) splitTool.cancel();
+  // its draft was never committed; an undo underneath it would otherwise leave
+  // it to be patched back over the result on OK
+  if (canvasTool?.active) canvasTool.cancel();
 }
 
 const undoBtn = document.getElementById("undo-btn") as HTMLButtonElement;

@@ -12,6 +12,10 @@
 //      was and its Browser row turns amber saying why; the face comes back and
 //      the flag clears.
 //   A2. Fit frames a canvas when there is no model.
+//   D. On a side wall the picture stands upright, and while one canvas is in
+//      the editor a double-click on another is refused with a message.
+//   Also: opening another document closes the editor, and where a face was
+//   found is written into the canvas's saved plane with no undo step.
 //
 // Usage, from the repo root, with vite and a sidecar on side ports:
 //   SC_TOKEN=<token> SC_URL=http://localhost:5191 node e2e/canvas_face_e2e.cjs
@@ -87,7 +91,7 @@ async function shot(page, name) {
   }
 }
 /** Insert > Canvas through the ribbon (or its overflow), click `world`, choose the PNG. */
-async function insertCanvasAt(page, world) {
+async function insertCanvasAt(page, world, { keepOpen = false } = {}) {
   const btn = page.locator('#ribbon [data-action="insert-canvas"]').first();
   if (await btn.isVisible()) await btn.click();
   else {
@@ -102,6 +106,7 @@ async function insertCanvasAt(page, world) {
   await page.waitForFunction(() => window.__sindri.canvasTool.active, null, { timeout: 15000 });
   const id = await page.evaluate(() => window.__sindri.canvasTool.editingId);
   await page.waitForFunction((id) => !!window.__sindri.canvasTool.layer.drawn.get(id)?.mesh.material.map, id, { timeout: 10000 });
+  if (keepOpen) return id;
   await page.locator('[data-panel="canvas"] [data-panel-action="ok"]').click();
   await page.waitForFunction(() => !window.__sindri.canvasTool.active, null, { timeout: 5000 });
   return id;
@@ -177,7 +182,13 @@ async function settleAfter(page, fn) {
 
   // --- B. a canvas on a face follows the face ------------------------------------
   await page.waitForTimeout(500); // let the build that finishing the sketch started go first
+  // the editor is open when another document arrives: it must close, not keep
+  // a draft of the OLD cv1 to patch into the new document's cv1 on OK
+  await page.locator(`#browser [data-row-kind="canvas"][data-row-id="${a}"]`).dblclick();
+  await page.waitForFunction(() => window.__sindri.canvasTool.active, null, { timeout: 5000 });
   await page.evaluate((doc) => window.__sindri.store.loadDocument(doc), BOX);
+  check(await page.evaluate(() => !window.__sindri.canvasTool.active && !document.querySelector('[data-panel="canvas"]')?.offsetParent),
+    "opening another document closes the canvas editor");
   // wait on the CONDITION: a settle from the sketch's own build must not count
   const boxBuilt = await page.waitForFunction(() => {
     const st = window.__sindri.store;
@@ -203,6 +214,8 @@ async function settleAfter(page, fn) {
     // must then FAIL, or it would pass on something other than the follow.
     await page.evaluate(() => { window.__sindri.canvasTool.refreshFacePlanes = async () => {}; });
   }
+  const undoDepth = () => page.evaluate(() => window.__sindri.store.undoStack.length);
+  const depthBefore = await undoDepth();
   await settleAfter(page, () => page.evaluate(() => window.__sindri.store.updateFeature("f2", { distance: 25 })));
   const followed = await page.waitForFunction((id) => {
     const e = window.__sindri.canvasTool.layer.drawn.get(id);
@@ -211,8 +224,10 @@ async function settleAfter(page, fn) {
   }, b, { timeout: 30000 }).then(() => true, () => false);
   d = await drawn(page, b);
   check(followed, "the box grew to 25 mm and the canvas went up with its face", `z = ${d.corners.map((p) => p[2].toFixed(3)).join(", ")}`);
+  await page.waitForFunction((id) => Math.abs(window.__sindri.store.canvas(id).plane.origin[2] - 25) < 1e-6, b, { timeout: 10000 }).catch(() => {});
   const cached = await page.evaluate((id) => window.__sindri.store.canvas(id).plane.origin[2], b);
-  check(Math.abs(cached - 10) < 1e-6, "the document's cached plane is still at 10: the move came from re-finding the face", cached);
+  check(Math.abs(cached - 25) < 1e-6, "where the face was found is written into the canvas's saved plane (a reopen draws it there)", cached);
+  check((await undoDepth()) === depthBefore + 1, "and that write is not an undo step (only the extrude change is)");
   check(await page.evaluate(() => window.__sindri.store.canUndo), "(the extrude change is an undo step of its own)");
   await page.waitForTimeout(500);
   await shot(page, "06b-face-followed.png");
@@ -243,6 +258,24 @@ async function settleAfter(page, fn) {
   check(cleared && !/not found/.test(st.title), "face back: the flag clears", st.title.slice(0, 50));
   d = await drawn(page, b);
   check(d.corners.every((p) => Math.abs(p[2] - 25.01) < 1e-4), "and the canvas is on the face again", d.corners.map((p) => p[2].toFixed(3)).join(", "));
+
+  // --- D. on a side wall the picture stands upright --------------------------
+  await page.evaluate(() => window.__sindri.viewport.setStandardView("front"));
+  await page.waitForTimeout(1500);
+  const side = await insertCanvasAt(page, [10, -20, 12], { keepOpen: true });
+  const sc = await page.evaluate((id) => window.__sindri.canvases().find((c) => c.id === id), side);
+  const up = [0, 1, 2].map((k) => sc.corners.tl[k] - sc.corners.bl[k]);
+  const ul = Math.hypot(...up);
+  check(Math.abs(sc.plane.normal[1] + 1) < 1e-6, "the second canvas is on the -Y wall", JSON.stringify(sc.plane.normal));
+  check(Math.abs(up[2] / ul - 1) < 1e-6, "and stands upright: the picture's left edge runs straight up (+Z)", `up = ${up.map((v) => (v / ul).toFixed(3)).join(", ")}, rotation ${sc.rotation}`);
+  // while its editor is open, double-clicking the OTHER canvas does not drop this draft
+  await page.locator(`#browser [data-row-kind="canvas"][data-row-id="${b}"]`).dblclick();
+  await page.waitForTimeout(200);
+  const still = await page.evaluate(() => ({ id: window.__sindri.canvasTool.editingId, prompt: document.getElementById("prompt")?.textContent ?? "" }));
+  check(still.id === side && /Finish or cancel/.test(still.prompt), "editing one canvas, double-clicking another is refused and says why", still.prompt);
+  await page.locator('[data-panel="canvas"] [data-panel-action="ok"]').click();
+  await page.waitForFunction(() => !window.__sindri.canvasTool.active, null, { timeout: 5000 });
+  await shot(page, "06d-upright-on-wall.png");
 
   await browser.close();
   console.log(fails ? `\n${fails} check(s) FAILED` : "\nall checks passed");
