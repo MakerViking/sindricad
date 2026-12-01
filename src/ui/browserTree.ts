@@ -587,6 +587,7 @@ export class BrowserTree {
           const problem = this.canvasProblem?.(c.id) ?? null;
           return {
             id: c.id,
+            kind: "canvas",
             label: c.name,
             icon: "canvas" as const,
             selected: editingCanvas === c.id,
@@ -599,6 +600,7 @@ export class BrowserTree {
             extraMenu: [
               {
                 label: c.locked ? t("browser.canvas.unlock") : t("browser.canvas.lock"),
+                action: c.locked ? "canvas-unlock" : "canvas-lock",
                 onClick: () => this.onLockCanvas?.(c.id, !c.locked),
               },
             ],
@@ -807,6 +809,7 @@ export class BrowserTree {
       rename?: ((name: string) => void) | undefined; // "Rename" — also double-click when there's no onEdit
       onDelete?: (() => void) | undefined; // "Delete" action
       extraMenu?: CtxItem[]; // prepended menu items (e.g. Cut all bodies, Color ▸)
+      kind?: string;
     }[],
     emptyText?: string,
     onToggleVis?: (() => void) | undefined,
@@ -910,6 +913,7 @@ export class BrowserTree {
     // caret became an icon.
     head.setAttribute("role", "button");
     head.setAttribute("aria-expanded", String(!collapsed));
+    head.dataset.folder = key; // "f:Canvases", "f:Bodies"...: a stable handle for UI scripts
     if (depth > 0) head.style.paddingLeft = `${BrowserTree.indent(depth, 8)}px`;
     // esc() on the LABEL: assembly node labels are product names read straight out
     // of an untrusted STEP file. The icon needs no escaping — it is trusted markup
@@ -957,6 +961,7 @@ export class BrowserTree {
       rename?: ((name: string) => void) | undefined;
       onDelete?: (() => void) | undefined;
       extraMenu?: CtxItem[];
+      kind?: string; // written as data-row-kind ("canvas"), a stable handle for UI scripts
     },
     depth: number,
   ) {
@@ -966,6 +971,7 @@ export class BrowserTree {
       if (depth > 0) row.style.paddingLeft = `${BrowserTree.indent(depth, 26)}px`;
       if (it.selected) row.classList.add("selected");
       if (it.id) row.dataset.rowId = it.id;
+      if (it.kind) row.dataset.rowKind = it.kind;
       if (it.id && it.id === this.flashId) row.classList.add("find-flash");
       if (it.error) row.classList.add("error");
       if (it.dim) row.style.opacity = "0.7";
@@ -991,9 +997,9 @@ export class BrowserTree {
       // structured right-click menu: [extra…] · Edit · Rename · Delete
       const menu: CtxItem[] = [];
       if (it.extraMenu) menu.push(...it.extraMenu);
-      if (it.onEdit) menu.push({ label: t("common.edit"), onClick: it.onEdit });
-      if (startRename) menu.push({ label: t("common.rename"), onClick: startRename });
-      if (it.onDelete) menu.push({ label: t("common.delete"), onClick: it.onDelete });
+      if (it.onEdit) menu.push({ label: t("common.edit"), action: "row-edit", onClick: it.onEdit });
+      if (startRename) menu.push({ label: t("common.rename"), action: "row-rename", onClick: startRename });
+      if (it.onDelete) menu.push({ label: t("common.delete"), action: "row-delete", onClick: it.onDelete });
 
       if (it.onClick) row.addEventListener("click", (e) => it.onClick!(e));
       // double-click: Edit if available, else Rename

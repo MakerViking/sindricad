@@ -531,6 +531,7 @@ export class Ribbon {
   private popupItem(it: ToolItem, onPick: () => void): HTMLButtonElement {
     const b = document.createElement("button");
     b.className = "ribbon-overflow-item";
+    b.dataset.action = it.action; // the same stable id as the ribbon button it stands for
     b.innerHTML = `${icon(it.iconName)}<span>${esc(it.label)}</span>`;
     b.addEventListener("click", () => {
       this.closePopup();

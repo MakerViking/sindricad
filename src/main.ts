@@ -322,6 +322,10 @@ void initSolver().then((ok) => {
 if (import.meta.env.DEV) {
   (window as any).__sindri = { store, viewport, sketch, handleAction, extrude, overlay, toolBusy, splitTool,
     get canvasTool() { return canvasTool; },
+    // canvases as drawn (plane, world corners, opacity, locked...): see CanvasTool.debugState
+    canvases: () => canvasTool?.debugState() ?? [],
+    canvasPixelToWorld: (id: string, px: number, py: number) => canvasTool?.pixelToWorld(id, px, py) ?? null,
+    canvasPixelToScreen: (id: string, px: number, py: number) => canvasTool?.pixelToScreen(id, px, py) ?? null,
     busyWhy: () => ({ sketch: sketch.active, extrude: extrude.active, edgeFeature: edgeFeature.active,
       pressPull: pressPull.active, faceOffset: faceOffset.active, loft: loftTool.active,
       planeOffset: planeOffset.active, move: moveTool.active, measure: measure.active,

@@ -115,10 +115,14 @@ export class ToolPanel {
   private warnEl: HTMLDivElement | null = null;
   private cancelBtn: HTMLButtonElement | null = null;
 
-  /** `className` is added beside `tool-panel`, for a tool's own styling hook. */
-  constructor(className = "") {
+  /** `className` is added beside `tool-panel`, for a tool's own styling hook.
+   *  `panelId`, when given, is written as data-panel: a stable handle for
+   *  scripts that drive the UI (e2e, tutorial recordings), as every row's
+   *  data-row and every chip's data-value are. */
+  constructor(className = "", panelId?: string) {
     this.root = document.createElement("div");
     this.root.className = className ? `tool-panel ${className}` : "tool-panel";
+    if (panelId) this.root.setAttribute("data-panel", panelId);
     Object.assign(this.root.style, {
       top: "60px", right: "16px", display: "none",
       width: "270px", maxWidth: "calc(100vw - 24px)",
@@ -163,6 +167,7 @@ export class ToolPanel {
       else if (def.kind === "range") this.rows.set(def.id, this.rangeRow(def, h));
       else if (def.kind === "button") this.rows.set(def.id, this.buttonRow(def, h));
       else this.rows.set(def.id, this.pickRow(def, h));
+      this.rows.get(def.id)!.row.setAttribute("data-row", def.id);
     }
 
     this.warnEl = document.createElement("div");
@@ -173,8 +178,10 @@ export class ToolPanel {
     const btns = document.createElement("div");
     btns.className = "tool-panel-buttons";
     const ok = panelButton(t("common.ok"), "confirm", "check");
+    ok.setAttribute("data-panel-action", "ok");
     ok.addEventListener("click", () => h.onOk());
     const no = panelButton(t("common.cancel"), "cancel", "close");
+    no.setAttribute("data-panel-action", "cancel");
     no.addEventListener("click", () => h.onCancel());
     btns.appendChild(ok);
     btns.appendChild(no);
@@ -228,6 +235,7 @@ export class ToolPanel {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "tool-chip";
+      b.setAttribute("data-value", o.value);
       b.textContent = o.label;
       if (o.title) b.title = o.title;
       b.addEventListener("click", () => h.onChoice?.(def.id, o.value));
@@ -288,6 +296,7 @@ export class ToolPanel {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "tool-chip";
+      b.setAttribute("data-value", o.value);
       b.textContent = o.label;
       b.setAttribute("aria-pressed", "false");
       if (o.title) b.title = o.title;

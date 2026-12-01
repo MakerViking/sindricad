@@ -195,12 +195,14 @@ async function frameCanvas(page, id) {
   return false;
 }
 
-const panel = (page) => page.locator(".canvas-panel");
-async function panelButton(page, text) {
-  await panel(page).locator("button", { hasText: text }).first().click();
+const panel = (page) => page.locator('[data-panel="canvas"]');
+/** A panel control by its stable handle: a button row's button, or OK/Cancel. */
+async function panelButton(page, which) {
+  if (which === "ok" || which === "cancel") await panel(page).locator(`[data-panel-action="${which}"]`).click();
+  else await panel(page).locator(`[data-row="${which}"] button`).click();
 }
-async function editFromTree(page, name) {
-  await page.locator("#browser .feature-row", { hasText: name }).first().dblclick();
+async function editFromTree(page, id) {
+  await page.locator(`#browser [data-row-kind="canvas"][data-row-id="${id}"]`).dblclick();
   await page.waitForFunction(() => window.__sindri.canvasTool.active, null, { timeout: 5000 });
 }
 async function dragOnCanvas(page, from, dx, dy) {
@@ -231,14 +233,16 @@ async function dragOnCanvas(page, from, dx, dy) {
   if (await btn.isVisible()) await btn.click();
   else {
     await page.locator("#ribbon .ribbon-overflow:not(.hidden)").first().click();
-    await page.locator(".ribbon-overflow-popup .ribbon-overflow-item", { hasText: "Canvas" }).first().click();
+    await page.locator('.ribbon-overflow-popup [data-action="insert-canvas"]').click();
   }
   await page.waitForFunction(() => window.__sindri.busyWhy().planePick, null, { timeout: 5000 });
   // click the XY plane quad, 10 mm off the origin (top view: XY faces the camera)
   const onXY = await toScreen(page, [10, 10, 0]);
-  const chooser = page.waitForEvent("filechooser", { timeout: 10000 });
   await page.mouse.click(onXY.x, onXY.y);
-  (await chooser).setFiles(PNG_PATH);
+  // the browser build's image input: armed once the plane is picked, and a
+  // file set on it is the pick (what DOM.setFileInputFiles does over CDP)
+  await page.waitForSelector('#canvas-image-input[data-armed="true"]', { state: "attached", timeout: 10000 });
+  await page.setInputFiles("#canvas-image-input", PNG_PATH);
   await page.waitForFunction(() => window.__sindri.store.canvases.length === 1 && window.__sindri.canvasTool.active, null, { timeout: 10000 });
   const c0 = await page.evaluate(() => window.__sindri.store.canvases[0]);
   const id = c0.id;
@@ -257,7 +261,7 @@ async function dragOnCanvas(page, from, dx, dy) {
   await shot(page, "01-inserted.png");
 
   // full opacity for the pixel measurement (the slider, as a user moves it)
-  await panel(page).locator('input[type="range"]').evaluate((el) => {
+  await panel(page).locator('[data-row="opacity"] input').evaluate((el) => {
     el.value = "100";
     el.dispatchEvent(new Event("input", { bubbles: true }));
   });
@@ -271,13 +275,16 @@ async function dragOnCanvas(page, from, dx, dy) {
   d = await drawn(page, id);
   const dot1Before = worldAt(d.corners, ...DOT_UV[0]);
   if (!SKIP_CAL) {
-    await panelButton(page, "Calibrate");
-    for (const uv of DOT_UV) {
-      const s = await toScreen(page, worldAt(d.corners, ...uv));
+    await panelButton(page, "calibrate");
+    for (const [px, py] of DOTS) {
+      // the debug surface's own pixel -> screen helper, cross-checked against the drawn quad
+      const s = await page.evaluate(([id, px, py]) => window.__sindri.canvasPixelToScreen(id, px, py), [id, px, py]);
+      const viaQuad = await toScreen(page, worldAt(d.corners, px / IMG_W - 0.5, 0.5 - py / IMG_H));
+      if (Math.hypot(s.x - viaQuad.x, s.y - viaQuad.y) > 0.5) check(false, "canvasPixelToScreen agrees with the drawn quad", `${JSON.stringify(s)} vs ${JSON.stringify(viaQuad)}`);
       await page.mouse.click(s.x, s.y);
       await page.waitForTimeout(150);
     }
-    const dist = panel(page).locator("label.tool-panel-row", { hasText: "Distance" }).locator("input");
+    const dist = panel(page).locator('[data-row="calDistance"] input');
     await dist.fill("40*2"); // an expression, read the way every dimension box reads one
     await dist.press("Enter");
     await page.waitForTimeout(300);
@@ -290,7 +297,7 @@ async function dragOnCanvas(page, from, dx, dy) {
   check(dist3(dot1After, dot1Before) < 1e-3, "it scaled about the FIRST point (that dot did not move)", `${dist3(dot1After, dot1Before).toExponential(2)} mm`);
   const after = await measureDotsMm(page, id, "02b-calibrated.png");
   check(calibrationHolds(after.mm, 2), "the RENDERED dots are 80 mm apart", `${after.mm.toFixed(2)} mm (${after.found.map((f) => f?.n).join("+")} red px)`);
-  await panelButton(page, "OK");
+  await panelButton(page, "ok");
   await page.waitForFunction(() => !window.__sindri.canvasTool.active, null, { timeout: 5000 });
   let saved = await page.evaluate((id) => window.__sindri.store.canvas(id), id);
   // the clicks land where the mouse put them, a hair off the dot centres, so
@@ -298,7 +305,7 @@ async function dragOnCanvas(page, from, dx, dy) {
   check(Math.abs(saved.width - EXPECT_WIDTH) < 1e-3 && saved.opacity === 1, "OK wrote the calibration and opacity into the document", `width ${saved.width}`);
 
   // --- 3. drag moves it (the control for the lock) ----------------------------
-  await editFromTree(page, "canvas-test");
+  await editFromTree(page, id);
   d = await drawn(page, id);
   const centreS = await toScreen(page, worldAt(d.corners, 0.1, -0.1));
   const pxmm = after.pxPerMm || before.pxPerMm;
@@ -307,18 +314,23 @@ async function dragOnCanvas(page, from, dx, dy) {
   const dxmm = moved.x - saved.x, dymm = moved.y - saved.y;
   check(Math.abs(dxmm - 60 / pxmm) < 1 && Math.abs(dymm + 30 / pxmm) < 1,
     "CONTROL: unlocked, a drag moves the picture by the drag", `dx ${dxmm.toFixed(2)} dy ${dymm.toFixed(2)} mm (expect ${(60 / pxmm).toFixed(2)}, ${(-30 / pxmm).toFixed(2)})`);
-  await panelButton(page, "OK");
+  await panelButton(page, "ok");
   await page.waitForFunction(() => !window.__sindri.canvasTool.active, null, { timeout: 5000 });
 
   // --- 4. lock, then a drag does nothing -------------------------------------
-  await editFromTree(page, "canvas-test");
-  await panel(page).locator(".tool-chip", { hasText: "Locked" }).click();
-  await panelButton(page, "OK");
+  await editFromTree(page, id);
+  await panel(page).locator('[data-row="lock"] [data-value="locked"]').click();
+  await panelButton(page, "ok");
   await page.waitForFunction(() => !window.__sindri.canvasTool.active, null, { timeout: 5000 });
   saved = await page.evaluate((id) => window.__sindri.store.canvas(id), id);
   check(saved.locked === true, "Lock is saved on the canvas");
-  await editFromTree(page, "canvas-test");
-  const xDisabled = await panel(page).locator("label.tool-panel-row", { hasText: "X offset" }).locator("input").isDisabled();
+  const dbg = await page.evaluate(() => window.__sindri.canvases());
+  const dc = (await drawn(page, id)).corners;
+  check(dbg.length === 1 && dbg[0].locked === true && dbg[0].opacity === 1 && dbg[0].plane.normal[2] === 1
+    && ["tl", "tr", "br", "bl"].every((k, i) => dist3(dbg[0].corners[k], dc[i]) < 1e-4),
+    "__sindri.canvases() reports locked, opacity, plane and the drawn corners");
+  await editFromTree(page, id);
+  const xDisabled = await panel(page).locator('[data-row="x"] input').isDisabled();
   check(xDisabled, "locked: the X offset field cannot be typed into");
   d = await drawn(page, id);
   const lockedStart = d.corners;
@@ -329,7 +341,7 @@ async function dragOnCanvas(page, from, dx, dy) {
   d = await drawn(page, id);
   check(d.corners.every((p, i) => dist3(p, lockedStart[i]) < 1e-9), "locked: and the drawn picture did not move");
   await shot(page, "03-locked-after-drag.png");
-  await panelButton(page, "Cancel");
+  await panelButton(page, "cancel");
   await page.waitForFunction(() => !window.__sindri.canvasTool.active, null, { timeout: 5000 });
 
   const starts = await page.evaluate(() => window.__buildStarts);

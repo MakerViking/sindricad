@@ -87,17 +87,17 @@ async function insertCanvasAt(page, world) {
   if (await btn.isVisible()) await btn.click();
   else {
     await page.locator("#ribbon .ribbon-overflow:not(.hidden)").first().click();
-    await page.locator(".ribbon-overflow-popup .ribbon-overflow-item", { hasText: "Canvas" }).first().click();
+    await page.locator('.ribbon-overflow-popup [data-action="insert-canvas"]').click();
   }
   await page.waitForFunction(() => window.__sindri.busyWhy().planePick, null, { timeout: 5000 });
   const s = await toScreen(page, world);
-  const chooser = page.waitForEvent("filechooser", { timeout: 15000 });
   await page.mouse.click(s.x, s.y);
-  (await chooser).setFiles(PNG_PATH);
+  await page.waitForSelector('#canvas-image-input[data-armed="true"]', { state: "attached", timeout: 15000 });
+  await page.setInputFiles("#canvas-image-input", PNG_PATH);
   await page.waitForFunction(() => window.__sindri.canvasTool.active, null, { timeout: 15000 });
   const id = await page.evaluate(() => window.__sindri.canvasTool.editingId);
   await page.waitForFunction((id) => !!window.__sindri.canvasTool.layer.drawn.get(id)?.mesh.material.map, id, { timeout: 10000 });
-  await page.locator(".canvas-panel button", { hasText: "OK" }).first().click();
+  await page.locator('[data-panel="canvas"] [data-panel-action="ok"]').click();
   await page.waitForFunction(() => !window.__sindri.canvasTool.active, null, { timeout: 5000 });
   return id;
 }

@@ -19,9 +19,9 @@ import type { Viewport } from "../viewport/viewport";
 import type { GeometryBackend } from "../geometry/client";
 import type { CanvasRef, PlaneDef, PlaneSpec, Selector } from "../types";
 import { SketchPlane } from "../sketch/plane";
-import { CanvasLayer, type CanvasDraw } from "../viewport/canvasLayer";
+import { CANVAS_LIFT_MM, CanvasLayer, canvasWorldCorners, type CanvasDraw } from "../viewport/canvasLayer";
 import {
-  DEFAULT_CANVAS_OPACITY, type CanvasPatch, calibrateCanvas, canvasHeight, canvasPlaneOf, movedCanvas, nextCanvasId, refacedPlane,
+  DEFAULT_CANVAS_OPACITY, type CanvasPatch, calibrateCanvas, canvasHeight, canvasPlaneOf, imageToPlane, movedCanvas, nextCanvasId, refacedPlane,
 } from "../document/canvas";
 import { planeDefOf } from "../document/planeOf";
 import {
@@ -84,8 +84,10 @@ export class CanvasTool {
   private editing: { id: string; draft: CanvasRef; original: CanvasRef } | null = null;
   private calib: Calib | null = null;
   private drag: { from: [number, number]; start: CanvasRef; pointer: number } | null = null;
-  private panel = new ToolPanel("canvas-panel");
-  private inserting = false;
+  private panel = new ToolPanel("canvas-panel", "canvas");
+  /** Bumped by each insert: a newer one supersedes a pick still waiting for an
+   *  image (a browser file dialog closed without a "cancel" event). */
+  private insertToken = 0;
 
   /** Fired when something the browser tree shows changes without a document
    *  change: the editor opening or closing, an image failing to load. */
@@ -239,7 +241,7 @@ export class CanvasTool {
   /** Insert > Canvas: pick a plane, then an image. */
   insert() {
     const { busy, refuse, pickPlane } = this.deps;
-    if (busy() || this.inserting) {
+    if (busy()) {
       refuse();
       return;
     }
@@ -248,7 +250,7 @@ export class CanvasTool {
 
   private async placeOn(spec: PlaneSpec, face: Selector | undefined, planeId: string | undefined, at?: [number, number, number]) {
     const { store, viewport } = this.deps;
-    this.inserting = true;
+    const token = ++this.insertToken;
     setPrompt(t("canvas.pickImage"));
     try {
       let stored;
@@ -258,7 +260,7 @@ export class CanvasTool {
         toast(canvasImageMessage(e), { kind: "error" });
         return;
       }
-      if (!stored) return;
+      if (!stored || token !== this.insertToken) return;
       let img: DecodedImage;
       try {
         img = await loadCanvasImage(stored.hash, stored.ext);
@@ -301,8 +303,7 @@ export class CanvasTool {
       store.addCanvas(c);
       this.edit(c.id);
     } finally {
-      this.inserting = false;
-      if (!this.editing) setPrompt(null);
+      if (token === this.insertToken && !this.editing) setPrompt(null);
     }
   }
 
@@ -608,6 +609,68 @@ export class CanvasTool {
     setPrompt(null);
     this.sync();
     this.onStateChange?.();
+  }
+
+  // --- state for checks (window.__sindri, DEV builds only) ---------------
+
+  /** Every canvas as it is drawn right now (the draft while one is edited):
+   *  where its plane is, its world-space corners (top-left, top-right,
+   *  bottom-right, bottom-left of the picture as it is meant to be seen, the
+   *  exact vertices of the drawn quad), and its settings. For e2e checks and
+   *  tutorial recordings; nothing in the app reads it. */
+  debugState() {
+    const v = (p: THREE.Vector3): [number, number, number] => [p.x, p.y, p.z];
+    return this.deps.store.canvases.map((saved) => {
+      const c = this.current(saved.id)!;
+      const plane = this.planeOf(saved.id)!;
+      const [tl, tr, br, bl] = canvasWorldCorners(c, plane).map(v);
+      const key = keyOf(c);
+      return {
+        id: c.id,
+        name: c.name,
+        plane: planeDefOf(plane),
+        planeSpec: c.plane,
+        planeId: c.planeId ?? null,
+        face: c.face ?? null,
+        followsFace: this.facePlanes.has(c.id),
+        x: c.x,
+        y: c.y,
+        rotation: c.rotation,
+        width: c.width,
+        height: canvasHeight(c),
+        flipX: !!c.flipX,
+        flipY: !!c.flipY,
+        opacity: c.opacity,
+        onTop: !!c.onTop,
+        locked: !!c.locked,
+        hidden: !!c.hidden,
+        image: { ...c.image },
+        imageLoaded: this.images.has(key),
+        imageProblem: this.failed.get(key) ?? null,
+        editing: this.editing?.id === c.id,
+        corners: { tl: tl!, tr: tr!, br: br!, bl: bl! },
+      };
+    });
+  }
+
+  /** World point (mm) of image pixel (px, py) of canvas `id`, as drawn now:
+   *  (0, 0) is the picture's top-left pixel corner, (width, height) its
+   *  bottom-right. Null for an unknown canvas. */
+  pixelToWorld(id: string, px: number, py: number): [number, number, number] | null {
+    const c = this.current(id);
+    const plane = this.planeOf(id);
+    if (!c || !plane) return null;
+    const [x, y] = imageToPlane(c, px / c.image.width - 0.5, 0.5 - py / c.image.height);
+    const sp = new SketchPlane(plane);
+    const w = sp.to3D(x, y).addScaledVector(sp.n, CANVAS_LIFT_MM);
+    return [w.x, w.y, w.z];
+  }
+
+  /** Client (CSS pixel) position of image pixel (px, py) of canvas `id`, for a
+   *  script that clicks it (calibration points). */
+  pixelToScreen(id: string, px: number, py: number): { x: number; y: number } | null {
+    const w = this.pixelToWorld(id, px, py);
+    return w ? this.deps.viewport.projectToScreen(new THREE.Vector3(...w)) : null;
   }
 
   // --- browser-tree actions ---------------------------------------------

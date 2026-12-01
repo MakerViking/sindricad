@@ -163,23 +163,81 @@ export function checkImageBytes(bytes: Uint8Array): CanvasImageExt {
   return ext;
 }
 
-/** The dev browser's store: a file input, then IndexedDB. */
+/** The id of the browser build's image input. One hidden <input type="file">
+ *  that lives in the page, so a script driving the UI (an e2e, a tutorial
+ *  recording) can find it and set a file on it (CDP DOM.setFileInputFiles,
+ *  playwright setInputFiles). It carries data-armed="true" while a pick is
+ *  waiting for a file; a file set on it at any other time is ignored. */
+export const CANVAS_IMAGE_INPUT_ID = "canvas-image-input";
+
+/** How soon after the click a file dialog's `cancel` is taken to be no
+ *  dialog at all (see the input's cancel handler). */
+const CANCEL_GRACE_MS = 400;
+
+/** The dev browser's store: a file input, then memory and IndexedDB.
+ *
+ *  Memory is what this session reads from, so insert, calibrate, draw and save
+ *  work whether or not IndexedDB does (a private window, a locked-down headless
+ *  profile). IndexedDB is the copy that survives a reload of the page, best
+ *  effort: when it fails, the image is still there until the tab closes. */
 class BrowserCanvasImages implements CanvasImageStore {
+  private memory = new Map<string, Uint8Array>();
+  private clickedAt = 0;
+  private pending: { resolve: (s: StoredImage | null) => void; reject: (e: unknown) => void } | null = null;
+
+  private input(): HTMLInputElement {
+    let input = document.getElementById(CANVAS_IMAGE_INPUT_ID) as HTMLInputElement | null;
+    if (input) return input;
+    input = document.createElement("input");
+    input.type = "file";
+    input.id = CANVAS_IMAGE_INPUT_ID;
+    input.accept = "image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp";
+    input.hidden = true;
+    input.dataset.armed = "false";
+    input.addEventListener("change", () => this.onChange(input!));
+    // A browser that shows no dialog at all (headless Chromium) fires `cancel`
+    // the moment the input is clicked. That is not a person backing out, and
+    // honouring it would disarm the input before a script driving the UI can
+    // set its file, so a cancel within CANCEL_GRACE_MS of the click is ignored:
+    // the input stays armed. A person closing a real dialog takes far longer.
+    input.addEventListener("cancel", () => {
+      if (performance.now() - this.clickedAt >= CANCEL_GRACE_MS) this.settle(null);
+    });
+    document.body.appendChild(input);
+    return input;
+  }
+
+  private settle(result: StoredImage | null, error?: unknown) {
+    const p = this.pending;
+    this.pending = null;
+    const input = document.getElementById(CANVAS_IMAGE_INPUT_ID) as HTMLInputElement | null;
+    if (input) input.dataset.armed = "false";
+    if (!p) return;
+    if (error !== undefined) p.reject(error);
+    else p.resolve(result);
+  }
+
+  private onChange(input: HTMLInputElement) {
+    const file = input.files?.[0];
+    input.value = ""; // the same file chosen twice still fires change
+    if (!this.pending) return; // not asked for: nothing waits for it
+    if (!file) return this.settle(null);
+    // the size is known before a byte is read: refuse there
+    if (file.size > MAX_CANVAS_IMAGE_BYTES) return this.settle(null, new CanvasImageError("too_large"));
+    void this.keep(file).then((s) => this.settle(s), (e) => this.settle(null, e));
+  }
+
   pick(): Promise<StoredImage | null> {
+    this.settle(null); // a pick nobody finished gives way to this one
+    const input = this.input();
     return new Promise((resolve, reject) => {
-      const input = document.createElement("input");
-      input.type = "file";
-      input.accept = "image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp";
-      input.onchange = () => {
-        const file = input.files?.[0];
-        if (!file) return resolve(null);
-        // the size is known before a byte is read: refuse there
-        if (file.size > MAX_CANVAS_IMAGE_BYTES) return reject(new CanvasImageError("too_large"));
-        void this.keep(file).then(resolve, reject);
-      };
+      this.pending = { resolve, reject };
+      input.dataset.armed = "true";
+      this.clickedAt = performance.now();
       input.click();
     });
   }
+
   async keep(file: File): Promise<StoredImage> {
     let bytes: Uint8Array;
     try {
@@ -189,23 +247,29 @@ class BrowserCanvasImages implements CanvasImageStore {
     }
     const ext = checkImageBytes(bytes);
     const hash = await sha256Hex(bytes);
+    this.memory.set(`${hash}.${ext}`, bytes);
     try {
       await idb("readwrite", (s) => s.put(bytes, `${hash}.${ext}`));
     } catch {
-      throw new CanvasImageError("store_failed");
+      console.warn("canvas image: IndexedDB unavailable, kept for this session only");
     }
     return { hash, ext, bytes: bytes.byteLength, name: baseName(file.name) };
   }
+
   async read(hash: string, ext: CanvasImageExt): Promise<Uint8Array> {
     if (!/^[0-9a-f]{64}$/.test(hash)) throw new CanvasImageError("bad_ref");
-    let got: unknown;
-    try {
-      got = await idb("readonly", (s) => s.get(`${hash}.${ext}`));
-    } catch {
-      throw new CanvasImageError("unreadable");
+    let bytes = this.memory.get(`${hash}.${ext}`);
+    if (!bytes) {
+      let got: unknown;
+      try {
+        got = await idb("readonly", (s) => s.get(`${hash}.${ext}`));
+      } catch {
+        got = undefined; // no IndexedDB: only what this session was given
+      }
+      if (!(got instanceof Uint8Array) && !(got instanceof ArrayBuffer)) throw new CanvasImageError("missing");
+      bytes = got instanceof Uint8Array ? got : new Uint8Array(got);
+      this.memory.set(`${hash}.${ext}`, bytes);
     }
-    if (!(got instanceof Uint8Array) && !(got instanceof ArrayBuffer)) throw new CanvasImageError("missing");
-    const bytes = got instanceof Uint8Array ? got : new Uint8Array(got);
     if (checkImageBytes(bytes) !== ext) throw new CanvasImageError("not_image");
     return bytes;
   }
