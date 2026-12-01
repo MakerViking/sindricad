@@ -14,7 +14,7 @@
 // visibility stay adjustable on a locked canvas, since none of them moves it.
 
 import * as THREE from "three";
-import type { DocumentStore } from "../document/store";
+import type { CanvasInsert, DocumentStore } from "../document/store";
 import type { Viewport } from "../viewport/viewport";
 import type { GeometryBackend } from "../geometry/client";
 import type { CanvasRef, PlaneDef, PlaneSpec, Selector } from "../types";
@@ -26,7 +26,7 @@ import {
 } from "../document/canvas";
 import { planeDefOf } from "../document/planeOf";
 import {
-  CanvasImageError, canvasImageMessage, canvasImageStore, forgetFailedCanvasImages, loadCanvasImage,
+  CanvasImageError, canvasImageMessage, canvasImageSentence, canvasImageStore, forgetFailedCanvasImages, loadCanvasImage,
   type DecodedImage,
 } from "../io/canvasImages";
 import { ToolPanel } from "../ui/toolPanel";
@@ -89,7 +89,13 @@ export class CanvasTool {
   private loading = new Set<string>();
   private told = new Set<string>();
 
-  private editing: { id: string; draft: CanvasRef; original: CanvasRef } | null = null;
+  /** `inserted`: the editor Insert opened on the canvas it just added. Its
+   *  Cancel takes the insert back (store.withdrawCanvas), as cancelling any
+   *  create tool leaves nothing behind. */
+  private editing: { id: string; draft: CanvasRef; original: CanvasRef; inserted?: CanvasInsert } | null = null;
+  /** An image pick is waiting for its answer. The GTK file chooser is not
+   *  modal, so without this a second Insert could open a second dialog. */
+  private picking = false;
   private calib: Calib | null = null;
   private drag: { from: [number, number]; start: CanvasRef; pointer: number } | null = null;
   private panel = new ToolPanel("canvas-panel", "canvas");
@@ -299,6 +305,10 @@ export class CanvasTool {
   /** Insert > Canvas: pick a plane, then an image. */
   insert() {
     const { busy, refuse, pickPlane } = this.deps;
+    if (this.picking) {
+      setPrompt(t("canvas.pickPending"));
+      return;
+    }
     if (busy()) {
       refuse();
       return;
@@ -316,18 +326,29 @@ export class CanvasTool {
     setPrompt(t("canvas.pickImage"));
     try {
       let stored;
+      // Esc while the pick waits ends it where the store can (the browser's
+      // file input, which may never say it was dismissed); a native dialog is
+      // closed in the dialog.
+      const onEsc = (e: KeyboardEvent) => {
+        if (e.key === "Escape") canvasImageStore().cancelPick?.();
+      };
+      this.picking = true;
+      window.addEventListener("keydown", onEsc, true);
       try {
         stored = await canvasImageStore().pick();
       } catch (e) {
-        toast(canvasImageMessage(e), { kind: "error" });
+        toast(canvasImageSentence(e), { kind: "error" });
         return;
+      } finally {
+        this.picking = false;
+        window.removeEventListener("keydown", onEsc, true);
       }
       if (!stored || token !== this.insertToken) return;
       let img: DecodedImage;
       try {
         img = await loadCanvasImage(stored.hash, stored.ext);
       } catch (e) {
-        toast(canvasImageMessage(e instanceof CanvasImageError ? e : new CanvasImageError("decode_failed")), { kind: "error" });
+        toast(canvasImageSentence(e instanceof CanvasImageError ? e : new CanvasImageError("decode_failed")), { kind: "error" });
         return;
       }
       if (this.deps.busy()) {
@@ -363,8 +384,8 @@ export class CanvasTool {
         opacity: DEFAULT_CANVAS_OPACITY,
       };
       this.images.set(keyOf(c), img);
-      store.addCanvas(c);
-      this.edit(c.id);
+      const inserted = store.addCanvas(c);
+      this.edit(c.id, inserted);
     } finally {
       if (token === this.insertToken && !this.editing) setPrompt(null);
     }
@@ -373,7 +394,7 @@ export class CanvasTool {
   // --- edit --------------------------------------------------------------
 
   /** Open the editor on canvas `id`. */
-  edit(id: string) {
+  edit(id: string, inserted?: CanvasInsert) {
     const c = this.deps.store.canvas(id);
     if (!c) return;
     if (this.editing?.id === id) return;
@@ -386,7 +407,7 @@ export class CanvasTool {
       this.deps.refuse();
       return;
     }
-    this.editing = { id, draft: structuredClone(c), original: structuredClone(c) };
+    this.editing = { id, draft: structuredClone(c), original: structuredClone(c), ...(inserted ? { inserted } : {}) };
     this.calib = null;
     this.showPanel();
     const el = this.deps.viewport.domElement;
@@ -663,8 +684,13 @@ export class CanvasTool {
     if (Object.keys(patch).length) this.deps.store.updateCanvas(id, patch);
   }
 
+  /** Cancel the editor. After Insert, that cancels the insert too: the canvas
+   *  goes, with no undo step left behind. On an existing canvas it only drops
+   *  the draft. */
   cancel() {
+    const ed = this.editing;
     this.close();
+    if (ed?.inserted && !this.deps.store.withdrawCanvas(ed.id, ed.inserted)) this.deps.store.removeCanvas(ed.id);
   }
 
   /** Ctrl+Z while the editor is open and the draft has changes: put the draft
@@ -675,7 +701,14 @@ export class CanvasTool {
    *  draft change, and the caller then cancels the editor and undoes as usual. */
   undoDraft(): boolean {
     const ed = this.editing;
-    if (!ed || JSON.stringify(ed.draft) === JSON.stringify(ed.original)) return false;
+    if (!ed) return false;
+    if (JSON.stringify(ed.draft) === JSON.stringify(ed.original)) {
+      // nothing to revert: right after Insert, Ctrl+Z takes the insert back
+      // (as Cancel does) and stops, rather than also undoing the step before it
+      if (!ed.inserted) return false;
+      this.cancel();
+      return true;
+    }
     ed.draft = structuredClone(ed.original);
     this.calib = null;
     this.layer.setMarkers([], 1);

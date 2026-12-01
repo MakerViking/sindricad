@@ -229,24 +229,49 @@ async function dragOnCanvas(page, from, dx, dy) {
   check(await page.evaluate(() => window.__sindri.store.canvases.length === 0), "starts with no canvas");
   // the ribbon button, or the same tool from the More overflow when the window
   // is too narrow for the Insert group (it folds first)
-  const btn = page.locator('#ribbon [data-action="insert-canvas"]').first();
-  if (await btn.isVisible()) await btn.click();
-  else {
-    await page.locator("#ribbon .ribbon-overflow:not(.hidden)").first().click();
-    await page.locator('.ribbon-overflow-popup [data-action="insert-canvas"]').click();
-  }
-  await page.waitForFunction(() => window.__sindri.busyWhy().planePick, null, { timeout: 5000 });
+  const clickInsert = async () => {
+    const btn = page.locator('#ribbon [data-action="insert-canvas"]').first();
+    if (await btn.isVisible()) await btn.click();
+    else {
+      await page.locator("#ribbon .ribbon-overflow:not(.hidden)").first().click();
+      await page.locator('.ribbon-overflow-popup [data-action="insert-canvas"]').click();
+    }
+  };
   // click the XY plane quad, 10 mm off the origin (top view: XY faces the camera)
   const onXY = await toScreen(page, [10, 10, 0]);
-  await page.mouse.click(onXY.x, onXY.y);
-  // the browser build's image input: armed once the plane is picked, and a
-  // file set on it is the pick (what DOM.setFileInputFiles does over CDP)
-  await page.waitForSelector('#canvas-image-input[data-armed="true"]', { state: "attached", timeout: 10000 });
+  const pickXY = async () => {
+    await clickInsert();
+    await page.waitForFunction(() => window.__sindri.busyWhy().planePick, null, { timeout: 5000 });
+    await page.mouse.click(onXY.x, onXY.y);
+    // the browser build's image input: armed once the plane is picked, and a
+    // file set on it is the pick (what DOM.setFileInputFiles does over CDP)
+    await page.waitForSelector('#canvas-image-input[data-armed="true"]', { state: "attached", timeout: 10000 });
+  };
+
+  // Cancel right after Insert leaves nothing behind: no canvas, no undo step
+  await pickXY();
+  await page.setInputFiles("#canvas-image-input", PNG_PATH);
+  await page.waitForFunction(() => window.__sindri.canvasTool.active, null, { timeout: 10000 });
+  await panelButton(page, "cancel");
+  const afterCancel = await page.evaluate(() => ({ n: window.__sindri.store.canvases.length, undo: window.__sindri.store.canUndo, open: window.__sindri.canvasTool.active }));
+  check(afterCancel.n === 0 && !afterCancel.undo && !afterCancel.open, "Cancel right after Insert leaves no canvas and no undo step", JSON.stringify(afterCancel));
+
+  // While a pick waits for its image, a second Insert is refused, with a reason
+  await pickXY();
+  await clickInsert();
+  await page.waitForTimeout(200);
+  const refused = await page.evaluate(() => ({ pick: window.__sindri.busyWhy().planePick, prompt: document.getElementById("prompt")?.textContent ?? "",
+    armed: document.getElementById("canvas-image-input")?.dataset.armed }));
+  check(!refused.pick && refused.armed === "true" && /open dialog first/.test(refused.prompt),
+    "a second Insert while the image is being chosen is refused, and the first pick still waits", refused.prompt);
   await page.setInputFiles("#canvas-image-input", PNG_PATH);
   await page.waitForFunction(() => window.__sindri.store.canvases.length === 1 && window.__sindri.canvasTool.active, null, { timeout: 10000 });
   const c0 = await page.evaluate(() => window.__sindri.store.canvases[0]);
   const id = c0.id;
   check(c0.plane === "XY" && !c0.face && !c0.planeId, "the canvas is on XY", JSON.stringify(c0.plane));
+  check(Math.abs(c0.x - 10) < 0.05 && Math.abs(c0.y - 10) < 0.05, "centred where the plane was clicked, not at 0,0", `${c0.x.toFixed(3)}, ${c0.y.toFixed(3)}`);
+  const xField = await panel(page).locator('[data-row="x"] input').inputValue();
+  check(Math.abs(parseFloat(xField) - 10) < 0.05, "and the X offset field shows that offset", xField);
   check(c0.image.width === IMG_W && c0.image.height === IMG_H && c0.image.ext === "png", "the image's size and type were read from its bytes",
     `${c0.image.width}x${c0.image.height} ${c0.image.ext}`);
   check(/^[0-9a-f]{64}$/.test(c0.image.hash), "the document holds the image's sha256, not the image", c0.image.hash.slice(0, 12));
@@ -256,7 +281,8 @@ async function dragOnCanvas(page, from, dx, dy) {
   let d = await drawn(page, id);
   const w0 = dist3(d.corners[0], d.corners[1]);
   const h0 = dist3(d.corners[1], d.corners[2]);
-  check(Math.abs(w0 - c0.width) < 1e-6 && Math.abs(h0 - c0.width / 2) < 1e-6, "drawn at its width, aspect kept", `${w0.toFixed(3)} x ${h0.toFixed(3)} mm`);
+  // the drawn vertices are float32: about 4e-6 mm of rounding at this distance from the origin
+  check(Math.abs(w0 - c0.width) < 1e-4 && Math.abs(h0 - c0.width / 2) < 1e-4, "drawn at its width, aspect kept", `${w0.toFixed(3)} x ${h0.toFixed(3)} mm`);
   check(d.corners.every((p) => Math.abs(p[2] - 0.01) < 1e-9), "lying on XY (lifted 0.01 mm)");
   await shot(page, "01-inserted.png");
 
