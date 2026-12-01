@@ -912,6 +912,8 @@ canvasTool = new CanvasTool({
   // when the editor opens or closes and when an image turns out to be missing
   ct.onStateChange = () => tree.refresh();
   tree.canvasWarning = (id) => ct.faceProblem(id);
+  // Fit frames the visible canvases too (an empty model with a canvas on it)
+  viewport.fitExtra = () => ct.layer.boundingBox();
 }
 
 /** A datum plane's world placement, against the LAST build's resolved planes.

@@ -8,11 +8,16 @@
 //      box, it rises to 25 mm when the extrude is changed to 25, the way a
 //      sketch on that face does. The document's cached plane stays at 10, so
 //      the move can only have come from re-finding the face after the build.
+//   C. Its face goes away (the extrude suppressed): the canvas stays where it
+//      was and its Browser row turns amber saying why; the face comes back and
+//      the flag clears.
+//   A2. Fit frames a canvas when there is no model.
 //
 // Usage, from the repo root, with vite and a sidecar on side ports:
 //   SC_TOKEN=<token> SC_URL=http://localhost:5191 node e2e/canvas_face_e2e.cjs
 // SC_CONTROL_NO_FOLLOW=1 turns the post-build face re-find off: the follow
-// check must then FAIL (the negative control).
+// check must then FAIL (the negative control). SC_CONTROL_NO_FIT=1 takes the
+// canvases out of Fit: the framing check must then FAIL.
 const { chromium } = require("playwright-core");
 const fs = require("fs");
 const path = require("path");
@@ -143,6 +148,33 @@ async function settleAfter(page, fn) {
   await page.evaluate(() => window.__sindri.handleAction("finish"));
   await page.waitForFunction(() => !window.__sindri.sketch.active, null, { timeout: 5000 });
 
+  // --- A2. Fit frames a canvas when there is no model ----------------------------
+  // Moved 400 mm off the origin first, so the empty-model Fit (a human-scale
+  // view of the origin) cannot frame it by accident.
+  await page.locator(`#browser [data-row-kind="canvas"][data-row-id="${a}"]`).dblclick();
+  await page.waitForFunction(() => window.__sindri.canvasTool.active, null, { timeout: 5000 });
+  await page.locator('[data-panel="canvas"] [data-row="x"] input').fill("400");
+  await page.locator('[data-panel="canvas"] [data-panel-action="ok"]').click();
+  await page.waitForFunction(() => !window.__sindri.canvasTool.active, null, { timeout: 5000 });
+  if (process.env.SC_CONTROL_NO_FIT === "1") {
+    // CONTROL: Fit without the canvases. The framing check must then FAIL.
+    await page.evaluate(() => { window.__sindri.viewport.fitExtra = null; });
+  }
+  await page.locator("#fit").click();
+  await page.waitForTimeout(1500); // Fit is animated
+  const framed = await page.evaluate((id) => {
+    const c = window.__sindri.canvases().find((x) => x.id === id);
+    const vp = window.__sindri.viewport;
+    const r = document.getElementById("viewport").getBoundingClientRect();
+    const pts = Object.values(c.corners).map((w) => vp.projectToScreen(vp.scene.scene.position.clone().set(...w)));
+    const inside = pts.every((p) => p.x > r.left && p.x < r.right && p.y > r.top && p.y < r.bottom);
+    const w = Math.max(...pts.map((p) => p.x)) - Math.min(...pts.map((p) => p.x));
+    return { inside, frac: w / r.width, x: c.x };
+  }, a);
+  check(framed.x === 400 && framed.inside && framed.frac > 0.25,
+    "Fit frames the canvas when there is no model", `inside=${framed.inside}, ${Math.round(framed.frac * 100)}% of the view wide`);
+  await shot(page, "05b-fit-frames-canvas.png");
+
   // --- B. a canvas on a face follows the face ------------------------------------
   await page.waitForTimeout(500); // let the build that finishing the sketch started go first
   await page.evaluate((doc) => window.__sindri.store.loadDocument(doc), BOX);
@@ -184,6 +216,33 @@ async function settleAfter(page, fn) {
   check(await page.evaluate(() => window.__sindri.store.canUndo), "(the extrude change is an undo step of its own)");
   await page.waitForTimeout(500);
   await shot(page, "06b-face-followed.png");
+
+  // --- C. the face goes away: the canvas stays put and says so ---------------
+  const row = page.locator(`#browser [data-row-kind="canvas"][data-row-id="${b}"]`);
+  const rowState = () => row.evaluate((el) => ({ warn: el.classList.contains("warn"), title: el.title }));
+  check(!(await rowState()).warn, "while the face is found, the canvas row is not flagged");
+  // suppress the extrude: the box, and the face, are gone
+  await page.evaluate(() => window.__sindri.store.toggleSuppress("f2"));
+  const flagged = await page.waitForFunction((id) => {
+    const el = document.querySelector(`#browser [data-row-kind="canvas"][data-row-id="${id}"]`);
+    return !!el && el.classList.contains("warn");
+  }, b, { timeout: 60000 }).then(() => true, () => false);
+  let st = await rowState();
+  check(flagged && /not found/.test(st.title), "face gone: the canvas row turns amber and says why", st.title.slice(0, 70));
+  d = await drawn(page, b);
+  check(d.corners.every((p) => Math.abs(p[2] - 25.01) < 1e-4), "and the canvas stays at its last placement (z 25)", d.corners.map((p) => p[2].toFixed(3)).join(", "));
+  check(await page.evaluate((id) => window.__sindri.canvases().find((c) => c.id === id).faceLost === true, b), "__sindri.canvases() reports faceLost");
+  await shot(page, "06c-face-lost.png");
+  // bring the box back: the flag clears
+  await page.evaluate(() => window.__sindri.store.toggleSuppress("f2"));
+  const cleared = await page.waitForFunction((id) => {
+    const el = document.querySelector(`#browser [data-row-kind="canvas"][data-row-id="${id}"]`);
+    return !!el && !el.classList.contains("warn") && (window.__sindri.viewport.model?.bodies.length ?? 0) === 1;
+  }, b, { timeout: 60000 }).then(() => true, () => false);
+  st = await rowState();
+  check(cleared && !/not found/.test(st.title), "face back: the flag clears", st.title.slice(0, 50));
+  d = await drawn(page, b);
+  check(d.corners.every((p) => Math.abs(p[2] - 25.01) < 1e-4), "and the canvas is on the face again", d.corners.map((p) => p[2].toFixed(3)).join(", "));
 
   await browser.close();
   console.log(fails ? `\n${fails} check(s) FAILED` : "\nall checks passed");

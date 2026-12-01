@@ -240,6 +240,18 @@ export class CanvasLayer {
     this.requestRender();
   }
 
+  /** The world box of every canvas on screen (hidden ones are not drawn, so
+   *  not counted), or null when there is none. What Fit frames them by. */
+  boundingBox(): THREE.Box3 | null {
+    if (!this.drawn.size) return null;
+    const box = new THREE.Box3();
+    for (const e of this.drawn.values()) {
+      e.mesh.geometry.computeBoundingBox();
+      if (e.mesh.geometry.boundingBox) box.union(e.mesh.geometry.boundingBox);
+    }
+    return box.isEmpty() ? null : box;
+  }
+
   /** How many canvases are on screen right now (hidden ones are not). */
   get count(): number {
     return this.drawn.size;
