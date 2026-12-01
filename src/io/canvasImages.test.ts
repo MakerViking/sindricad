@@ -51,6 +51,12 @@ describe("checkImageBytes", () => {
     expect(() => checkImageBytes(new TextEncoder().encode("hello"))).toThrow(CanvasImageError);
   });
 
+  it("tells a damaged image in the file apart from one that is not there, and names the open dialog", () => {
+    expect(canvasImageMessage("damaged")).toMatch(/in this file is damaged/);
+    expect(canvasImageMessage("damaged")).not.toBe(canvasImageMessage("missing"));
+    expect(canvasImageMessage(new CanvasImageError("busy"))).toMatch(/already open/);
+  });
+
   it("turns Rust's error codes into sentences, and anything unknown into 'could not be read'", () => {
     expect(canvasImageMessage("not_image")).toMatch(/PNG, JPEG or WebP/);
     expect(canvasImageMessage(new Error("EACCES: permission denied"))).toBe(canvasImageMessage("unreadable"));

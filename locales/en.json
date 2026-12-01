@@ -73,6 +73,8 @@
     "editPrompt": "Drag the image to move it, or type values in the panel",
     "error": {
       "bad_ref": "the image reference in this file is not valid",
+      "busy": "choose the image in the dialog that is already open first",
+      "damaged": "the image in this file is damaged or is not an image",
       "decode_failed": "the image could not be read, it may be damaged",
       "missing": "the image is not in this file or on this computer",
       "not_image": "the file is not a PNG, JPEG or WebP image",
@@ -108,6 +110,7 @@
     },
     "panelTitle": "Canvas: {name}",
     "pickImage": "Choose an image (PNG, JPEG or WebP)",
+    "pickPending": "Choose the image in the open dialog first, or press Esc",
     "pickPlane": "Click a plane or a flat face to put the canvas on",
     "showThrough": "Show through bodies",
     "showThroughTitle": "Draw the image on top of the model instead of hiding it behind bodies",

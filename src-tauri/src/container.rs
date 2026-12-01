@@ -309,6 +309,7 @@ fn import_canvas_image_capped(
         publish_bytes(&dest, &data).map_err(store_failed)?;
         fsync_dir(canvas_dir);
     }
+    let _ = std::fs::remove_file(damaged_marker(canvas_dir, &hash, ext));
     Ok(CanvasImage {
         hash,
         ext: ext.to_string(),
@@ -780,17 +781,29 @@ fn read_container_capped(
         // at most MAX_CANVASES, whatever the manifest lists
         for row in manifest.canvases.iter().take(MAX_CANVASES) {
             if !is_sha256_hex(&row.hash) || !is_canvas_ext(&row.ext) {
+                eprintln!("container: canvas entry {:?} skipped: unsafe hash or type", row.entry);
                 continue;
             }
             // Destination from the validated hash + ext only, never the entry.
             let dest = dir.join(format!("{}.{}", row.hash, row.ext));
             if dest.exists() {
+                let _ = std::fs::remove_file(damaged_marker(dir, &row.hash, &row.ext));
                 continue; // same hash => same bytes
             }
             let ext = row.ext.as_str();
-            let _ = extract_sha256_checked(&mut z, &row.entry, &row.hash, &dest, dir, canvas_cap, |head| {
+            match extract_sha256_checked(&mut z, &row.entry, &row.hash, &dest, dir, canvas_cap, |head| {
                 sniff_image(head) == Some(ext)
-            });
+            }) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(damaged_marker(dir, &row.hash, &row.ext));
+                }
+                Err(reason) => {
+                    // The file HAS this image, and it is bad: say so later
+                    // (canvas_image_read answers "damaged", not "missing").
+                    eprintln!("container: canvas entry {:?} skipped: {reason}", row.entry);
+                    let _ = std::fs::write(damaged_marker(dir, &row.hash, &row.ext), reason.as_bytes());
+                }
+            }
         }
     }
 
@@ -1109,6 +1122,8 @@ pub async fn container_open(app: tauri::AppHandle, path: String) -> Result<Strin
 /// closed the dialog.
 #[derive(Serialize, Debug)]
 pub struct CanvasPick {
+    /// another canvas dialog is already open: none was opened for this call
+    pub busy: bool,
     pub cancelled: bool,
     pub image: Option<CanvasImage>,
     pub name: Option<String>,
@@ -1133,6 +1148,12 @@ pub async fn canvas_image_pick(
     filter_name: String,
 ) -> Result<CanvasPick, String> {
     use tauri_plugin_dialog::DialogExt;
+    // One canvas dialog at a time. The GTK chooser is not modal, so a second
+    // Insert Canvas could stack a second dialog, and answering the older one
+    // copied an image into the store that nothing would ever show.
+    let Some(_pick) = PickGuard::take() else {
+        return Ok(CanvasPick { busy: true, cancelled: false, image: None, name: None });
+    };
     let dir = canvas_dir(&app)?;
     let label: String = filter_name.chars().take(80).collect();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1148,7 +1169,7 @@ pub async fn canvas_image_pick(
         .await
         .map_err(|e| e.to_string())?;
     let Some(picked) = picked else {
-        return Ok(CanvasPick { cancelled: true, image: None, name: None });
+        return Ok(CanvasPick { busy: false, cancelled: true, image: None, name: None });
     };
     let path = picked.into_path().map_err(|e| {
         eprintln!("canvas pick: not a local path: {e}");
@@ -1156,7 +1177,27 @@ pub async fn canvas_image_pick(
     })?;
     let name = canvas_name_of(&path);
     let image = import_canvas_image(&path, &dir)?;
-    Ok(CanvasPick { cancelled: false, image: Some(image), name: Some(name) })
+    Ok(CanvasPick { busy: false, cancelled: false, image: Some(image), name: Some(name) })
+}
+
+static PICK_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Holds the one-dialog-at-a-time flag for as long as a pick runs (the
+/// dialog, then the copy into the store), and lets go on every way out.
+struct PickGuard;
+impl PickGuard {
+    fn take() -> Option<PickGuard> {
+        use std::sync::atomic::Ordering;
+        PICK_OPEN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| PickGuard)
+    }
+}
+impl Drop for PickGuard {
+    fn drop(&mut self) {
+        PICK_OPEN.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// A canvas name from a picked file: its stem, at most 200 characters.
@@ -1179,6 +1220,14 @@ pub async fn canvas_image_read(
 }
 
 /// Tauri-free core of `canvas_image_read`.
+/// Beside a canvas image that a file carried but that failed its checks on
+/// open (hash, type, size): `<hash>.<ext>.damaged`, holding the reason. It
+/// turns a later "missing" into "damaged", which is the truth: the image IS in
+/// the file, it is just not usable. Removed whenever a good copy arrives.
+fn damaged_marker(dir: &Path, hash: &str, ext: &str) -> PathBuf {
+    dir.join(format!("{hash}.{ext}.damaged"))
+}
+
 fn read_canvas_image(dir: &Path, hash: &str, ext: &str) -> Result<Vec<u8>, String> {
     if !is_sha256_hex(hash) || !is_canvas_ext(ext) {
         return Err("bad_ref".to_string());
@@ -1186,7 +1235,9 @@ fn read_canvas_image(dir: &Path, hash: &str, ext: &str) -> Result<Vec<u8>, Strin
     let p = dir.join(format!("{hash}.{ext}"));
     let meta = match std::fs::metadata(&p) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("missing".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(if damaged_marker(dir, hash, ext).exists() { "damaged" } else { "missing" }.to_string())
+        }
         Err(e) => {
             eprintln!("canvas read: cannot stat {}: {e}", p.display());
             return Err("unreadable".to_string());
@@ -1738,7 +1789,8 @@ mod tests {
         let out = dir.join("canvas");
         let (doc, _) = read_container_full(&bad, &dir.join("blobs"), canvas_dirs(&out)).unwrap();
         assert_eq!(doc, r#"{"version":5}"#);
-        assert!(names_in(&out).is_empty(), "nothing published, no temp litter");
+        // no image and no temp litter: only the mark saying the file's copy is damaged
+        assert_eq!(names_in(&out), vec![format!("{h}.png.damaged")], "nothing published, no temp litter");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1759,7 +1811,8 @@ mod tests {
         let out = dir.join("canvas");
         let (doc, _) = read_container_full(&dest, &dir.join("blobs"), canvas_dirs(&out)).unwrap();
         assert_eq!(doc, "{}");
-        assert!(names_in(&out).is_empty(), "{:?}", names_in(&out));
+        let left = names_in(&out);
+        assert!(left.len() == 2 && left.iter().all(|n| n.ends_with(".damaged")), "only the damaged marks: {left:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1815,7 +1868,7 @@ mod tests {
         let out = dir.join("canvas");
         let (doc, _) = read_container_capped(&dest, &dir.join("b"), canvas_dirs(&out), 100).unwrap();
         assert_eq!(doc, "{}");
-        assert!(names_in(&out).is_empty(), "over the cap: dropped, no litter");
+        assert_eq!(names_in(&out), vec![format!("{h}.png.damaged")], "over the cap: dropped, no litter");
 
         // Exactly at the cap is allowed.
         read_container_capped(&dest, &dir.join("b"), canvas_dirs(&out), png.len() as u64).unwrap();
@@ -1921,6 +1974,58 @@ mod tests {
         let out = dir.join("out");
         read_container_full(&forged, &dir.join("blobs"), ReadDirs { canvas_dir: Some(&out), ..Default::default() }).unwrap();
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), MAX_CANVASES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One canvas dialog at a time: a second pick while one runs is refused,
+    /// and the flag is let go when the first ends, however it ends.
+    #[test]
+    fn only_one_canvas_pick_runs_at_a_time() {
+        let first = PickGuard::take().expect("nothing else is picking");
+        assert!(PickGuard::take().is_none(), "a second pick must be refused");
+        drop(first);
+        let again = PickGuard::take();
+        assert!(again.is_some(), "the flag was let go");
+    }
+
+    /// An image the file carries but that fails its checks reads back as
+    /// "damaged", not "missing", and is logged; a good copy clears that.
+    #[test]
+    fn a_damaged_canvas_in_the_file_says_damaged_until_a_good_copy_arrives() {
+        let dir = tmpdir("damaged");
+        let png = png_bytes(4000);
+        let h = sha256_hex(&png);
+        let mut canvases = BTreeMap::new();
+        canvases.insert(h.clone(), ("png".to_string(), blob(&dir, "c.png", &png)));
+        let good = dir.join("good.sindri");
+        write_container_full(&good, "{}", &BTreeMap::new(), &WriteSections {
+            mesh_paths: &BTreeMap::new(), source_paths: &BTreeMap::new(), canvas_paths: &canvases,
+        }, "t").unwrap();
+        let bad = dir.join("bad.sindri");
+        {
+            let mut src = zip::ZipArchive::new(File::open(&good).unwrap()).unwrap();
+            let mut z = zip::ZipWriter::new(File::create(&bad).unwrap());
+            for i in 0..src.len() {
+                let mut e = src.by_index(i).unwrap();
+                let name = e.name().to_string();
+                let mut buf = Vec::new();
+                e.read_to_end(&mut buf).unwrap();
+                if name.starts_with("canvas/") {
+                    buf[20] ^= 0xff;
+                }
+                z.start_file(name, SimpleFileOptions::default()).unwrap();
+                z.write_all(&buf).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let store = dir.join("store");
+        let dirs = ReadDirs { canvas_dir: Some(&store), ..Default::default() };
+        read_container_full(&bad, &dir.join("blobs"), dirs).unwrap();
+        assert_eq!(read_canvas_image(&store, &h, "png").unwrap_err(), "damaged");
+        assert_eq!(read_canvas_image(&store, &"e".repeat(64), "png").unwrap_err(), "missing");
+        read_container_full(&good, &dir.join("blobs"), dirs).unwrap();
+        assert_eq!(read_canvas_image(&store, &h, "png").unwrap(), png);
+        assert!(!damaged_marker(&store, &h, "png").exists(), "a good copy clears the mark");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

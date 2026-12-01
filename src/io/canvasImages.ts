@@ -40,7 +40,8 @@ export const MAX_CANVAS_TEXTURE_SIDE = 4096;
 /** Why an image could not be added or shown. Stable codes, translated by code
  *  (canvas.error.<code>), the same codes container.rs returns. */
 export type CanvasImageErrorCode =
-  | "too_large" | "not_image" | "unreadable" | "store_failed" | "missing" | "bad_ref" | "decode_failed";
+  | "too_large" | "not_image" | "unreadable" | "store_failed" | "missing" | "bad_ref" | "decode_failed"
+  | "damaged" | "busy";
 
 export class CanvasImageError extends Error {
   constructor(readonly code: CanvasImageErrorCode) {
@@ -48,12 +49,20 @@ export class CanvasImageError extends Error {
   }
 }
 
-const CODES: ReadonlySet<string> = new Set(["too_large", "not_image", "unreadable", "store_failed", "missing", "bad_ref", "decode_failed"]);
+const CODES: ReadonlySet<string> = new Set(["too_large", "not_image", "unreadable", "store_failed", "missing", "bad_ref", "decode_failed", "damaged", "busy"]);
 
 /** The user-facing sentence for an error code (or anything thrown). */
 export function canvasImageMessage(e: unknown): string {
   const code = e instanceof CanvasImageError ? e.code : typeof e === "string" && CODES.has(e) ? e : "unreadable";
   return t(`canvas.error.${code}`, { limit: MAX_CANVAS_IMAGE_MB });
+}
+
+/** canvasImageMessage as a sentence of its own, for a toast: the codes'
+ *  phrases are written to follow "has no image to show:", so they start in
+ *  lower case and carry no full stop. */
+export function canvasImageSentence(e: unknown): string {
+  const m = canvasImageMessage(e);
+  return `${m.charAt(0).toLocaleUpperCase()}${m.slice(1)}.`;
 }
 
 /** What a file's bytes ARE, by magic number, never by its name: PNG, JPEG or
@@ -84,6 +93,10 @@ export interface CanvasImageStore {
   /** The stored bytes. Throws CanvasImageError("missing") when this store has
    *  never seen them. */
   read(hash: string, ext: CanvasImageExt): Promise<Uint8Array>;
+  /** End a pick that is still waiting, as if the user had backed out, where
+   *  the store can (the browser's file input; a native dialog is the user's to
+   *  close). */
+  cancelPick?(): void;
 }
 
 const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -99,12 +112,14 @@ function asCode(e: unknown): CanvasImageErrorCode {
 class TauriCanvasImages implements CanvasImageStore {
   async pick(): Promise<StoredImage | null> {
     const { invoke } = await import("@tauri-apps/api/core");
-    let r: { cancelled: boolean; image: { hash: string; ext: CanvasImageExt; bytes: number } | null; name: string | null };
+    let r: { busy?: boolean; cancelled: boolean; image: { hash: string; ext: CanvasImageExt; bytes: number } | null; name: string | null };
     try {
       r = await invoke("canvas_image_pick", { filterName: t("canvas.filter") });
     } catch (e) {
       throw new CanvasImageError(asCode(e));
     }
+    // another canvas dialog is open (Rust allows one): none was opened for this
+    if (r.busy) throw new CanvasImageError("busy");
     if (r.cancelled || !r.image) return null;
     return { ...r.image, name: r.name ?? "" };
   }
@@ -222,6 +237,10 @@ class BrowserCanvasImages implements CanvasImageStore {
     // the size is known before a byte is read: refuse there
     if (file.size > MAX_CANVAS_IMAGE_BYTES) return this.settle(null, new CanvasImageError("too_large"));
     void this.keep(file).then((s) => this.settle(s), (e) => this.settle(null, e));
+  }
+
+  cancelPick() {
+    this.settle(null);
   }
 
   pick(): Promise<StoredImage | null> {
