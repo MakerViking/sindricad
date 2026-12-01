@@ -1059,15 +1059,66 @@ pub async fn container_open(app: tauri::AppHandle, path: String) -> Result<Strin
     .map(|(doc, _)| doc)
 }
 
-/// Copy a user-chosen image into the canvas store and return its reference.
-/// Error codes: `too_large`, `not_image`, `unreadable`, `store_failed`.
+/// What `canvas_image_pick` hands back: the image now in the canvas store and
+/// a name to call the canvas by (the file's stem), or `cancelled` when the user
+/// closed the dialog.
+#[derive(Serialize, Debug)]
+pub struct CanvasPick {
+    pub cancelled: bool,
+    pub image: Option<CanvasImage>,
+    pub name: Option<String>,
+}
+
+/// Insert > Canvas: show the native file dialog FROM RUST, and copy the image
+/// the user chose into the canvas store.
+///
+/// The webview never names a path. An earlier version took one
+/// (`canvas_image_import(path)`), which let any script running in the webview
+/// make Rust read any image on the disk and hand its bytes back through
+/// `canvas_image_read`. Here the only path ever read is the one this command's
+/// own dialog just returned. `filter_name` is display text for the dialog's
+/// filter (translated by the frontend), nothing more.
+///
+/// Error codes as `import_canvas_image`: `too_large`, `not_image`,
+/// `unreadable`, `store_failed`.
 #[tauri::command]
-pub async fn canvas_image_import(
+pub async fn canvas_image_pick(
     app: tauri::AppHandle,
-    path: String,
-) -> Result<CanvasImage, String> {
+    window: tauri::WebviewWindow,
+    filter_name: String,
+) -> Result<CanvasPick, String> {
+    use tauri_plugin_dialog::DialogExt;
     let dir = canvas_dir(&app)?;
-    import_canvas_image(std::path::Path::new(&path), &dir)
+    let label: String = filter_name.chars().take(80).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .set_parent(&window)
+        .add_filter(label, &["png", "jpg", "jpeg", "webp"])
+        .pick_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    // The dialog answers on its own thread; wait for it off the async runtime.
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(picked) = picked else {
+        return Ok(CanvasPick { cancelled: true, image: None, name: None });
+    };
+    let path = picked.into_path().map_err(|e| {
+        eprintln!("canvas pick: not a local path: {e}");
+        "unreadable".to_string()
+    })?;
+    let name = canvas_name_of(&path);
+    let image = import_canvas_image(&path, &dir)?;
+    Ok(CanvasPick { cancelled: false, image: Some(image), name: Some(name) })
+}
+
+/// A canvas name from a picked file: its stem, at most 200 characters.
+fn canvas_name_of(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().chars().take(200).collect())
+        .unwrap_or_default()
 }
 
 /// The bytes of a stored canvas image, as a raw ArrayBuffer on the JS side.
@@ -1741,6 +1792,14 @@ mod tests {
         assert_eq!(sniff_image(&[0xFF, 0xD8]), None);
         assert_eq!(sniff_image(b"RIFF\0\0\0\0WEB"), None);
         assert_eq!(sniff_image(b""), None);
+    }
+
+    #[test]
+    fn a_picked_file_names_the_canvas_by_its_stem() {
+        assert_eq!(canvas_name_of(Path::new("/home/u/Pictures/front view.jpeg")), "front view");
+        assert_eq!(canvas_name_of(Path::new("C:/x/scan")), "scan");
+        assert_eq!(canvas_name_of(&PathBuf::from("a".repeat(300) + ".png")).len(), 200);
+        assert_eq!(canvas_name_of(Path::new("/")), "");
     }
 
     #[test]

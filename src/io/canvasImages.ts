@@ -10,8 +10,8 @@
 // Two stores, one per runtime:
 //
 //  - The app (Tauri): Rust owns it, `<app data>/canvas/<sha256>.<ext>`.
-//    `canvas_image_import` reads the file the native dialog picked, checks it
-//    and copies it in; `canvas_image_read` hands the bytes back as an
+//    `canvas_image_pick` shows the native dialog itself, then checks the file
+//    it returned and copies it in (the webview never names a path); `canvas_image_read` hands the bytes back as an
 //    ArrayBuffer. A save carries them into the .sindri (`canvas/` section) and
 //    an open puts them back, so the file is whole on any machine. Crash
 //    recovery needs nothing extra: the snapshot names the hash, the bytes are
@@ -94,22 +94,19 @@ function asCode(e: unknown): CanvasImageErrorCode {
   return CODES.has(s) ? (s as CanvasImageErrorCode) : "unreadable";
 }
 
-/** The app's store: Rust reads, checks and keeps the bytes. */
+/** The app's store: Rust opens the dialog, reads, checks and keeps the bytes.
+ *  The webview never hands Rust a path (container.rs canvas_image_pick). */
 class TauriCanvasImages implements CanvasImageStore {
   async pick(): Promise<StoredImage | null> {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const path = await open({
-      multiple: false,
-      filters: [{ name: t("canvas.filter"), extensions: ["png", "jpg", "jpeg", "webp"] }],
-    });
-    if (typeof path !== "string") return null;
     const { invoke } = await import("@tauri-apps/api/core");
+    let r: { cancelled: boolean; image: { hash: string; ext: CanvasImageExt; bytes: number } | null; name: string | null };
     try {
-      const r = await invoke<{ hash: string; ext: CanvasImageExt; bytes: number }>("canvas_image_import", { path });
-      return { ...r, name: baseName(path) };
+      r = await invoke("canvas_image_pick", { filterName: t("canvas.filter") });
     } catch (e) {
       throw new CanvasImageError(asCode(e));
     }
+    if (r.cancelled || !r.image) return null;
+    return { ...r.image, name: r.name ?? "" };
   }
   async read(hash: string, ext: CanvasImageExt): Promise<Uint8Array> {
     const { invoke } = await import("@tauri-apps/api/core");
