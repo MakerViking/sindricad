@@ -203,6 +203,7 @@ class BrowserCanvasImages implements CanvasImageStore {
     input = document.createElement("input");
     input.type = "file";
     input.id = CANVAS_IMAGE_INPUT_ID;
+    // i18n-ignore a MIME/extension filter for the file input, not UI text
     input.accept = "image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp";
     input.hidden = true;
     input.dataset.armed = "false";
