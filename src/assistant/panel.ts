@@ -249,12 +249,12 @@ export class AssistantPanel {
 
   // --- setup ------------------------------------------------------------------
 
-  private async renderSetup(note?: string): Promise<void> {
+  /** `saved`: say the settings were just saved (the form is rebuilt from them). */
+  private async renderSetup(saved = false): Promise<void> {
     const s = this.view?.settings;
     const box = this.setupEl;
     box.innerHTML = "";
     if (!s) return;
-    if (note) box.appendChild(el("div", "tool-panel-warn", note));
     const preset = presetOf(s.provider);
 
     const presetSel = el("select", "assistant-preset") as HTMLSelectElement;
@@ -310,7 +310,7 @@ export class AssistantPanel {
       this.row(t("assistant.setup.maxUsd"), usd),
       this.row(t("assistant.setup.maxOutput"), out),
     );
-    const status = el("div", "assistant-setup-status");
+    const status = el("div", "assistant-setup-status", saved ? t("assistant.setup.saved") : "");
     const save = button(["agent-btn", "agent-allow", "assistant-save"], t("assistant.setup.save"), async () => {
       const p = PRESETS.find((x) => x.id === presetSel.value)!;
       const provider: Provider = { format: p.format, baseUrl: url.value.trim(), model: model.value.trim(), effort: (effort.value || null) as Provider["effort"] };
@@ -324,8 +324,7 @@ export class AssistantPanel {
       try {
         this.view = await this.deps.api.set(next);
         this.renderMeta();
-        status.textContent = t("assistant.setup.saved");
-        await this.renderKey(keyBox);
+        await this.renderSetup(true);
       } catch (e) {
         const err = asCmdError(e);
         status.textContent = worded("assistant.setupError", err.code, err.message, { message: err.message });
@@ -335,7 +334,6 @@ export class AssistantPanel {
 
     const keyBox = el("div", "assistant-key");
     box.appendChild(keyBox);
-    await this.renderKey(keyBox);
 
     if (s.consentedHosts.length) {
       box.appendChild(el("div", "tool-panel-title", t("assistant.consent.listTitle")));
@@ -351,6 +349,8 @@ export class AssistantPanel {
     if (s.provider?.model) {
       box.appendChild(button(["agent-btn", "assistant-to-chat"], t("assistant.setup.done"), () => this.setMode("chat")));
     }
+    // last: asking the key store may wait on a keychain; the form is all there first
+    await this.renderKey(keyBox);
   }
 
   private async renderKey(box: HTMLElement, problem?: CmdError): Promise<void> {
@@ -430,8 +430,9 @@ export class AssistantPanel {
     return line;
   }
 
+  /** Keep the newest line in view: the body is what scrolls. */
   private scroll(): void {
-    (this.log as { scrollTop: number }).scrollTop = (this.log as { scrollHeight?: number }).scrollHeight ?? 0;
+    (this.body as { scrollTop: number }).scrollTop = (this.body as { scrollHeight?: number }).scrollHeight ?? 0;
   }
 
   private setBusy(on: boolean): void {

@@ -4356,6 +4356,8 @@ button.finish:hover {
 .assistant-text { flex: 1; resize: vertical; min-height: 44px; max-height: 40vh; }
 .assistant-stop { background: var(--danger-action); border-color: var(--danger-action); color: var(--text); }
 .assistant-setup { display: flex; flex-direction: column; gap: var(--s-2); }
+/* `display: flex` outranks the hidden attribute's UA display:none (as .agent-dock) */
+.assistant-log[hidden], .assistant-setup[hidden] { display: none; }
 .assistant-row { display: flex; flex-direction: column; gap: 2px; }
 .assistant-row-label { color: var(--text-dim); }
 .assistant-suggest { display: flex; flex-wrap: wrap; gap: var(--s-1); }

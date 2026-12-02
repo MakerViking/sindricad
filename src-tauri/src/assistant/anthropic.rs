@@ -19,7 +19,8 @@ use super::wire::*;
 
 pub const API_VERSION: &str = "2026-10-21";
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
-pub const DEFAULT_BASE: &str = "https://api.anthropic.com";
+#[cfg(test)]
+const DEFAULT_BASE: &str = "https://api.anthropic.com";
 
 pub struct Anthropic;
 
