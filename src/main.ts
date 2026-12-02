@@ -367,6 +367,10 @@ function toggleAssistant(): void {
     writesAvailable: AGENT_WRITES_AVAILABLE,
     openSettings: () => openSettings(),
     onVisibility: () => agentChips.render(),
+    endSession: () => {
+      const s = agent.sessions.active(Infinity).find((x) => x.client === ASSISTANT_CLIENT);
+      if (s) s.grant = false;
+    },
   });
   assistantPanel.toggle();
 }

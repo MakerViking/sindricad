@@ -21,12 +21,16 @@ pub struct SseEvent {
 /// A line this long is not a stream from a model API. Refusing it bounds the
 /// buffer: a server that never sends a newline cannot grow it without limit.
 pub const MAX_LINE: usize = 8 * 1024 * 1024;
+/// The same bound for one EVENT: many `data:` lines without the blank line
+/// that ends them would otherwise pile up without limit.
+pub const MAX_EVENT: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub struct SseDecoder {
     buf: Vec<u8>,
     event: Option<String>,
     data: Vec<String>,
+    data_bytes: usize,
 }
 
 impl SseDecoder {
@@ -57,7 +61,7 @@ impl SseDecoder {
             }
             let line: Vec<u8> = self.buf.drain(..end).take(nl).collect();
             let line = String::from_utf8_lossy(&line);
-            if let Some(ev) = self.line(&line) {
+            if let Some(ev) = self.line(&line)? {
                 out.push(ev);
             }
         }
@@ -71,7 +75,7 @@ impl SseDecoder {
             let rest = std::mem::take(&mut self.buf);
             let line = String::from_utf8_lossy(&rest).into_owned();
             let line = line.trim_end_matches(['\r', '\n']);
-            if let Some(ev) = self.line(line) {
+            if let Ok(Some(ev)) = self.line(line) {
                 out.push(ev);
             }
         }
@@ -81,12 +85,12 @@ impl SseDecoder {
         out
     }
 
-    fn line(&mut self, line: &str) -> Option<SseEvent> {
+    fn line(&mut self, line: &str) -> Result<Option<SseEvent>, String> {
         if line.is_empty() {
-            return self.dispatch();
+            return Ok(self.dispatch());
         }
         if line.starts_with(':') {
-            return None;
+            return Ok(None);
         }
         let (field, value) = match line.split_once(':') {
             Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
@@ -94,11 +98,17 @@ impl SseDecoder {
         };
         match field {
             "event" => self.event = Some(value.to_string()),
-            "data" => self.data.push(value.to_string()),
+            "data" => {
+                self.data_bytes += value.len() + 1;
+                if self.data_bytes > MAX_EVENT {
+                    return Err(format!("a stream event passed {MAX_EVENT} bytes"));
+                }
+                self.data.push(value.to_string());
+            }
             // id and retry are for reconnecting, which a model stream never does
             _ => {}
         }
-        None
+        Ok(None)
     }
 
     fn dispatch(&mut self) -> Option<SseEvent> {
@@ -107,6 +117,7 @@ impl SseDecoder {
             // an `event:` with no data is nothing to act on
             return None;
         }
+        self.data_bytes = 0;
         let data = std::mem::take(&mut self.data).join("\n");
         Some(SseEvent { event, data })
     }
@@ -167,6 +178,20 @@ mod tests {
     fn an_unterminated_last_event_still_arrives() {
         let evs = all(&[b"data: [DONE]"]);
         assert_eq!(evs[0].data, "[DONE]");
+    }
+
+    #[test]
+    fn data_lines_that_never_end_an_event_are_refused_past_the_cap() {
+        let mut d = SseDecoder::new();
+        let line = format!("data: {}\n", "a".repeat(1024 * 1024));
+        let mut refused = false;
+        for _ in 0..9 {
+            if d.push(line.as_bytes()).is_err() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused);
     }
 
     #[test]

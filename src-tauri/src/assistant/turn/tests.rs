@@ -240,6 +240,10 @@ fn cfg(url: &str, model: &str, pr: Pricing) -> TurnConfig {
         pricing: pr,
         max_tool_calls: 40,
         max_usd: 2.0,
+        max_requests: TurnConfig::requests_for(40),
+        idle: Duration::from_secs(20),
+        format: "anthropic".into(),
+        local: false,
     }
 }
 
@@ -253,8 +257,9 @@ fn say(t: &str) -> TurnInput {
     TurnInput { text: Some(t.into()), generation: Some(10) }
 }
 
+/// The app's own client (no redirects), not a default one.
 fn http() -> reqwest::Client {
-    reqwest::Client::new()
+    crate::assistant::http_client()
 }
 
 fn listed() -> Pricing {
@@ -626,4 +631,156 @@ fn mcp_names_map_to_the_bridges() {
     assert_eq!(dotted("doc_apply"), "doc.apply");
     assert_eq!(dotted("sindri_schema"), "sindri.schema");
     assert_eq!(dotted("approval_wait"), "approval.wait");
+}
+
+// --- review fixes (2026-12-02) -------------------------------------------------------
+
+#[tokio::test]
+async fn a_redirect_is_an_error_and_nothing_reaches_the_other_host() {
+    let other = mock(vec![a_reply(&[a_text(0, "stolen")], "end_turn")]).await;
+    let to = format!("{}/v1/messages", other.url);
+    let m = mock(vec![Scripted { status: 307, headers: vec![("location".into(), to)], chunks: vec![], hang: false }]).await;
+    let (runner, sink, mut conv) = (Runner::default(), Rec::default(), Conversation::new("c1".into()));
+    run_turn(&mut conv, say("x"), &cfg(&m.url, "claude-opus-5-5", listed()), &Anthropic, &http(), &runner, &sink, never()).await;
+    assert!(sink.events.lock().unwrap().iter().any(|e| matches!(e, Event::Error { code, .. } if code == "redirected")));
+    assert_eq!(sink.stop(), "error");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(other.requests.lock().unwrap().is_empty(), "the key and the body never left for the other host");
+}
+
+#[tokio::test]
+async fn a_failed_request_after_a_notice_leaves_the_history_valid() {
+    let fail = Scripted { status: 400, headers: vec![], chunks: vec![(br#"{"error":{"message":"nope"}}"#.to_vec(), 0)], hang: false };
+    let m = mock(vec![a_reply(&[a_text(0, "hi")], "end_turn"), fail, a_reply(&[a_text(0, "ok")], "end_turn")]).await;
+    let (runner, mut conv) = (Runner::default(), Conversation::new("c1".into()));
+    let c = cfg(&m.url, "claude-opus-5-5", listed());
+    run_turn(&mut conv, TurnInput { text: Some("a".into()), generation: Some(41) }, &c, &Anthropic, &http(), &runner, &Rec::default(), never()).await;
+    let s2 = Rec::default();
+    run_turn(&mut conv, TurnInput { text: Some("b".into()), generation: Some(44) }, &c, &Anthropic, &http(), &runner, &s2, never()).await;
+    assert_eq!(s2.stop(), "error");
+    run_turn(&mut conv, TurnInput { text: Some("c".into()), generation: Some(44) }, &c, &Anthropic, &http(), &runner, &Rec::default(), never()).await;
+    let reqs = m.requests.lock().unwrap().clone();
+    let roles = |i: usize| reqs[i].body["messages"].as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(roles(1), vec!["user", "assistant", "user", "system"]);
+    // a system message is never followed by a user turn: the notice waited for a reply
+    assert_eq!(roles(2), vec!["user", "assistant", "user", "user", "system"]);
+    let msgs = reqs[2].body["messages"].as_array().unwrap();
+    assert!(msgs[4]["content"].as_str().unwrap().contains("generation 41 -> 44"));
+    // and once a reply came, it is in the history in front of it
+    let h: Vec<&str> = conv.history.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(h, vec!["user", "assistant", "user", "user", "system", "assistant"]);
+}
+
+/// A model that keeps calling a tool that does not exist, on an unpriced host.
+fn hallucinating(n: usize) -> Vec<Scripted> {
+    (0..n).map(|i| a_reply(&[a_tool(0, &format!("t{i}"), "no_such_tool", &json!({}))], "tool_use")).collect()
+}
+
+#[tokio::test]
+async fn a_model_stuck_on_an_invented_tool_stops_at_the_tool_cap_whatever_the_price() {
+    let m = mock(hallucinating(60)).await;
+    let mut c = cfg(&m.url, "some/model", Pricing::Unknown);
+    c.max_tool_calls = 3;
+    c.max_requests = 100;
+    let (runner, sink, mut conv) = (Runner::default(), Rec::default(), Conversation::new("c1".into()));
+    run_turn(&mut conv, say("x"), &c, &Anthropic, &http(), &runner, &sink, never()).await;
+    assert_eq!(sink.stop(), "toolCap");
+    assert_eq!(m.requests.lock().unwrap().len(), 4, "3 counted calls, then the 4th is not run");
+    assert!(runner.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_request_cap_holds_on_its_own() {
+    let replies: Vec<Scripted> = (0..20).map(|i| a_reply(&[a_tool(0, &format!("t{i}"), "doc_read", &json!({}))], "tool_use")).collect();
+    let m = mock(replies).await;
+    let mut c = cfg(&m.url, "some/model", Pricing::Unknown);
+    c.max_requests = 3;
+    let (runner, sink, mut conv) = (Runner::default(), Rec::default(), Conversation::new("c1".into()));
+    run_turn(&mut conv, say("x"), &c, &Anthropic, &http(), &runner, &sink, never()).await;
+    assert!(matches!(sink.done(), Event::Done { stop, detail: Some(d), .. } if stop == "requestCap" && d == "3"));
+    assert_eq!(m.requests.lock().unwrap().len(), 3);
+    assert!(!conv.ends_with_model(), "every call answered; Continue can pick up");
+}
+
+#[tokio::test]
+async fn a_stopped_reply_is_still_paid_for() {
+    let half = format!("{}{}", a_start("claude-opus-5-5", 0), a_text(0, "I will now"));
+    let m = mock(vec![Scripted { status: 200, headers: vec![], chunks: vec![(half.into_bytes(), 0)], hang: true }]).await;
+    let (tx, rx) = watch::channel(false);
+    let sink = Rec { on_text: Some(tx), ..Default::default() };
+    let mut conv = Conversation::new("c1".into());
+    run_turn(&mut conv, say("go"), &cfg(&m.url, "claude-opus-5-5", listed()), &Anthropic, &http(), &Runner::default(), &sink, rx).await;
+    assert_eq!(sink.stop(), "cancelled");
+    // message_start reported 100 input + 50 cache write + 1 output: billed even though stopped
+    assert!((conv.spent_usd - (100.0 * 4.0 + 50.0 * 5.0 + 20.0) / 1e6).abs() < 1e-12, "{}", conv.spent_usd);
+    assert!(sink.events.lock().unwrap().iter().any(|e| matches!(e, Event::Usage { .. })));
+}
+
+#[tokio::test]
+async fn a_priced_reply_without_usage_is_not_priced_at_zero() {
+    let s = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let m = mock(vec![sse(s)]).await;
+    let mut c = cfg(&format!("{}/v1", m.url), "gpt-6.1-sol", pricing("openaiChat", true, false, "gpt-6.1-sol"));
+    c.format = "openaiChat".into();
+    let (sink, mut conv) = (Rec::default(), Conversation::new("c1".into()));
+    run_turn(&mut conv, say("x"), &c, &OpenAiChat, &http(), &Runner::default(), &sink, never()).await;
+    assert!(!conv.cost_known, "the cap says it cannot hold rather than reading $0");
+}
+
+#[tokio::test]
+async fn a_server_side_fallback_is_priced_at_the_model_that_served_it() {
+    let s = format!("{}{}{}", a_start("claude-opus-4-8", 0), a_text(0, "x"), a_end("end_turn"));
+    let m = mock(vec![sse(&s)]).await;
+    let (sink, mut conv) = (Rec::default(), Conversation::new("c1".into()));
+    let mut c = cfg(&m.url, "claude-opus-5-5", listed());
+    c.ctx.official = true; // list prices are for the provider's own API
+    run_turn(&mut conv, say("x"), &c, &Anthropic, &http(), &Runner::default(), &sink, never()).await;
+    // Opus 4.8: $5 in, $6.25 cache write, $25 out
+    let want = (100.0 * 5.0 + 50.0 * 6.25 + 20.0 * 25.0) / 1e6;
+    assert!((conv.spent_usd - want).abs() < 1e-12, "{} vs {want}", conv.spent_usd);
+}
+
+#[tokio::test]
+async fn a_provider_error_never_shows_the_key() {
+    let echo = Scripted { status: 400, headers: vec![], chunks: vec![(br#"{"error":{"message":"bad header x-api-key: sk-test-never-logged"}}"#.to_vec(), 0)], hang: false };
+    let m = mock(vec![echo]).await;
+    let sink = Rec::default();
+    run_turn(&mut Conversation::new("c1".into()), say("x"), &cfg(&m.url, "claude-opus-5-5", listed()), &Anthropic, &http(), &Runner::default(), &sink, never()).await;
+    let evs = sink.events.lock().unwrap().clone();
+    let msg = evs.iter().find_map(|e| if let Event::Error { message, .. } = e { Some(message.clone()) } else { None }).unwrap();
+    assert!(!msg.contains("sk-test"), "{msg}");
+    assert!(msg.contains("[key]"));
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_times_out() {
+    // accepts the connection, reads the request, never sends a header
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut socks = vec![];
+        while let Ok((s, _)) = listener.accept().await {
+            socks.push(s); // held open, silent
+        }
+    });
+    let mut c = cfg(&url, "claude-opus-5-5", listed());
+    c.idle = Duration::from_millis(200);
+    let sink = Rec::default();
+    let t0 = std::time::Instant::now();
+    run_turn(&mut Conversation::new("c1".into()), say("x"), &c, &Anthropic, &http(), &Runner::default(), &sink, never()).await;
+    assert_eq!(sink.stop(), "error");
+    assert!(t0.elapsed() < Duration::from_secs(15), "{:?}", t0.elapsed());
+    assert!(sink.events.lock().unwrap().iter().any(|e| matches!(e, Event::Error { code, .. } if code == "timedOut")));
+}
+
+#[tokio::test]
+async fn a_reply_past_the_size_cap_is_refused() {
+    let mut body = a_start("claude-opus-5-5", 0);
+    body.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
+    let delta = format!("event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n", "a".repeat(1 << 20));
+    let chunks: Vec<(Vec<u8>, u64)> = std::iter::once((body.into_bytes(), 0)).chain((0..34).map(|_| (delta.clone().into_bytes(), 0))).collect();
+    let m = mock(vec![Scripted { status: 200, headers: vec![], chunks, hang: false }]).await;
+    let sink = Rec::default();
+    run_turn(&mut Conversation::new("c1".into()), say("x"), &cfg(&m.url, "claude-opus-5-5", listed()), &Anthropic, &http(), &Runner::default(), &sink, never()).await;
+    assert!(sink.events.lock().unwrap().iter().any(|e| matches!(e, Event::Error { code, message } if code == "badStream" && message.contains("bytes"))));
 }

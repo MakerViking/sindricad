@@ -82,6 +82,11 @@ struct Parser {
 }
 
 impl StreamParser for Parser {
+    fn usage_so_far(&self) -> Usage {
+        // usage arrives only with the terminal event
+        Usage::default()
+    }
+
     fn feed(&mut self, ev: &SseEvent) -> Result<Vec<Piece>, WireError> {
         let v: Value = serde_json::from_str(&ev.data)
             .map_err(|e| WireError::new("badStream", format!("the provider sent an event that is not JSON ({e})")))?;
@@ -188,6 +193,7 @@ impl StreamParser for Parser {
                 _ => {}
             }
         }
+        let usage_seen = resp.get("usage").map(Value::is_object).unwrap_or(false);
         let n = |p: &str| resp.pointer(p).and_then(Value::as_u64).unwrap_or(0);
         let input = n("/usage/input_tokens");
         let cached = n("/usage/input_tokens_details/cached_tokens");
@@ -213,7 +219,7 @@ impl StreamParser for Parser {
             Stop::ToolUse
         };
         let model = resp.get("model").and_then(Value::as_str).map(str::to_string).or(self.model);
-        Ok(Reply { items, calls, stop, usage, model })
+        Ok(Reply { items, calls, stop, usage, usage_seen, model })
     }
 }
 

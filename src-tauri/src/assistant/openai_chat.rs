@@ -92,9 +92,14 @@ struct Parser {
     usage: Usage,
     model: Option<String>,
     done: bool,
+    usage_seen: bool,
 }
 
 impl StreamParser for Parser {
+    fn usage_so_far(&self) -> Usage {
+        self.usage
+    }
+
     fn feed(&mut self, ev: &SseEvent) -> Result<Vec<Piece>, WireError> {
         if ev.data.trim() == "[DONE]" {
             self.done = true;
@@ -110,6 +115,7 @@ impl StreamParser for Parser {
             self.model = v.get("model").and_then(Value::as_str).map(str::to_string);
         }
         if let Some(us) = v.get("usage").filter(|u| u.is_object()) {
+            self.usage_seen = true;
             let n = |p: &str| us.pointer(p).and_then(Value::as_u64).unwrap_or(0);
             let prompt = n("/prompt_tokens");
             let cached = n("/prompt_tokens_details/cached_tokens");
@@ -202,7 +208,7 @@ impl StreamParser for Parser {
         // Some servers say "stop" with tool calls in the message.
         let stop = if stop == Stop::EndTurn && !calls.is_empty() { Stop::ToolUse } else { stop };
         let _ = self.done;
-        Ok(Reply { items: vec![msg], calls, stop, usage: self.usage, model: self.model })
+        Ok(Reply { items: vec![msg], calls, stop, usage: self.usage, usage_seen: self.usage_seen, model: self.model })
     }
 }
 
@@ -254,6 +260,13 @@ mod tests {
             let (_, again) = run(TOOLS, Some(cut));
             assert_eq!(again.unwrap().calls, r.calls, "cut {cut}");
         }
+    }
+
+    #[test]
+    fn a_server_that_sends_no_usage_says_so() {
+        let s = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        assert!(!run(s, None).1.unwrap().usage_seen);
+        assert!(run(TOOLS, None).1.unwrap().usage_seen);
     }
 
     #[test]

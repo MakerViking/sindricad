@@ -74,6 +74,8 @@ class FakeStore implements PanelStore {
 
 function mount(settings: Partial<Settings> = {}) {
   let s: Settings = { ...SETTINGS, ...settings };
+  const dialog = { allow: true };
+  const endSession = vi.fn();
   let listener: ((e: AssistantEvent) => void) | null = null;
   const api = {
     get: vi.fn(async () => viewOf(s)),
@@ -82,7 +84,9 @@ function mount(settings: Partial<Settings> = {}) {
       s = next;
       return viewOf(s);
     }),
-    consent: vi.fn(async (host: string, granted: boolean) => {
+    // `dialogAnswer`: what the user clicks in Rust's native dialog
+    consent: vi.fn(async (host: string, granted: boolean, _prompt?: unknown) => {
+      if (granted && !dialog.allow) return viewOf(s);
       s = { ...s, consentedHosts: granted ? [...s.consentedHosts, host] : s.consentedHosts.filter((h) => h !== host) };
       return viewOf(s);
     }),
@@ -105,12 +109,12 @@ function mount(settings: Partial<Settings> = {}) {
   } satisfies AssistantApi;
   const store = new FakeStore();
   const approvals = new Approvals(() => store.generation);
-  const panel = new AssistantPanel({ api, store, approvals, writesAvailable: true, openSettings: () => {} });
+  const panel = new AssistantPanel({ api, store, approvals, writesAvailable: true, openSettings: () => {}, endSession });
   const root = panel.root as unknown as FakeEl;
   const emit = (e: Record<string, unknown>) => listener!({ conversationId: "conv-1", ...e } as AssistantEvent);
   const input = root.querySelector("textarea")!;
   const sendBtn = one(root, "assistant-send");
-  return { panel, root, api, store, approvals, emit, input, sendBtn, settings: () => s };
+  return { panel, root, api, store, approvals, emit, input, sendBtn, settings: () => s, dialog, endSession };
 }
 
 async function sendText(m: ReturnType<typeof mount>, words: string) {
@@ -156,8 +160,22 @@ describe("the assistant panel", () => {
     await tick();
     await tick();
     await tick();
-    expect(m.api.consent).toHaveBeenCalledWith("api.anthropic.com", true);
+    expect(m.api.consent).toHaveBeenCalledWith("api.anthropic.com", true, expect.objectContaining({ title: "Send to this provider?" }));
+    const prompt = m.api.consent.mock.calls[0]![2] as { body: string };
+    expect(prompt.body).toContain("What leaves this computer");
     expect(m.api.send).toHaveBeenCalledWith("conv-1", "make it taller", 3);
+  });
+
+  it("a No in Rust's native dialog grants nothing and sends nothing", async () => {
+    const m = mount({ consentedHosts: [] });
+    m.dialog.allow = false;
+    await m.panel.show();
+    await sendText(m, "make it taller");
+    one(m.root, "assistant-consent-allow").dispatch("click");
+    await tick();
+    await tick();
+    expect(m.api.send).not.toHaveBeenCalled();
+    expect(byClass(m.root, "assistant-consent")).toHaveLength(1);
   });
 
   it("a local server is said to stay on the network", async () => {
@@ -282,7 +300,45 @@ describe("the assistant panel", () => {
     one(m.root, "assistant-undo-turn").dispatch("click");
     await tick();
     expect(m.store.undos).toBe(0);
-    expect(text(m.root)).toContain("use Edit > Undo".replace("use", "Use"));
+    expect(text(m.root)).toContain("use Edit > Undo");
+  });
+
+  it("Undo this turn on an older turn waits until the later turn is gone, and never runs mid-turn", async () => {
+    const m = mount();
+    await m.panel.show();
+    const step = (label: string): UndoMeta => ({ label, actor: "agent:Assistant" });
+    await sendText(m, "first");
+    m.store.stack.push(step("a1"), step("a2"));
+    m.emit({ kind: "done", stop: "end", category: null, detail: null });
+    await sendText(m, "second");
+    m.store.stack.push(step("b1"), step("b2"), step("b3"));
+    // mid-turn: every undo button is disabled
+    const [first] = byClass(m.root, "assistant-undo-turn");
+    expect(first!.disabled).toBe(true);
+    m.emit({ kind: "done", stop: "end", category: null, detail: null });
+    const [u1, u2] = byClass(m.root, "assistant-undo-turn");
+    expect(text(u1!)).toBe("Undo this turn (2 steps)");
+    expect(text(u2!)).toBe("Undo this turn (3 steps)");
+    u1!.dispatch("click"); // turn 2 is on top: turn 1 must not take its steps
+    await tick();
+    expect(m.store.undos).toBe(0);
+    u2!.dispatch("click");
+    await tick();
+    expect(m.store.undos).toBe(3);
+    // now turn 1 IS on top again, and its own button works
+    const u1again = byClass(m.root, "assistant-undo-turn")[0]!;
+    u1again.dispatch("click");
+    await tick();
+    expect(m.store.undos).toBe(5);
+    expect(m.store.stack).toEqual([]);
+  });
+
+  it("a new conversation ends the assistant's session grant", async () => {
+    const m = mount();
+    await m.panel.show();
+    byClass(m.root, "assistant-icon")[0]!.dispatch("click");
+    await tick();
+    expect(m.endSession).toHaveBeenCalledOnce();
   });
 
   it("a turn that changed nothing offers no undo", async () => {

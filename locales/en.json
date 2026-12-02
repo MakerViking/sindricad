@@ -2703,7 +2703,7 @@
       "other": "Undo this turn ({count} steps)"
     },
     "undoneTurn": "Undone",
-    "undoTurnGone": "The document changed after this turn, so it cannot be undone from here. Use Edit > Undo.",
+    "undoTurnGone": "The document changed after this turn (a later turn, or an edit of yours), so it cannot be undone from here. Undo the later turn first, or use Edit > Undo.",
     "writesOff": "I can read your model but not change it: turn on \"Let AI agents edit documents\" in Settings to let me edit.",
     "writesUnavailable": "This version lets me read your model but not change it.",
     "input": {
@@ -2784,7 +2784,8 @@
       "allow": "Allow sending to {host}",
       "notNow": "Not now",
       "listTitle": "Hosts you allowed",
-      "forget": "Forget"
+      "forget": "Forget",
+      "dialogTitle": "Send to this provider?"
     },
     "tool": {
       "ok": "done",
@@ -2828,7 +2829,8 @@
       "refusal": "The provider declined this request.",
       "refusalWhy": "The provider declined this request ({category}).",
       "error": "That reply did not come through.",
-      "other": "The reply ended early ({reason})."
+      "other": "The reply ended early ({reason}).",
+      "requestCap": "I made the {count} requests one turn may make."
     },
     "error": {
       "generic": "Something went wrong: {message}",
@@ -2849,7 +2851,11 @@
       "incomplete": "The reply was cut off before it finished.",
       "badStream": "The provider sent something I could not read.",
       "tooLarge": "The conversation is too large for this provider. Start a new conversation.",
-      "bridgeUnavailable": "The app's tool bridge did not answer."
+      "bridgeUnavailable": "The app's tool bridge did not answer.",
+      "cancelled": "Stopped.",
+      "settingsChanged": "The provider changed while I was getting ready. Send again.",
+      "redirected": "The provider tried to send the request to another address, so I did not follow. Check the address in Provider and key.",
+      "badHost": "Consent can only be given for the provider that is set up."
     }
   }
 }

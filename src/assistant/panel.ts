@@ -44,6 +44,9 @@ export interface AssistantPanelDeps {
   /** Shown or hidden: the MCP chip leaves the assistant to this panel while
    *  it is shown. */
   onVisibility?: (shown: boolean) => void;
+  /** A new conversation is a new session: "Allow for this session" given to
+   *  the assistant ends with the old one. */
+  endSession?: () => void;
 }
 
 /** The undo actor the assistant's steps carry (store.transact). */
@@ -56,6 +59,11 @@ interface Turn {
   rows: Map<string, HTMLElement>;
   /** what was on top of the undo stack when the turn started */
   marker: UndoMeta | null;
+  /** ... and when it ended, with the steps between: "Undo this turn" acts
+   *  only while the stack still ends exactly there */
+  end?: { top: UndoMeta | null; steps: number };
+  undoBtn?: HTMLButtonElement;
+  undone?: boolean;
   wait: HTMLElement | null;
 }
 
@@ -97,6 +105,8 @@ export class AssistantPanel {
   private conversationId: string | null = null;
   private busy = false;
   private turn: Turn | null = null;
+  /** every turn shown, for their "Undo this turn" buttons */
+  private turns: Turn[] = [];
   private spent = 0;
   private costKnown = true;
   private writes = false;
@@ -439,6 +449,8 @@ export class AssistantPanel {
     this.busy = on;
     this.sendBtn.textContent = on ? t("assistant.stop") : t("assistant.send");
     this.sendBtn.className = on ? "agent-btn assistant-send assistant-stop" : "agent-btn agent-allow assistant-send";
+    // never undo a turn while one is running: its steps would shift under it
+    for (const tr of this.turns) if (tr.undoBtn && !tr.undone) tr.undoBtn.disabled = on;
   }
 
   private async newConversation(): Promise<void> {
@@ -449,8 +461,10 @@ export class AssistantPanel {
       this.say("assistant-error", t("assistant.error.internal", { message: asCmdError(e).message }));
       return;
     }
+    this.deps.endSession?.();
     this.log.innerHTML = "";
     this.cards.clear();
+    this.turns = [];
     this.turn = null;
     this.spent = 0;
     this.costKnown = true;
@@ -494,6 +508,7 @@ export class AssistantPanel {
     const turn: Turn = { el: el("div", "assistant-turn"), text: null, rows: new Map(), marker: this.deps.store.peekUndo(), wait: null };
     this.log.appendChild(turn.el);
     this.turn = turn;
+    this.turns.push(turn);
     this.waiting(true);
     this.setBusy(true);
     try {
@@ -553,11 +568,19 @@ export class AssistantPanel {
     actions.append(
       button(["agent-btn", "agent-allow", "assistant-consent-allow"], t("assistant.consent.allow", { host }), async () => {
         try {
-          this.view = await this.deps.api.consent(host, true);
+          // Rust asks again in a native dialog naming the host: the webview's
+          // word alone grants nothing
+          this.view = await this.deps.api.consent(host, true, {
+            title: t("assistant.consent.dialogTitle"),
+            body: `${t("assistant.consent.what")}\n${t("assistant.consent.not")}`,
+            allow: t("assistant.consent.allow", { host }),
+            cancel: t("assistant.consent.notNow"),
+          });
         } catch (e) {
           this.say("assistant-error", t("assistant.error.generic", { message: asCmdError(e).message }));
           return;
         }
+        if (!this.view.consented) return; // declined in the dialog: the card stays
         card.remove();
         void this.send(carryOn);
       }),
@@ -646,6 +669,9 @@ export class AssistantPanel {
       case "maxTokens":
         this.say("assistant-note", t("assistant.done.maxTokens")).appendChild(carryOn(t("assistant.continue")));
         break;
+      case "requestCap":
+        this.say("assistant-note", t("assistant.done.requestCap", { count: detail ?? "" })).appendChild(carryOn(t("assistant.continue")));
+        break;
       case "toolCap":
         this.say("assistant-note", t("assistant.done.toolCap", { count: detail ?? "" })).appendChild(carryOn(t("assistant.continue")));
         break;
@@ -676,10 +702,23 @@ export class AssistantPanel {
     }
     const steps = this.turnSteps(turn);
     if (steps) {
+      turn.end = { top: this.deps.store.peekUndo(), steps };
       const b = button(["agent-btn", "assistant-undo-turn"], t("assistant.undoTurn", { count: steps }), () => void this.undoTurn(turn, b));
+      turn.undoBtn = b;
       turn.el.appendChild(b);
     }
     this.scroll();
+  }
+
+  /** Whether the stack still ends exactly where the turn left it: its own
+   *  steps on top, nothing after them (no later turn, no edit of the user's). */
+  private turnOnTop(turn: Turn): boolean {
+    const end = turn.end;
+    if (!end) return false;
+    const hist = this.deps.store.undoHistory(end.steps + 1);
+    if (hist[0] !== end.top || hist.length < end.steps) return false;
+    const below = hist[end.steps] ?? null;
+    return below === turn.marker && hist.slice(0, end.steps).every((m) => m.actor === ACTOR);
   }
 
   /** How many undo steps the turn left on top of the stack, all the
@@ -695,14 +734,15 @@ export class AssistantPanel {
   }
 
   private async undoTurn(turn: Turn, b: HTMLButtonElement): Promise<void> {
-    const steps = this.turnSteps(turn);
-    if (!steps) {
-      b.disabled = true;
+    const steps = turn.end?.steps ?? 0;
+    if (this.busy || !steps || !this.turnOnTop(turn)) {
+      // not disabled: undoing the later turns can put this one on top again
       b.title = t("assistant.undoTurnGone");
       this.say("assistant-note", t("assistant.undoTurnGone"));
       return;
     }
     for (let i = 0; i < steps; i++) this.deps.store.undo();
+    turn.undone = true;
     b.disabled = true;
     b.textContent = t("assistant.undoneTurn");
     try {

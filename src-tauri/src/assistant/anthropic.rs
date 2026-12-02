@@ -141,7 +141,9 @@ impl Wire for Anthropic {
 
 #[derive(Default)]
 struct Parser {
-    blocks: Vec<Option<Value>>,
+    /// by the provider's block index: a map, never a vector sized from that
+    /// number (a hostile index of 10^12 would abort the whole app on allocation)
+    blocks: std::collections::BTreeMap<usize, Value>,
     /// tool_use input as it streams, per block index
     json_buf: std::collections::HashMap<usize, String>,
     stop: Option<Stop>,
@@ -171,15 +173,26 @@ impl Parser {
         }
     }
 
-    fn slot(&mut self, i: usize) -> &mut Option<Value> {
-        if self.blocks.len() <= i {
-            self.blocks.resize(i + 1, None);
+    /// The block index of an event, refused past MAX_BLOCKS: no real reply
+    /// has more than a few dozen blocks.
+    fn index(v: &Value) -> Result<usize, WireError> {
+        match v["index"].as_u64() {
+            Some(i) if i < MAX_BLOCKS as u64 => Ok(i as usize),
+            Some(_) => Err(WireError::new("badStream", "the provider sent a block index no reply has")),
+            None => Ok(0),
         }
-        &mut self.blocks[i]
     }
 }
 
+/// More content blocks than any reply has (a reply is a handful of text,
+/// thinking and tool_use blocks).
+pub const MAX_BLOCKS: usize = 4096;
+
 impl StreamParser for Parser {
+    fn usage_so_far(&self) -> Usage {
+        self.usage
+    }
+
     fn feed(&mut self, ev: &SseEvent) -> Result<Vec<Piece>, WireError> {
         let v: Value = serde_json::from_str(&ev.data)
             .map_err(|e| WireError::new("badStream", format!("the provider sent an event that is not JSON ({e})")))?;
@@ -195,7 +208,7 @@ impl StreamParser for Parser {
                 }
             }
             "content_block_start" => {
-                let i = v["index"].as_u64().unwrap_or(0) as usize;
+                let i = Self::index(&v)?;
                 let mut block = v["content_block"].clone();
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                     self.json_buf.insert(i, String::new());
@@ -208,16 +221,16 @@ impl StreamParser for Parser {
                 if block.is_null() {
                     block = json!({});
                 }
-                *self.slot(i) = Some(block);
+                self.blocks.insert(i, block);
             }
             "content_block_delta" => {
-                let i = v["index"].as_u64().unwrap_or(0) as usize;
+                let i = Self::index(&v)?;
                 let d = &v["delta"];
                 let dt = d.get("type").and_then(Value::as_str).unwrap_or("");
                 if dt == "input_json_delta" {
                     let part = d.get("partial_json").and_then(Value::as_str).unwrap_or("");
                     self.json_buf.entry(i).or_default().push_str(part);
-                } else if let Some(Some(block)) = self.blocks.get_mut(i) {
+                } else if let Some(block) = self.blocks.get_mut(&i) {
                     match dt {
                         "text_delta" => {
                             let t = d.get("text").and_then(Value::as_str).unwrap_or("");
@@ -239,9 +252,9 @@ impl StreamParser for Parser {
                 }
             }
             "content_block_stop" => {
-                let i = v["index"].as_u64().unwrap_or(0) as usize;
+                let i = Self::index(&v)?;
                 if let Some(raw) = self.json_buf.get(&i).cloned() {
-                    if let Some(Some(block)) = self.blocks.get_mut(i) {
+                    if let Some(block) = self.blocks.get_mut(&i) {
                         // A block that did not parse is echoed with an empty
                         // input (the call is answered INVALID_JSON, never run);
                         // the raw text is kept for that answer.
@@ -294,8 +307,8 @@ impl StreamParser for Parser {
             return Err(WireError::new("incomplete", "the reply stream ended before the reply did"));
         }
         let raw_texts: std::collections::HashMap<usize, String> = self.json_buf.clone();
-        let mut blocks: Vec<(usize, Value)> =
-            self.blocks.into_iter().enumerate().filter_map(|(i, b)| b.map(|b| (i, b))).collect();
+        let usage_seen = self.started;
+        let mut blocks: Vec<(usize, Value)> = self.blocks.into_iter().collect();
 
         // A refusal mid-output that fell back to another model marks the switch
         // with a `fallback` block. Before the LAST one, thinking and tool_use
@@ -331,6 +344,7 @@ impl StreamParser for Parser {
             calls,
             stop,
             usage: self.usage,
+            usage_seen,
             model: self.model,
         })
     }
@@ -408,6 +422,27 @@ mod tests {
     fn text_streams_as_pieces() {
         let (pieces, _) = run(TOOL_STREAM, &[]);
         assert_eq!(pieces, vec![Piece::Text("Let me ".into()), Piece::Text("look.".into())]);
+    }
+
+    #[test]
+    fn a_hostile_block_index_is_refused_not_allocated() {
+        // before the fix this aborted the process (a 32 TB Vec resize)
+        let s = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{}}}\n\n\
+event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1000000000000,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+        assert_eq!(run(s, &[]).1.unwrap_err().code, "badStream");
+        let s = s.replace("1000000000000", "18446744073709551615");
+        assert_eq!(run(&s, &[]).1.unwrap_err().code, "badStream");
+    }
+
+    #[test]
+    fn usage_so_far_survives_a_broken_stream() {
+        let cut = TOOL_STREAM.find("event: message_delta").unwrap();
+        let mut d = SseDecoder::new();
+        let mut p: Box<dyn StreamParser> = Box::new(Parser::default());
+        for ev in d.push(TOOL_STREAM[..cut].as_bytes()).unwrap() {
+            p.feed(&ev).unwrap();
+        }
+        assert_eq!(p.usage_so_far(), Usage { input: 12, output: 1, cache_read: 3000, cache_write: 20 });
     }
 
     #[test]

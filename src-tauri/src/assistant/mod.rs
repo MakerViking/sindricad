@@ -37,7 +37,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::watch;
 
 use keystore::{FileStore, KeyError, OsKeychain, SecretStore};
-use settings::Settings;
+use settings::{Provider, Settings};
 use turn::{BoxFuture, Conversation, Event, Sink, ToolRunner, TurnConfig, TurnInput};
 use wire::{RequestCtx, ToolSpec, Wire};
 
@@ -114,11 +114,7 @@ pub fn start(app: &AppHandle) {
     let path = dir.as_ref().map(|d| d.join("settings.json"));
     let s = path.as_deref().map(settings::load).unwrap_or_default();
     println!("[assistant] {}", if s.enabled { "on (Labs)" } else { "off" });
-    let http = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .user_agent(concat!("SindriCAD/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let http = http_client();
     app.manage(AssistantState {
         settings: Mutex::new(s),
         path,
@@ -129,6 +125,21 @@ pub fn start(app: &AppHandle) {
         busy: Arc::new(AtomicBool::new(false)),
         http,
     });
+}
+
+/// The one HTTP client the assistant talks to providers with.
+///
+/// It follows NO redirect. reqwest strips `Authorization` on a cross-host hop
+/// but not Anthropic's `x-api-key`, and a 307/308 resends the body: a redirect
+/// would hand the key and the conversation to a host the user never agreed
+/// to. A model API has no reason to redirect, so a 3xx is an error (turn.rs).
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("SindriCAD/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("a TLS backend is compiled in")
 }
 
 /// The kill switch (agent_ipc::agent_stop) and the panel's Stop: drop the
@@ -237,20 +248,73 @@ pub async fn assistant_settings_set(state: tauri::State<'_, AssistantState>, set
     Ok(view(&state))
 }
 
-/// The user agreed (or no longer agrees) to send to this host.
+/// What the native consent dialog says. The words come from the webview
+/// (translated there); the host is put in by Rust, on its own line, and only
+/// the user's click on the dialog grants anything.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ConsentPrompt {
+    pub title: String,
+    pub body: String,
+    pub allow: String,
+    pub cancel: String,
+}
+
+fn clean_label(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control() || *c == '\n').take(max).collect::<String>().trim().to_string()
+}
+
+/// Withdraw consent for a host (no dialog needed), or ask for it. Granting is
+/// NOT the webview's word: Rust shows a native dialog naming the host, and only
+/// its Allow button adds the host. A script in the webview can therefore not
+/// turn the assistant into a way to POST to any host it likes (the webview's
+/// own CSP keeps it off the network). Only the current provider's host can be
+/// granted.
 #[tauri::command]
-pub fn assistant_consent(state: tauri::State<'_, AssistantState>, host: String, granted: bool) -> Result<View, CmdError> {
-    let mut s = state.snapshot();
+pub async fn assistant_consent(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    host: String,
+    granted: bool,
+    prompt: Option<ConsentPrompt>,
+) -> Result<View, CmdError> {
+    let st = app.state::<AssistantState>();
     let host = host.trim().to_ascii_lowercase();
-    s.consented_hosts.retain(|h| *h != host);
-    if granted {
-        s.consented_hosts.push(host);
-    } else {
-        state.cancel_turn();
+    if !granted {
+        let mut s = st.snapshot();
+        s.consented_hosts.retain(|h| *h != host);
+        st.cancel_turn();
+        let s = settings::sanitize(s).map_err(|(c, m)| cmd_err(c, m))?;
+        st.store(s)?;
+        return Ok(view(&st));
     }
-    let s = settings::sanitize(s).map_err(|(c, m)| cmd_err(c, m))?;
-    state.store(s)?;
-    Ok(view(&state))
+    let current = st.snapshot().provider.as_ref().and_then(|p| settings::host(&p.base_url));
+    if current.as_deref() != Some(host.as_str()) {
+        return Err(cmd_err("badHost", "consent is only asked for the provider that is set up"));
+    }
+    let prompt = prompt.ok_or_else(|| cmd_err("badRequest", "the consent dialog needs its words"))?;
+    let allowed = {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+        let body = format!("{}\n\n{host}", clean_label(&prompt.body, 1200));
+        let dialog = app
+            .dialog()
+            .message(body)
+            .title(clean_label(&prompt.title, 120))
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(clean_label(&prompt.allow, 60), clean_label(&prompt.cancel, 60)))
+            .parent(&window);
+        tauri::async_runtime::spawn_blocking(move || dialog.blocking_show()).await.unwrap_or(false)
+    };
+    if allowed {
+        // read again: the settings may have moved while the dialog was up
+        let mut s = st.snapshot();
+        let still = s.provider.as_ref().and_then(|p| settings::host(&p.base_url));
+        if still.as_deref() == Some(host.as_str()) && !s.consented_hosts.contains(&host) {
+            s.consented_hosts.push(host);
+            let s = settings::sanitize(s).map_err(|(c, m)| cmd_err(c, m))?;
+            st.store(s)?;
+        }
+    }
+    Ok(view(&st))
 }
 
 fn account(s: &Settings) -> Result<String, CmdError> {
@@ -351,6 +415,42 @@ pub fn assistant_cancel(state: tauri::State<'_, AssistantState>) {
     state.cancel_turn();
 }
 
+/// Clears `busy` when dropped: on every early return, at the end of the turn,
+/// and if the turn's task panics.
+struct BusyGuard(Arc<AtomicBool>);
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// What must still hold after the key read (which can sit behind a keychain
+/// unlock dialog): the assistant still on, the same provider, and the host
+/// still consented. The user may have changed any of it in the meantime.
+fn still_allowed(s: &Settings, p: &Provider, host: &str) -> Result<(), CmdError> {
+    if !s.enabled {
+        return Err(cmd_err("disabled", "the assistant is off (Settings > Labs)"));
+    }
+    if s.provider.as_ref() != Some(p) {
+        return Err(cmd_err("settingsChanged", "the provider changed; send again"));
+    }
+    if !s.consented_hosts.iter().any(|h| h == host) {
+        return Err(cmd_err("consentNeeded", host.to_string()));
+    }
+    Ok(())
+}
+
+impl AssistantState {
+    /// The turn's cancel channel, installed at once, so a Stop (or Labs off,
+    /// consent withdrawn, the kill switch) that arrives while the turn is
+    /// still being set up lands on THIS turn rather than on the last one.
+    fn begin_turn(&self) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        rx
+    }
+}
+
 /// Start (or continue) a turn. Answers at once; the turn reports through
 /// `assistant://event`. Refused, with a code the panel words, when the
 /// assistant is off, has no provider, model, consent or key, or is busy.
@@ -379,11 +479,9 @@ pub async fn assistant_send(
     if st.busy.swap(true, Ordering::SeqCst) {
         return Err(cmd_err("busy", "a reply is still running"));
     }
-    // From here on, `busy` is released by the spawned turn (or below on error).
-    let release = |e: CmdError| {
-        st.busy.store(false, Ordering::SeqCst);
-        Err(e)
-    };
+    // released on every way out, the spawned turn included
+    let busy = BusyGuard(st.busy.clone());
+    let rx = st.begin_turn();
 
     let local = settings::is_local(&host);
     let official = settings::is_official(&p.format, &host);
@@ -398,24 +496,27 @@ pub async fn assistant_send(
         .await;
         match got {
             Ok(Ok(k)) => k,
-            Ok(Err(e)) => return release(e),
-            Err(_) => return release(cmd_err("keyStoreFailed", "the key store did not answer")),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(cmd_err("keyStoreFailed", "the key store did not answer")),
         }
     };
     if key.is_none() && !local {
-        return release(cmd_err("noKey", "add an API key for this provider"));
+        return Err(cmd_err("noKey", "add an API key for this provider"));
     }
+    // the key read may have waited on an unlock dialog: look again
+    if *rx.borrow() {
+        return Err(cmd_err("cancelled", "stopped before it started"));
+    }
+    let s = st.snapshot();
+    still_allowed(&s, &p, &host)?;
 
     let binding = Binding { format: p.format.clone(), base_url: p.base_url.clone(), model: p.model.clone() };
-    let (tx, rx) = watch::channel(false);
-    *st.cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-
     let live = st.live.clone();
-    let busy = st.busy.clone();
     let http = st.http.clone();
     let pricing = pricing::pricing(&p.format, official, local, &p.model);
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
+        let _busy = busy;
         let sink = AppSink { app: app2.clone(), conversation_id: conversation_id.clone() };
         let runner = AppRunner { app: app2.clone() };
         let mut guard = live.lock().await;
@@ -433,7 +534,6 @@ pub async fn assistant_send(
                 Err(e) => {
                     sink.emit(Event::Error { code: e.code.clone(), message: e.message });
                     sink.emit(Event::Done { stop: "error".into(), category: Some(e.code), detail: None });
-                    busy.store(false, Ordering::SeqCst);
                     return;
                 }
             }
@@ -453,11 +553,13 @@ pub async fn assistant_send(
             pricing,
             max_tool_calls: s.max_tool_calls,
             max_usd: s.max_usd,
+            max_requests: TurnConfig::requests_for(s.max_tool_calls),
+            idle: turn::IDLE_TIMEOUT,
+            format: binding.format.clone(),
+            local,
         };
         let wire = wire_for(&binding.format);
         turn::run_turn(&mut l.conv, TurnInput { text, generation }, &cfg, wire.as_ref(), &http, &runner, &sink, rx).await;
-        drop(guard);
-        busy.store(false, Ordering::SeqCst);
     });
     Ok(())
 }
@@ -661,6 +763,45 @@ mod tests {
         assert_eq!(iso_utc(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
         assert_eq!(iso_utc(UNIX_EPOCH + Duration::from_millis(1_796_232_942_735)), "2026-12-02T17:35:42.735Z");
         assert_eq!(iso_utc(UNIX_EPOCH + Duration::from_secs(951_782_400)), "2000-02-29T00:00:00.000Z");
+    }
+
+    #[test]
+    fn a_stop_during_setup_lands_on_the_new_turn() {
+        let dir = std::env::temp_dir().join(format!("sindri-assistant-begin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = state(keystore::tests::MemStore::default(), &dir);
+        let old = st.begin_turn();
+        let rx = st.begin_turn(); // the next send, before its key read
+        st.cancel_turn(); // the user presses Stop while the keychain asks
+        assert!(*rx.borrow(), "the Stop reached the turn being set up");
+        assert!(!*old.borrow());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_changed_during_the_key_read_is_checked_again() {
+        let p = settings::Provider { format: "anthropic".into(), base_url: "https://api.anthropic.com".into(), model: "claude-opus-5-5".into(), effort: None };
+        let ok = Settings { enabled: true, provider: Some(p.clone()), consented_hosts: vec!["api.anthropic.com".into()], ..Default::default() };
+        assert!(still_allowed(&ok, &p, "api.anthropic.com").is_ok());
+        let off = Settings { enabled: false, ..ok.clone() };
+        assert_eq!(still_allowed(&off, &p, "api.anthropic.com").unwrap_err().code, "disabled");
+        let revoked = Settings { consented_hosts: vec![], ..ok.clone() };
+        assert_eq!(still_allowed(&revoked, &p, "api.anthropic.com").unwrap_err().code, "consentNeeded");
+        let other = Settings { provider: Some(settings::Provider { model: "claude-sonnet-5-5".into(), ..p.clone() }), ..ok.clone() };
+        assert_eq!(still_allowed(&other, &p, "api.anthropic.com").unwrap_err().code, "settingsChanged");
+    }
+
+    #[test]
+    fn the_busy_flag_is_released_even_by_a_panic() {
+        let busy = Arc::new(AtomicBool::new(true));
+        let b2 = busy.clone();
+        let r = std::thread::spawn(move || {
+            let _g = BusyGuard(b2);
+            panic!("a turn that panics");
+        })
+        .join();
+        assert!(r.is_err());
+        assert!(!busy.load(Ordering::SeqCst));
     }
 
     #[test]

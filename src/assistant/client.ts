@@ -60,6 +60,14 @@ export interface KeyStatus {
   storage: "keychain" | "file";
 }
 
+/** The words of the native consent dialog (Rust adds the host). */
+export interface ConsentPrompt {
+  title: string;
+  body: string;
+  allow: string;
+  cancel: string;
+}
+
 /** What a refused command answers (Rust CmdError). */
 export interface CmdError {
   code: string;
@@ -98,7 +106,9 @@ export type AssistantEvent = { conversationId: string } & (
 export interface AssistantApi {
   get(): Promise<View>;
   set(settings: Settings): Promise<View>;
-  consent(host: string, granted: boolean): Promise<View>;
+  /** Withdraw consent, or ask for it: Rust then shows a NATIVE dialog with
+   *  these (translated) words and the host, and only its Allow grants. */
+  consent(host: string, granted: boolean, prompt?: ConsentPrompt): Promise<View>;
   keySet(key: string): Promise<KeyStatus>;
   keyClear(): Promise<KeyStatus>;
   keyStatus(): Promise<KeyStatus>;
@@ -115,7 +125,7 @@ export interface AssistantApi {
 export const tauriAssistantApi: AssistantApi = {
   get: () => invoke<View>("assistant_settings_get"),
   set: (settings) => invoke<View>("assistant_settings_set", { settings }),
-  consent: (host, granted) => invoke<View>("assistant_consent", { host, granted }),
+  consent: (host, granted, prompt) => invoke<View>("assistant_consent", { host, granted, prompt: prompt ?? null }),
   keySet: (key) => invoke<KeyStatus>("assistant_key_set", { key }),
   keyClear: () => invoke<KeyStatus>("assistant_key_clear"),
   keyStatus: () => invoke<KeyStatus>("assistant_key_status"),

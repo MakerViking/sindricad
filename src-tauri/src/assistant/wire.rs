@@ -21,8 +21,9 @@ pub struct ToolSpec {
     pub schema: Value,
 }
 
-/// Everything one request needs besides the history.
-#[derive(Debug, Clone)]
+/// Everything one request needs besides the history. `Debug` is written by
+/// hand below so a `{:?}` can never print the key.
+#[derive(Clone)]
 pub struct RequestCtx {
     pub base_url: String,
     pub model: String,
@@ -38,6 +39,20 @@ pub struct RequestCtx {
     pub official: bool,
     /// Stable per conversation: OpenAI's `prompt_cache_key`.
     pub conversation_id: String,
+}
+
+impl std::fmt::Debug for RequestCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestCtx")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("tools", &self.tools.len())
+            .field("key", &self.key.as_ref().map(|_| "[set]"))
+            .field("official", &self.official)
+            .finish()
+    }
 }
 
 pub struct HttpRequest {
@@ -92,6 +107,10 @@ pub struct Reply {
     pub calls: Vec<ToolCall>,
     pub stop: Stop,
     pub usage: Usage,
+    /// Whether the provider reported usage at all. A Chat Completions server
+    /// that ignores `include_usage` reports none, and a reply priced from
+    /// zeros would make the spend cap read low.
+    pub usage_seen: bool,
     /// The model the provider says served it (a server-side fallback may differ).
     pub model: Option<String>,
 }
@@ -110,6 +129,10 @@ impl WireError {
 
 pub trait StreamParser: Send {
     fn feed(&mut self, ev: &SseEvent) -> Result<Vec<Piece>, WireError>;
+    /// What the provider has reported so far, for a reply that never finished
+    /// (Stop, a dropped connection, an error mid-stream): the provider still
+    /// bills it.
+    fn usage_so_far(&self) -> Usage;
     /// The stream closed. An incomplete reply (no terminal event) is an error:
     /// it is never appended, so the history stays valid.
     fn finish(self: Box<Self>) -> Result<Reply, WireError>;
@@ -202,6 +225,24 @@ mod tests {
         assert_eq!(parse_args("{\"a\":1}"), Ok(serde_json::json!({"a":1})));
         assert_eq!(parse_args("{\"a\":"), Err("{\"a\":".to_string()));
         assert_eq!(parse_args("[1]"), Err("[1]".to_string()));
+    }
+
+    #[test]
+    fn the_debug_form_of_a_request_never_shows_the_key() {
+        let c = RequestCtx {
+            base_url: "https://api.anthropic.com".into(),
+            model: "m".into(),
+            effort: None,
+            max_output_tokens: 1,
+            system: "s".into(),
+            tools: vec![],
+            key: Some("sk-ant-secret-123".into()),
+            official: true,
+            conversation_id: "c".into(),
+        };
+        let d = format!("{c:?}");
+        assert!(!d.contains("sk-ant"), "{d}");
+        assert!(d.contains("[set]"));
     }
 
     #[test]

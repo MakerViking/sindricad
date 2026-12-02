@@ -130,7 +130,29 @@ pub struct TurnConfig {
     pub pricing: Pricing,
     pub max_tool_calls: u32,
     pub max_usd: f64,
+    /// Requests in one turn, at most, whatever they cost: the spend cap cannot
+    /// hold for an unpriced model, and this one always does.
+    pub max_requests: u32,
+    /// How long the provider may stay silent: for the response headers, and
+    /// between chunks of the stream.
+    pub idle: Duration,
+    /// The wire format and whether the host is local, to price the model a
+    /// server-side fallback actually used.
+    pub format: String,
+    pub local: bool,
 }
+
+impl TurnConfig {
+    /// The default request cap for a tool-call cap: a tool call per request,
+    /// twice over, so a reply that only talks never runs into it.
+    pub fn requests_for(max_tool_calls: u32) -> u32 {
+        max_tool_calls.saturating_mul(2).max(4)
+    }
+}
+
+/// One reply's stream, at most: far past any real reply, short of a provider
+/// that streams without end.
+pub const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct TurnInput {
     /// None: carry on from where the history stands.
@@ -209,53 +231,67 @@ async fn sleep_or_cancel(ms: u64, cancel: &mut watch::Receiver<bool>) -> bool {
 }
 
 /// One request: send (retrying a busy provider before any output), stream,
-/// and parse to a complete reply.
+/// and parse to a complete reply. A reply that never completes still hands
+/// back the usage the provider reported, because it bills it.
 async fn one_request(
     http: &reqwest::Client,
     wire: &dyn Wire,
     req: &HttpRequest,
+    idle: Duration,
     sink: &dyn Sink,
     cancel: &mut watch::Receiver<bool>,
-) -> Result<Reply, End> {
-    let body = serde_json::to_vec(&req.body).map_err(|e| End::Failed(WireError::new("badRequest", e.to_string())))?;
+) -> Result<Reply, (End, Usage)> {
+    let none = Usage::default();
+    let body = serde_json::to_vec(&req.body).map_err(|e| (End::Failed(WireError::new("badRequest", e.to_string())), none))?;
     let mut attempt = 0;
     let mut resp = loop {
         let mut rb = http.post(&req.url).body(body.clone());
         for (k, v) in &req.headers {
             rb = rb.header(k.as_str(), v.as_str());
         }
+        // a deadline for the response headers too: a server that accepts the
+        // connection and never answers would otherwise hold the turn forever
         let sent = tokio::select! {
-            r = rb.send() => r,
-            _ = wait_cancel(cancel) => return Err(End::Cancelled),
+            r = tokio::time::timeout(idle, rb.send()) => r,
+            _ = wait_cancel(cancel) => return Err((End::Cancelled, none)),
+        };
+        let sent = match sent {
+            Ok(r) => r.map_err(|e| (net_error(&e), e.is_timeout())),
+            Err(_) => Err((WireError::new("timedOut", "the provider did not answer in time"), true)),
         };
         let resp = match sent {
             Ok(r) => r,
-            Err(e) => {
-                let we = net_error(&e);
-                if attempt < MAX_RETRIES && e.is_timeout() {
+            Err((we, retryable)) => {
+                if attempt < MAX_RETRIES && retryable {
                     attempt += 1;
                     sink.emit(Event::Retrying { code: we.code.clone(), after_ms: 2000 });
                     if sleep_or_cancel(2000, cancel).await {
-                        return Err(End::Cancelled);
+                        return Err((End::Cancelled, none));
                     }
                     continue;
                 }
-                return Err(End::Failed(we));
+                return Err((End::Failed(we), none));
             }
         };
         let status = resp.status().as_u16();
         if resp.status().is_success() {
             break resp;
         }
+        // The client follows no redirect (mod.rs http_client): a hop to another
+        // host would carry the key and the conversation somewhere the user
+        // never agreed to. A model API has no reason to redirect.
+        if resp.status().is_redirection() {
+            return Err((End::Failed(WireError::new("redirected", format!("HTTP {status}: the provider tried to redirect the request elsewhere; check the address"))), none));
+        }
         let retry_after = resp
             .headers()
             .get("retry-after")
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|s| (s * 1000).min(20_000));
+            .map(|s| s.saturating_mul(1000).min(20_000));
         let text = tokio::select! {
-            t = resp.text() => t.unwrap_or_default(),
-            _ = wait_cancel(cancel) => return Err(End::Cancelled),
+            t = tokio::time::timeout(idle, resp.text()) => t.ok().and_then(Result::ok).unwrap_or_default(),
+            _ = wait_cancel(cancel) => return Err((End::Cancelled, none)),
         };
         let we = WireError::new(status_code(status), error_message(status, &text));
         if attempt < MAX_RETRIES && matches!(status, 429 | 500 | 502 | 503 | 504 | 529) {
@@ -263,41 +299,61 @@ async fn one_request(
             let ms = retry_after.unwrap_or(2000 * 3u64.pow(attempt - 1));
             sink.emit(Event::Retrying { code: we.code.clone(), after_ms: ms });
             if sleep_or_cancel(ms, cancel).await {
-                return Err(End::Cancelled);
+                return Err((End::Cancelled, none));
             }
             continue;
         }
-        return Err(End::Failed(we));
+        return Err((End::Failed(we), none));
     };
 
     let mut dec = SseDecoder::new();
     let mut parser = wire.parser();
+    let mut received = 0usize;
     loop {
         let chunk = tokio::select! {
-            c = tokio::time::timeout(IDLE_TIMEOUT, resp.chunk()) => c,
-            _ = wait_cancel(cancel) => return Err(End::Cancelled),
+            c = tokio::time::timeout(idle, resp.chunk()) => c,
+            _ = wait_cancel(cancel) => return Err((End::Cancelled, parser.usage_so_far())),
         };
+        let fail = |e: WireError, p: &dyn crate::assistant::wire::StreamParser| Err((End::Failed(e), p.usage_so_far()));
         let bytes = match chunk {
-            Err(_) => return Err(End::Failed(WireError::new("timedOut", "the provider stopped sending mid-reply"))),
-            Ok(Err(e)) => return Err(End::Failed(net_error(&e))),
+            Err(_) => return fail(WireError::new("timedOut", "the provider stopped sending mid-reply"), parser.as_ref()),
+            Ok(Err(e)) => return fail(net_error(&e), parser.as_ref()),
             Ok(Ok(None)) => break,
             Ok(Ok(Some(b))) => b,
         };
-        let events = dec.push(&bytes).map_err(|m| End::Failed(WireError::new("badStream", m)))?;
+        received += bytes.len();
+        if received > MAX_REPLY_BYTES {
+            return fail(WireError::new("badStream", format!("the reply passed {MAX_REPLY_BYTES} bytes")), parser.as_ref());
+        }
+        let events = match dec.push(&bytes) {
+            Ok(e) => e,
+            Err(m) => return fail(WireError::new("badStream", m), parser.as_ref()),
+        };
         for ev in events {
-            for p in parser.feed(&ev).map_err(End::Failed)? {
-                let Piece::Text(delta) = p;
-                sink.emit(Event::Text { delta });
+            match parser.feed(&ev) {
+                Ok(pieces) => {
+                    for p in pieces {
+                        let Piece::Text(delta) = p;
+                        sink.emit(Event::Text { delta });
+                    }
+                }
+                Err(e) => return fail(e, parser.as_ref()),
             }
         }
     }
     for ev in dec.finish() {
-        for p in parser.feed(&ev).map_err(End::Failed)? {
-            let Piece::Text(delta) = p;
-            sink.emit(Event::Text { delta });
+        match parser.feed(&ev) {
+            Ok(pieces) => {
+                for p in pieces {
+                    let Piece::Text(delta) = p;
+                    sink.emit(Event::Text { delta });
+                }
+            }
+            Err(e) => return Err((End::Failed(e), parser.usage_so_far())),
         }
     }
-    parser.finish().map_err(End::Failed)
+    let partial = parser.usage_so_far();
+    parser.finish().map_err(|e| (End::Failed(e), partial))
 }
 
 fn done(sink: &dyn Sink, stop: &str, category: Option<String>, detail: Option<String>) {
@@ -355,7 +411,54 @@ async fn run_tool(runner: &dyn ToolRunner, sink: &dyn Sink, call_id: &str, tool:
     }
 }
 
+/// Add what a request cost to the conversation and tell the panel. `usage_seen`
+/// false on a priced model means the cost is not known (a server that never
+/// reported usage), never that it was free.
+fn account(conv: &mut Conversation, cfg: &TurnConfig, sink: &dyn Sink, usage: Usage, usage_seen: bool, model: Option<String>) {
+    // a server-side fallback bills at the model that served the reply
+    let pricing = match model.as_deref() {
+        Some(m) if cfg.format == "anthropic" && m != cfg.ctx.model => {
+            crate::assistant::pricing::pricing(&cfg.format, cfg.ctx.official, cfg.local, m)
+        }
+        _ => cfg.pricing,
+    };
+    let cost = if usage_seen || matches!(pricing, Pricing::Local) { pricing.cost(&usage) } else { None };
+    match cost {
+        Some(c) => conv.spent_usd += c,
+        None => conv.cost_known = false,
+    }
+    println!(
+        "[assistant] usage in {} out {} cacheRead {} cacheWrite {}",
+        usage.input, usage.output, usage.cache_read, usage.cache_write
+    );
+    sink.emit(Event::Usage {
+        input: usage.input,
+        output: usage.output,
+        cache_read: usage.cache_read,
+        cache_write: usage.cache_write,
+        cost_usd: cost,
+        spent_usd: conv.spent_usd,
+        cost_known: conv.cost_known,
+        model,
+    });
+}
+
+/// A provider's error text with the key taken out: some servers echo the
+/// request back, headers included.
+fn scrub(message: &str, key: Option<&str>) -> String {
+    match key {
+        Some(k) if k.len() >= 4 => message.replace(k, "[key]"),
+        _ => message.to_string(),
+    }
+}
+
 /// Run one turn to its end. Every way out emits exactly one `Done`.
+///
+/// App notices are NOT written into the history until a reply is: an Anthropic
+/// `system` message must be followed by the reply, so a notice left behind by a
+/// request that failed, was stopped or was refused would make every later
+/// request a 400. They travel with each request and are committed together with
+/// the reply they preceded.
 pub async fn run_turn(
     conv: &mut Conversation,
     input: TurnInput,
@@ -384,65 +487,66 @@ pub async fn run_turn(
     }
     let mut tools_ran = false;
     let mut tool_calls = 0u32;
+    let mut requests = 0u32;
     let mut continuations = 0u32;
 
     let outcome: (String, Option<String>, Option<String>) = 'turn: loop {
         if conv.cost_known && conv.spent_usd >= cfg.max_usd {
             break 'turn ("spendCap".into(), None, Some(format!("{:.2}", conv.spent_usd)));
         }
+        if requests >= cfg.max_requests {
+            break 'turn ("requestCap".into(), None, Some(cfg.max_requests.to_string()));
+        }
         if is_cancelled(&cancel) {
             conv.notes.push("The user stopped your last turn.".into());
             break 'turn ("cancelled".into(), None, None);
         }
-        // notices go right before the request: an Anthropic system message has
-        // to follow a user turn and be followed by the reply
-        if !conv.notes.is_empty() {
-            let notes = std::mem::take(&mut conv.notes);
-            conv.history.extend(wire.notices(&notes, &model));
-        }
+        // notices go right before the request, and into the history only with
+        // the reply (see above)
+        let notices = wire.notices(&conv.notes, &model);
+        let outgoing: std::borrow::Cow<[Value]> = if notices.is_empty() {
+            std::borrow::Cow::Borrowed(&conv.history[..])
+        } else {
+            let mut v = conv.history.clone();
+            v.extend(notices.iter().cloned());
+            std::borrow::Cow::Owned(v)
+        };
+        requests += 1;
         conv.requests += 1;
         sink.emit(Event::Request { n: conv.requests });
-        let req = wire.request(&conv.history, &cfg.ctx);
+        let req = wire.request(&outgoing, &cfg.ctx);
+        drop(outgoing);
         println!("[assistant] request {} to {} model {}", conv.requests, host_of(&req.url), model);
-        let reply = match one_request(http, wire, &req, sink, &mut cancel).await {
+        let reply = match one_request(http, wire, &req, cfg.idle, sink, &mut cancel).await {
             Ok(r) => r,
-            Err(End::Cancelled) => {
-                conv.notes.push("The user stopped your last reply before it finished, and it was not kept.".into());
-                break 'turn ("cancelled".into(), None, None);
-            }
-            Err(End::Failed(e)) => {
-                println!("[assistant] request {} failed: {}", conv.requests, e.code);
-                sink.emit(Event::Error { code: e.code.clone(), message: e.message.clone() });
-                break 'turn ("error".into(), Some(e.code), None);
+            Err((end, partial)) => {
+                if partial != Usage::default() {
+                    account(conv, cfg, sink, partial, true, None);
+                }
+                match end {
+                    End::Cancelled => {
+                        conv.notes.push("The user stopped your last reply before it finished, and it was not kept.".into());
+                        break 'turn ("cancelled".into(), None, None);
+                    }
+                    End::Failed(e) => {
+                        println!("[assistant] request {} failed: {}", conv.requests, e.code);
+                        let message = scrub(&e.message, cfg.ctx.key.as_deref());
+                        sink.emit(Event::Error { code: e.code.clone(), message });
+                        break 'turn ("error".into(), Some(e.code), None);
+                    }
+                }
             }
         };
-
-        let cost = cfg.pricing.cost(&reply.usage);
-        match cost {
-            Some(c) => conv.spent_usd += c,
-            None => conv.cost_known = false,
-        }
-        let u = reply.usage;
-        println!(
-            "[assistant] usage in {} out {} cacheRead {} cacheWrite {}",
-            u.input, u.output, u.cache_read, u.cache_write
-        );
-        sink.emit(Event::Usage {
-            input: u.input,
-            output: u.output,
-            cache_read: u.cache_read,
-            cache_write: u.cache_write,
-            cost_usd: cost,
-            spent_usd: conv.spent_usd,
-            cost_known: conv.cost_known,
-            model: reply.model.clone(),
-        });
+        account(conv, cfg, sink, reply.usage, reply.usage_seen, reply.model.clone());
 
         if let Stop::Refusal { category, text } = &reply.stop {
             // never appended: a refused reply is discarded, partial or not
             conv.notes.push("Your last reply was declined by the provider's safety system and was not kept.".into());
             break 'turn ("refusal".into(), category.clone(), text.clone());
         }
+        // the reply is kept: the notices it answered are kept with it
+        conv.history.extend(notices);
+        conv.notes.clear();
         conv.history.extend(reply.items.clone());
 
         if reply.stop == Stop::PauseTurn && reply.calls.is_empty() {
@@ -471,28 +575,32 @@ pub async fn run_turn(
                 not_run("not run: your reply was cut off before it finished; call it again")
             } else if is_cancelled(&cancel) {
                 not_run("not run: the user pressed Stop")
-            } else if !cfg.ctx.tools.iter().any(|t| t.name == call.name) {
-                json!({ "ok": false, "error": { "code": "unknownTool", "message": format!("there is no tool {:?}; the tools are the ones you were given", call.name) } })
             } else if tool_calls >= cfg.max_tool_calls {
                 capped = true;
                 not_run(&format!("not run: the limit of {} tool calls in one turn was reached; the user can let you continue", cfg.max_tool_calls))
             } else {
-                match &call.input {
-                    Err(raw) => {
-                        let mut s = raw.clone();
-                        s.truncate(s.char_indices().nth(2000).map(|(i, _)| i).unwrap_or(s.len()));
-                        json!({ "ok": false, "error": { "code": "INVALID_JSON", "message": "the arguments were not a JSON object", "received": s } })
-                    }
-                    Ok(args) => {
-                        tool_calls += 1;
-                        tools_ran = true;
-                        let label = args.get("label").and_then(Value::as_str).map(|l| l.chars().take(120).collect::<String>());
-                        sink.emit(Event::ToolStart { call_id: call.id.clone(), name: call.name.clone(), label });
-                        let r = run_tool(runner, sink, &call.id, dotted(&call.name), args.clone(), &mut cancel).await;
-                        let ok = r.get("ok").and_then(Value::as_bool) == Some(true);
-                        let code = r.pointer("/error/code").and_then(Value::as_str).map(str::to_string);
-                        sink.emit(Event::ToolEnd { call_id: call.id.clone(), ok, code });
-                        r
+                // every call counts toward the cap, a refused one too: a model
+                // stuck on an invented tool name or bad JSON must still stop
+                tool_calls += 1;
+                if !cfg.ctx.tools.iter().any(|t| t.name == call.name) {
+                    json!({ "ok": false, "error": { "code": "unknownTool", "message": format!("there is no tool {:?}; the tools are the ones you were given", call.name) } })
+                } else {
+                    match &call.input {
+                        Err(raw) => {
+                            let mut s = raw.clone();
+                            s.truncate(s.char_indices().nth(2000).map(|(i, _)| i).unwrap_or(s.len()));
+                            json!({ "ok": false, "error": { "code": "INVALID_JSON", "message": "the arguments were not a JSON object", "received": s } })
+                        }
+                        Ok(args) => {
+                            tools_ran = true;
+                            let label = args.get("label").and_then(Value::as_str).map(|l| l.chars().take(120).collect::<String>());
+                            sink.emit(Event::ToolStart { call_id: call.id.clone(), name: call.name.clone(), label });
+                            let r = run_tool(runner, sink, &call.id, dotted(&call.name), args.clone(), &mut cancel).await;
+                            let ok = r.get("ok").and_then(Value::as_bool) == Some(true);
+                            let code = r.pointer("/error/code").and_then(Value::as_str).map(str::to_string);
+                            sink.emit(Event::ToolEnd { call_id: call.id.clone(), ok, code });
+                            r
+                        }
                     }
                 }
             };
