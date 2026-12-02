@@ -502,10 +502,62 @@ struct AppRunner {
     app: AppHandle,
 }
 
+/// EVALS ONLY: with `SINDRI_ASSISTANT_CALLS=<file>` set, every tool call and
+/// its answer is appended to that file in the broker-log shape the AI-control
+/// checker reads (`{at, tool, client, params, seconds, reply}`), so an in-app
+/// run can be graded like an MCP one. It holds document content (parameter
+/// names, values), which is why it is opt-in by environment and off otherwise.
+/// Never a key: no tool call carries one.
+const CALLS_ENV: &str = "SINDRI_ASSISTANT_CALLS";
+
 impl ToolRunner for AppRunner {
     fn call(&self, tool: String, params: Value) -> BoxFuture<'_, Value> {
-        Box::pin(async move { crate::agent_ipc::dispatch(&self.app, Some(CLIENT.to_string()), tool, params).await })
+        Box::pin(async move {
+            let log = std::env::var_os(CALLS_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
+            let started = std::time::SystemTime::now();
+            let logged = log.as_ref().map(|_| (tool.clone(), params.clone()));
+            let reply = crate::agent_ipc::dispatch(&self.app, Some(CLIENT.to_string()), tool, params).await;
+            if let (Some(path), Some((tool, params))) = (log, logged) {
+                let line = json!({
+                    "at": iso_utc(started),
+                    "tool": tool,
+                    "client": CLIENT,
+                    "params": params,
+                    "seconds": started.elapsed().map(|d| d.as_secs_f64()).unwrap_or(0.0),
+                    "reply": reply,
+                });
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                    let _ = writeln!(f, "{line}");
+                }
+            }
+            reply
+        })
     }
+}
+
+/// `2026-12-02T17:35:42.735Z` for a system time (UTC), without a date crate.
+pub fn iso_utc(t: std::time::SystemTime) -> String {
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs() as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // civil-from-days (Howard Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        d.subsec_millis()
+    )
 }
 
 struct AppSink {
@@ -601,6 +653,14 @@ mod tests {
         assert!(!v.contains("sk-ant"));
         assert!(v.contains("\"official\":true"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iso_times_for_the_eval_log() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(iso_utc(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso_utc(UNIX_EPOCH + Duration::from_millis(1_796_232_942_735)), "2026-12-02T17:35:42.735Z");
+        assert_eq!(iso_utc(UNIX_EPOCH + Duration::from_secs(951_782_400)), "2000-02-29T00:00:00.000Z");
     }
 
     #[test]
