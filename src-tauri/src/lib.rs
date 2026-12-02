@@ -12,6 +12,7 @@ mod close_guard;
 pub mod container;
 mod printer;
 mod sidecar;
+mod orca_opc;
 mod slicer;
 mod spacemouse;
 mod tinkeratlas;

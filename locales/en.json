@@ -1585,6 +1585,7 @@
     },
     "openedNoPreset": "Opened in OrcaSlicer — pick your U1 printer, slice, then Upload & Print.",
     "openedWithPreset": "Opened in OrcaSlicer on your U1 preset — slice, then Upload & Print.",
+    "presetPartial": "Your printer preset is set, but {reason}.",
     "sent": "Sent {name} — printing",
     "showCamera": "Show camera",
     "status": {

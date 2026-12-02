@@ -432,6 +432,16 @@ This file starts on 2026-08-03. For anything before that, see the
   curved surfaces meet at a tangent, the kernel can leave an edge a few hundredths of a
   micron long, and the export had a hole that size, which PrusaSlicer reports as
   non-manifold. Those edges are now closed up.
+- **"Open in OrcaSlicer" lands on your U1 preset again with OrcaSlicer 2.5.** Orca 2.5
+  keeps its printer, process and filament presets in one packed file per brand instead
+  of the folders of files earlier versions used, so I could no longer find the
+  Snapmaker preset your own printer preset is based on. Orca then opened the file on a
+  throwaway printer named after it, with settings it refused to slice. I now read
+  those files too, and keep reading the old folders for Orca 2.4 and earlier. The
+  project also opens on your printer's own plate (the Textured PEI Plate on the U1)
+  instead of Orca's Cool Plate, and a filament from Orca's shared library now gets
+  that library's bed temperatures rather than another brand's. When a process or
+  filament can't be matched, you are told which one and that Orca will open it blank.
 
 ### App
 

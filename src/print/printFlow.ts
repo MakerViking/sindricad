@@ -42,9 +42,13 @@ export async function openInOrca(store: DocumentStore, geometry: GeometryBackend
   // still carries the colors, but Orca won't bind the printer preset.
   let settings: Record<string, unknown> | undefined;
   try {
-    settings = await invoke<Record<string, unknown>>("slicer_project_settings", {
+    const bound = await invoke<{ settings: Record<string, unknown>; notes: string[] }>("slicer_project_settings", {
       filamentCount: store.colorPalette.length,
     });
+    settings = bound.settings;
+    // The printer bound but a process or filament did not: Orca would open
+    // with a blank one, so say which and why rather than let it look normal.
+    if (bound.notes.length) toast(t("print.presetPartial", { reason: bound.notes.join("; ") }), { kind: "warning" });
   } catch (e) {
     // Loud, not console-only: the fallback is exactly the state where Orca
     // invents a throwaway printer named after the file, and a user who cannot
