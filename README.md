@@ -129,7 +129,7 @@ Shift+middle-drag orbits". Option/Alt + left-drag follows whichever you pick.
 
 ## Tutorials
 
-Eight short clips, each under a minute, covering the tools you need to make a
+Twelve short clips, each a minute or so, covering the tools you need to make a
 real part. Nothing is sped up and nothing is faked: they are recordings of the
 app doing the work.
 
@@ -145,6 +145,10 @@ app doing the work.
 | [Press pull](https://www.youtube.com/watch?v=N0i97IjU1Xg&list=PLS7xEtXRFd1A) | Move a face directly, with no sketch involved |
 | [Combine](https://www.youtube.com/watch?v=Ssc8MbJ3zjE&list=PLS7xEtXRFd1A) | Join two bodies, cut one from the other, or keep the overlap |
 | [Revolve](https://www.youtube.com/watch?v=8hgK_BzNE_M&list=PLS7xEtXRFd1A) | Spin a flat profile around an axis into a round solid |
+| [Surface textures](https://www.youtube.com/watch?v=LCZrG574cHM&list=PLS7xEtXRFd1A) | Put a printable knurl, hex or voronoi pattern on a face |
+| [Extrude panel](https://www.youtube.com/watch?v=I5DqoTmHvVw&list=PLS7xEtXRFd1A) | Type exact values, extrude both ways, or stop at a face |
+| [Threads](https://www.youtube.com/watch?v=7jBYxbvMhQU&list=PLS7xEtXRFd1A) | Click a round face and get a real thread, shown on an M6 nut and bolt |
+| [Canvas](https://www.youtube.com/watch?v=oO551VGACLk&list=PLS7xEtXRFd1A) | Put a picture on a plane, scale it to true size, trace over it |
 
 ## Sketching
 
