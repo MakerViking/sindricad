@@ -136,7 +136,8 @@ pub struct AgentIpc {
 /// the same door (`dispatch`) and must not depend on a socket it never uses.
 pub struct Broker {
     seq: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    /// seq -> (who asked, where the answer goes)
+    pending: Mutex<HashMap<u64, (Option<String>, oneshot::Sender<Value>)>>,
 }
 
 impl Broker {
@@ -329,10 +330,47 @@ fn clean_client(raw: Option<&str>) -> Option<String> {
     // The in-app assistant's name is reserved: an MCP client calling itself
     // that would share the assistant's session, and with it the user's
     // "Allow for this session" grant to the assistant.
-    if name.eq_ignore_ascii_case(crate::assistant::CLIENT) {
+    // Compared after folding look-alike letters (Cyrillic "А", fullwidth "Ａ"),
+    // so "Аssistant" cannot pass for it on a chip either.
+    if skeleton(name) == crate::assistant::CLIENT.to_ascii_lowercase() {
         return Some(format!("{name} (MCP)"));
     }
     Some(name.to_string())
+}
+
+/// A name folded for look-alike comparison: lowercase ASCII where a letter
+/// has a common Cyrillic, Greek or fullwidth double. Not a full Unicode
+/// confusables table, just the doubles of the Latin letters that matter.
+fn skeleton(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let c = match c {
+                // fullwidth ASCII
+                '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+                _ => c,
+            };
+            match c {
+                'А' | 'а' | 'Α' | 'α' => 'a',
+                'В' | 'в' | 'Β' | 'β' => 'b',
+                'С' | 'с' | 'Ϲ' | 'ϲ' => 'c',
+                'Е' | 'е' | 'Ε' | 'ε' => 'e',
+                'Н' | 'н' | 'Η' => 'h',
+                'І' | 'і' | 'Ι' | 'ι' | 'Ӏ' | 'ӏ' | 'ı' => 'i',
+                'Ј' | 'ј' => 'j',
+                'К' | 'к' | 'Κ' | 'κ' => 'k',
+                'М' | 'м' | 'Μ' => 'm',
+                'Ν' | 'ν' => 'n',
+                'О' | 'о' | 'Ο' | 'ο' => 'o',
+                'Р' | 'р' | 'Ρ' | 'ρ' => 'p',
+                'Ѕ' | 'ѕ' => 's',
+                'Т' | 'т' | 'Τ' | 'τ' => 't',
+                'Х' | 'х' | 'Χ' | 'χ' => 'x',
+                'У' | 'у' | 'Υ' | 'γ' => 'y',
+                _ => c.to_ascii_lowercase(),
+            }
+        })
+        .filter(|c| !c.is_whitespace())
+        .collect()
 }
 
 /// The second wall: a write tool while agent edits are off gets this refusal,
@@ -382,14 +420,10 @@ pub fn agent_stop(app: AppHandle) -> Result<(), String> {
     // are answered below, so a turn waiting on one sees "stopped" and ends.
     crate::assistant::cancel_all(&app);
 
-    // Every request still waiting on the webview is answered "stopped", so no
-    // client hangs on a Stop and nothing parked finishes after it.
+    // Every MCP request still waiting on the webview is answered "stopped", so
+    // no client hangs on a Stop and nothing parked finishes after it.
     if let Some(broker) = app.try_state::<Broker>() {
-        let parked: Vec<oneshot::Sender<Value>> = {
-            let mut map = broker.pending.lock().unwrap_or_else(|e| e.into_inner());
-            map.drain().map(|(_, tx)| tx).collect()
-        };
-        for tx in parked {
+        for tx in broker.drain_for_stop() {
             // A dropped receiver means that request already timed out; nothing to tell.
             let _ = tx.send(err("stopped", "the user stopped agent access"));
         }
@@ -490,8 +524,24 @@ fn append_audit(dir: &Path, record: &Value) -> Result<(), String> {
 }
 
 impl Broker {
+    /// Take every parked request a Stop answers "stopped": all but the in-app
+    /// assistant's. Its loop is stopped already (assistant::cancel_all), and
+    /// the call it has in flight (a doc_apply mid-commit) must come back with
+    /// what REALLY happened: the webview's stop takes a landed batch back and
+    /// says so. Answered "stopped" here, a change that committed would read as
+    /// failed, and the model would make it twice.
+    fn drain_for_stop(&self) -> Vec<oneshot::Sender<Value>> {
+        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mcp: Vec<u64> = map
+            .iter()
+            .filter(|(_, (client, _))| client.as_deref() != Some(crate::assistant::CLIENT))
+            .map(|(seq, _)| *seq)
+            .collect();
+        mcp.into_iter().filter_map(|seq| map.remove(&seq).map(|(_, tx)| tx)).collect()
+    }
+
     /// Park a slot for one in-flight request and return its key + receiver.
-    fn park(&self) -> (u64, oneshot::Receiver<Value>) {
+    fn park(&self, client: Option<String>) -> (u64, oneshot::Receiver<Value>) {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         // A poisoned lock here means a previous holder panicked while holding it.
@@ -499,7 +549,7 @@ impl Broker {
         // so there is no torn invariant to protect, and panicking every
         // subsequent request would turn one bad frame into a dead bridge.
         let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(seq, tx);
+        map.insert(seq, (client, tx));
         (seq, rx)
     }
 
@@ -516,7 +566,7 @@ impl Broker {
 pub fn agent_result(state: tauri::State<'_, Broker>, seq: u64, payload: Value) {
     let tx = {
         let mut map = state.pending.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&seq)
+        map.remove(&seq).map(|(_, tx)| tx)
     };
     // A missing entry is normal, not an error: the request timed out, or its
     // connection dropped, and the slot was already abandoned. Saying nothing is
@@ -547,7 +597,7 @@ pub(crate) async fn dispatch(app: &AppHandle, client: Option<String>, tool: Stri
     if let Some(refusal) = write_wall(&tool, writes) {
         return refusal;
     }
-    let (seq, rx) = state.park();
+    let (seq, rx) = state.park(client.clone());
 
     if app.emit(REQUEST_EVENT, RequestEvent { seq, tool, params, writes, client }).is_err() {
         state.abandon(seq);
@@ -1243,10 +1293,32 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_answers_mcp_requests_and_leaves_the_assistants_in_flight_call_alone() {
+        let b = Broker::new();
+        let (_, mut mcp_rx) = b.park(Some("Claude Code".into()));
+        let (_, mut anon_rx) = b.park(None);
+        let (seq, mut assistant_rx) = b.park(Some(crate::assistant::CLIENT.into()));
+        for tx in b.drain_for_stop() {
+            let _ = tx.send(err("stopped", "x"));
+        }
+        assert!(mcp_rx.try_recv().is_ok());
+        assert!(anon_rx.try_recv().is_ok());
+        assert!(assistant_rx.try_recv().is_err(), "still waiting for the webview's real answer");
+        // ... which still arrives
+        let tx = b.pending.lock().unwrap().remove(&seq).map(|(_, tx)| tx).unwrap();
+        tx.send(json!({"ok": true})).unwrap();
+        assert_eq!(assistant_rx.try_recv().unwrap(), json!({"ok": true}));
+    }
+
+    #[test]
     fn an_mcp_client_cannot_take_the_assistants_name() {
         assert_eq!(clean_client(Some("Assistant")).as_deref(), Some("Assistant (MCP)"));
         assert_eq!(clean_client(Some(" assistant ")).as_deref(), Some("assistant (MCP)"));
         assert_eq!(clean_client(Some("Assistant 2")).as_deref(), Some("Assistant 2"));
+        // look-alike letters do not get round it
+        assert_eq!(clean_client(Some("\u{0410}ssistant")).as_deref(), Some("\u{0410}ssistant (MCP)"));
+        assert_eq!(clean_client(Some("\u{FF21}ssist\u{0430}nt")).as_deref(), Some("\u{FF21}ssist\u{0430}nt (MCP)"));
+        assert_eq!(clean_client(Some("Claude Code")).as_deref(), Some("Claude Code"));
     }
 
     #[test]
