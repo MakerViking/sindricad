@@ -1154,6 +1154,6 @@ describe("a build that does not offer agent edits (AGENT_WRITES_AVAILABLE false)
 
   it("the shipped flag is what main.ts hands the bridge and the Settings dialog", async () => {
     const { AGENT_WRITES_AVAILABLE } = await import("./bridge");
-    expect(AGENT_WRITES_AVAILABLE, "decision 15: no agent edits in a public beta before the W2 bar").toBe(false);
+    expect(AGENT_WRITES_AVAILABLE, "decision 15: the W2 bar held, so this build offers agent edits (the Settings switch still starts off)").toBe(true);
   });
 });

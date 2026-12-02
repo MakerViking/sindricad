@@ -20,12 +20,18 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### AI
 
-- **An AI agent can read the document you have open.** SindriCAD now installs `sindri-mcp`,
-  a read-only MCP server: point Claude Code or any MCP client at it
-  (`claude mcp add sindricad -- sindri-mcp`, with the full path on macOS and Windows) and it
-  can list the features and bodies, measure exact volume and area, and find faces and edges,
-  but it cannot change anything. Names that came from a file arrive marked as untrusted. On
-  Windows only your own user account can open the connection.
+- **An AI agent can read and edit the document you have open.** SindriCAD now installs
+  `sindri-mcp`, an MCP server: point Claude Code, Codex, OpenCode or any MCP client at it
+  (`claude mcp add sindricad -- sindri-mcp`, with the full path on macOS and Windows). It
+  can list the features and bodies, measure exact volume and area, and find faces and
+  edges. Turn on Settings > "Let AI agents edit documents" (off until you do) and it can
+  also build: parameters, sketches with constraints, sketches on a face, extrudes,
+  revolves, fillets and the rest of the timeline. Each edit is one undo step with the
+  agent's name on it. Deleting or changing your own work, saving and exporting always
+  wait for you to click Allow. While you have a tool open, the agent waits. Stop on the
+  connected chip cuts it off and turns editing off again. Names that came from a file
+  arrive marked as untrusted. On Windows only your own user account can open the
+  connection. How to set it up: docs/AGENT.md.
 - **A locked-down machine can switch agent access off.** Start SindriCAD with
   `SINDRI_AGENT=off` and it opens no connection for agents at all, so nothing can read
   or change your document through `sindri-mcp`. Settings says so.

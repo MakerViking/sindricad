@@ -434,11 +434,11 @@ export const writeRefusal = (deps: BridgeDeps, writes: boolean): ToolResult | nu
 /**
  * Whether this build offers agent edits at all: the Settings switch "Let AI
  * agents edit documents" is shown, and the write tools are listed to MCP
- * clients, only when it does. False until the W2 bar holds (decision 15: no
- * agent edits visible in a public beta before then); with it false the switch
- * cannot be turned on, so Rust refuses every write tool by name.
+ * clients, only when it does. True since the W2 bar held (decision 15, met
+ * 2026-12-02: 25 cold runs plus a real-shell check). The Settings switch still
+ * starts OFF, and with it off Rust refuses every write tool by name.
  */
-export const AGENT_WRITES_AVAILABLE = false;
+export const AGENT_WRITES_AVAILABLE = true;
 
 // --- dispatch -----------------------------------------------------------------
 
