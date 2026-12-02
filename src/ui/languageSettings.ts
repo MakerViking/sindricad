@@ -11,6 +11,7 @@ import { pushModal, popModal } from "./choice";
 import { LOCALES, clearStoredLocale, detectLocale, getLocale, hasStoredLocale, setLocale, setText, t, asLocale, type LocaleCode } from "../i18n";
 import { esc } from "./escape";
 import { getKeepSketchVisibleAfterExtrude, setKeepSketchVisibleAfterExtrude } from "../features/extrudeTool";
+import { tauriAssistantApi } from "../assistant/client";
 
 const isTauri = () => "__TAURI_INTERNALS__" in window;
 
@@ -24,6 +25,9 @@ export interface LanguageSettingsDeps {
   /** The user switched agent edits on or off (after Rust stored it): when
    *  off, what agents are waiting on lapses. */
   onAgentWrites?: (on: boolean) => void;
+  /** Labs: the in-app assistant (desktop app only). Rust owns the setting
+   *  (src-tauri/src/assistant); `onChange` hears it after it is stored. */
+  assistantLabs?: { onChange: (on: boolean) => void };
 }
 
 export function openLanguageSettings(deps: LanguageSettingsDeps): void {
@@ -56,6 +60,12 @@ export function openLanguageSettings(deps: LanguageSettingsDeps): void {
         `<input type="checkbox" class="settings-agent-writes" disabled></label>` +
         `<div class="settings-note settings-agent-note"></div>`
       : "") +
+    (deps.assistantLabs && isTauri()
+      ? `<div class="settings-section" data-i18n="settings.labs.title">${esc(t("settings.labs.title"))}</div>` +
+        `<label class="settings-row settings-labs-row"><span data-i18n="settings.labs.assistant">${esc(t("settings.labs.assistant"))}</span>` +
+        `<input type="checkbox" class="settings-labs-assistant" disabled></label>` +
+        `<div class="settings-note settings-labs-note"></div>`
+      : "") +
     `<div class="choice-row"><button class="choice-btn settings-restart" hidden><span></span></button>` +
     `<button class="choice-btn settings-close"><span></span></button></div>`;
   backdrop.appendChild(card);
@@ -71,6 +81,8 @@ export function openLanguageSettings(deps: LanguageSettingsDeps): void {
   keepSketchVisible.addEventListener("change", () => setKeepSketchVisibleAfterExtrude(keepSketchVisible.checked));
   const agentWrites = card.querySelector(".settings-agent-writes") as HTMLInputElement | null;
   if (agentWrites) wireAgentWrites(agentWrites, card.querySelector(".settings-agent-note") as HTMLElement, deps.onAgentWrites);
+  const labs = card.querySelector(".settings-labs-assistant") as HTMLInputElement | null;
+  if (labs && deps.assistantLabs) wireAssistantLabs(labs, card.querySelector(".settings-labs-note") as HTMLElement, deps.assistantLabs.onChange);
 
   const refresh = () => {
     const changed = getLocale() !== startedOn;
@@ -155,6 +167,30 @@ function wireAgentWrites(box: HTMLInputElement, note: HTMLElement, changed?: (on
       console.warn("agent setting not saved:", e);
       box.checked = !on;
       setText(note, "settings.agent.saveFailed");
+    }
+  });
+}
+
+/** Labs > "AI assistant" (off by default). Shows what Rust holds; a save that
+ *  fails puts the box back and says so. */
+function wireAssistantLabs(box: HTMLInputElement, note: HTMLElement, changed: (on: boolean) => void): void {
+  setText(note, "settings.labs.note");
+  void (async () => {
+    const v = await tauriAssistantApi.get();
+    box.checked = v.settings.enabled;
+    box.disabled = false;
+  })().catch((e) => console.warn("assistant setting unavailable:", e));
+  box.addEventListener("change", async () => {
+    const on = box.checked;
+    try {
+      const v = await tauriAssistantApi.get();
+      await tauriAssistantApi.set({ ...v.settings, enabled: on });
+      setText(note, "settings.labs.note");
+      changed(on);
+    } catch (e) {
+      console.warn("assistant setting not saved:", e);
+      box.checked = !on;
+      setText(note, "settings.labs.saveFailed");
     }
   });
 }

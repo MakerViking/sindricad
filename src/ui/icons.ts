@@ -210,6 +210,10 @@ const PATHS = {
   // perspective, a hill and a sun inside it, so it reads as "image on a plane"
   canvas: `<path d="M2.5 15.5l4.5-10h14.5l-4.5 10z"/><path d="M5.6 13.6l3.4-3.6 2.6 2.4 2-1.6 2.5 2.8"/><circle cx="15.4" cy="8.1" r="1.2" fill="currentColor"/>`,
   heart: `<path d="M12 20.2l-7.1-7.3a4.6 4.6 0 0 1 6.5-6.5l.6.6.6-.6a4.6 4.6 0 0 1 6.5 6.5z"/>`,
+  // The in-app assistant (Labs): a speech bubble with a spark in it.
+  assistant: `<path d="M4 5.5h16v10.5h-8.5l-4.5 3.5v-3.5h-3z"/><path d="M12 7.8v5.4M9.3 10.5h5.4"/>`,
+  // A plain plus: start something new (a new conversation).
+  plus: `<path d="M12 5v14M5 12h14"/>`,
 };
 
 /**

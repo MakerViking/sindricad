@@ -1759,7 +1759,13 @@
       "title": "3D Mouse Settings",
       "zoom": "Zoom"
     },
-    "title": "Settings"
+    "title": "Settings",
+    "labs": {
+      "title": "Labs",
+      "assistant": "AI assistant",
+      "note": "A chat panel that can read and edit your model, using an AI provider you choose with your own key, or a model running on your network. Experimental.",
+      "saveFailed": "Could not save this setting, so it is unchanged."
+    }
   },
   "shortcut": {
     "context": {
@@ -2679,5 +2685,171 @@
     "showOnStartup": "Show this screen on startup",
     "signIn": "Sign in with TinkerAtlas",
     "unreachable": "I can't reach TinkerAtlas. You may be offline, or the service is down."
+  },
+  "assistant": {
+    "title": "Assistant",
+    "labs": "Labs",
+    "menuItem": "Assistant",
+    "new": "New conversation",
+    "send": "Send",
+    "stop": "Stop",
+    "continue": "Continue",
+    "retry": "Try again",
+    "waiting": "Thinking…",
+    "retrying": "The provider is busy. Trying again in {seconds} s.",
+    "raiseCap": "Raise the cap to ${cap} and continue",
+    "undoTurn": {
+      "one": "Undo this turn ({count} step)",
+      "other": "Undo this turn ({count} steps)"
+    },
+    "undoneTurn": "Undone",
+    "undoTurnGone": "The document changed after this turn, so it cannot be undone from here. Use Edit > Undo.",
+    "writesOff": "I can read your model but not change it: turn on \"Let AI agents edit documents\" in Settings to let me edit.",
+    "writesUnavailable": "This version lets me read your model but not change it.",
+    "input": {
+      "label": "Message to the assistant",
+      "placeholder": "Ask about the model, or ask for a change (Enter sends, Shift+Enter for a new line)"
+    },
+    "meta": {
+      "none": "No provider set up yet",
+      "line": "{model} at {where} · {cost}",
+      "local": "{host} (on your network)",
+      "free": "free (runs on your network)",
+      "noPrice": "no price known for this model, so the spend cap cannot apply",
+      "cost": "${cost} so far (estimate, list prices of {date})"
+    },
+    "setup": {
+      "open": "Provider and key",
+      "provider": "Provider",
+      "url": "Address",
+      "model": "Model",
+      "modelPlaceholder": "Type or pick the model id",
+      "effort": {
+        "label": "Effort",
+        "default": "Provider default",
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High"
+      },
+      "maxToolCalls": "Tool calls per turn, at most",
+      "maxUsd": "Spend cap per conversation (USD)",
+      "maxOutput": "Output tokens per reply, at most",
+      "save": "Save",
+      "saved": "Saved.",
+      "done": "Back to the conversation"
+    },
+    "setupError": {
+      "noModel": "Pick a model: there is no default.",
+      "badUrl": "That address does not work here. Use the provider's https address, and put the key in the key field.",
+      "insecureUrl": "Use https for a provider outside your network.",
+      "badFormat": "That provider type is not known.",
+      "badEffort": "That effort level is not known.",
+      "saveFailed": "The settings could not be saved."
+    },
+    "preset": {
+      "anthropic": "Anthropic",
+      "openai": "OpenAI (Responses API)",
+      "openaiChat": "OpenAI (Chat Completions)",
+      "openrouter": "OpenRouter",
+      "ollama": "Ollama (on this computer)",
+      "lmstudio": "LM Studio (on this computer)",
+      "llamacpp": "llama.cpp server (on this computer)",
+      "customChat": "Other, Chat Completions format",
+      "customResponses": "Other, Responses API format"
+    },
+    "key": {
+      "title": "API key for {host}",
+      "label": "API key",
+      "save": "Save key",
+      "clear": "Remove key",
+      "none": "No key stored. It goes into your system keychain, never into a file or the app's pages.",
+      "optional": "A server on your network usually needs no key.",
+      "storedKeychain": "A key is stored in your system keychain.",
+      "storedFile": "A key is stored in a file only you can read.",
+      "noKeychain": "No system keychain answered on this computer, so I cannot store the key there. I can keep it in a file that only your user account can read. Any program you run can read that file too.",
+      "useFile": "Keep keys in a file instead",
+      "fileWarning": "Keys are kept in a file only your user account can read. Any program running as you can read it."
+    },
+    "keyError": {
+      "keyStoreFailed": "The key store did not work: {message}",
+      "badKey": "That does not look like an API key.",
+      "noProvider": "Save a provider first."
+    },
+    "consent": {
+      "title": "Before I send anything to {host}",
+      "titleLocal": "Before I send anything to {host}",
+      "what": "What leaves this computer: your messages, the feature list with parameter names and values, body and feature names, and the measurements and face or edge fingerprints I ask for.",
+      "not": "Not your meshes, not the solid geometry, and not your files.",
+      "local": "This address is on your network, so it all stays on your network.",
+      "allow": "Allow sending to {host}",
+      "notNow": "Not now",
+      "listTitle": "Hosts you allowed",
+      "forget": "Forget"
+    },
+    "tool": {
+      "ok": "done",
+      "failed": "failed",
+      "applyLabel": "Changed the model: {label}",
+      "doc_apply": "Changed the model",
+      "doc_read": "Read the document",
+      "build_status": "Checked the build",
+      "geom_query": "Looked up faces and edges",
+      "geom_measure": "Measured",
+      "sketch_read": "Read a sketch",
+      "sindri_schema": "Read how editing works",
+      "view_show": "Showed you something in the view",
+      "doc_undo": "Undid a step",
+      "doc_redo": "Redid a step",
+      "doc_save": "Saved the document",
+      "doc_export": "Exported"
+    },
+    "code": {
+      "approvalDenied": "you declined",
+      "approvalExpired": "the request lapsed",
+      "writesDisabled": "edits are off",
+      "userBusy": "you were busy in a tool",
+      "stopped": "stopped",
+      "notRun": "not run",
+      "INVALID_JSON": "malformed request",
+      "unknownTool": "no such tool",
+      "nothingToDo": "nothing to change",
+      "limitExceeded": "too many at once"
+    },
+    "approval": {
+      "allowed": "You allowed this.",
+      "denied": "You declined this.",
+      "lapsed": "No longer asked."
+    },
+    "done": {
+      "cancelled": "Stopped.",
+      "maxTokens": "My reply hit the output limit.",
+      "toolCap": "I used the {count} tool calls one turn may use.",
+      "spendCap": "This conversation has cost about ${cost}, which reaches the cap of ${cap}.",
+      "refusal": "The provider declined this request.",
+      "refusalWhy": "The provider declined this request ({category}).",
+      "error": "That reply did not come through.",
+      "other": "The reply ended early ({reason})."
+    },
+    "error": {
+      "generic": "Something went wrong: {message}",
+      "internal": "The assistant is not available: {message}",
+      "disabled": "The assistant is off. Turn it on in Settings > Labs.",
+      "noKey": "Add an API key for this provider first.",
+      "noKeychain": "No system keychain answered. Open Provider and key to keep the key in a file instead.",
+      "busy": "A reply is still running.",
+      "tooLong": "That message is too long.",
+      "keyRefused": "The provider refused the key. Check it in Provider and key.",
+      "rateLimited": "The provider says too many requests right now. Wait a moment and try again.",
+      "overloaded": "The provider is overloaded right now. Try again in a moment.",
+      "network": "I could not reach the provider. Check the address and your connection.",
+      "timedOut": "The provider did not answer in time.",
+      "notFound": "The provider does not know that address or model. Check both in Provider and key.",
+      "badRequest": "The provider refused the request: {message}",
+      "providerError": "The provider reported an error: {message}",
+      "incomplete": "The reply was cut off before it finished.",
+      "badStream": "The provider sent something I could not read.",
+      "tooLarge": "The conversation is too large for this provider. Start a new conversation.",
+      "bridgeUnavailable": "The app's tool bridge did not answer."
+    }
   }
 }

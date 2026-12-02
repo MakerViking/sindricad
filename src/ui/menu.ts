@@ -11,6 +11,7 @@ export interface MenuItem {
   separator?: boolean;
   disabled?: () => boolean;
   checked?: () => boolean; // shows a check mark when true (re-evaluated each time the menu opens)
+  hidden?: () => boolean; // left out of the popup while true (a Labs feature that is off)
 }
 
 export interface MenuDef {
@@ -95,6 +96,7 @@ export class Menubar {
     el.dataset.dynDisabled = item.disabled ? "1" : "";
     (el as any)._isDisabled = item.disabled;
     (el as any)._isChecked = item.checked;
+    (el as any)._isHidden = item.hidden;
     (el as any)._checkEl = check;
     return el;
   }
@@ -104,6 +106,8 @@ export class Menubar {
     popup.querySelectorAll<HTMLButtonElement>(".menu-item").forEach((el) => {
       const fn = (el as any)._isDisabled as (() => boolean) | undefined;
       el.toggleAttribute("disabled", !!fn?.());
+      const hid = (el as any)._isHidden as (() => boolean) | undefined;
+      if (hid) el.style.display = hid() ? "none" : "";
       const chk = (el as any)._isChecked as (() => boolean) | undefined;
       if (chk) {
         const checkEl = (el as any)._checkEl as HTMLElement;

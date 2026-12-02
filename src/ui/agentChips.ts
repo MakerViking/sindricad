@@ -24,6 +24,9 @@ export interface AgentChipsDeps {
   stop: () => Promise<void>;
   /** Shown after Stop, and when it fails. */
   notify: (message: string, kind: "info" | "error") => void;
+  /** A client whose chips another surface shows right now: the in-app
+   *  assistant's panel, while it is open, shows its own approvals inline. */
+  shownElsewhere?: (client: string) => boolean;
 }
 
 export class AgentChips {
@@ -41,9 +44,10 @@ export class AgentChips {
 
   render(): void {
     this.el.innerHTML = "";
+    const elsewhere = this.deps.shownElsewhere ?? (() => false);
     const active = this.deps.sessions.active(CONNECTED_MS);
-    for (const s of active) this.el.appendChild(this.connected(s.client, s.writes));
-    for (const p of this.deps.approvals.pending()) this.el.appendChild(this.approval(p));
+    for (const s of active) if (!elsewhere(s.client)) this.el.appendChild(this.connected(s.client, s.writes));
+    for (const p of this.deps.approvals.pending()) if (!elsewhere(p.client)) this.el.appendChild(this.approval(p));
     this.el.hidden = !this.el.children.length;
     // "connected" lapses with time, not with an event: look again when the
     // oldest one would

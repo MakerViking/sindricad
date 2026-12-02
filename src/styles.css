@@ -4268,3 +4268,98 @@ button.finish:hover {
 .bug-report-card .bug-key[hidden] {
   display: none;
 }
+
+/* ---- The in-app assistant (Labs, src/assistant/panel.ts) ----
+   Docked right under the ribbon like the other tool panels, but taller (a
+   conversation) and one layer BELOW them: a tool's own panel opens over it,
+   and while a tool is open the assistant's edits are refused anyway. */
+.assistant-panel {
+  z-index: 49;
+  top: 60px;
+  right: 16px;
+  width: 360px;
+  max-width: calc(100vw - 24px);
+  height: calc(100vh - 140px);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+.assistant-panel[hidden] { display: none; }
+.assistant-head { display: flex; align-items: center; gap: var(--s-2); }
+.assistant-head .tool-panel-title { margin: 0; }
+.assistant-mark { display: inline-flex; width: 18px; height: 18px; color: var(--accent); }
+.assistant-mark svg, .assistant-icon svg { width: 100%; height: 100%; }
+.assistant-labs {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+  border: 1px solid var(--accent-tint-2);
+  border-radius: var(--r-pill);
+  padding: 0 6px;
+}
+.assistant-actions { margin-left: auto; display: inline-flex; gap: var(--s-1); }
+.assistant-icon {
+  width: 24px;
+  height: 24px;
+  padding: 3px;
+  color: var(--text-dim);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+.assistant-icon:hover { color: var(--text); background: var(--raised); }
+.assistant-meta { color: var(--text-dim); font-size: 11px; overflow-wrap: anywhere; }
+.assistant-note { color: var(--text-dim); font-style: italic; }
+.assistant-writes-note { color: var(--warn); font-style: normal; }
+.assistant-body { flex: 1; min-height: 0; overflow-y: auto; }
+.assistant-log { display: flex; flex-direction: column; gap: var(--s-2); }
+.assistant-user {
+  align-self: flex-end;
+  max-width: 85%;
+  background: var(--raised);
+  border-radius: var(--r-md);
+  padding: var(--s-2) var(--s-3);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.assistant-turn { display: flex; flex-direction: column; gap: var(--s-1); }
+.assistant-reply { overflow-wrap: anywhere; }
+.assistant-reply p { margin: 0 0 var(--s-2); }
+.assistant-reply ul, .assistant-reply ol { margin: 0 0 var(--s-2); padding-left: 18px; }
+.assistant-reply code { font-family: var(--font-mono); background: var(--panel); border-radius: 3px; padding: 0 3px; }
+.assistant-reply pre { background: var(--panel); border-radius: var(--r-sm); padding: var(--s-2); overflow-x: auto; margin: 0 0 var(--s-2); }
+.assistant-reply pre code { background: none; padding: 0; }
+.assistant-tool {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--s-2);
+  color: var(--text-dim);
+  font-size: 11px;
+  border-left: 2px solid var(--line-strong);
+  padding-left: var(--s-2);
+}
+.assistant-tool-what { overflow-wrap: anywhere; }
+.assistant-tool-state.ok { color: var(--ok); }
+.assistant-tool-state.failed { color: var(--warn); }
+.assistant-wait { color: var(--text-mute); font-style: italic; }
+.assistant-line { font-size: 11px; }
+.assistant-line .agent-btn { margin-left: var(--s-2); }
+.assistant-error { color: var(--error); }
+.assistant-approval, .assistant-consent { box-shadow: none; }
+.assistant-consent-what, .assistant-consent-not, .assistant-consent-local { margin: var(--s-1) 0; }
+.assistant-consent-local { color: var(--ok-text); }
+.assistant-approval-done { color: var(--text-dim); }
+.assistant-undo-turn { align-self: flex-start; }
+.assistant-input { display: flex; gap: var(--s-2); align-items: flex-end; }
+.assistant-text { flex: 1; resize: vertical; min-height: 44px; max-height: 40vh; }
+.assistant-stop { background: var(--danger-action); border-color: var(--danger-action); color: var(--text); }
+.assistant-setup { display: flex; flex-direction: column; gap: var(--s-2); }
+.assistant-row { display: flex; flex-direction: column; gap: 2px; }
+.assistant-row-label { color: var(--text-dim); }
+.assistant-suggest { display: flex; flex-wrap: wrap; gap: var(--s-1); }
+.assistant-chip { font-size: 11px; padding: 1px 6px; }
+.assistant-key { display: flex; flex-direction: column; gap: var(--s-2); margin-top: var(--s-3); }
+.assistant-host { display: flex; justify-content: space-between; align-items: center; }
+.settings-section { font-weight: 600; margin-top: var(--s-4); }

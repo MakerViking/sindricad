@@ -8,6 +8,8 @@ import { ENGINE_DOWN, sidecarDeathMessage, type SidecarDeathPayload } from "./ge
 import { AGENT_WRITES_AVAILABLE, agentState, answer, installAgentBridge, type BridgeDeps } from "./agent/bridge";
 import { tauriAuditSink } from "./agent/audit";
 import { AgentChips } from "./ui/agentChips";
+import { AssistantPanel } from "./assistant/panel";
+import { ASSISTANT_CLIENT, tauriAssistantApi } from "./assistant/client";
 import { buildErrorStatus, featureErrorText } from "./geometry/featureErrorText";
 import { TauriGeometry } from "./geometry/tauriClient";
 import { listen } from "@tauri-apps/api/event";
@@ -343,12 +345,48 @@ const agentDeps: BridgeDeps = {
   ...("__TAURI_INTERNALS__" in window ? { audit: tauriAuditSink(), stopBroker: () => invoke<void>("agent_stop") } : {}),
 };
 const agent = agentState(agentDeps);
-new AgentChips(document.getElementById("viewport")!, {
+// The in-app assistant (Labs, desktop app only): made on first open, and only
+// while Settings > Labs has it on. Reading that setting is a local file read in
+// Rust; nothing talks to a provider until the user sends a message.
+let assistantPanel: AssistantPanel | null = null;
+let assistantLabs = false;
+const agentChips = new AgentChips(document.getElementById("viewport")!, {
   sessions: agent.sessions,
   approvals: agent.approvals,
   stop: () => agent.stop(),
   notify: (message, kind) => void toast(message, { kind }),
+  // while its panel is open, the assistant's approvals are answered there
+  shownElsewhere: (client) => client === ASSISTANT_CLIENT && !!assistantPanel?.isShown,
 });
+function toggleAssistant(): void {
+  if (!assistantLabs) return;
+  assistantPanel ??= new AssistantPanel({
+    api: tauriAssistantApi,
+    store,
+    approvals: agent.approvals,
+    writesAvailable: AGENT_WRITES_AVAILABLE,
+    openSettings: () => openSettings(),
+    onVisibility: () => agentChips.render(),
+  });
+  assistantPanel.toggle();
+}
+function openSettings(): void {
+  openLanguageSettings({
+    isDirty: () => store.dirty,
+    agentWrites: AGENT_WRITES_AVAILABLE,
+    onAgentWrites: (on) => {
+      if (!on) agent.writesTurnedOff();
+    },
+    ...("__TAURI_INTERNALS__" in window ? { assistantLabs: { onChange: (on: boolean) => setAssistantLabs(on) } } : {}),
+  });
+}
+function setAssistantLabs(on: boolean): void {
+  assistantLabs = on;
+  if (!on) void assistantPanel?.disabled();
+}
+if ("__TAURI_INTERNALS__" in window) {
+  void tauriAssistantApi.get().then((v) => setAssistantLabs(v.settings.enabled)).catch(() => setAssistantLabs(false));
+}
 
 // DEV-only handle for driving the app from outside (demo capture, e2e). Never
 // present in a production bundle — Vite drops the branch at build time.
@@ -691,13 +729,14 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
         onClick: () => selectedFeature && store.toggleSuppress(selectedFeature),
       },
       { separator: true, label: "" },
-      { label: t("settings.menuItem"), onClick: () => openLanguageSettings({ isDirty: () => store.dirty, agentWrites: AGENT_WRITES_AVAILABLE, onAgentWrites: (on) => { if (!on) agent.writesTurnedOff(); } }) },
+      { label: t("settings.menuItem"), onClick: () => openSettings() },
     ],
   },
   {
     label: t("menu.view.title"),
     items: [
       { label: t("menu.view.sidePanels"), checked: () => !panelsHidden, onClick: () => handleAction("toggle-panels") },
+      { label: t("assistant.menuItem"), hidden: () => !assistantLabs, checked: () => !!assistantPanel?.isShown, onClick: () => toggleAssistant() },
       { separator: true, label: "" },
       // What the middle mouse button does (GitHub #76). Alt+left-drag follows it.
       { label: t("menu.view.mouse.middleOrbits"), checked: () => viewport.mouseLayout() === "middleOrbits", onClick: () => viewport.setMouseLayout("middleOrbits") },
