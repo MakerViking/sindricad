@@ -120,8 +120,6 @@ pub struct AgentIpc {
     /// every line, so a connection that authenticated before Stop cannot keep
     /// sending on the old token.
     token: Mutex<String>,
-    seq: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     handshake: PathBuf,
     /// What the handshake's `socket` field says: the socket path, or the pipe
     /// name on Windows. Kept rather than recomputed, because the pipe name is
@@ -130,6 +128,21 @@ pub struct AgentIpc {
     /// The socket file to remove on exit (None for a Windows pipe, which goes
     /// with its last handle). Not always beside the handshake: see socket_path.
     socket: Option<PathBuf>,
+}
+
+/// The requests parked on the webview, keyed by OUR sequence number. Separate
+/// from `AgentIpc` (the MCP transport) and managed whether or not that comes
+/// up, because the in-app assistant (assistant/) sends its tool calls through
+/// the same door (`dispatch`) and must not depend on a socket it never uses.
+pub struct Broker {
+    seq: AtomicU64,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+}
+
+impl Broker {
+    fn new() -> Self {
+        Broker { seq: AtomicU64::new(1), pending: Mutex::new(HashMap::new()) }
+    }
 }
 
 /// The Settings toggle "Let AI agents edit documents" (off by default). Owned by
@@ -310,7 +323,16 @@ fn clean_client(raw: Option<&str>) -> Option<String> {
     let collapsed = kept.split_whitespace().collect::<Vec<_>>().join(" ");
     let capped: String = collapsed.chars().take(MAX_CLIENT_CHARS).collect();
     let name = capped.trim_end();
-    (!name.is_empty()).then(|| name.to_string())
+    if name.is_empty() {
+        return None;
+    }
+    // The in-app assistant's name is reserved: an MCP client calling itself
+    // that would share the assistant's session, and with it the user's
+    // "Allow for this session" grant to the assistant.
+    if name.eq_ignore_ascii_case(crate::assistant::CLIENT) {
+        return Some(format!("{name} (MCP)"));
+    }
+    Some(name.to_string())
 }
 
 /// The second wall: a write tool while agent edits are off gets this refusal,
@@ -355,8 +377,26 @@ pub fn agent_stop(app: AppHandle) -> Result<(), String> {
         }
     }
 
+    // The in-app assistant stops too: its stream is dropped and the tool call
+    // in flight finishes (assistant::cancel_all). Before the parked requests
+    // are answered below, so a turn waiting on one sees "stopped" and ends.
+    crate::assistant::cancel_all(&app);
+
+    // Every request still waiting on the webview is answered "stopped", so no
+    // client hangs on a Stop and nothing parked finishes after it.
+    if let Some(broker) = app.try_state::<Broker>() {
+        let parked: Vec<oneshot::Sender<Value>> = {
+            let mut map = broker.pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in parked {
+            // A dropped receiver means that request already timed out; nothing to tell.
+            let _ = tx.send(err("stopped", "the user stopped agent access"));
+        }
+    }
+
     let Some(state) = app.try_state::<AgentIpc>() else {
-        // No bridge, so no token to rotate and nothing parked. Edits are off.
+        // No bridge, so no token to rotate. Edits are off.
         println!("[agent] stopped by the user: edits off (the bridge was not running)");
         return if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) };
     };
@@ -373,15 +413,6 @@ pub fn agent_stop(app: AppHandle) -> Result<(), String> {
             }
         }
         Err(e) => failures.push(format!("the old token is refused, but the new handshake could not be built ({e})")),
-    }
-
-    let parked: Vec<oneshot::Sender<Value>> = {
-        let mut map = state.pending.lock().unwrap_or_else(|e| e.into_inner());
-        map.drain().map(|(_, tx)| tx).collect()
-    };
-    for tx in parked {
-        // A dropped receiver means that request already timed out; nothing to tell.
-        let _ = tx.send(err("stopped", "the user stopped agent access"));
     }
 
     println!("[agent] stopped by the user: edits off, token rotated");
@@ -458,7 +489,7 @@ fn append_audit(dir: &Path, record: &Value) -> Result<(), String> {
     f.write_all(line.as_bytes()).map_err(|e| format!("{path:?}: {e}"))
 }
 
-impl AgentIpc {
+impl Broker {
     /// Park a slot for one in-flight request and return its key + receiver.
     fn park(&self) -> (u64, oneshot::Receiver<Value>) {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -482,7 +513,7 @@ impl AgentIpc {
 /// The webview's answer to one request. Called from TS via privileged Tauri IPC,
 /// which is what keeps every other local process off this end of the bridge.
 #[tauri::command]
-pub fn agent_result(state: tauri::State<'_, AgentIpc>, seq: u64, payload: Value) {
+pub fn agent_result(state: tauri::State<'_, Broker>, seq: u64, payload: Value) {
     let tx = {
         let mut map = state.pending.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&seq)
@@ -496,10 +527,15 @@ pub fn agent_result(state: tauri::State<'_, AgentIpc>, seq: u64, payload: Value)
 }
 
 /// Hand one request to the webview and wait for its answer.
-async fn dispatch(app: &AppHandle, client: Option<String>, tool: String, params: Value) -> Value {
-    let Some(state) = app.try_state::<AgentIpc>() else {
+pub(crate) async fn dispatch(app: &AppHandle, client: Option<String>, tool: String, params: Value) -> Value {
+    let Some(state) = app.try_state::<Broker>() else {
         return err("bridgeUnavailable", "the agent bridge is not running");
     };
+    // SINDRI_AGENT=off: nothing reaches the document through this door, not an
+    // MCP client and not the in-app assistant.
+    if app.try_state::<AgentSettings>().is_some_and(|s| s.disabled) {
+        return err("agentDisabled", &format!("agent access is off on this machine ({DISABLE_ENV}=off)"));
+    }
     // Read ONCE: the wall below and the webview's policy must judge this request
     // by the same answer, even if the user flips the toggle mid-request.
     let writes = app
@@ -657,9 +693,12 @@ fn write_handshake(_path: &PathBuf, _body: &str) -> std::io::Result<()> {
 pub fn start(app: &AppHandle) {
     let disabled = disabled_by(std::env::var_os(DISABLE_ENV).as_deref());
     app.manage(load_settings(app, disabled));
+    // Managed always (agent_result names it), but with the bridge off `dispatch`
+    // refuses before parking anything, the in-app assistant's calls included.
+    app.manage(Broker::new());
     if disabled {
-        // No AgentIpc is managed, so every path that needs the bridge (dispatch,
-        // agent_result, Stop's rotation) finds none and says so.
+        // No AgentIpc is managed, so Stop's rotation finds none, and dispatch
+        // refuses by the setting (agentDisabled).
         if let Ok(dir) = app.path().app_data_dir() {
             clear_stale_in(&dir.join("agent"));
         }
@@ -739,8 +778,6 @@ fn setup(app: &AppHandle) -> Result<PathBuf, String> {
 
     app.manage(AgentIpc {
         token: Mutex::new(token),
-        seq: AtomicU64::new(1),
-        pending: Mutex::new(HashMap::new()),
         handshake: handshake.clone(),
         address,
         socket: Some(sock.clone()),
@@ -927,8 +964,6 @@ fn setup(app: &AppHandle) -> Result<PathBuf, String> {
 
     app.manage(AgentIpc {
         token: Mutex::new(token),
-        seq: AtomicU64::new(1),
-        pending: Mutex::new(HashMap::new()),
         handshake: handshake.clone(),
         address: pipe.clone(),
         socket: None,
@@ -1205,6 +1240,13 @@ mod tests {
         // and a cut that lands on a space does not leave it trailing
         let spaced = format!("{} tail", "a".repeat(63));
         assert_eq!(clean_client(Some(&spaced)).unwrap(), "a".repeat(63));
+    }
+
+    #[test]
+    fn an_mcp_client_cannot_take_the_assistants_name() {
+        assert_eq!(clean_client(Some("Assistant")).as_deref(), Some("Assistant (MCP)"));
+        assert_eq!(clean_client(Some(" assistant ")).as_deref(), Some("assistant (MCP)"));
+        assert_eq!(clean_client(Some("Assistant 2")).as_deref(), Some("Assistant 2"));
     }
 
     #[test]

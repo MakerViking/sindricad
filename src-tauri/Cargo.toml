@@ -37,12 +37,16 @@ crc32fast = "1"
 # rustls-tls is for the TinkerAtlas layer (tinkeratlas.rs) — pure-Rust TLS with
 # bundled webpki roots, so no system OpenSSL and cross-platform builds stay clean.
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+# The in-app assistant's API keys (assistant/keystore.rs): the OS keychain
+# (macOS Keychain, Windows Credential Manager, the Secret Service on Linux,
+# which KWallet and GNOME Keyring both provide). v1 picks the store per platform.
+keyring = "4.2"
 # cover screenshots cross Tauri IPC as base64 strings (a JSON Vec<u8> would be
 # pathological at ~1 MB); tinkeratlas.rs decodes/encodes with this.
 base64 = "0.22"
 # explicit for the status-monitor task's sleep; tauri already runs the tokio rt.
 # net/io-util: the one-shot loopback listener for browser sign-in (tinkeratlas.rs).
-tokio = { version = "1", features = ["time", "net", "io-util"] }
+tokio = { version = "1", features = ["time", "net", "io-util", "macros", "sync", "rt"] }
 # --- Rust/OCCT geometry spike (opt-in only) ---------------------------------
 # These four crates are used ONLY by src-tauri/src/geom.rs (the experimental
 # in-Rust OCCT geometry path, VITE_GEOM=rust). They are `optional` and behind the

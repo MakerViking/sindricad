@@ -6,6 +6,7 @@
 #[cfg(feature = "rust-geom")]
 mod geom;
 mod agent_ipc;
+mod assistant;
 // `pub` so the cross-language seam test (tests/container_seam.rs) can drive the
 // container the way `container_save` / `container_open` do. Nothing outside the
 // crate consumes it in the app itself.
@@ -363,7 +364,18 @@ pub fn run() {
         agent_ipc::agent_writes_set,
         agent_ipc::agent_disabled,
         agent_ipc::agent_stop,
-        agent_ipc::agent_audit
+        agent_ipc::agent_audit,
+        assistant::assistant_settings_get,
+        assistant::assistant_settings_set,
+        assistant::assistant_consent,
+        assistant::assistant_key_set,
+        assistant::assistant_key_clear,
+        assistant::assistant_key_status,
+        assistant::assistant_key_storage,
+        assistant::assistant_new,
+        assistant::assistant_note_undone,
+        assistant::assistant_cancel,
+        assistant::assistant_send
     ]);
     #[cfg(not(feature = "rust-geom"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -415,7 +427,18 @@ pub fn run() {
         agent_ipc::agent_writes_set,
         agent_ipc::agent_disabled,
         agent_ipc::agent_stop,
-        agent_ipc::agent_audit
+        agent_ipc::agent_audit,
+        assistant::assistant_settings_get,
+        assistant::assistant_settings_set,
+        assistant::assistant_consent,
+        assistant::assistant_key_set,
+        assistant::assistant_key_clear,
+        assistant::assistant_key_status,
+        assistant::assistant_key_storage,
+        assistant::assistant_new,
+        assistant::assistant_note_undone,
+        assistant::assistant_cancel,
+        assistant::assistant_send
     ]);
 
     let app = builder
@@ -445,6 +468,9 @@ pub fn run() {
             // The agent bridge (read-only MCP). Best-effort by design: if it
             // cannot bind, the app is exactly the app it was before.
             agent_ipc::start(app.handle());
+            // The in-app assistant (Labs). Reads its settings file and nothing
+            // else: no network call and no keychain access until the user sends.
+            assistant::start(app.handle());
             Ok(())
         })
         .build(tauri::generate_context!())
