@@ -567,6 +567,10 @@ export class AssistantPanel {
     const actions = el("div", "agent-approval-actions");
     actions.append(
       button(["agent-btn", "agent-allow", "assistant-consent-allow"], t("assistant.consent.allow", { host }), async () => {
+        // one native dialog at a time
+        const allowBtn = actions.children[0] as HTMLButtonElement;
+        if (allowBtn.disabled) return;
+        allowBtn.disabled = true;
         try {
           // Rust asks again in a native dialog naming the host: the webview's
           // word alone grants nothing
@@ -577,9 +581,11 @@ export class AssistantPanel {
             cancel: t("assistant.consent.notNow"),
           });
         } catch (e) {
+          allowBtn.disabled = false;
           this.say("assistant-error", t("assistant.error.generic", { message: asCmdError(e).message }));
           return;
         }
+        allowBtn.disabled = false;
         if (!this.view.consented) return; // declined in the dialog: the card stays
         card.remove();
         void this.send(carryOn);

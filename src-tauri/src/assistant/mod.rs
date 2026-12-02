@@ -292,6 +292,18 @@ pub async fn assistant_consent(
         return Err(cmd_err("badHost", "consent is only asked for the provider that is set up"));
     }
     let prompt = prompt.ok_or_else(|| cmd_err("badRequest", "the consent dialog needs its words"))?;
+    // one consent dialog at a time: a second click must not stack another
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    if OPEN.swap(true, Ordering::SeqCst) {
+        return Ok(view(&st));
+    }
+    struct Closing;
+    impl Drop for Closing {
+        fn drop(&mut self) {
+            OPEN.store(false, Ordering::SeqCst);
+        }
+    }
+    let _closing = Closing;
     let allowed = {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
         let body = format!("{}\n\n{host}", clean_label(&prompt.body, 1200));
