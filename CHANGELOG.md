@@ -438,10 +438,16 @@ This file starts on 2026-08-03. For anything before that, see the
   Snapmaker preset your own printer preset is based on. Orca then opened the file on a
   throwaway printer named after it, with settings it refused to slice. I now read
   those files too, and keep reading the old folders for Orca 2.4 and earlier. The
-  project also opens on your printer's own plate (the Textured PEI Plate on the U1)
-  instead of Orca's Cool Plate, and a filament from Orca's shared library now gets
-  that library's bed temperatures rather than another brand's. When a process or
-  filament can't be matched, you are told which one and that Orca will open it blank.
+  project now opens the way Orca itself opens your printer: on the process, the
+  filament in each slot and the plate you last used on it, instead of one guessed
+  filament in every slot and Orca's Cool Plate. Each slot also prints at its own
+  filament's nozzle temperature; a PETG slot used to come out at the PLA
+  temperature of slot 1. A filament you tuned from a Snapmaker preset that has
+  since been renamed is found again, presets saved while signed in to Orca and
+  presets you made from scratch are found too, and a filament from Orca's shared
+  library gets that library's bed temperatures rather than another brand's. When I
+  have to use another printer than your active one, or a process or filament of
+  yours can't be read, you are told which one and why.
 
 ### App
 

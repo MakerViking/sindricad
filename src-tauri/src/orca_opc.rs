@@ -49,6 +49,10 @@ const HEADER_LEN: usize = 20;
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Orca indexes the dictionary with a u16.
 const MAX_DICT: u64 = 0xFFFF;
+/// A count from the file is a promise to allocate; like Orca's own reader
+/// (MAX_RESERVED_ENTRIES), reserve at most this much up front and let the
+/// vector grow past it as elements actually arrive.
+const MAX_RESERVE: usize = 4096;
 
 /// One preset as the cache states it, ready to flatten like a preset JSON.
 #[derive(Debug, Clone)]
@@ -57,6 +61,9 @@ pub struct OpcPreset {
     pub inherits: String,
     pub includes: Vec<String>,
     pub instantiation: String,
+    /// Names this preset had before a vendor renamed it. A user preset saved
+    /// against an old name still finds its parent through these.
+    pub renamed_from: Vec<String>,
     /// The preset's own keys, each a JSON string or array of strings.
     pub config: serde_json::Map<String, serde_json::Value>,
 }
@@ -216,7 +223,7 @@ impl<'a> Reader<'a> {
     }
     fn vec_string(&mut self) -> Result<Vec<String>, String> {
         let n = self.count(8)?; // each string is at least its 8-byte length
-        let mut v = Vec::with_capacity(n);
+        let mut v = Vec::with_capacity(n.min(MAX_RESERVE));
         for _ in 0..n {
             v.push(self.string()?);
         }
@@ -266,7 +273,7 @@ fn read_entries(r: &mut Reader, dict: &Dict) -> Result<Vec<OpcPreset>, String> {
     if n.saturating_mul(9 * 8) > r.remaining() {
         return Err(format!("{n} presets cannot fit in the {} bytes left", r.remaining()));
     }
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n.min(MAX_RESERVE));
     for _ in 0..n {
         let name = r.string()?;
         let _sub_path = r.string()?;
@@ -277,8 +284,8 @@ fn read_entries(r: &mut Reader, dict: &Dict) -> Result<Vec<OpcPreset>, String> {
         let instantiation = r.string()?;
         let _setting_id = r.string()?;
         let _filament_id = r.string()?;
-        let _renamed_from = r.vec_string()?;
-        out.push(OpcPreset { name, inherits, includes, instantiation, config });
+        let renamed_from = r.vec_string()?;
+        out.push(OpcPreset { name, inherits, includes, instantiation, renamed_from, config });
     }
     Ok(out)
 }
@@ -373,7 +380,7 @@ fn read_value(r: &mut Reader, dict: &Dict, ty: u16) -> Result<Val, String> {
             if cnt.saturating_mul(2) > r.remaining() {
                 return Err(format!("{cnt} enum values cannot fit"));
             }
-            let mut v = Vec::with_capacity(cnt);
+            let mut v = Vec::with_capacity(cnt.min(MAX_RESERVE));
             for _ in 0..cnt {
                 let i = r.u16()? as usize;
                 if i == 0 {
@@ -428,7 +435,7 @@ fn read_value(r: &mut Reader, dict: &Dict, ty: u16) -> Result<Val, String> {
         t if t == CO_FLOAT_OR_PERCENT | CO_VECTOR => {
             // FloatOrPercent is a struct, so element by element: f64 then bool.
             let n = r.count(9)?;
-            let mut v = Vec::with_capacity(n);
+            let mut v = Vec::with_capacity(n.min(MAX_RESERVE));
             for _ in 0..n {
                 let x = r.f64()?;
                 let pct = r.u8()? != 0;
@@ -449,7 +456,7 @@ fn read_value(r: &mut Reader, dict: &Dict, ty: u16) -> Result<Val, String> {
         }
         CO_POINTS_GROUPS => {
             let groups = r.count(8)?;
-            let mut v = Vec::with_capacity(groups);
+            let mut v = Vec::with_capacity(groups.min(MAX_RESERVE));
             for _ in 0..groups {
                 let n = r.count(16)?;
                 let pts: Vec<String> =
@@ -460,7 +467,7 @@ fn read_value(r: &mut Reader, dict: &Dict, ty: u16) -> Result<Val, String> {
         }
         CO_INTS_GROUPS => {
             let groups = r.count(8)?;
-            let mut v = Vec::with_capacity(groups);
+            let mut v = Vec::with_capacity(groups.min(MAX_RESERVE));
             for _ in 0..groups {
                 let n = r.count(4)?;
                 let ints: Vec<String> = (0..n).map(|_| r.i32().map(|i| i.to_string())).collect::<Result<_, _>>()?;
@@ -528,6 +535,7 @@ pub(crate) mod tests {
         pub includes: &'a [&'a str],
         pub instantiation: &'a str,
         pub opts: Vec<Opt<'a>>,
+        pub renamed_from: &'a [&'a str],
     }
 
     /// A complete file: header + body, one vendor profile with one model, and
@@ -572,7 +580,7 @@ pub(crate) mod tests {
                     b.u16(idx as u16);
                     w(&mut b);
                 }
-                b.s(e.inherits).vs(e.includes).s("").s(e.instantiation).s("").s("").vs(&[]);
+                b.s(e.inherits).vs(e.includes).s("").s(e.instantiation).s("").s("").vs(e.renamed_from);
             }
         }
         b.u64(0);
@@ -646,7 +654,7 @@ pub(crate) mod tests {
                 w.u64(1).u64(2).f64(0.0).f64(1.0).f64(2.0).f64(3.0);
             }),
         ];
-        let m = Entry { name: "M", inherits: "", includes: &[], instantiation: "true", opts };
+        let m = Entry { name: "M", inherits: "", includes: &[], instantiation: "true", opts, renamed_from: &[] };
         build("Snapmaker", &["klipper", "hardened_steel"], &[], &[], &[m])
     }
 
@@ -685,13 +693,14 @@ pub(crate) mod tests {
         let opts: Vec<Opt> = vec![("line_width", CO_FLOAT, &|w| {
             w.f64(0.42);
         })];
-        let p = Entry { name: "0.20 Standard", inherits: "fdm_process_common", includes: &["tmpl_a", "tmpl_b"], instantiation: "true", opts };
+        let p = Entry { name: "0.20 Standard", inherits: "fdm_process_common", includes: &["tmpl_a", "tmpl_b"], instantiation: "true", opts, renamed_from: &["0.20 Std", "0.2 Standard"] };
         let v = parse_opc(&build("V", &[], &[p], &[], &[])).unwrap();
         let e = &v.process[0];
         assert_eq!(e.name, "0.20 Standard");
         assert_eq!(e.inherits, "fdm_process_common");
         assert_eq!(e.includes, vec!["tmpl_a", "tmpl_b"]);
         assert_eq!(e.instantiation, "true");
+        assert_eq!(e.renamed_from, vec!["0.20 Std", "0.2 Standard"]);
         assert!(v.filament.is_empty() && v.machine.is_empty());
     }
 
@@ -748,7 +757,7 @@ pub(crate) mod tests {
         let opts: Vec<Opt> = vec![("future_thing", 0x4077, &|w| {
             w.u64(0);
         })];
-        let m = Entry { name: "M", inherits: "", includes: &[], instantiation: "true", opts };
+        let m = Entry { name: "M", inherits: "", includes: &[], instantiation: "true", opts, renamed_from: &[] };
         let e = parse_opc(&build("V", &[], &[], &[], &[m])).unwrap_err();
         assert!(e.contains("future_thing") && e.contains("unknown option type"), "{e}");
     }
