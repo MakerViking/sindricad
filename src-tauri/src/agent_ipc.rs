@@ -202,6 +202,16 @@ fn clear_stale_in(dir: &Path) {
     let _ = std::fs::remove_file(&handshake);
 }
 
+/// What `dispatch` answers with the bridge off, before parking anything.
+fn disabled_refusal(disabled: bool) -> Option<Value> {
+    disabled.then(|| err("agentDisabled", &format!("agent access is off on this machine ({DISABLE_ENV}=off)")))
+}
+
+/// The same, for Rust callers (the in-app assistant reads it at launch).
+pub(crate) fn is_disabled(app: &AppHandle) -> bool {
+    app.try_state::<AgentSettings>().is_some_and(|s| s.disabled)
+}
+
 /// Whether agent access is switched off on this machine (`SINDRI_AGENT=off`).
 /// The Settings dialog shows the toggle disabled, with why, when it is.
 #[tauri::command]
@@ -583,8 +593,8 @@ pub(crate) async fn dispatch(app: &AppHandle, client: Option<String>, tool: Stri
     };
     // SINDRI_AGENT=off: nothing reaches the document through this door, not an
     // MCP client and not the in-app assistant.
-    if app.try_state::<AgentSettings>().is_some_and(|s| s.disabled) {
-        return err("agentDisabled", &format!("agent access is off on this machine ({DISABLE_ENV}=off)"));
+    if let Some(refusal) = disabled_refusal(is_disabled(app)) {
+        return refusal;
     }
     // Read ONCE: the wall below and the webview's policy must judge this request
     // by the same answer, even if the user flips the toggle mid-request.
@@ -1384,6 +1394,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn with_the_bridge_off_dispatch_refuses_every_client_by_name() {
+        let r = disabled_refusal(true).unwrap();
+        assert_eq!(r["error"]["code"], "agentDisabled");
+        assert!(r["error"]["message"].as_str().unwrap().contains("SINDRI_AGENT=off"));
+        assert!(disabled_refusal(false).is_none());
     }
 
     #[test]

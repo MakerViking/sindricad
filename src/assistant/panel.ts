@@ -246,8 +246,11 @@ export class AssistantPanel {
       else cost = t("assistant.meta.cost", { cost: this.spent.toFixed(2), date: v.pricing.date });
       this.meta.textContent = t("assistant.meta.line", { model: p.model, where, cost });
     }
-    this.writesNote.hidden = this.writes;
-    this.writesNote.textContent = this.deps.writesAvailable ? t("assistant.writesOff") : t("assistant.writesUnavailable");
+    // SINDRI_AGENT=off says more than "edits are off": nothing reaches the document
+    const off = !!v?.agentDisabled;
+    this.writesNote.hidden = this.writes && !off;
+    this.writesNote.textContent = off ? t("assistant.agentDisabled")
+      : this.deps.writesAvailable ? t("assistant.writesOff") : t("assistant.writesUnavailable");
   }
 
   private setMode(mode: "chat" | "setup"): void {
@@ -481,6 +484,10 @@ export class AssistantPanel {
     const v = this.view;
     if (!v?.settings.enabled) {
       this.say("assistant-error", t("assistant.error.disabled"));
+      return;
+    }
+    if (v.agentDisabled) {
+      this.say("assistant-error", t("assistant.agentDisabled"));
       return;
     }
     if (this.needsSetup()) {

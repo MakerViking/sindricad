@@ -9,7 +9,7 @@ import { AGENT_WRITES_AVAILABLE, agentState, answer, installAgentBridge, type Br
 import { tauriAuditSink } from "./agent/audit";
 import { AgentChips } from "./ui/agentChips";
 import { AssistantPanel } from "./assistant/panel";
-import { ASSISTANT_CLIENT, tauriAssistantApi } from "./assistant/client";
+import { ASSISTANT_CLIENT, endAssistantSession, tauriAssistantApi } from "./assistant/client";
 import { buildErrorStatus, featureErrorText } from "./geometry/featureErrorText";
 import { TauriGeometry } from "./geometry/tauriClient";
 import { listen } from "@tauri-apps/api/event";
@@ -367,10 +367,7 @@ function toggleAssistant(): void {
     writesAvailable: AGENT_WRITES_AVAILABLE,
     openSettings: () => openSettings(),
     onVisibility: () => agentChips.render(),
-    endSession: () => {
-      const s = agent.sessions.active(Infinity).find((x) => x.client === ASSISTANT_CLIENT);
-      if (s) s.grant = false;
-    },
+    endSession: () => endAssistantSession(agent.sessions),
   });
   assistantPanel.toggle();
 }

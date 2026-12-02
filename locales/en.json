@@ -2855,7 +2855,9 @@
       "cancelled": "Stopped.",
       "settingsChanged": "The provider changed while I was getting ready. Send again.",
       "redirected": "The provider tried to send the request to another address, so I did not follow. Check the address in Provider and key.",
-      "badHost": "Consent can only be given for the provider that is set up."
-    }
+      "badHost": "Consent can only be given for the provider that is set up.",
+      "agentDisabled": "Agent access is off on this computer (SINDRI_AGENT=off), so I cannot read or change your model here."
+    },
+    "agentDisabled": "Agent access is off on this computer (SINDRI_AGENT=off), so I cannot read or change your model here."
   }
 }

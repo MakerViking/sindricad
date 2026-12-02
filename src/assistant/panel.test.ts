@@ -12,7 +12,7 @@ import { Sessions } from "../agent/session";
 import { AgentChips } from "../ui/agentChips";
 import type { UndoMeta } from "../document/store";
 import { AssistantPanel, type PanelStore } from "./panel";
-import { ASSISTANT_CLIENT, type AssistantApi, type AssistantEvent, type Settings, type View } from "./client";
+import { ASSISTANT_CLIENT, endAssistantSession, type AssistantApi, type AssistantEvent, type Settings, type View } from "./client";
 import { renderMarkdown } from "./markdown";
 
 installFakeDocument();
@@ -43,6 +43,9 @@ const SETTINGS: Settings = {
   keyFile: false,
 };
 
+/** SINDRI_AGENT=off, as Rust reports it in the view */
+const agentOff = { value: false };
+
 function viewOf(s: Settings): View {
   const host = s.provider ? new URL(s.provider.baseUrl).hostname : null;
   return {
@@ -53,6 +56,7 @@ function viewOf(s: Settings): View {
     consented: !!host && s.consentedHosts.includes(host),
     pricing: { kind: "listed", price: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 }, date: "2026-11-03" },
     busy: false,
+    agentDisabled: agentOff.value,
   };
 }
 
@@ -125,7 +129,10 @@ async function sendText(m: ReturnType<typeof mount>, words: string) {
 }
 
 describe("the assistant panel", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    agentOff.value = false;
+  });
 
   it("sends nothing while Labs has it off", async () => {
     const m = mount({ enabled: false });
@@ -402,6 +409,18 @@ describe("the assistant panel", () => {
     expect(m.api.keyStorage).toHaveBeenCalledWith(true);
   });
 
+  it("with SINDRI_AGENT=off it says why and sends nothing", async () => {
+    agentOff.value = true;
+    const m = mount();
+    await m.panel.show();
+    const note = one(m.root, "assistant-writes-note");
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toContain("SINDRI_AGENT=off");
+    await sendText(m, "hello");
+    expect(m.api.send).not.toHaveBeenCalled();
+    expect(text(one(m.root, "assistant-error"))).toContain("SINDRI_AGENT=off");
+  });
+
   it("says when edits are off", async () => {
     const m = mount();
     m.api.writesOn.mockResolvedValue(false);
@@ -409,6 +428,22 @@ describe("the assistant panel", () => {
     const note = one(m.root, "assistant-writes-note");
     expect(note.hidden).toBe(false);
     expect(note.textContent).toContain("Let AI agents edit documents");
+  });
+});
+
+describe("a new conversation is a new session", () => {
+  it("ends the assistant's grant and what it owned, and nobody else's", () => {
+    const sessions = new Sessions();
+    const a = sessions.touch(ASSISTANT_CLIENT, true);
+    const c = sessions.touch("Claude Code", true);
+    for (const s of [a, c]) {
+      s.grant = true;
+      s.features.add("f3");
+      s.params.add("wall");
+    }
+    endAssistantSession(sessions);
+    expect([a.grant, a.features.size, a.params.size]).toEqual([false, 0, 0]);
+    expect([c.grant, c.features.size, c.params.size]).toEqual([true, 1, 1]);
   });
 });
 

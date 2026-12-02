@@ -10,9 +10,21 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { Sessions } from "../agent/session";
 
 /** The action layer's name for the assistant (Rust assistant::CLIENT). */
 export const ASSISTANT_CLIENT = "Assistant";
+
+/** A new conversation is a new agent session (plan 5.1): the user's "Allow
+ *  for this session" ends, and nothing the assistant made before counts as its
+ *  own any more (the per-session created-id sets in agent/session.ts). */
+export function endAssistantSession(sessions: Sessions): void {
+  const s = sessions.active(Infinity).find((x) => x.client === ASSISTANT_CLIENT);
+  if (!s) return;
+  s.grant = false;
+  s.params.clear();
+  s.features.clear();
+}
 
 export type WireFormat = "anthropic" | "openaiChat" | "openaiResponses";
 
@@ -53,6 +65,8 @@ export interface View {
   consented: boolean;
   pricing: Pricing | null;
   busy: boolean;
+  /** SINDRI_AGENT=off on this machine: the assistant cannot touch the document. */
+  agentDisabled: boolean;
 }
 
 export interface KeyStatus {

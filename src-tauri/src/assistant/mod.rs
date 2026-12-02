@@ -90,9 +90,11 @@ pub struct AssistantState {
     live: Arc<tokio::sync::Mutex<Option<Live>>>,
     cancel: Mutex<Option<watch::Sender<bool>>>,
     busy: Arc<AtomicBool>,
-    /// A note for the model's next request that arrived while no conversation
-    /// was live (kept until one is).
     http: reqwest::Client,
+    /// `SINDRI_AGENT=off` on this machine: the assistant's door to the
+    /// document (agent_ipc::dispatch) is shut, so it does not start a turn at
+    /// all, and the panel says why.
+    agent_disabled: bool,
 }
 
 fn assistant_dir(app: &AppHandle) -> Option<PathBuf> {
@@ -115,6 +117,8 @@ pub fn start(app: &AppHandle) {
     let s = path.as_deref().map(settings::load).unwrap_or_default();
     println!("[assistant] {}", if s.enabled { "on (Labs)" } else { "off" });
     let http = http_client();
+    // after agent_ipc::start, which reads SINDRI_AGENT
+    let agent_disabled = crate::agent_ipc::is_disabled(app);
     app.manage(AssistantState {
         settings: Mutex::new(s),
         path,
@@ -124,6 +128,7 @@ pub fn start(app: &AppHandle) {
         cancel: Mutex::new(None),
         busy: Arc::new(AtomicBool::new(false)),
         http,
+        agent_disabled,
     });
 }
 
@@ -207,6 +212,8 @@ pub struct View {
     pub consented: bool,
     pub pricing: Option<pricing::Pricing>,
     pub busy: bool,
+    /// SINDRI_AGENT=off: no tool calls, so no turns.
+    pub agent_disabled: bool,
 }
 
 fn view(st: &AssistantState) -> View {
@@ -219,7 +226,7 @@ fn view(st: &AssistantState) -> View {
     };
     let consented = host.as_ref().map(|h| s.consented_hosts.contains(h)).unwrap_or(false);
     let pricing = s.provider.as_ref().map(|p| pricing::pricing(&p.format, official, local, &p.model));
-    View { settings: s, host, local, official, consented, pricing, busy: st.busy.load(Ordering::SeqCst) }
+    View { settings: s, host, local, official, consented, pricing, busy: st.busy.load(Ordering::SeqCst), agent_disabled: st.agent_disabled }
 }
 
 #[tauri::command]
@@ -478,6 +485,9 @@ pub async fn assistant_send(
     if !s.enabled {
         return Err(cmd_err("disabled", "the assistant is off (Settings > Labs)"));
     }
+    if st.agent_disabled {
+        return Err(cmd_err("agentDisabled", format!("agent access is off on this machine ({}=off)", crate::agent_ipc::DISABLE_ENV)));
+    }
     let p = s.provider.clone().ok_or_else(|| cmd_err("noProvider", "set up a provider first"))?;
     let host = settings::host(&p.base_url).ok_or_else(|| cmd_err("badUrl", "the address has no host"))?;
     if !s.consented_hosts.contains(&host) {
@@ -725,6 +735,7 @@ mod tests {
             cancel: Mutex::new(None),
             busy: Arc::new(AtomicBool::new(false)),
             http: reqwest::Client::new(),
+            agent_disabled: false,
         }
     }
 
