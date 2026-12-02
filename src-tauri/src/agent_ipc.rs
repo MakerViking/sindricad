@@ -143,6 +143,56 @@ pub struct AgentSettings {
     /// None when the app data folder could not be made: the toggle then stays
     /// off and cannot be turned on, and says so.
     path: Option<PathBuf>,
+    /// `SINDRI_AGENT=off` (plan 5.7): no bridge at all this launch, and the
+    /// toggle cannot be turned on.
+    disabled: bool,
+}
+
+/// The environment variable that turns the agent bridge off for a locked-down
+/// machine (plan 5.7).
+pub const DISABLE_ENV: &str = "SINDRI_AGENT";
+
+/// Whether `SINDRI_AGENT` says off. `off` is the documented spelling; `0`,
+/// `false`, `no` and `disabled` (any case, surrounding spaces ignored) mean the
+/// same, because an administrator who writes one of those means it. Anything
+/// else, an empty value included, leaves the bridge as it is.
+fn disabled_by(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(v) = value.and_then(|v| v.to_str()) else { return false };
+    matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no" | "disabled")
+}
+
+/// With the bridge off, take down what an earlier launch left in `dir` (the
+/// agent folder): a handshake would make a shim report "not accepting
+/// connections" instead of nothing, and point at a socket that may still be
+/// on disk after a crash. The socket goes only when it is one of OURS by name
+/// (the `sock` beside the handshake, or the `sindricad-agent-<pid>.sock`
+/// fallback): the path comes from a file, and a file is not trusted to name
+/// what gets deleted. Never creates anything.
+fn clear_stale_in(dir: &Path) {
+    let handshake = dir.join("handshake.json");
+    if let Some(sock) = std::fs::read_to_string(&handshake)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("socket").and_then(Value::as_str).map(PathBuf::from))
+    {
+        let ours = sock == dir.join("sock")
+            || sock
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("sindricad-agent-") && n.ends_with(".sock"));
+        if ours {
+            let _ = std::fs::remove_file(&sock);
+        }
+    }
+    let _ = std::fs::remove_file(dir.join("sock"));
+    let _ = std::fs::remove_file(&handshake);
+}
+
+/// Whether agent access is switched off on this machine (`SINDRI_AGENT=off`).
+/// The Settings dialog shows the toggle disabled, with why, when it is.
+#[tauri::command]
+pub fn agent_disabled(state: tauri::State<'_, AgentSettings>) -> bool {
+    state.disabled
 }
 
 /// The toggle as a settings file reads: on ONLY when it says `true` in so many
@@ -178,6 +228,9 @@ pub fn agent_writes_get(state: tauri::State<'_, AgentSettings>) -> bool {
 /// Turn agent edits on or off, kept across restarts.
 #[tauri::command]
 pub fn agent_writes_set(state: tauri::State<'_, AgentSettings>, on: bool) -> Result<(), String> {
+    if state.disabled && on {
+        return Err(format!("agent access is off on this machine ({DISABLE_ENV}=off)"));
+    }
     let path = state.path.as_ref().ok_or("the app data folder is not available")?;
     save_writes_enabled(path, on)?;
     state.writes.store(on, Ordering::SeqCst);
@@ -187,12 +240,17 @@ pub fn agent_writes_set(state: tauri::State<'_, AgentSettings>, on: bool) -> Res
 
 /// Read the toggle at launch and manage it. Never fails: no folder, no file or
 /// a bad file all mean off.
-fn load_settings(app: &AppHandle) -> AgentSettings {
+fn load_settings(app: &AppHandle, disabled: bool) -> AgentSettings {
+    if disabled {
+        // The file is left as it is: edits come back as the user set them once
+        // the variable is gone. Nothing is created under app data either.
+        return AgentSettings { writes: AtomicBool::new(false), path: None, disabled };
+    }
     let path = agent_dir(app).ok().map(|d| d.join("settings.json"));
     let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
     let on = writes_enabled_in(text.as_deref());
     println!("[agent] edits by agents: {}", if on { "on" } else { "off" });
-    AgentSettings { writes: AtomicBool::new(on), path }
+    AgentSettings { writes: AtomicBool::new(on), path, disabled }
 }
 
 /// Unicode's format characters (general category Cf, as of Unicode 15.1):
@@ -340,6 +398,9 @@ pub fn agent_stop(app: AppHandle) -> Result<(), String> {
 /// parameter values, names and keys out; this side only writes it down safely.
 #[tauri::command]
 pub fn agent_audit(app: AppHandle, record: Value) -> Result<(), String> {
+    if app.try_state::<AgentSettings>().is_some_and(|s| s.disabled) {
+        return Err("agent access is off on this machine".into());
+    }
     let dir = agent_dir(&app)?;
     append_audit(&dir, &record)
 }
@@ -594,7 +655,17 @@ fn write_handshake(_path: &PathBuf, _body: &str) -> std::io::Result<()> {
 /// guarantee is what this function advertises, so it is enforced here rather
 /// than left to every future line inside `setup` being careful.
 pub fn start(app: &AppHandle) {
-    app.manage(load_settings(app));
+    let disabled = disabled_by(std::env::var_os(DISABLE_ENV).as_deref());
+    app.manage(load_settings(app, disabled));
+    if disabled {
+        // No AgentIpc is managed, so every path that needs the bridge (dispatch,
+        // agent_result, Stop's rotation) finds none and says so.
+        if let Ok(dir) = app.path().app_data_dir() {
+            clear_stale_in(&dir.join("agent"));
+        }
+        println!("[agent] agent access is off on this machine ({DISABLE_ENV}=off): no bridge, no handshake");
+        return;
+    }
     let handle = app.clone();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| setup(&handle)));
     match outcome {
@@ -1199,6 +1270,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn sindri_agent_off_and_its_synonyms_disable_the_bridge() {
+        use std::ffi::OsStr;
+        for v in ["off", "OFF", " Off ", "0", "false", "no", "disabled"] {
+            assert!(disabled_by(Some(OsStr::new(v))), "{v:?} should disable");
+        }
+        for v in ["", "on", "1", "true", "offline", "of"] {
+            assert!(!disabled_by(Some(OsStr::new(v))), "{v:?} should not disable");
+        }
+        assert!(!disabled_by(None), "unset leaves the bridge on");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_the_bridge_off_a_stale_handshake_and_socket_are_taken_down() {
+        let dir = audit_dir("stale");
+        let run = audit_dir("stale-run");
+        // an earlier launch that fell back to the runtime folder, and one beside
+        let fallback = run.join("sindricad-agent-4242.sock");
+        std::fs::write(&fallback, b"").unwrap();
+        std::fs::write(dir.join("sock"), b"").unwrap();
+        let body = handshake_body(fallback.to_str().unwrap(), "t", 4242).unwrap();
+        std::fs::write(dir.join("handshake.json"), body).unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"writesEnabled": true}"#).unwrap();
+        clear_stale_in(&dir);
+        assert!(!dir.join("handshake.json").exists());
+        assert!(!dir.join("sock").exists());
+        assert!(!fallback.exists());
+        assert!(dir.join("settings.json").exists(), "the user's toggle is kept for when the variable goes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_handshake_cannot_make_the_cleanup_delete_a_file_that_is_not_ours() {
+        let dir = audit_dir("stale-evil");
+        let victim = dir.join("precious.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let body = handshake_body(victim.to_str().unwrap(), "t", 1).unwrap();
+        std::fs::write(dir.join("handshake.json"), body).unwrap();
+        clear_stale_in(&dir);
+        assert!(victim.exists(), "a path read from the handshake is not trusted to name what is deleted");
+        assert!(!dir.join("handshake.json").exists());
+    }
+
+    #[test]
+    fn clearing_a_folder_that_does_not_exist_creates_nothing() {
+        let dir = std::env::temp_dir().join(format!("sindri-agent-absent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        clear_stale_in(&dir);
+        assert!(!dir.exists());
     }
 
     #[test]

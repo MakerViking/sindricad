@@ -361,6 +361,7 @@ pub fn run() {
         agent_ipc::agent_result,
         agent_ipc::agent_writes_get,
         agent_ipc::agent_writes_set,
+        agent_ipc::agent_disabled,
         agent_ipc::agent_stop,
         agent_ipc::agent_audit
     ]);
@@ -412,6 +413,7 @@ pub fn run() {
         agent_ipc::agent_result,
         agent_ipc::agent_writes_get,
         agent_ipc::agent_writes_set,
+        agent_ipc::agent_disabled,
         agent_ipc::agent_stop,
         agent_ipc::agent_audit
     ]);

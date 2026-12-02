@@ -180,6 +180,8 @@ fn it_starts_and_lists_its_tools_even_with_no_app_running() {
     assert_eq!(call["result"]["isError"], true);
     let text = call["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("does not appear to be running"), "{text}");
+    // the app may be open with the bridge switched off (plan 5.7): say so too
+    assert!(text.contains("SINDRI_AGENT=off"), "{text}");
 }
 
 #[test]

@@ -26,6 +26,9 @@ This file starts on 2026-08-03. For anything before that, see the
   can list the features and bodies, measure exact volume and area, and find faces and edges,
   but it cannot change anything. Names that came from a file arrive marked as untrusted. On
   Windows only your own user account can open the connection.
+- **A locked-down machine can switch agent access off.** Start SindriCAD with
+  `SINDRI_AGENT=off` and it opens no connection for agents at all, so nothing can read
+  or change your document through `sindri-mcp`. Settings says so.
 - **An agent reads a sketch the way it would draw one.** Asked about a sketch, it now gets
   every named point where the solver put it (a rectangle's four corners and centre, a
   circle's centre, an arc's ends), the constraints in those names ("this corner on the

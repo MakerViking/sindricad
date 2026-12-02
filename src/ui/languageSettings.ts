@@ -135,6 +135,13 @@ export function openLanguageSettings(deps: LanguageSettingsDeps): void {
 function wireAgentWrites(box: HTMLInputElement, note: HTMLElement, changed?: (on: boolean) => void): void {
   setText(note, "settings.agent.note");
   void (async () => {
+    // SINDRI_AGENT=off (plan 5.7): no bridge this launch; the box stays off and
+    // disabled, and says why, rather than offering a switch that does nothing
+    if ((await invoke<boolean>("agent_disabled")) === true) {
+      box.checked = false;
+      setText(note, "settings.agent.disabledByEnv");
+      return;
+    }
     box.checked = (await invoke<boolean>("agent_writes_get")) === true;
     box.disabled = false;
   })().catch((e) => console.warn("agent setting unavailable:", e));

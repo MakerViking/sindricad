@@ -1704,7 +1704,8 @@
     "agent": {
       "allowEdits": "Let AI agents edit documents",
       "note": "AI agents connected through sindri-mcp can always read the document you have open. With this on they can also edit it: anything that changes your own work, and every save or export, asks you first, and each edit is one undo step.",
-      "saveFailed": "Could not save this setting, so it is unchanged."
+      "saveFailed": "Could not save this setting, so it is unchanged.",
+      "disabledByEnv": "AI agent access is switched off on this computer (SINDRI_AGENT=off), so agents can neither read nor edit documents. Start SindriCAD without that setting to use it."
     },
     "extrude": {
       "keepSketchVisible": "Keep the sketch visible after Extrude"

@@ -387,7 +387,8 @@ fn handshake() -> Result<(String, String), String> {
     let path = handshake_path().ok_or("cannot locate the SindriCAD data directory")?;
     let raw = std::fs::read_to_string(&path).map_err(|_| {
         "SindriCAD does not appear to be running. Open the app (with the document you want to \
-         ask about), then try again."
+         ask about), then try again. (If it is open, agent access may be switched off on this \
+         machine with SINDRI_AGENT=off.)"
             .to_string()
     })?;
     let hs: Value = serde_json::from_str(&raw).map_err(|e| format!("unreadable handshake: {e}"))?;

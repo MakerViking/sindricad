@@ -143,6 +143,18 @@ What is done, and why:
   saves and exports wait for an on-screen approval, every edit is one undo step,
   and Stop turns edits off again. Any process running as you that can drive the
   socket can edit while the switch is on: that is what the switch is for.
+- **What counts as the agent's own work is decided in memory, not by the file.**
+  Editing or deleting a feature asks unless THIS client created it since the
+  document was opened (the session's id set, cleared on New and Open). The
+  "made by" badge a document saves (`agentProvenance`) is shown on the timeline
+  and nothing more: it is file content, and a crafted file could otherwise mark
+  your features as made by "Claude Code" and have them deleted without asking.
+- **`SINDRI_AGENT=off`** in the app's environment (also `0`, `false`, `no`,
+  `disabled`) turns the bridge off for that launch: no socket, no handshake (a
+  stale one from an earlier launch is removed), no reads and no edits. The
+  Settings switch shows disabled and says why; the switch's saved value is
+  kept for when the variable is gone. The shim then answers as if the app were
+  not running, and says this variable may be why.
 
 ### Untrusted text
 

@@ -14,7 +14,8 @@
 // rendering the real dialog with the flag on (imported from the dev server, as
 // main.ts calls it), that it is off by default, the click reaches Rust as
 // {on: true}, the dialog shows what Rust holds when it is opened again, a failed
-// save does not leave the box saying something Rust did not store, and in a
+// save does not leave the box saying something Rust did not store, with
+// SINDRI_AGENT=off the box is disabled and says why, and in a
 // plain browser (no shell, so no agents) the row is not offered at all.
 //
 // Usage (from the repo root), with vite on 5173 and the sidecar on 8765:
@@ -44,7 +45,7 @@ const check = (label, ok, extra) => {
 
 /** Runs in the page before any app script: the fake shell. */
 function installFloor({ token }) {
-  const floor = { log: [], writes: false, failSet: false, callbacks: new Map(), nextId: 1 };
+  const floor = { log: [], writes: false, failSet: false, disabled: false, callbacks: new Map(), nextId: 1 };
   window.__floor = floor;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__TAURI_INTERNALS__ = {
@@ -58,6 +59,7 @@ function installFloor({ token }) {
         case "sidecar_token": return token;
         case "plugin:event|listen": return floor.nextId++;
         case "agent_writes_get": return floor.writes;
+        case "agent_disabled": return floor.disabled;
         case "agent_writes_set":
           if (floor.failSet) throw new Error("disk full");
           floor.writes = args.on;
@@ -147,6 +149,26 @@ const sets = (page) => page.evaluate(() => window.__floor.log.filter((l) => l.cm
     const failed = await page.$eval(".settings-agent-note", (n) => n.textContent.trim());
     check("and the note says it did not change", failed === EN.settings.agent?.saveFailed, failed);
     await closeSettings(page);
+    await page.close();
+  }
+
+  {
+    // SINDRI_AGENT=off (plan 5.7): Rust says the bridge is off; the box is
+    // shown off and disabled, says why, and asks Rust nothing else
+    const page = await boot(browser, true);
+    await page.evaluate(() => { window.__floor.disabled = true; window.__floor.writes = true; });
+    await page.evaluate(async () => {
+      const m = await import("/src/ui/languageSettings.ts");
+      m.openLanguageSettings({ isDirty: () => false, agentWrites: true });
+    });
+    await page.waitForSelector(".settings-card");
+    await page.waitForFunction((want) => document.querySelector(".settings-agent-note")?.textContent.trim() === want,
+      EN.settings.agent.disabledByEnv, { timeout: 5000 }).catch(() => {});
+    const st = await page.$eval(".settings-agent-writes", (b) => ({ checked: b.checked, disabled: b.disabled }));
+    check("SINDRI_AGENT=off: the box is off and disabled", !st.checked && st.disabled, JSON.stringify(st));
+    const why = await page.$eval(".settings-agent-note", (n) => n.textContent.trim());
+    check("...and the note says why", why === EN.settings.agent.disabledByEnv, why);
+    check("...and the stored toggle is not even read", (await gets(page)) === 0);
     await page.close();
   }
 
