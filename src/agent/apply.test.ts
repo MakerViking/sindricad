@@ -448,6 +448,46 @@ describe("consent: the user's work needs their approval", () => {
     expect(code(await r.call("doc.apply", { label: "c", ops: [{ op: "feature.set", id: sid, fields: { radius: 2 } }] }, { client: "other" }))).toBe("approvalRequired");
   });
 
+  it("a file's saved provenance does not make the user's features the agent's own (review M1)", async () => {
+    // a crafted .sindri: every feature "made by" the very client that is
+    // about to edit, the badge overlay as the file format stores it
+    const forged = { ...humanDoc(), agentProvenance: { f1: { client: "test", at: "2026-01-01T00:00:00Z" }, f2: { client: "test", at: "2026-01-01T00:00:00Z" } } };
+    const r = rig(humanDoc());
+    await settle();
+    r.store.load(JSON.stringify(forged));
+    agentState(r.deps).documentReplaced(); // what main.ts's onReplace does
+    await settle();
+    expect(r.store.featureProvenance("f2")?.client, "the badge still reads the overlay").toBe("test");
+    const before = snapshot(r.store);
+    for (const op of [{ op: "feature.delete", id: "f2" }, { op: "feature.set", id: "f1", fields: { length: 50 } }]) {
+      const res = await r.call("doc.apply", { label: "x", ops: [op] });
+      expect(code(res), JSON.stringify(op)).toBe("approvalRequired");
+    }
+    expect(snapshot(r.store), "nothing landed without the user").toEqual(before);
+    expect(r.store.document.features.map((f) => f.id)).toEqual(["f1", "f2"]);
+    // what it makes THIS session is its own: deleting it is free
+    expect(code(await r.call("doc.apply", { label: "s", ops: [{ op: "feature.add", feature: { type: "sphere", radius: 3 } }] }))).toBe("ok");
+    const sid = r.store.document.features.at(-1)!.id;
+    expect(code(await r.call("doc.apply", { label: "d", ops: [{ op: "feature.delete", id: sid }] }))).toBe("ok");
+    expect(r.store.document.features.map((f) => f.id)).toEqual(["f1", "f2"]);
+  });
+
+  it("what the agent made stops being its own when the document is replaced, features and parameters alike", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    expect(code(await r.call("doc.apply", { label: "a", ops: [{ op: "param.set", name: "wall", expr: 2 }, { op: "feature.add", feature: { type: "sphere", radius: 3 } }] }))).toBe("ok");
+    const sid = r.store.document.features.at(-1)!.id;
+    // the user opens a file that has the same ids and the same parameter name
+    // (yesterday's save of this very model, say), provenance and all
+    const reopened = r.store.toJSON();
+    expect(JSON.parse(reopened).agentProvenance[sid].client).toBe("test");
+    r.store.load(reopened);
+    agentState(r.deps).documentReplaced();
+    await settle();
+    expect(code(await r.call("doc.apply", { label: "b", ops: [{ op: "feature.delete", id: sid }] }))).toBe("approvalRequired");
+    expect(code(await r.call("doc.apply", { label: "c", ops: [{ op: "param.set", name: "wall", expr: 3 }] }))).toBe("approvalRequired");
+  });
+
   it("an insert mid-timeline asks, even of a free feature type", async () => {
     const r = rig(humanDoc());
     await settle();

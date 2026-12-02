@@ -16,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DocumentStore } from "../document/store";
 import type { GeometryBackend } from "../geometry/client";
 import type { CadDocument, Feature, RebuildReply, ResolveDiag } from "../types";
-import { handleTool, type BridgeDeps, type ToolResult } from "./bridge";
+import { agentState, handleTool, type BridgeDeps, type ToolResult } from "./bridge";
 import { solveSketchFeature } from "../sketch/headlessSolve";
 
 // the real planegcs, from node_modules (the app loads it by URL)
@@ -552,10 +552,12 @@ describe("construction planes made with Midplane", () => {
     await settle();
     const res = await r.call("doc.apply", { label: "x", ops: [{ op: "feature.set", id: "f1", fields: { offset: 2 } }] });
     expect(code(res)).toBe("approvalRequired");
-    const r2 = rig({ parameters: {}, features: [mid], agentProvenance: { f1: { client: "test", at: "2026-11-30T00:00:00Z" } } } as CadDocument);
-    await settle();
-    const ok = await r2.call("doc.apply", { label: "x", ops: [{ op: "feature.set", id: "f1", fields: { offset: 2 } }] });
+    // the user allows it (a saved "made by" overlay no longer makes it the agent's own: review M1)
+    const id = (res as { error: { details: { approvalId: string } } }).error.details.approvalId;
+    await agentState(r.deps).approvals.decide(id, "allow");
+    const ok = await r.call("approval.wait", { id });
     expect(code(ok), JSON.stringify(ok)).toBe("ok");
+    const r2 = r;
     const f = r2.store.document.features[0] as unknown as { between: unknown; offset: number };
     expect(f.offset).toBe(2);
     expect(f.between).toEqual((mid as unknown as { between: unknown }).between);

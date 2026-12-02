@@ -18,8 +18,6 @@ export interface OpContext {
   /** Body ids in the model as built now (a body a batch makes has no id
    *  until the build after it). */
   bodies: ReadonlySet<string>;
-  /** Which agent made feature `id`, when one did (the document's provenance). */
-  madeBy: (id: string) => string | undefined;
   /** New feature ids go past this (DocumentStore.featureIdFloor), so a
    *  feature deleted and redrawn in one call gets a new id. */
   idFloor: number;
@@ -80,7 +78,7 @@ export interface FacePoint {
   body: string;
 }
 
-type ContextBase = Pick<OpContext, "client" | "session" | "issued" | "bodies" | "madeBy" | "solve">
+type ContextBase = Pick<OpContext, "client" | "session" | "issued" | "bodies" | "solve">
   & Partial<Pick<OpContext, "facePoints" | "hiddenBodies" | "planes" | "openSketchId" | "idFloor">>;
 
 export function newContext(base: ContextBase): OpContext {
@@ -122,9 +120,11 @@ export function featureAt(draft: CadDocument, ctx: OpContext, idOrAlias: string,
   return { f: draft.features[index]!, index };
 }
 
-/** Did THIS client make the feature (its provenance, or this very batch)? */
+/** Did THIS client make the feature: in an earlier batch this run, on this
+ *  document (session.features), or in this very batch? Never the document's
+ *  saved provenance (see AgentSession.features): that is file content. */
 export function ownsFeature(ctx: OpContext, id: string): boolean {
-  return ctx.madeBy(id) === ctx.client || ctx.created.some((c) => c.id === id);
+  return ctx.session.features.has(id) || ctx.created.some((c) => c.id === id);
 }
 
 /** Did THIS client make parameter `name`: in an earlier batch this run

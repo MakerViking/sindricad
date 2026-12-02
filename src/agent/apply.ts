@@ -309,7 +309,6 @@ function contextFor(deps: WriteDeps, s: AgentSession, faces: ReadonlyMap<string,
     session: s,
     issued: deps.issued,
     bodies: new Set((deps.store.buildState.result?.bodies ?? []).map((b) => b.id)),
-    madeBy: (id) => deps.store.featureProvenance(id)?.client,
     idFloor: deps.store.featureIdFloor,
     solve: deps.solve ?? solveAgentSketch,
     facePoints: faces,
@@ -449,6 +448,8 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
   const renamedTo = new Set((ctx as OpContext | null)?.paramsRenamed.map(([, to]) => to) ?? []);
   const parametersCreated = Object.keys(store.document.paramDefs ?? {}).filter((n) => !(n in paramsBefore) && !renamedTo.has(n));
   for (const name of c?.paramsCreated ?? []) s.params.add(name);
+  // what it made is its own from now on, in this run and on this document only
+  for (const made of c?.created ?? []) s.features.add(made.id);
   for (const [from, to] of c?.paramsRenamed ?? []) if (s.params.delete(from)) s.params.add(to);
   // ...and everything else the batch brought into the table that is not a
   // user's parameter under a new name: the dN an expression field made, a

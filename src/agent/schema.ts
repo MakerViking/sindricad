@@ -437,7 +437,8 @@ export const TOOLS: ToolDef[] = [
       "(code `reverted`) unless keepOnError. Ops that change what the user made (their features or parameters, " +
       "an insert mid-timeline, any delete of theirs) need the user's approval: the call answers " +
       "`approvalRequired` with an id; call approval_wait with it. Adding at the end, new parameters, and editing " +
-      "what you made are free. Use a parameter for every dimension a later change might touch.",
+      "what you made since this document was opened are free (a feature's `madeBy` is the saved badge, not proof " +
+      "that you made it). Use a parameter for every dimension a later change might touch.",
     inputSchema: {
       type: "object",
       properties: {

@@ -18,6 +18,16 @@ export interface AgentSession {
   /** Parameters this client created this run (a parameter carries no
    *  provenance in the document, so after a restart they count as the user's). */
   params: Set<string>;
+  /** Features (and sketches) this client created this run, on the document
+   *  open now. The ONLY thing that makes a feature "its own" (plan 5.1: "this
+   *  agent session"). The document's saved `agentProvenance` is NOT read for
+   *  that: it is file content, so a crafted file could mark the user's
+   *  features as made by "Claude Code" and have them deleted without asking,
+   *  and a feature from yesterday's session is not this session's either. The
+   *  overlay stays what it was for: the timeline's "made by" badge. Feature ids
+   *  are never reused within a document (DocumentStore.idFloor), so an id in
+   *  here cannot come to name a feature the user made later. */
+  features: Set<string>;
   /** Whether Rust said edits were on, as of this client's last call. */
   writes: boolean;
   /** Times of recent write calls, newest last (limit: WRITES_PER_SECOND). */
@@ -41,7 +51,7 @@ export class Sessions {
     const name = client?.trim() || UNNAMED_CLIENT;
     let s = this.map.get(name);
     if (!s) {
-      s = { client: name, lastSeen: 0, grant: false, params: new Set(), writes, writeTimes: [] };
+      s = { client: name, lastSeen: 0, grant: false, params: new Set(), features: new Set(), writes, writeTimes: [] };
       this.map.set(name, s);
     }
     s.lastSeen = this.now();
@@ -78,6 +88,7 @@ export class Sessions {
     for (const s of this.map.values()) {
       s.grant = false;
       s.params.clear();
+      s.features.clear();
     }
     this.emit();
   }
