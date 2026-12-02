@@ -83,4 +83,6 @@ credentials.*
 handoff.md
 CLAUDE.md
 AGENTS.md
+evals/
+norn/
 bug-reports/
