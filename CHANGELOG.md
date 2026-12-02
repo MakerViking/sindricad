@@ -32,6 +32,15 @@ This file starts on 2026-08-03. For anything before that, see the
   connected chip cuts it off and turns editing off again. Names that came from a file
   arrive marked as untrusted. On Windows only your own user account can open the
   connection. How to set it up: docs/AGENT.md.
+- **An assistant inside the app, in Labs.** Turn on Settings > Labs > AI assistant and
+  View > Assistant opens a chat beside the model. It reads the document, measures it and finds
+  faces and edges through the same door an MCP agent uses, so the same rules hold: anything that
+  touches your own work, and every save or export, waits for you to allow it in the chat. Bring
+  your own key for Anthropic, OpenAI or OpenRouter, or point it at Ollama, LM Studio or a
+  llama.cpp server on your network, and pick the model yourself. The key stays in your system
+  keychain, nothing is sent until you agree to it for that provider, and the panel shows what the
+  conversation has cost so far as an estimate. Stop ends a reply at once, and Undo this turn
+  takes back what it changed. Experimental.
 - **A locked-down machine can switch agent access off.** Start SindriCAD with
   `SINDRI_AGENT=off` and it opens no connection for agents at all, so nothing can read
   or change your document through `sindri-mcp`. Settings says so.
