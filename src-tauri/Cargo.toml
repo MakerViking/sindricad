@@ -31,6 +31,8 @@ hidapi = "2"
 getrandom = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# CRC-32 check of OrcaSlicer's binary preset caches (orca_opc.rs); already in the tree via zip.
+crc32fast = "1"
 # Printer device layer (printer.rs): LAN Moonraker HTTP client (plain HTTP).
 # rustls-tls is for the TinkerAtlas layer (tinkeratlas.rs) — pure-Rust TLS with
 # bundled webpki roots, so no system OpenSSL and cross-platform builds stay clean.
