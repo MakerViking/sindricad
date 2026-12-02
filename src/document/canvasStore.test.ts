@@ -160,6 +160,28 @@ describe("canvases in the store", () => {
     expect((JSON.parse(store.toJSON()) as CadDocument).canvases![0]!.plane).toEqual(at25);
   });
 
+  it("a canvas edit moves the agent generation; the build's face-plane write does not", () => {
+    const at10 = { origin: [0, 0, 10] as [number, number, number], normal: [0, 0, 1] as [number, number, number], xdir: [1, 0, 0] as [number, number, number] };
+    const at25 = { ...at10, origin: [0, 0, 25] as [number, number, number] };
+    const face = { kind: "face" as const, by: "match" as const, fp: { centroid: [0, 0, 10] as [number, number, number], normal: [0, 0, 1] as [number, number, number] }, body: "body1" };
+    store.load(JSON.stringify({ ...seed(), canvases: [canvas({ plane: at10, face })] }));
+    const g0 = store.generation;
+    store.setCanvasPlaneCaches(new Map([["cv1", at25]]));
+    expect(store.canvas("cv1")!.plane).toEqual(at25);
+    expect(store.generation, "a build follow-up is not an edit").toBe(g0);
+    store.updateCanvas("cv1", { opacity: 0.8 });
+    expect(store.generation, "a user's canvas edit is a document edit").toBeGreaterThan(g0);
+    const g1 = store.generation;
+    store.undo();
+    expect(store.generation).toBeGreaterThan(g1);
+    const g2 = store.generation;
+    const ins = store.addCanvas(canvas({ id: "cv9" }));
+    expect(store.generation).toBeGreaterThan(g2);
+    const g3 = store.generation;
+    expect(store.withdrawCanvas("cv9", ins)).toBe(true);
+    expect(store.generation, "a withdrawn insert still moved the document under a reader").toBeGreaterThan(g3);
+  });
+
   it("Cancel after Insert takes the insert back: no canvas, no undo step, clean again", () => {
     store.markSaved("/tmp/x.sindri");
     const ins = store.addCanvas(canvas());

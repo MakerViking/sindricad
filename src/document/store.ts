@@ -2726,7 +2726,9 @@ export class DocumentStore {
     });
     if (!changed) return;
     this.doc.canvases = next;
-    this.emitDoc();
+    // derived: the document brought up to date with its own build, not an
+    // edit, so an agent holding this generation is not made stale by it
+    this.emitDoc(true);
   }
 
   /** True when two documents differ in nothing the build reads, so stepping
