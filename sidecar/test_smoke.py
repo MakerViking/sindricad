@@ -191,6 +191,29 @@ def test_combine_dangling_ref():
     print(f"  combine dangling-ref OK: cb2 skipped via diagnostics, no build halt")
 
 
+def test_combine_with_some_tools_missing_says_so():
+    """A combine that names two tools and finds one built (the other deleted, or
+    moved after it) joined the one and said nothing: an agent deleted a tool
+    body and lost a bump with an ok answer. Only ALL tools missing was
+    recorded. A partial loss is recorded too, with how many it found."""
+    _s1, a = _box(1, 20, 20, 5)
+    _s2, b = _box(2, 4, 4, 10, x=-5)
+    cb = {"id": "cb", "type": "combine", "operation": "join", "target": "body1", "tools": ["body2", "body3"]}
+    diag = []
+    part, err, bodies = rebuild({"parameters": {}, "features": a + b + [cb]}, diagnostics=diag)
+    assert not err, err
+    assert len(bodies) == 1, bodies
+    note = [d for d in diag if d.get("kind") == "combine" and d.get("feature_id") == "cb"]
+    assert note and note[0]["lossy"] and note[0]["resolved"] == 1, diag
+    assert "1 of 2" in note[0]["reason"], note
+    # the control: both tools there, nothing to say
+    _s3, c = _box(3, 4, 4, 10, x=5)
+    diag = []
+    rebuild({"parameters": {}, "features": a + b + c + [cb]}, diagnostics=diag)
+    assert not [d for d in diag if d.get("feature_id") == "cb"], diag
+    print("  combine with a missing tool records it (resolved 1 of 2)")
+
+
 def test_datum_and_bodies_tessellation():
     """A datum plane is referenceable by a sketch; tessellate_bodies tags faces."""
     doc = {"parameters": {}, "features": [
@@ -5737,6 +5760,7 @@ if __name__ == "__main__":
     test_split_groups_disconnected()
     test_combine()
     test_combine_dangling_ref()
+    test_combine_with_some_tools_missing_says_so()
     test_datum_and_bodies_tessellation()
     test_datum_offset_and_split_by_id()
     test_split_all_and_move_bodies()

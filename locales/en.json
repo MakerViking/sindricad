@@ -4,6 +4,63 @@
     "translations": "Translations",
     "version": "Version {version}"
   },
+  "agent": {
+    "approval": {
+      "allow": "Allow",
+      "allowSession": "Allow for this session",
+      "allowSessionHint": "Let {client} change your features and parameters without asking again until you press Stop or open another document. Saving and exporting still ask.",
+      "deny": "Deny",
+      "group": "Request from {client}",
+      "running": "Applying",
+      "title": "{client} wants to:"
+    },
+    "ask": {
+      "change": "change {feature}: {changes}",
+      "delete": "delete {feature}",
+      "drives": "{ask}, which drives {features}",
+      "export": "export {what} as {format} to {path}, replacing that file if it exists",
+      "exportBody": "the body {body}",
+      "exportSeparate": "each visible body as its own file, in a new folder named after",
+      "exportVisible": "the visible model",
+      "feature": "{type} #{index}",
+      "fieldChange": "{field} {from} to {to}",
+      "fieldChangeParam": "{field} {from} to {to}, by changing parameter {param}",
+      "insert": "insert a {type} before {before}",
+      "move": "move {feature} to place {to} in the timeline",
+      "moves": "{ask}, which moves {features}",
+      "paramDelete": "delete parameter {name}",
+      "paramDeleteDriving": "delete parameter {name} (the dimension it drives stays at {value} and stops following a parameter)",
+      "paramRename": "rename parameter {from} to {to}",
+      "paramSet": "change parameter {name} from {from} to {to}",
+      "redo": {
+        "one": "redo {count} step, made by you",
+        "other": "redo {count} steps, {theirs} of them made by you"
+      },
+      "refsChange": "{field}: {from} replaced by {to} the agent picked",
+      "refs": {
+        "one": "{count} reference",
+        "other": "{count} references"
+      },
+      "rename": "rename {feature} to {name}",
+      "save": "save the document to {path}",
+      "sketchAdd": "add to it: entities {entities}, constraints {constraints}",
+      "sketchRemove": "remove from it: entities {entities}, constraints {constraints}",
+      "sketchValue": "dimension {dimension} to {to}",
+      "undo": {
+        "one": "undo {count} step, made by you",
+        "other": "undo {count} steps, {theirs} of them made by you"
+      }
+    },
+    "chip": {
+      "canEdit": "can edit",
+      "connected": "{client} is connected",
+      "readOnly": "can read",
+      "stop": "Stop",
+      "stopFailed": "Could not turn agent edits off: {reason}",
+      "stopped": "Agent edits are off. Turn them on again in Settings.",
+      "stopTitle": "Stop agents editing now: turns off \"Let AI agents edit documents\" and drops what they asked"
+    }
+  },
   "browser": {
     "bodyTitle": "Click to select (Ctrl+click adds) · double-click to rename · right-click for Color / Rename / Delete · eye to show/hide",
     "canvas": {
@@ -167,6 +224,7 @@
     },
     "undo": "Undo",
     "undoTitle": "Undo (Ctrl+Z)",
+    "undoAgentTitle": "Undo {client}: {label} (Ctrl+Z)",
     "units": {
       "label": "Units",
       "title": "Display units (geometry is stored in mm)"
@@ -990,6 +1048,7 @@
       "import": "Couldn't import {name}: {reason}",
       "insert": "Couldn't insert {name}: {reason}",
       "newerFormat": "{name} was saved by a newer version of SindriCAD, which stores geometry in a packaged document this build can't read. Update SindriCAD to open it.",
+      "noPath": "this document has never been saved, so it has no file to save to",
       "open": "Couldn't open {name}: {reason}",
       "openDocument": "Couldn't open document: {reason}",
       "printExport": "Print export failed: {reason}",
@@ -1642,6 +1701,12 @@
     "toolWithKey": "{label} ({key})"
   },
   "settings": {
+    "agent": {
+      "allowEdits": "Let AI agents edit documents",
+      "note": "AI agents connected through sindri-mcp can always read the document you have open. With this on they can also edit it: anything that changes your own work, and every save or export, asks you first, and each edit is one undo step.",
+      "saveFailed": "Could not save this setting, so it is unchanged.",
+      "disabledByEnv": "AI agent access is switched off on this computer (SINDRI_AGENT=off), so agents can neither read nor edit documents. Start SindriCAD without that setting to use it."
+    },
     "extrude": {
       "keepSketchVisible": "Keep the sketch visible after Extrude"
     },
@@ -2365,8 +2430,10 @@
     "chipNote": "⚠ {note}",
     "empty": "Your modeling history will appear here. Start with a Sketch.",
     "failed": "failed",
+    "agentBadge": "AI",
     "failingFeatures": "Failing features — click to jump to the next one",
     "markerTitle": "Drag to roll the model back / forward",
+    "madeBy": "Made by {client}",
     "meshingProgress": "meshing {done}/{total}",
     "moreNotes": {
       "one": "and {count} more",

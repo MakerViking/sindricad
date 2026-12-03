@@ -35,7 +35,8 @@ export class ShortcutSettings {
   open() {
     if (this.overlay) return;
     this.build();
-    pushModal(); // counted in main's toolBusy(), same as choose()
+    // counted in main's toolBusy(), same as choose(); the name is what an agent is told it waits for
+    pushModal("the keyboard shortcuts settings"); // i18n-ignore agent-facing
     window.addEventListener("keydown", this.onKey, true);
   }
 

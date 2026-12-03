@@ -74,7 +74,8 @@ describe("store.mergeSolids", () => {
       store.mergeSolids(["body2"]);
       store.mergeSolids(["body1"]);
       store.undo();
-      expect(store.document.features.map((f) => f.id)).toEqual(["f1", "f2", "f3", "f4"]);
+      // f4 and f5 went to the merges undone above, and an id is never handed out twice
+      expect(store.document.features.map((f) => f.id)).toEqual(["f1", "f2", "f3", "f6"]);
     } finally {
       vi.useRealTimers();
     }

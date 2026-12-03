@@ -31,6 +31,7 @@ function setup(withUpdate: boolean) {
     isSuppressed: () => false,
     colorPalette: [],
     bodyColorSlot: () => undefined,
+    featureProvenance: () => undefined,
     onDocChange: () => () => {},
     onBuild: () => () => {},
     onBusy: () => () => {},

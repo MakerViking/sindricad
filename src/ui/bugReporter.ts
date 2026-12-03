@@ -94,7 +94,7 @@ export function createBugReporter(deps: {
     // onto the dialog's own translated elements.
     const lookedAt = hoveredKey();
 
-    pushModal();
+    pushModal("the bug report form"); // i18n-ignore what an agent is told it waits for
     const backdrop = document.createElement("div");
     backdrop.className = "choice-backdrop";
     const card = document.createElement("div");

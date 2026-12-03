@@ -18,6 +18,29 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ## Unreleased
 
+### AI
+
+- **An AI agent can read and edit the document you have open.** SindriCAD now installs
+  `sindri-mcp`, an MCP server: point Claude Code, Codex, OpenCode or any MCP client at it
+  (`claude mcp add sindricad -- sindri-mcp`, with the full path on macOS and Windows). It
+  can list the features and bodies, measure exact volume and area, and find faces and
+  edges. Turn on Settings > "Let AI agents edit documents" (off until you do) and it can
+  also build: parameters, sketches with constraints, sketches on a face, extrudes,
+  revolves, fillets and the rest of the timeline. Each edit is one undo step with the
+  agent's name on it. Deleting or changing your own work, saving and exporting always
+  wait for you to click Allow. While you have a tool open, the agent waits. Stop on the
+  connected chip cuts it off and turns editing off again. Names that came from a file
+  arrive marked as untrusted. On Windows only your own user account can open the
+  connection. How to set it up: docs/AGENT.md.
+- **A locked-down machine can switch agent access off.** Start SindriCAD with
+  `SINDRI_AGENT=off` and it opens no connection for agents at all, so nothing can read
+  or change your document through `sindri-mcp`. Settings says so.
+- **An agent reads a sketch the way it would draw one.** Asked about a sketch, it now gets
+  every named point where the solver put it (a rectangle's four corners and centre, a
+  circle's centre, an arc's ends), the constraints in those names ("this corner on the
+  origin") instead of point numbers, the closed areas the sketch makes with what bounds
+  each, and how many degrees of freedom are left.
+
 ### Documents
 
 - **A sketch on the outside wall of a shelled box no longer goes amber.** On each of the four outer walls it said its face reference "no longer identifies one face" and stayed where it was drawn instead of following the wall, because the spot you clicked also lines up with the inside of the opposite wall. The face the click is on now wins.

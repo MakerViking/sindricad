@@ -72,7 +72,7 @@ export class WelcomeScreen {
 
   open(): void {
     if (this.overlay) return;
-    pushModal();
+    pushModal("the welcome screen"); // i18n-ignore what an agent is told it waits for
     this.build();
     window.addEventListener("message", this.onMessage);
     window.addEventListener("keydown", this.onKey, true);

@@ -551,6 +551,50 @@ def edge_fingerprint(e, part):
     return fp
 
 
+def face_point_on(f):
+    """A point lying ON face `f`: inside its boundary and outside its holes.
+
+    What a face-anchored sketch or construction plane stores to follow its face
+    (resolve_face_on_plane reads a point picked ON the face, the way a click
+    picks one), for a face named by reference rather than clicked. The centroid
+    is the answer whenever it lies on the face. It does not on a ring (an open
+    box's rim: the centroid is in the hole, right over the co-normal cavity
+    floor, which would then take the anchor) or an L, so then the UV domain is
+    sampled and the sample furthest from every edge wins: a point near an edge
+    is the one a later resize is most likely to leave behind. Never raises; the
+    centroid when nothing better is found."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.BRepClass import BRepClass_FaceClassifier
+    from OCP.BRepTools import BRepTools
+    from OCP.gp import gp_Pnt, gp_Pnt2d
+    from OCP.TopAbs import TopAbs_IN, TopAbs_ON
+
+    c = _face_centroid(f)
+    try:
+        if BRepClass_FaceClassifier(f.wrapped, gp_Pnt(c.X, c.Y, c.Z), 1e-7).State() in (TopAbs_IN, TopAbs_ON) \
+                and f.distance_to(c) < 1e-7:
+            return [c.X, c.Y, c.Z]
+        u0, u1, v0, v1 = BRepTools.UVBounds_s(f.wrapped)
+        surf = BRepAdaptor_Surface(f.wrapped)
+        rim = [p for e in f.edges() for p in e.positions([i / 24 for i in range(25)])]
+        best, best_d = None, -1.0
+        n = 24
+        for i in range(1, n):
+            for j in range(1, n):
+                u, v = u0 + (u1 - u0) * i / n, v0 + (v1 - v0) * j / n
+                if BRepClass_FaceClassifier(f.wrapped, gp_Pnt2d(u, v), 1e-7).State() != TopAbs_IN:
+                    continue
+                q = surf.Value(u, v)
+                d = min((q.X() - p.X) ** 2 + (q.Y() - p.Y) ** 2 + (q.Z() - p.Z) ** 2 for p in rim) if rim else 0.0
+                if d > best_d:
+                    best, best_d = [q.X(), q.Y(), q.Z()], d
+        if best is not None:
+            return best
+    except Exception:
+        pass
+    return [c.X, c.Y, c.Z]
+
+
 def face_fingerprint(f, part):
     """Author a face selector fingerprint. `part` is accepted for symmetry with
     edge_fingerprint and future concentric-face rank support (unused today).
@@ -1305,14 +1349,14 @@ def resolve_edges(part, sel, diag=None, feature_id=None):
                       enrich=reason is None and "adj" not in fp)
         return [best] if best is not None else []
     if by == "ofFace":
-        faces = _faces_matching(part, sel["face"], diag, feature_id)
+        faces = _faces_matching(part, ref_fp(sel["face"]), diag, feature_id)
         out = {}
         for f in faces:
             for e in f.edges():
                 out.setdefault(_edge_dedup_key(e), e)
         return list(out.values())
     if by == "tangentChain":
-        fp = sel["seed"]
+        fp = ref_fp(sel["seed"])
         edges = list(part.edges())
         tol_pos = POS_DRIFT + REL_DRIFT * _bbox_diag(part)
         rank_of = _circle_center_groups(edges, tol_pos)
@@ -1354,8 +1398,21 @@ def resolve_faces(part, sel, diag=None, feature_id=None):
         # OCCT "offset Error". build123d's own filter_by(Axis) gates on planarity
         # for exactly this reason; this branch never did.
         d = _unit(_v(sel["dir"]))
+        # `deg`/`tol` are ADVERTISED on this selector but used to be silently
+        # dropped: the branch read only `dir`, so deg:0 and deg:80 were the same
+        # query. Two ways that hurt, and the empty one is the worse: a direction
+        # 11.55deg off +Z returned count 0 with ok:true — an authoritative "this
+        # part has no faces pointing that way" for a part that had 13.
+        #
+        # The DEFAULT deliberately stays this branch's own 0.01 (8.11deg) rather
+        # than _cos_slack's ANG_TOL (0.02, 11.5deg). Every by:"normal" selector
+        # stored in every saved document resolves through here, so widening the
+        # default would silently re-target live Shell/Draft/Offset/Texture
+        # features. Only an EXPLICIT deg/tol moves the threshold.
+        slack = (_cos_slack(sel, "normal")
+                 if ("deg" in sel or "tol" in sel) else _NORMAL_SEL_SLACK)
         return list(part.faces().filter_by(
-            lambda f: _is_planar(f) and _face_normal(f).dot(d) > 0.99))
+            lambda f: _is_planar(f) and 1.0 - _face_normal(f).dot(d) <= slack))
     if by == "nearest":
         p = _v(sel["point"])
         faces = list(part.faces())
@@ -1450,6 +1507,19 @@ def _note_refresh(sel, kind, best, reason, fp_of, note=None, enrich=False):
         UPGRADE_SINK[id(sel)] = (sel, kind, fp, None, notes)
     except Exception:
         pass
+
+
+def ref_fp(ref):
+    """The fingerprint inside an inner reference (ofFace's `face`, tangentChain's
+    `seed`). Stored documents hold the bare fp; the query op hands back the whole
+    {kind, by:"match", fp} reference, and an agent passes on what it was given.
+    Taking only the bare one failed as a KeyError naming no parameter."""
+    if isinstance(ref, dict) and ref.get("by") == "match" and isinstance(ref.get("fp"), dict):
+        return ref["fp"]
+    # the whole entity a query result lists, {body, sel, createdBy}
+    if isinstance(ref, dict) and isinstance(ref.get("sel"), dict):
+        return ref_fp(ref["sel"])
+    return ref
 
 
 def _faces_matching(part, fp, diag, feature_id, nth=None, sel=None):
@@ -1803,6 +1873,12 @@ def _within(pt, spec):
 _FACE_SURFACES = {"plane", "cylinder", "cone", "sphere", "torus", "bspline", "other"}
 _EDGE_CURVES = {"line", "circle", "ellipse", "bspline", "other"}
 
+# by:"normal"'s default `1 - dot` slack, held at the value that branch hardcoded
+# (dot > 0.99, i.e. 8.11deg) so stored selectors resolve exactly as before. It is
+# NOT a _TUNING entry: ANG_TOL is tuned against selector survival, and coupling
+# the two would let a tuning run silently re-target saved features.
+_NORMAL_SEL_SLACK = 0.01
+
 
 def _cos_slack(spec, what):
     """The `1 - dot` slack a direction predicate accepts.
@@ -1858,7 +1934,8 @@ def query_entities(part, kind, where, cands=None, owners=None, tick=None):
     unknown = set(where) - keys
     if unknown:
         raise errors.GeomError(
-            f"unknown {kind} predicate: {', '.join(sorted(unknown))}", errors.BAD_REQUEST)
+            f"unknown {kind} predicate: {', '.join(sorted(unknown))} (a {kind} takes "
+            f"{', '.join(sorted(keys))})", errors.BAD_REQUEST)
     if kind == "edge" and "createdBy" in where:
         # _owners is a FACE map; an edge has two adjacent faces and no single
         # owner, so answering would mean inventing a rule.
@@ -1879,6 +1956,19 @@ def query_entities(part, kind, where, cands=None, owners=None, tick=None):
             f"unknown curve {where['curve']!r} — one of "
             f"{', '.join(sorted(_EDGE_CURVES))}", errors.BAD_REQUEST)
 
+    # Range predicates likewise: a bare number or a list failed per candidate
+    # (`3.get("min")`), the loop's `except Exception: continue` ate it, and the
+    # answer was ok with count 0, which reads as "no such entity".
+    for key in ("area", "radius", "length"):
+        spec = where.get(key)
+        if spec is None:
+            continue
+        if (not isinstance(spec, dict) or not spec or set(spec) - {"min", "max"}
+                or not all(isinstance(v, (int, float)) for v in spec.values())):
+            raise errors.GeomError(
+                f'{key} takes a range {{"min": number, "max": number}} (either may be left out), '
+                f"got {spec!r}", errors.BAD_REQUEST)
+
     # Direction predicates are resolved ONCE, outside the loop: the threshold is
     # the same for every candidate, and parsing it inside means a malformed one
     # is swallowed by the per-candidate `except Exception: continue` and reported
@@ -1886,7 +1976,10 @@ def query_entities(part, kind, where, cands=None, owners=None, tick=None):
     ndir = nslack = None
     if kind == "face" and "normal" in where:
         spec = where["normal"]
-        ndir = _unit(_v(spec["dir"] if isinstance(spec, dict) else spec))
+        raw = _v(spec["dir"] if isinstance(spec, dict) else spec)
+        if raw.length < 1e-12:
+            raise errors.GeomError("normal: `dir` is a zero vector, which points nowhere", errors.BAD_REQUEST)
+        ndir = _unit(raw)
         nslack = _cos_slack(spec, "normal")
     edir = None
     if kind == "edge" and "dir" in where:

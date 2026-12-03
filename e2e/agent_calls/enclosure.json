@@ -1,0 +1,18 @@
+{
+  "version": 9,
+  "parameters": { "height": 20, "wall": 2 },
+  "paramDefs": {
+    "height": { "expr": "20", "value": 20, "unit": "mm", "target": { "kind": "feature", "feature": "f1", "field": "height" } },
+    "wall": { "expr": "2", "value": 2, "unit": "mm", "target": { "kind": "feature", "feature": "f3", "field": "thickness" } }
+  },
+  "features": [
+    { "id": "f1", "type": "box", "length": 68, "width": 48, "height": 20, "x": 0, "y": 0, "z": 10, "onGrid": true },
+    { "id": "f2", "type": "fillet", "radius": 3, "edges": [
+      { "kind": "edge", "by": "nearest", "point": [34, 24, 10], "body": "body1" },
+      { "kind": "edge", "by": "nearest", "point": [-34, 24, 10], "body": "body1" },
+      { "kind": "edge", "by": "nearest", "point": [-34, -24, 10], "body": "body1" },
+      { "kind": "edge", "by": "nearest", "point": [34, -24, 10], "body": "body1" }
+    ] },
+    { "id": "f3", "type": "shell", "thickness": 2, "faces": [ { "kind": "face", "by": "nearest", "point": [0, 0, 20], "body": "body1" } ] }
+  ]
+}

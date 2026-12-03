@@ -2161,6 +2161,84 @@ button.finish:hover {
   border-color: rgba(74, 208, 125, 0.7);
 }
 
+/* ---- AI agents: who is connected, and what they ask (ui/agentChips.ts) ----
+   Top-left of the viewport, clear of the centred prompt and the view cube.
+   Non-modal by design: the model stays usable while a request waits. */
+.agent-dock {
+  position: absolute;
+  top: var(--s-4);
+  left: var(--s-4);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  max-width: 380px;
+}
+/* `display: flex` above outranks the hidden attribute's UA display:none */
+.agent-dock[hidden] { display: none; }
+.agent-chip {
+  background: rgba(18, 20, 25, 0.94);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-2);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.agent-connected {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-3);
+  align-self: flex-start;
+  padding: 4px 6px 4px 10px;
+  border-radius: var(--r-pill);
+}
+.agent-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-mute);
+}
+.agent-dot-edit { background: var(--accent); }
+.agent-mode { color: var(--text-dim); }
+.agent-stop,
+.agent-btn {
+  font: inherit;
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  padding: 2px 10px;
+  cursor: pointer;
+}
+.agent-stop:hover,
+.agent-btn:hover { background: var(--raised-2); border-color: var(--line-hover); }
+.agent-stop { border-radius: var(--r-pill); }
+.agent-approval { padding: var(--s-3) var(--s-4); border-color: var(--accent); }
+.agent-approval-title { font-weight: 600; }
+.agent-approval-lines {
+  margin: var(--s-2) 0;
+  padding-left: 18px;
+  color: var(--text);
+  overflow-wrap: anywhere; /* a long path or name must not widen the card */
+}
+.agent-approval-actions { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+.agent-allow { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.agent-allow:hover { background: var(--accent-hot); border-color: var(--accent-hot); }
+.agent-btn:disabled,
+.agent-stop:disabled { opacity: 0.55; cursor: default; }
+/* the timeline chip of a feature an agent made */
+.timeline-node .t-agent {
+  position: absolute;
+  top: 1px;
+  right: 2px;
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--accent);
+  pointer-events: none;
+}
+
 /* ---- prompt toast (viewport instruction banner) ---- */
 .prompt {
   position: absolute;

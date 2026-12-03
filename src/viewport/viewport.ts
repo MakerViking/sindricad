@@ -51,6 +51,7 @@ import { loadMouseLayout, saveMouseLayout, type MouseLayout } from "./mouseLayou
 import { setPrompt } from "../ui/prompt";
 import { t } from "../i18n";
 import { setSketchLineResolution } from "../sketch/overlay";
+import { planeFromFace } from "../sketch/plane";
 import type { DocumentStore } from "../document/store";
 import type { ViewCubeSide } from "../types";
 
@@ -1274,6 +1275,81 @@ export class Viewport {
     return best != null && bestDist <= tol ? best : null;
   }
 
+  /** The face whose MESH matches a kernel face fingerprint: the same area
+   *  within 5 %, a mean normal within ~8 degrees and the closest area centroid.
+   *  Unlike faceIdNear it finds a face whose centroid lies off its own surface
+   *  (a rim around a hole: its centroid is in the hole), because it compares
+   *  the face's own centroid rather than distance to its surface. Planar faces
+   *  tessellate exactly, so for them area and centroid agree to rounding. Null
+   *  when nothing fits. */
+  private faceIdByFingerprint(fp: { centroid: number[]; normal?: number[]; area?: number }): number | null {
+    if (!this.model || fp.area === undefined || !fp.normal) return null;
+    const want = new THREE.Vector3(fp.centroid[0], fp.centroid[1], fp.centroid[2]);
+    const wantN = new THREE.Vector3(fp.normal[0], fp.normal[1], fp.normal[2]).normalize();
+    const tri = new THREE.Triangle();
+    const c = new THREE.Vector3();
+    const n = new THREE.Vector3();
+    let best: number | null = null;
+    let bestDist = Infinity;
+    for (const body of this.model.bodies) {
+      const pos = body.mesh.geometry.getAttribute("position");
+      const index = body.mesh.geometry.getIndex()!;
+      for (const [faceId, tris] of body.faceTriangles) {
+        let area = 0;
+        const sum = new THREE.Vector3();
+        const nsum = new THREE.Vector3();
+        for (const t of tris) {
+          tri.a.fromBufferAttribute(pos, index.getX(t * 3)).applyMatrix4(body.mesh.matrixWorld);
+          tri.b.fromBufferAttribute(pos, index.getX(t * 3 + 1)).applyMatrix4(body.mesh.matrixWorld);
+          tri.c.fromBufferAttribute(pos, index.getX(t * 3 + 2)).applyMatrix4(body.mesh.matrixWorld);
+          const a = tri.getArea();
+          area += a;
+          sum.addScaledVector(tri.getMidpoint(c), a);
+          nsum.addScaledVector(tri.getNormal(n), a);
+        }
+        if (!area || Math.abs(area - fp.area) > 0.05 * fp.area) continue;
+        if (nsum.normalize().dot(wantN) < 0.99) continue;
+        const d = sum.divideScalar(area).distanceTo(want);
+        if (d < bestDist) { bestDist = d; best = faceId; }
+      }
+    }
+    const tol = midMatchTol(this.model.box.getSize(this.projScratch).length());
+    return best !== null && bestDist <= Math.max(tol, 0.01 * Math.sqrt(fp.area)) ? best : null;
+  }
+
+  /** An agent's view_show: select the faces and edges its references resolved
+   *  to (faces by their fingerprint centroid, edges by their midpoint, the same
+   *  rebuild-stable lookups a re-opened feature uses), replacing the selection,
+   *  and frame them when asked. Counts what it found on screen: a face whose
+   *  centroid lies off its own surface (a face with a hole) is not found, and
+   *  is reported as not shown rather than guessed at. */
+  showAgentRefs(
+    faces: { centroid: number[]; normal?: number[]; area?: number }[],
+    edges: { mid: number[]; length?: number }[],
+    frame: boolean,
+  ): { faces: number; edges: number } {
+    this.clearSelection();
+    const faceIds = faces
+      .map((f) => this.faceIdByFingerprint(f) ?? this.faceIdNear(f.centroid as [number, number, number]))
+      .filter((id): id is number => id !== null);
+    const lines = edges
+      .map((e) => this.edgeLineByMid(e.mid as [number, number, number]))
+      .filter((l): l is EdgeRef => l !== null);
+    this.selectFaces([...new Set(faceIds)]);
+    this.selectEdgeLines(lines);
+    this.onSelectionChange?.();
+    if (frame && (faceIds.length || lines.length)) {
+      // the faces' and edges' own extent: a rim around a cavity is as wide as
+      // the part, whatever its area says
+      const box = new THREE.Box3();
+      for (const id of faceIds) for (const t of this.faceTriangles(id)) box.expandByPoint(t.a).expandByPoint(t.b).expandByPoint(t.c);
+      for (const l of lines) for (const p of l.points) box.expandByPoint(new THREE.Vector3(p[0], p[1], p[2]));
+      this.rig.fit(box, true);
+    }
+    this.requestRender();
+    return { faces: faceIds.length, edges: lines.length };
+  }
+
 
   /** Paint the edges nearest these midpoints red (fillet/chamfer failures).
    *  Replaces the previous error set; pass [] to clear. Re-apply after each
@@ -2003,15 +2079,7 @@ export class Viewport {
     const normal = b.sub(a).cross(c.sub(a)).normalize().transformDirection(mesh.matrixWorld).normalize();
     // `hit.point` is world-space and lies on the picked surface, so it fixes the
     // plane without walking every triangle of the face the way a centroid does.
-    const origin = normal.clone().multiplyScalar(normal.dot(hit.point));
-    const ref =
-      Math.abs(normal.z) < 0.9 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(1, 0, 0);
-    const xdir = ref.sub(normal.clone().multiplyScalar(ref.dot(normal))).normalize();
-    return {
-      origin: [origin.x, origin.y, origin.z],
-      normal: [normal.x, normal.y, normal.z],
-      xdir: [xdir.x, xdir.y, xdir.z],
-    };
+    return planeFromFace([normal.x, normal.y, normal.z], [hit.point.x, hit.point.y, hit.point.z]);
   }
 
   /** The face REFERENCE to store beside a plane that pickFacePlane just returned,
@@ -2073,16 +2141,8 @@ export class Viewport {
     const normal = sel.normal.clone().normalize();
     const d = normal.dot(sel.anchor);
     if (!faceLiesOnPlane(this.faceTriangles(faceId), normal, d, planarityTol(this.model))) return null;
-    const origin = normal.clone().multiplyScalar(d);
-    const ref =
-      Math.abs(normal.z) < 0.9 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(1, 0, 0);
-    const xdir = ref.sub(normal.clone().multiplyScalar(ref.dot(normal))).normalize();
     return {
-      plane: {
-        origin: [origin.x, origin.y, origin.z],
-        normal: [normal.x, normal.y, normal.z],
-        xdir: [xdir.x, xdir.y, xdir.z],
-      },
+      plane: planeFromFace([normal.x, normal.y, normal.z], [sel.anchor.x, sel.anchor.y, sel.anchor.z]),
       face: { ...selector, body: sel.bodyId },
     };
   }

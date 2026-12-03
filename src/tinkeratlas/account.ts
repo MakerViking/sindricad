@@ -21,7 +21,7 @@ import {
 
 export function openSignInDialog(): Promise<TaUser | null> {
   return new Promise((resolve) => {
-    pushModal();
+    pushModal("the TinkerAtlas sign-in"); // i18n-ignore what an agent is told it waits for
     let waiting = false;
 
     const backdrop = document.createElement("div");

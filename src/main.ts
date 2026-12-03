@@ -5,6 +5,9 @@ import { Viewport } from "./viewport/viewport";
 import type { StandardView } from "./viewport/cameras";
 import { Geometry } from "./geometry/client";
 import { ENGINE_DOWN, sidecarDeathMessage, type SidecarDeathPayload } from "./geometry/sidecarDeath";
+import { AGENT_WRITES_AVAILABLE, agentState, answer, installAgentBridge, type BridgeDeps } from "./agent/bridge";
+import { tauriAuditSink } from "./agent/audit";
+import { AgentChips } from "./ui/agentChips";
 import { buildErrorStatus, featureErrorText } from "./geometry/featureErrorText";
 import { TauriGeometry } from "./geometry/tauriClient";
 import { listen } from "@tauri-apps/api/event";
@@ -29,7 +32,7 @@ import { initSpaceMouse, setSpaceMouseConfig, getSpaceMouseMode, setSpaceMouseMo
 import { SpaceMouseSettings } from "./ui/spaceMouseSettings";
 import { openShortcutSettings } from "./ui/shortcutSettings";
 import { CanvasTool } from "./features/canvasTool";
-import { saveDocument, saveDocumentAs, openDocument, openDocumentAtPath, exportModel, exportBody, exportPrintProject, importModel, insertPartFromFile, confirmDiscardChanges } from "./io/files";
+import { saveDocument, saveDocumentAs, openDocument, openDocumentAtPath, exportModel, exportBody, exportPrintProject, importModel, insertPartFromFile, confirmDiscardChanges, saveToCurrentPath, exportVisibleTo } from "./io/files";
 import { openInOrca, sendToPrinter } from "./print/printFlow";
 import { activePrinterId } from "./print/printerClient";
 import { setPrinterPillClick } from "./print/printStatusLine";
@@ -45,7 +48,7 @@ import { openSignInDialog, signOutFlow } from "./tinkeratlas/account";
 import { publishToTinkerAtlas } from "./tinkeratlas/publish";
 import { currentAccount } from "./tinkeratlas/client";
 import { Menubar, dismissContextMenu } from "./ui/menu";
-import { choose, isChoiceOpen, type ChoiceOption } from "./ui/choice";
+import { choose, isChoiceOpen, openModalName, type ChoiceOption } from "./ui/choice";
 import { toast, warningToast } from "./ui/toast";
 import { StallNotice, wireImportStallNotice } from "./ui/stallNotice";
 import { hiddenBodiesCue } from "./ui/hiddenBodiesCue";
@@ -123,7 +126,10 @@ const contextTab = document.getElementById("context-tab")!;
 const appEl = document.getElementById("app")!;
 
 const geometry = import.meta.env.VITE_GEOM === "rust" ? new TauriGeometry() : new Geometry();
-void geometry.init(); // fetch the per-launch sidecar auth token + open the socket
+// Kept rather than `void`ed: the DEV-only VITE_OPEN_DOC hook below has to wait
+// for the socket before it can open anything. Nothing else awaits it, and the
+// app's own behaviour is unchanged.
+const geometryReady = geometry.init(); // per-launch sidecar auth token + socket
 // Rust's sidecar supervisor (src-tauri/src/sidecar.rs) emits this if the Python
 // geometry process crashes after launch. There's no auto-respawn (the per-launch
 // auth token would need to rotate live), so tell the user before they keep
@@ -317,6 +323,33 @@ void initSolver().then((ok) => {
 
 // --- 3D mouse (SpaceMouse): navigate the camera + map buttons (desktop app) ---
 (window as any).spaceMouseConfig = setSpaceMouseConfig; // live-tune from devtools
+// What an AI agent reaches the document through (src/agent/bridge.ts): the
+// same object for the Tauri broker and the DEV test handle below, so the two
+// run the same code. toolBusy by reference only: it reads tool state declared
+// further down, so calling it here, during boot, would hit that state's
+// temporal dead zone.
+const agentDeps: BridgeDeps = {
+  store,
+  geometry,
+  toolBusy,
+  busyTool,
+  writesAvailable: AGENT_WRITES_AVAILABLE,
+  view: { show: (faces, edges, frame) => viewport.showAgentRefs(faces, edges, frame) },
+  // never a native dialog: no one is guaranteed to be there to dismiss it
+  files: {
+    save: () => saveToCurrentPath(store),
+    export: (path, fmt, opts) => exportVisibleTo(store, geometry, path, fmt, opts),
+  },
+  ...("__TAURI_INTERNALS__" in window ? { audit: tauriAuditSink(), stopBroker: () => invoke<void>("agent_stop") } : {}),
+};
+const agent = agentState(agentDeps);
+new AgentChips(document.getElementById("viewport")!, {
+  sessions: agent.sessions,
+  approvals: agent.approvals,
+  stop: () => agent.stop(),
+  notify: (message, kind) => void toast(message, { kind }),
+});
+
 // DEV-only handle for driving the app from outside (demo capture, e2e). Never
 // present in a production bundle — Vite drops the branch at build time.
 if (import.meta.env.DEV) {
@@ -330,7 +363,13 @@ if (import.meta.env.DEV) {
       pressPull: pressPull.active, faceOffset: faceOffset.active, loft: loftTool.active,
       planeOffset: planeOffset.active, move: moveTool.active, measure: measure.active,
       section: section.active, texture: textureTool.active, split: splitTool.active, planePick, choice: isChoiceOpen(),
-      canvas: canvasTool?.active ?? false }) };
+      canvas: canvasTool?.active ?? false }),
+    // the agent bridge, entered exactly where the broker's event enters it
+    agent: {
+      call: (tool: string, params: Record<string, unknown> = {}, opts: { writes?: boolean; client?: string } = {}) =>
+        answer(tool, params, agentDeps, { writes: opts.writes === true, client: opts.client ?? "e2e" }),
+      state: agent,
+    } };
 }
 void initSpaceMouse(viewport, (pressed) => {
   if (pressed & 1) viewport.fitView(); // button 1 → Fit
@@ -342,6 +381,62 @@ void initSpaceMouse(viewport, (pressed) => {
 // into stderr and retried forever, so a plugged-in SpaceMouse just did nothing
 // with no way to find out why. Guarded to Tauri: plain `vite` has no emitter.
 if ("__TAURI_INTERNALS__" in window) {
+  // The read-only agent bridge. Guarded to Tauri for the same reason as the
+  // block below: plain `vite` has no broker to emit its event, and `listen()`
+  // would just reject. Failure here must not take the app down — an app whose
+  // agent bridge is missing is still the app.
+  void installAgentBridge(agentDeps).catch((e) => {
+    console.warn("agent bridge unavailable:", e);
+  });
+
+  // DEV ONLY: open a document at boot, so the agent bridge can be exercised
+  // end to end without a human clicking through the file dialog.
+  //
+  // It exists because the alternative did not work: this machine's Wayland
+  // session blocks xdotool/XTEST entirely, and WebKitGTK's remote inspector
+  // exposes no HTTP or CDP surface to evaluate JS through. Without this, the
+  // only end-to-end run possible was against an EMPTY document — which proves
+  // the reply shapes and none of the numbers.
+  //
+  // Same precedent as the other DEV-only hooks here (`window.__sindri`, the
+  // `?token=` query outside Tauri): gated on import.meta.env.DEV, so it is
+  // stripped from every shipping build rather than merely unused in one.
+  if (import.meta.env.DEV && import.meta.env.VITE_OPEN_DOC) {
+    // Loads the container DIRECTLY rather than through `openDocumentAtPath`,
+    // which reports every failure with `await message(...)` — a NATIVE MODAL.
+    // With no human to dismiss it the promise never settles, so a failed open
+    // presents as total silence: no error, no rebuild, no log line. That cost
+    // three rounds of guessing before the dialog was the answer.
+    //
+    // AFTER geometryReady: `geometry.init()` is awaited nowhere else, and a
+    // load that lands before the socket is open cannot rebuild.
+    const path = import.meta.env.VITE_OPEN_DOC as string;
+    const SLOT = "__devopen";
+    const report = (o: unknown) =>
+      void invoke("recovery_write", { slot: SLOT, json: JSON.stringify(o, null, 2) }).catch(() => {});
+    void geometryReady
+      .then(async () => {
+        const isContainer = await invoke<boolean>("container_is_container", { path });
+        const text = isContainer
+          ? await invoke<string>("container_open", { path })
+          : await (await import("@tauri-apps/plugin-fs")).readTextFile(path);
+        store.load(text);
+        // The document now IS that file, as File > Open makes it, so Save (an
+        // agent's doc_save included) writes back to it.
+        if (isContainer) store.markSaved(path);
+        // Cleared on success, NOT left behind. `recovery_list` is slot-agnostic
+        // and `checkRecovery` offers the newest slot unconditionally, so a
+        // leftover file here would greet the next launch with "Recover unsaved
+        // work?" pointing at a JSON status report that is not a document.
+        await invoke("recovery_clear", { slot: SLOT }).catch(() => {});
+      })
+      .catch((e) => {
+        const detail = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+        crumb(`[dev] VITE_OPEN_DOC failed: ${detail}`);
+        report({ ok: false, detail });
+      });
+  }
+
   void listen<{ name: string; detail: string }>("spacemouse:blocked", (e) => {
     console.warn("SpaceMouse blocked:", e.payload.detail);
     toast(
@@ -596,7 +691,7 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
         onClick: () => selectedFeature && store.toggleSuppress(selectedFeature),
       },
       { separator: true, label: "" },
-      { label: t("settings.menuItem"), onClick: () => openLanguageSettings({ isDirty: () => store.dirty }) },
+      { label: t("settings.menuItem"), onClick: () => openLanguageSettings({ isDirty: () => store.dirty, agentWrites: AGENT_WRITES_AVAILABLE, onAgentWrites: (on) => { if (!on) agent.writesTurnedOff(); } }) },
     ],
   },
   {
@@ -719,9 +814,18 @@ redoBtn.addEventListener("click", () => doRedo());
 function refreshUndoButtons() {
   undoBtn.disabled = !(sketch.active ? sketch.canUndoSketch : store.canUndo);
   redoBtn.disabled = !(sketch.active ? sketch.canRedoSketch : store.canRedo);
+  // An agent's step says whose it is and what it was ("Undo Claude Code: add
+  // lid"), so the user knows what Ctrl+Z will take back.
+  const next = sketch.active ? null : store.peekUndo();
+  undoBtn.title = next?.actor.startsWith("agent:") && next.label !== null
+    ? t("chrome.undoAgentTitle", { client: next.actor.slice("agent:".length), label: next.label })
+    : t("chrome.undoTitle");
 }
 store.onDocChange(() => {
   refreshUndoButtons();
+  // an agent's request is about the document as it was asked: once that
+  // moves, its approval chip goes
+  agent.approvals.sweep();
 });
 store.onMeta(() => {
   docnameEl.textContent = (store.dirty ? "● " : "") + store.fileName;
@@ -829,6 +933,21 @@ function featureToolActive(): boolean {
 // they can't fire mid-sketch / mid-drag.
 function toolBusy(): boolean {
   return sketch.active || featureToolActive() || measure.active || section.active || isChoiceOpen();
+}
+/** What toolBusy() is true about, in a word an agent can act on ("sketch",
+ *  "dialog"), or null. Only for saying so: toolBusy decides. */
+function busyTool(): string | null {
+  // i18n-ignore-start these words are read by an agent over MCP, never shown
+  const open: [boolean, string][] = [
+    [sketch.active, "sketch"], [extrude.active, "extrude"], [edgeFeature.active, "fillet or chamfer"],
+    [pressPull.active, "press/pull"], [faceOffset.active, "offset face"], [loftTool.active, "loft"],
+    [planeOffset.active, "offset plane"], [moveTool.active, "move"], [textureTool.active, "texture"],
+    [textOnFaceTool.active, "text"], [threadTool.active, "thread"], [splitTool.active, "split"],
+    [planePick, "picking a plane"], [measure.active, "measure"], [section.active, "section view"],
+    [isChoiceOpen(), openModalName() || "a dialog"],
+  ];
+  // i18n-ignore-end
+  return open.find(([on]) => on)?.[1] ?? null;
 }
 // True when the current rebuild produced a solid body (something to modify).
 function hasBody(): boolean {
@@ -1239,6 +1358,8 @@ store.onReplace((how) => {
   // or up-to preview into the new one. Cancelled here, after the user agreed
   // to the replacement, rather than before the question.
   cancelModelingTool();
+  // an agent's grants, approvals and references were about the old document
+  agent.documentReplaced();
 });
 
 // resolve each body's assigned palette slot to a hex color for the viewport.

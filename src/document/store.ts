@@ -4,7 +4,8 @@
 // listeners (viewport, timeline, tree).
 
 import { isDriven, TRIMMED_AWAY } from "../types";
-import type { CadDocument, CanvasRef, DimField, Feature, ParamDef, ParamTarget, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, RegionPointRefresh, Selector, SelectorUpgrade, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
+import type { AgentProvenance, CadDocument, CanvasRef, DimField, Feature, ParamDef, ParamTarget, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, RegionPointRefresh, Selector, SelectorUpgrade, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
+import { highestFeatureNumber, nextFeatureId } from "./featureIds";
 import type { BuildStall, GeometryBackend, ImportPreview, ImportStall, ProjectionRequest, ProjectionResult, QueryResult } from "../geometry/client";
 import { featureErrorText } from "../geometry/featureErrorText";
 import { migrateDocument, savedVersion } from "./migrate";
@@ -182,7 +183,47 @@ export interface RebuildState {
    *  those of the last build that finished, so a stop the user asked for is not
    *  painted as a fault. */
   cancelled: boolean;
+  /** The document generation (DocumentStore.generation) the last round-trip
+   *  was SENT, so a caller can tell the build that includes its edit from one
+   *  that was already under way when it made it (awaitSettled). */
+  generation: number;
 }
+
+/** Who made an undo step: the user, or an agent by its MCP client name. */
+export type Actor = "user" | `agent:${string}`;
+/** What an undo step says about itself. `label` is null for the user's own
+ *  edits, which have never been named. */
+export interface UndoMeta {
+  label: string | null;
+  actor: Actor;
+}
+const USER_STEP: UndoMeta = { label: null, actor: "user" };
+
+/** One undo (or redo) entry: the document as it was before the step, and the
+ *  step's own description. An entry's identity is how a caller names the step
+ *  it made (transact's `step`, undoAndForget). */
+export interface UndoStep {
+  readonly doc: CadDocument;
+  readonly meta: UndoMeta;
+}
+
+/** How a transaction ended. Nothing is written unless `committed`:
+ *  - `blocked`: a sketch the edit drives could not satisfy it (the parameter
+ *    cascade's refusal, already said to the user as a warning);
+ *  - `staleGeneration`: the document is not the generation the caller read;
+ *  - `documentMoved`: an agent's draft was being worked out while the document
+ *    changed under it, and landing it would undo that change. */
+export type TransactResult =
+  | { committed: true; generation: number; step: UndoStep; notes?: string[] }
+  | {
+      committed: false;
+      reason: "blocked" | "staleGeneration" | "documentMoved";
+      generation: number;
+      /** What the cascade had to say (why a sketch refused). For the user's
+       *  own edit it is said in a warning toast; an agent's is handed back
+       *  here instead, since the user did not make that edit. */
+      notes?: string[];
+    };
 
 /** One installment of a chunked reply on its way to the VIEWPORT.
  *
@@ -286,7 +327,7 @@ export const EMPTY_DOCUMENT: CadDocument = { parameters: {}, features: [] };
 /** What addCanvas hands back for withdrawCanvas: the undo snapshot the insert
  *  pushed, and whether the document was unsaved before it. */
 export interface CanvasInsert {
-  addedAt: CadDocument;
+  addedAt: UndoStep;
   wasDirty: boolean;
 }
 
@@ -347,6 +388,16 @@ function stampCapturedVisibility(features: Feature[]) {
       (f as { hiddenBodies?: string[] }).hiddenBodies = [];
     }
   }
+}
+
+/** Drop the agent provenance of every feature no longer in the document: ids
+ *  are reused (DocumentStore.nextId), and a stale entry would credit the
+ *  agent with the next feature the human makes under that id. */
+function pruneProvenance(d: CadDocument) {
+  if (!d.agentProvenance) return;
+  const live = new Set(d.features.map((f) => f.id));
+  for (const id of Object.keys(d.agentProvenance)) if (!live.has(id)) delete d.agentProvenance[id];
+  if (!Object.keys(d.agentProvenance).length) delete d.agentProvenance;
 }
 
 /** A SAVED document exactly as the app builds it once it is opened: migrated,
@@ -440,8 +491,16 @@ class Overlay<T> {
 
 export class DocumentStore {
   private doc: CadDocument;
-  private undoStack: CadDocument[] = [];
-  private redoStack: CadDocument[] = [];
+  private undoStack: UndoStep[] = [];
+  private redoStack: UndoStep[] = [];
+  /** Bumped on every document change (emitDoc). Optimistic concurrency for an
+   *  agent ("is this still the document I read?") and the key awaitSettled
+   *  waits on. Not a content hash: an undo back to an earlier document is a
+   *  new generation, because the document moved under whoever read it. */
+  private gen = 0;
+  get generation(): number {
+    return this.gen;
+  }
   private docListeners = new Set<DocListener>();
   private buildListeners = new Set<BuildListener>();
   private busyListeners = new Set<BusyListener>();
@@ -475,6 +534,11 @@ export class DocumentStore {
   /** The epoch of the latest rebuild to START. Read before asking for a
    *  rebuild, it tells that rebuild's settle apart from the settle of one
    *  already in flight, which builds the older document (addFeatureAndBuild). */
+  /** A rebuild is running or scheduled: `buildState` does not yet describe
+   *  the document as it is. */
+  get rebuildDue(): boolean {
+    return this.rebuilding || this.rebuildTimer !== null;
+  }
   get buildEpoch(): number {
     return this.epoch;
   }
@@ -493,6 +557,7 @@ export class DocumentStore {
     meshTotal: null,
     stalled: null,
     cancelled: false,
+    generation: 0,
   };
   /** The busy label for the rebuild that will build a feature just added by
    *  addFeatureAndBuild, in place of "Rebuilding". */
@@ -515,6 +580,7 @@ export class DocumentStore {
   ) {
     this.doc = clone(initial);
     migrateDocument(this.doc); // the seed doc skips load(); normalize it the same way
+    this.idFloor = highestFeatureNumber(this.doc.features);
     // long-rebuild progress frames -> live "building 57/103" in the timeline
     geometry.onProgress?.((feature, meshed, meshTotal, stalled) => {
       if (!this.build.building) return;
@@ -695,7 +761,7 @@ export class DocumentStore {
     // first with the older document and is skipped. Armed BEFORE the add,
     // because the add starts its rebuild synchronously.
     const from = this.buildEpoch;
-    let addedAt: CadDocument | undefined;
+    let addedAt: UndoStep | undefined;
     const settled = new Promise<RebuildState>((resolve) => {
       // onBuild replays the current state at once; buildEpoch still equals
       // `from` then, so `off` is never reached before it is assigned
@@ -728,7 +794,7 @@ export class DocumentStore {
    *  stack and the feature is still in the document. Otherwise the user has
    *  moved on (undid it, replaced the document, or made fifty edits since) and
    *  it is not this method's to touch. */
-  private withdrawFeature(id: string, addedAt: CadDocument): boolean {
+  private withdrawFeature(id: string, addedAt: UndoStep): boolean {
     const at = this.undoStack.indexOf(addedAt);
     const idx = this.doc.features.findIndex((f) => f.id === id);
     if (at < 0 || idx < 0) return false;
@@ -738,8 +804,8 @@ export class DocumentStore {
       d.features = d.features.filter((f) => f.id !== id);
     };
     this.undoStack.splice(at, 1);
-    for (const d of this.undoStack.slice(at)) strip(d);
-    for (const d of this.redoStack) strip(d);
+    for (const e of this.undoStack.slice(at)) strip(e.doc);
+    for (const e of this.redoStack) strip(e.doc);
     // Debounced, not immediate: this runs inside the cancelled rebuild's
     // settle, with its rebuild loop and runBusy still to unwind.
     this.applyDerived(strip, false);
@@ -843,6 +909,7 @@ export class DocumentStore {
     this.undoStack = [];
     this.redoStack = [];
     this.doc = clone(EMPTY_DOCUMENT);
+    this.idFloor = 0; // a new document starts its ids again
     this.rollback = null;
     this.rearmProjectionValve(); // valve state must never cross documents
     this.suppressed.clear();
@@ -861,7 +928,13 @@ export class DocumentStore {
     this.scheduleRebuild(true);
   }
 
-  private emitDoc() {
+  /** `derived`: the store's own follow-up to a build (a projection refresh),
+   *  not anyone's edit. It does not move the generation: the document is
+   *  still the one its reader read, only brought up to date with itself, and
+   *  counting it made an agent's `ifGeneration` stale with nobody editing. */
+  private emitDoc(derived = false) {
+    if (!derived) this.gen++;
+    this.idFloor = Math.max(this.idFloor, highestFeatureNumber(this.doc.features));
     // No repaint of its own: every document change that moves a carried colour
     // schedules a rebuild, and that build's emit repaints.
     if (this.placeCarriedColors()) this.markDirty();
@@ -947,17 +1020,17 @@ export class DocumentStore {
   // uncapped stack grows without bound over a long session — cap it.
   private static readonly UNDO_CAP = 50;
 
-  private pushUndo() {
-    this.undoStack.push(clone(this.doc));
+  private pushUndo(meta: UndoMeta = USER_STEP) {
+    this.undoStack.push({ doc: clone(this.doc), meta });
     if (this.undoStack.length > DocumentStore.UNDO_CAP) this.undoStack.shift();
   }
 
-  mutate(fn: (doc: CadDocument) => void, immediate = false) {
-    this.pushUndo();
+  mutate(fn: (doc: CadDocument) => void, immediate = false, meta: UndoMeta = USER_STEP) {
+    this.pushUndo(meta);
     this.redoStack = [];
     // a user edit is the "edit the model to retry" the valve toast promises
     this.rearmProjectionValve();
-    this.applyDerived(fn, immediate, false, this.undoStack[this.undoStack.length - 1]);
+    this.applyDerived(fn, immediate, false, this.undoStack[this.undoStack.length - 1]?.doc);
   }
 
   // --- parameters (engine-backed; see src/params/engine.ts) ---
@@ -1001,20 +1074,62 @@ export class DocumentStore {
    *  one undo step = one rebuild. */
   private paramChain: Promise<void> = Promise.resolve();
   private queueParamCommit(fn: (d: CadDocument) => void) {
-    this.paramChain = this.paramChain
-      .then(() => this.commitWithCascade(fn))
-      .catch((e) => {
-        console.error("param commit failed:", e);
-        this.onWarning?.(t("params.applyFailed"));
-      });
+    this.enqueueTransaction(USER_STEP, fn).catch((e) => {
+      console.error("param commit failed:", e);
+      this.onWarning?.(t("params.applyFailed"));
+    });
   }
-  private async commitWithCascade(fn: (d: CadDocument) => void): Promise<void> {
+
+  /** Apply `fn` to a draft of the document and land it as ONE undo step with
+   *  ONE rebuild, however many edits `fn` makes: the parameter commit's path
+   *  (recompute, then re-solve every closed sketch a parameter drives), open to
+   *  a caller that has to batch, an agent above all. Serialized with parameter
+   *  commits and projection refreshes on the same chain.
+   *
+   *  The step is labelled `label` and credited to `actor`; a feature an agent
+   *  adds is recorded in the document's agentProvenance in the same step.
+   *  `ifGeneration` refuses unless the document is still the one the caller
+   *  read when the draft is taken (the chain can hold it behind other work).
+   *  Rejects, writing nothing, when `fn` throws. */
+  transact(
+    label: string,
+    actor: Actor,
+    fn: (draft: CadDocument) => void | Promise<void>,
+    opts: { ifGeneration?: number } = {},
+  ): Promise<TransactResult> {
+    return this.enqueueTransaction({ label, actor }, fn, opts.ifGeneration);
+  }
+
+  private enqueueTransaction(
+    meta: UndoMeta,
+    fn: (draft: CadDocument) => void | Promise<void>,
+    ifGeneration?: number,
+  ): Promise<TransactResult> {
+    const run = this.paramChain.then(() => this.commitDraft(meta, fn, ifGeneration));
+    // the chain itself never rejects: one failed commit must not stop the next
+    this.paramChain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  private async commitDraft(
+    meta: UndoMeta,
+    fn: (draft: CadDocument) => void | Promise<void>,
+    ifGeneration?: number,
+  ): Promise<TransactResult> {
+    if (ifGeneration !== undefined && ifGeneration !== this.gen) {
+      return { committed: false, reason: "staleGeneration", generation: this.gen };
+    }
     const isSketch = (x: Feature): x is Extract<Feature, { type: "sketch" }> => x.type === "sketch";
     // every sketch as it was before the edit, taken before the first await
     const preOf = new Map(this.doc.features.filter(isSketch).map((x) => [x.id, x]));
     const preParams = this.doc.parameters;
+    const preIds = new Set(this.doc.features.map((f) => f.id));
+    const startGen = this.gen;
     const draft = clone(this.doc);
-    fn(draft);
+    // awaited only when it IS async: a parameter commit lands in the same tick
+    // it always did, and callers (and tests) time their reads by that
+    const pending = fn(draft);
+    if (pending) await pending;
     const r = params.recompute(draft);
     const open = this.openSketchId?.() ?? null;
     // Trial every affected sketch BEFORE committing anything (report
@@ -1028,6 +1143,8 @@ export class DocumentStore {
     // unchanged" wording and does not block the rest of the edit.
     let blocked = false;
     const issues: string[] = [];
+    const notes: string[] = [];
+    const warn = (m: string) => (meta.actor === "user" ? this.onWarning?.(m) : void notes.push(m));
     for (const sid of r.affectedSketches) {
       if (sid === open) continue;
       const f = draft.features.find((x): x is Extract<Feature, { type: "sketch" }> => isSketch(x) && x.id === sid);
@@ -1035,7 +1152,7 @@ export class DocumentStore {
       const pre = preOf.get(sid) ?? f;
       const refused = followParamEdit(pre, preParams, f, draft.parameters);
       if (refused) {
-        this.onWarning?.(t("status.sketchNote", { id: sid, note: followRefusal(refused, true) }));
+        warn(t("status.sketchNote", { id: sid, note: followRefusal(refused, true) }));
         continue;
       }
       const outcome = await this.solveParamEdit(pre, f, draft.parameters);
@@ -1043,19 +1160,72 @@ export class DocumentStore {
       else if (outcome.kind === "issue") issues.push(sid);
       else if (outcome.kind === "refused") {
         const note = this.paramRefusalNote(sid, pre, f, draft, outcome.blamed);
-        this.onWarning?.(t("status.sketchNote", { id: sid, note }));
+        warn(t("status.sketchNote", { id: sid, note }));
         blocked = true;
       }
     }
-    if (blocked) return;
+    if (blocked) return { committed: false, reason: "blocked", generation: this.gen, ...(notes.length ? { notes } : {}) };
+    // The draft is a copy of the document as it was when this started, and the
+    // solves above awaited. A plain mutate is not serialized on this chain, so
+    // the human may have edited since; landing the draft would quietly take
+    // that edit back. An agent never does that to the human. (The user's own
+    // parameter commit keeps landing, as it always has.)
+    if (meta.actor !== "user" && this.gen !== startGen) {
+      return { committed: false, reason: "documentMoved", generation: this.gen };
+    }
+    const agent = meta.actor.startsWith("agent:") ? meta.actor.slice("agent:".length) : null;
     this.mutate((d) => {
       d.parameters = draft.parameters;
       if (draft.paramDefs) d.paramDefs = draft.paramDefs;
       else delete d.paramDefs;
       d.features = draft.features;
-    });
+      if (agent !== null) {
+        const at = new Date().toISOString();
+        for (const f of draft.features) {
+          if (!preIds.has(f.id)) (d.agentProvenance ??= {})[f.id] = { client: agent, at };
+        }
+      }
+    }, false, meta);
+    const step = this.undoStack[this.undoStack.length - 1]!;
     for (const sid of issues) this.onParamSolveIssue?.(sid);
     this.onParamsApplied?.();
+    return { committed: true, generation: this.gen, step, ...(notes.length ? { notes } : {}) };
+  }
+
+  /** Who made feature `id`, when an agent did (the "made by" badge). */
+  featureProvenance(id: string): AgentProvenance | undefined {
+    return this.doc.agentProvenance?.[id];
+  }
+
+  /** Resolves with the first settled build that INCLUDES document generation
+   *  `minGeneration`: never one that was already under way when that edit was
+   *  made, which settles first and builds the older document. Resolves at once
+   *  when nothing is building and no rebuild is due, since then no later build
+   *  is coming and the one on record is the model for this document (an edit
+   *  that schedules no rebuild, like a ViewCube override, changes no geometry).
+   *  "timeout" after `timeoutMs`, so a caller can answer "still building"
+   *  instead of hanging. A cancelled or failed build still answers, with
+   *  `cancelled` / the error fields saying so. */
+  awaitSettled(minGeneration: number, timeoutMs: number): Promise<RebuildState | "timeout"> {
+    return new Promise((resolve) => {
+      let done = false;
+      let off: (() => void) | null = null;
+      const finish = (v: RebuildState | "timeout") => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        off?.();
+        resolve(v);
+      };
+      const timer = setTimeout(() => finish("timeout"), timeoutMs);
+      // onBuild replays the current state at once, before `off` is assigned
+      off = this.onBuild((s) => {
+        if (s.building) return;
+        const idle = !this.rebuilding && this.rebuildTimer === null;
+        if (s.generation >= minGeneration || idle) finish(s);
+      });
+      if (done) off();
+    });
   }
 
   /** The dimConflictMsg wording for a sketch whose re-solve a parameter edit
@@ -1175,7 +1345,7 @@ export class DocumentStore {
         // replace the object: the delta wire protocol diffs features by reference
         if (i >= 0) this.doc.features[i] = { ...f, upToLevelSeen: true } as Feature;
       }
-      this.emitDoc();
+      this.emitDoc(true); // derived: a build follow-up, not an edit
     }
     const todo = feats.filter(
       (f, i) => i < firstRed && f.type === "press-pull" && (f.upTo || f.upToPlane) && !f.upToLevelOk,
@@ -1187,7 +1357,7 @@ export class DocumentStore {
         // replace the object: the delta wire protocol diffs features by reference
         if (i >= 0 && d.features[i] === f) d.features[i] = { ...f, upToLevelOk: true } as Feature;
       }
-    }, true, true);
+    }, true, true, undefined, true);
   }
 
   /** Identity references for documents that still hold point picks. A clean
@@ -1256,7 +1426,7 @@ export class DocumentStore {
         }
         if (changed) d.features[i] = nf as unknown as Feature;
       }
-    }, true, true);
+    }, true, true, undefined, true);
   }
 
   /** maybeApplySelectorUpgrades' half for region points: `to` replaces the
@@ -1390,7 +1560,7 @@ export class DocumentStore {
         // by reference, so an in-place patch would never ship to the sidecar.
         if (i >= 0) d.features[i] = nf;
       }
-    });
+    }, true, false, undefined, true);
   }
 
   /** The refreshed copy of closed sketch `f`: its projected curves moved to
@@ -2036,21 +2206,24 @@ export class DocumentStore {
    *  re-arm; a DERIVED commit (projection refresh) calls this directly because
    *  machine-derived state must never occupy an undo step, and its immediate
    *  rebuild is what closes the refresh loop (steady state: a quiet rebuild). */
-  private applyDerived(fn: (doc: CadDocument) => void, immediate = true, keepClean = false, before?: CadDocument) {
+  private applyDerived(fn: (doc: CadDocument) => void, immediate = true, keepClean = false, before?: CadDocument, derived = false) {
     // `keepClean`: a write that only re-expresses what the user already has (a
     // selector hardened from a point to a fingerprint, a fingerprint refreshed,
     // the up-to stamp) leaves a clean document clean. Opening an old document
     // used to mark it unsaved before the user touched anything. Unsaved, it is
     // simply offered again on the next open.
+    // `derived`: the store's own follow-up to a build (a projection refresh, a
+    // hardened selector, the up-to stamp), not anyone's edit: see emitDoc.
     const wasClean = !this.isDirty;
     fn(this.doc);
+    pruneProvenance(this.doc);
     if (this.doc.paramDefs) this.applyRecompute(params.recompute(this.doc));
     restOnGrid(this.doc);
     // a user edit (mutate passes the undo snapshot): after the recompute, so an
     // offset driven by a parameter you changed counts as a changed target
     if (before) rearmUpToLevelNote(before, this.doc);
     if (!(keepClean && wasClean)) this.markDirty();
-    this.emitDoc();
+    this.emitDoc(derived);
     this.scheduleRebuild(immediate);
   }
 
@@ -2345,12 +2518,20 @@ export class DocumentStore {
     }, true);
   }
 
-  /** next unused feature id (f1, f2, ...) */
+  /** next unused feature id (f1, f2, ...), never one this document has used
+   *  since it was opened or made (see `idFloor`) */
   nextId(): string {
-    const ids = new Set(this.doc.features.map((f) => f.id));
-    let n = ids.size + 1;
-    while (ids.has(`f${n}`)) n++;
-    return `f${n}`;
+    return nextFeatureId(this.doc.features, this.idFloor);
+  }
+
+  /** The highest fN this document has held since it was opened or made, the
+   *  undo and redo history included: a deleted or undone feature's id is never
+   *  handed to a different feature in the same session. Not saved, so the file
+   *  format is unchanged: after a reopen the ids of features that are gone can
+   *  come back. An agent's draft allocates past it too (OpContext.idFloor). */
+  private idFloor = 0;
+  get featureIdFloor(): number {
+    return this.idFloor;
   }
 
   removeFeature(id: string) {
@@ -2500,8 +2681,8 @@ export class DocumentStore {
     };
     const last = at === this.undoStack.length - 1;
     this.undoStack.splice(at, 1);
-    for (const d of this.undoStack.slice(at)) strip(d);
-    for (const d of this.redoStack) strip(d);
+    for (const e of this.undoStack.slice(at)) strip(e.doc);
+    for (const e of this.redoStack) strip(e.doc);
     strip(this.doc);
     if (last && !ins.wasDirty) {
       this.isDirty = false;
@@ -2545,7 +2726,9 @@ export class DocumentStore {
     });
     if (!changed) return;
     this.doc.canvases = next;
-    this.emitDoc();
+    // derived: the document brought up to date with its own build, not an
+    // edit, so an agent holding this generation is not made stale by it
+    this.emitDoc(true);
   }
 
   /** True when two documents differ in nothing the build reads, so stepping
@@ -2562,29 +2745,58 @@ export class DocumentStore {
     const prev = this.undoStack.pop();
     if (!prev) return;
     const was = this.doc;
-    this.redoStack.push(clone(this.doc));
-    this.doc = prev;
+    this.redoStack.push({ doc: clone(this.doc), meta: prev.meta });
+    this.doc = prev.doc;
     this.rearmProjectionValve();
     this.markDirty();
     this.emitDoc();
-    if (!this.sameBuildInputs(was, prev)) this.scheduleRebuild(true);
+    if (!this.sameBuildInputs(was, prev.doc)) this.scheduleRebuild(true);
   }
   redo() {
     const next = this.redoStack.pop();
     if (!next) return;
     const was = this.doc;
-    this.pushUndo();
-    this.doc = next;
+    this.pushUndo(next.meta);
+    this.doc = next.doc;
     this.rearmProjectionValve();
     this.markDirty();
     this.emitDoc();
-    if (!this.sameBuildInputs(was, next)) this.scheduleRebuild(true);
+    if (!this.sameBuildInputs(was, next.doc)) this.scheduleRebuild(true);
   }
   get canUndo() {
     return this.undoStack.length > 0;
   }
   get canRedo() {
     return this.redoStack.length > 0;
+  }
+  /** What the next undo would take back, or null when there is nothing. */
+  peekUndo(): UndoMeta | null {
+    return this.undoStack[this.undoStack.length - 1]?.meta ?? null;
+  }
+  /** What the next redo would put back, or null when there is nothing. */
+  peekRedo(): UndoMeta | null {
+    return this.redoStack[this.redoStack.length - 1]?.meta ?? null;
+  }
+  /** The next `n` undo steps, the one an undo takes back first. Fewer when the
+   *  history is shorter. */
+  undoHistory(n: number): UndoMeta[] {
+    return this.undoStack.slice(-n).reverse().map((e) => e.meta);
+  }
+  /** The next `n` redo steps, the one a redo puts back first. */
+  redoHistory(n: number): UndoMeta[] {
+    return this.redoStack.slice(-n).reverse().map((e) => e.meta);
+  }
+
+  /** Take back `step`, a transaction's own commit, as if it had never been
+   *  offered: undone, and NOT left on the redo stack (an agent batch reverted
+   *  because it broke a feature is not something to redo). Only while `step`
+   *  is still the latest undo step; once anything has been done on top of it,
+   *  undoing would take that back instead, so this refuses and returns false. */
+  undoAndForget(step: UndoStep): boolean {
+    if (this.undoStack[this.undoStack.length - 1] !== step) return false;
+    this.undo();
+    this.redoStack.pop();
+    return true;
   }
 
   // --- ViewCube side redefinitions (don't affect geometry, so no rebuild) ---
@@ -2940,15 +3152,18 @@ export class DocumentStore {
     this.carried.clear(); // before the overlay is replaced: see `carried`
     for (const { overlay, mapValue } of this.overlays) overlay.loadFrom(parsed as unknown as Record<string, unknown>, mapValue);
     this.palette = savedPalette(parsed);
+    this.idFloor = 0; // an opened document starts from its own ids (emitDoc)
     this.doc = {
       parameters: parsed.parameters ?? {},
       ...(parsed.paramDefs ? { paramDefs: parsed.paramDefs } : {}),
       features: parsed.features ?? [],
       ...(parsed.viewOverrides ? { viewOverrides: parsed.viewOverrides } : {}),
+      ...(parsed.agentProvenance ? { agentProvenance: parsed.agentProvenance } : {}),
     };
     // A file from someone else is untrusted: only well-formed canvases survive.
     const canvases = sanitizeCanvases(parsed.canvases);
     if (canvases.length) this.doc.canvases = canvases;
+    pruneProvenance(this.doc);
     stampCapturedVisibility(this.doc.features);
     this.markDirty(); // openDocument clears this via markSaved() once the path is known
     this.discardModelForReplacement();
@@ -3054,10 +3269,10 @@ export class DocumentStore {
     for (const fn of this.abortListeners) fn(this.buildEpoch);
   }
 
-  private settledBuild(reply: RebuildReply): RebuildState {
+  private settledBuild(reply: RebuildReply, generation: number): RebuildState {
     const done = {
       building: false, progress: null, meshed: null, meshTotal: null, stalled: null,
-      streamed: null, streamTotal: null, cancelled: false,
+      streamed: null, streamTotal: null, cancelled: false, generation,
     };
     if (!reply.ok && reply.error.code === "cancelled") {
       // The user stopped it. Settled as a failure, this replaced what was said
@@ -3121,12 +3336,13 @@ export class DocumentStore {
             // what this build describes: an edit while it runs replaces feature
             // objects (the delta wire protocol diffs them by reference)
             const sentFeatures = this.doc.features.slice();
+            const sent = this.gen;
             const reply = await this.geometry.rebuild(this.effectiveDoc());
             // A stream that was in flight but never completed has left a PARTIAL
             // model on screen. Tell the viewport to drop it before this result —
             // which on a failure is the PREVIOUS document — renders over the top.
             if (this.build.streamed !== null && !reply.ok) this.emitBuildAbort();
-            this.build = this.settledBuild(reply);
+            this.build = this.settledBuild(reply, sent);
             if (this.placeCarriedColors()) this.markDirty();
             this.emitBuild();
             // associative projection refresh: decide AFTER the result is published
@@ -3177,9 +3393,10 @@ export class DocumentStore {
     this.rebuilding = true;
     try {
       this.emitBuildStarted();
+      const sent = this.gen;
       const reply = await ca(this.effectiveDoc());
       if (this.build.streamed !== null && !reply.ok) this.emitBuildAbort();
-      this.build = this.settledBuild(reply);
+      this.build = this.settledBuild(reply, sent);
       if (this.placeCarriedColors()) this.markDirty();
       this.emitBuild();
       // Compute All is the explicit retry gesture the valve toast promises:

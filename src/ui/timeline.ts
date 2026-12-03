@@ -422,6 +422,17 @@ export class Timeline {
     // icon() returns trusted markup built from a fixed table — it must NOT go through
     // esc(), which would render the SVG source as visible text.
     node.innerHTML = `<span class="glyph">${icon(meta.iconName)}</span>`;
+    // An agent made this feature (the document's provenance, kept with undo):
+    // say which one. The client name is what the agent called itself, so it
+    // goes in as text.
+    const made = this.store.featureProvenance(f.id);
+    if (made) {
+      const badge = document.createElement("span");
+      badge.className = "t-agent";
+      badge.textContent = t("timeline.agentBadge");
+      node.appendChild(badge);
+      node.title += `\n${t("timeline.madeBy", { client: made.client })}`;
+    }
 
     node.addEventListener("click", () => this.onSelect?.(f.id));
     node.addEventListener("dblclick", () => this.onEdit?.(f.id));

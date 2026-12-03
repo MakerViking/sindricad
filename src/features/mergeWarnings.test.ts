@@ -194,6 +194,7 @@ describe("the amber chip", () => {
       busyState: { active: false, label: "", pct: null },
       rollbackIndex: features.length,
       isSuppressed: () => false,
+      featureProvenance: () => undefined,
       onDocChange: () => () => {},
       onBuild: () => () => {},
       onBusy: () => () => {},

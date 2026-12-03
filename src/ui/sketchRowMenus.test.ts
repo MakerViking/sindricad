@@ -35,6 +35,7 @@ function setup() {
     busyState: { active: false, label: "", pct: null },
     rollbackIndex: FEATURES.length,
     isSuppressed: () => false,
+    featureProvenance: () => undefined,
     colorPalette: [],
     bodyColorSlot: () => undefined,
     onDocChange: () => () => {},
