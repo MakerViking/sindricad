@@ -60,6 +60,14 @@ export const STALE_PRESS_MS = 100;
  *  the app is frozen in the middle of a resize (field report TA 0f5c7eb7, an
  *  Nvidia machine on WebKitGTK; the mechanism is inferred, not seen).
  *
+ *  This is a MITIGATION, not a fix: it only drops presses that are already
+ *  old when the page handles them. A press handled promptly still sends the
+ *  request, and a quick click can be released while that request is crossing
+ *  the IPC, so the race stays open, only narrower. Closing it means not using
+ *  the IPC path for the edges at all (start the drag in Rust from the real GTK
+ *  press, as undecorated_resizing does), which needs a real window manager to
+ *  verify.
+ *
  *  Skipping a stale press costs a second try at most: Tauri's own GTK handler
  *  (tauri-runtime-wry's undecorated_resizing) already starts a drag for a press
  *  in the window's outer 5px, synchronously and with the press's real time, so
