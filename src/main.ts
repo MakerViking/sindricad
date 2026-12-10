@@ -32,7 +32,8 @@ import { initSpaceMouse, setSpaceMouseConfig, getSpaceMouseMode, setSpaceMouseMo
 import { SpaceMouseSettings } from "./ui/spaceMouseSettings";
 import { openShortcutSettings } from "./ui/shortcutSettings";
 import { CanvasTool } from "./features/canvasTool";
-import { saveDocument, saveDocumentAs, openDocument, openDocumentAtPath, exportModel, exportBody, exportPrintProject, importModel, insertPartFromFile, confirmDiscardChanges, saveToCurrentPath, exportVisibleTo } from "./io/files";
+import { saveDocument, saveDocumentAs, openDocument, openDocumentAtPath, exportModel, exportBody, exportPrintProject, importModel, insertPartFromFile, confirmDiscardChanges, saveToCurrentPath, exportVisibleTo, writeImageFile } from "./io/files";
+import { SaveImagePanel } from "./ui/saveImage";
 import { openInOrca, sendToPrinter } from "./print/printFlow";
 import { activePrinterId } from "./print/printerClient";
 import { setPrinterPillClick } from "./print/printStatusLine";
@@ -235,6 +236,18 @@ void checkRecovery(store);
 const overlay = new SketchOverlay();
 viewport.addToScene(overlay.group);
 const sketch = new SketchMode(viewport, overlay);
+// File > Save Image (Doug: a clean shaded picture for presentations). The shot
+// is the viewport's; this panel only asks for the options and writes the PNG.
+const saveImagePanel = new SaveImagePanel({
+  render: (opts) => viewport.presentationImage(opts),
+  viewSize: () => {
+    const r = viewport.domElement.getBoundingClientRect();
+    return { width: r.width, height: r.height };
+  },
+  docName: () => store.fileName,
+  blocked: () => (sketch.active ? t("saveImage.finishSketch") : null),
+  write: (bytes, name) => writeImageFile(bytes, name),
+});
 // The window's own close (X, Alt+F4, the WM) asks before unsaved work goes
 // (#61). Installed here, past the viewport, so the GPU-fatal screen keeps an
 // instant close, and past `sketch`, which it reads. An open sketch is not in
@@ -661,6 +674,7 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
       { separator: true, label: "" },
       { label: t("menu.file.export"), shortcut: "Ctrl+E", onClick: () => void exportModel(store, geometry) },
       { label: t("menu.file.exportPrint"), onClick: () => void exportPrintProject(store, geometry) },
+      { label: t("menu.file.saveImage"), onClick: () => handleAction("save-image") },
       { separator: true, label: "" },
       { label: t("menu.file.openInOrca"), onClick: () => void openInOrca(store, geometry) },
       { label: t("menu.file.sendToPrinter"), onClick: () => void sendToPrinter(store, geometry) },
@@ -698,6 +712,7 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
     label: t("menu.view.title"),
     items: [
       { label: t("menu.view.sidePanels"), checked: () => !panelsHidden, onClick: () => handleAction("toggle-panels") },
+      { label: t("menu.view.groundGrid"), checked: () => viewport.groundGridOn, onClick: () => handleAction("toggle-ground-grid") },
       { separator: true, label: "" },
       // What the middle mouse button does (GitHub #76). Alt+left-drag follows it.
       { label: t("menu.view.mouse.middleOrbits"), checked: () => viewport.mouseLayout() === "middleOrbits", onClick: () => viewport.setMouseLayout("middleOrbits") },
@@ -978,6 +993,7 @@ const NON_REPEATABLE = new Set([
   "fit", "iso", "top", "front", "right", "persp",
   "selmode", "selmode-faces", "selmode-bodies",
   "hide-selected", "show-all-bodies", "toggle-panels",
+  "save-image", "toggle-ground-grid",
 ]);
 let lastAction: string | null = null;
 // Side-panel visibility (View > Side Panels): session-only, not persisted —
@@ -2037,6 +2053,11 @@ function handleAction(action: string) {
     appEl.classList.toggle("panels-hidden", panelsHidden);
     return;
   }
+  // View > Ground Grid and File > Save Image change nothing in the model, so
+  // like Side Panels they must not finish an open sketch on the way. Save Image
+  // only opens its panel here; OK says so if a sketch is still open then.
+  if (action === "toggle-ground-grid") return void viewport.setGroundGrid(!viewport.groundGridOn);
+  if (action === "save-image") return void saveImagePanel.show();
   // Undo/redo must be handled BEFORE the finish-the-sketch line below. They are
   // not 3D modeling commands: letting Ctrl+Z fall through would commit the sketch
   // and THEN undo it as a whole — which is the exact bug in-sketch undo exists to

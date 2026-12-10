@@ -26,6 +26,7 @@ const GLOBAL: Command[] = [
   { id: "saveas", label: t("menu.file.saveAs"), group: t("menu.file.title"), context: "global", key: "Ctrl+Shift+S" },
   { id: "export", label: t("menu.file.export"), group: t("menu.file.title"), context: "global", key: "Ctrl+E" },
   { id: "import", label: t("menu.file.importMesh"), group: t("menu.file.title"), context: "global" },
+  { id: "save-image", label: t("menu.file.saveImage"), group: t("menu.file.title"), context: "global" },
   { id: "ta-publish", label: t("menu.tinkeratlas.publish"), group: t("menu.file.title"), context: "global" },
   { id: "welcome", label: t("menu.tinkeratlas.welcome"), group: t("menu.help.title"), context: "global" },
   { id: "undo", label: t("menu.edit.undo"), group: t("menu.edit.title"), context: "global", key: "Ctrl+Z" },
@@ -39,6 +40,7 @@ const GLOBAL: Command[] = [
   { id: "selmode", label: t("menu.view.toggleSelectMode"), group: t("menu.view.title"), context: "global" },
   { id: "show-all-bodies", label: t("menu.view.showAllBodies"), group: t("menu.view.title"), context: "global", key: "Shift+H" },
   { id: "toggle-panels", label: t("menu.view.sidePanels"), group: t("menu.view.title"), context: "global" },
+  { id: "toggle-ground-grid", label: t("menu.view.groundGrid"), group: t("menu.view.title"), context: "global" },
   { id: "shortcut-help", label: t("palette.shortcutHelp"), group: t("menu.help.title"), context: "global", key: "?" },
   // pinned ribbon groups (FINISH/PALETTE) live outside the SKETCH const, so the
   // palette must list them explicitly — "Finish Sketch" was unsearchable before

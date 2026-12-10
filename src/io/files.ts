@@ -1405,6 +1405,52 @@ function theirColorName(source: Pick<CadDocument, "palette">, hex: string): stri
   return hex;
 }
 
+/** File > Save Image's write: the native save dialog, then the PNG bytes to
+ *  the path picked. Returns the path written, or null (cancelled / failed, the
+ *  failure already reported). A plain dev browser downloads it instead.
+ *
+ *  Written from here with the fs plugin rather than handed to the sidecar the
+ *  way an export is: the bytes already exist in the webview, and the dialog's
+ *  pick is what grants this window the right to write that one path. A Linux
+ *  dialog may return the name without the ".png" the filter promised, and the
+ *  grant is for the name as returned, so when adding the extension is refused
+ *  the file is written under the exact name the user chose. */
+export async function writeImageFile(bytes: Uint8Array, suggestedName: string): Promise<string | null> {
+  if (!isTauri()) {
+    const blob = new Blob([bytes as BlobPart], { type: "image/png" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = suggestedName;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    return suggestedName;
+  }
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  const picked = await save({
+    filters: [{ name: t("file.filter.png"), extensions: ["png"] }],
+    defaultPath: suggestedName,
+  });
+  if (!picked) return null;
+  const { writeFile } = await import("@tauri-apps/plugin-fs");
+  const { withPngExtension } = await import("../viewport/presentationShot");
+  const path = withPngExtension(picked);
+  try {
+    await writeFile(path, bytes);
+    return path;
+  } catch (e) {
+    if (path !== picked) {
+      try {
+        await writeFile(picked, bytes);
+        return picked;
+      } catch {
+        /* report the first failure, it names the path the user expects */
+      }
+    }
+    await reportError(t("file.error.saveImage", { path, reason: errMsg(e) }));
+    return null;
+  }
+}
+
 /** Surface an error to the user — a native dialog in the app, console otherwise.
  *  (Import used to fail silently, which read as "nothing happened".)
  *
