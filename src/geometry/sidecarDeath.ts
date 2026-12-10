@@ -12,9 +12,10 @@ import { t, tEn } from "../i18n";
 
 /** The `sidecar:died` payload. `kind` is "startup_failure", "port_in_use" or
  *  "crash"; anything unrecognised is treated as a crash. `hint`, when present,
- *  names an extra translated sentence to append (currently only "dllInit",
- *  see sidecar.rs's `is_dll_init_failure` — a DLL present but failing to
- *  initialise at startup, field report 14928c4f, Windows-only). */
+ *  names an extra translated sentence to append: "dllInit" (sidecar.rs's
+ *  `is_dll_init_failure`, a DLL present but failing to initialise at startup,
+ *  field report 14928c4f) or "cpuTooOld" (`is_cpu_too_old`, a CPU without the
+ *  SSE4.2 the bundled numpy needs, field report 97358a30). Windows-only. */
 export interface SidecarDeathPayload {
   kind?: string;
   cause?: string;
@@ -45,7 +46,12 @@ export function sidecarDeathMessage(p: SidecarDeathPayload | null | undefined): 
     case "port_in_use":
       return t("engine.death.portInUse", { cause: cause || t("engine.death.portInUseDefault") });
     case "startup_failure": {
-      const hint = p?.hint === "dllInit" ? ` ${t("engine.death.dllInitHint")}` : "";
+      const hint =
+        p?.hint === "cpuTooOld"
+          ? ` ${t("engine.death.cpuTooOldHint")}`
+          : p?.hint === "dllInit"
+            ? ` ${t("engine.death.dllInitHint")}`
+            : "";
       return t("engine.death.startupFailure", { detail, reportHere: t("engine.reportHere") }) + hint;
     }
     default:

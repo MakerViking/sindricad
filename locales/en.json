@@ -360,6 +360,7 @@
   "engine": {
     "death": {
       "crash": "The geometry engine crashed{detail}. Save your work, then restart SindriCAD.",
+      "cpuTooOldHint": "Your processor does not support SSE4.2, which the geometry engine in this version needs (most PCs from about 2011 on have it). Reinstalling or changing antivirus settings will not fix this. Please send me a report with that button so I know which processor you have.",
       "dllInitHint": "This usually means antivirus software blocked a file, or the install is damaged. Try reinstalling, and if it happens again, tell me which antivirus you use.",
       "portInUse": "SindriCAD could not start its geometry engine: {cause}. Another copy of SindriCAD may still be running. Close it and open SindriCAD again.",
       "portInUseDefault": "its port is already in use",

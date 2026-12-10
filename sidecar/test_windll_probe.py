@@ -214,6 +214,108 @@ def test_an_import_failure_that_is_not_a_dll_load_runs_no_probe():
     print(f"{PASS} any other import failure is left alone")
 
 
+def test_cpu_features_are_unknown_not_absent_before_windows_2004():
+    # Windows answers 0 for PF 36-40 before build 19041 on ANY CPU: reading
+    # that as "no SSE4.2" would tell every such user their CPU is too old.
+    assert windll_probe.cpu_features(build=18363, is_present=lambda pf: 0) is None
+    assert windll_probe.cpu_features(build=None, is_present=lambda pf: 1) is None
+    got = windll_probe.cpu_features(build=19045, is_present=lambda pf: pf in (36,))
+    assert got == {"ssse3": True, "sse4_1": False, "sse4_2": False, "avx": False, "avx2": False}, got
+    print(f"{PASS} cpu features: unknown before Windows 10 2004, read after")
+
+
+def test_needs_x86_64_v2_from_numpy_2_4_on():
+    assert not windll_probe.needs_x86_64_v2("2.3.5")
+    assert not windll_probe.needs_x86_64_v2("1.26.4")
+    assert windll_probe.needs_x86_64_v2("2.4.0rc1")
+    assert windll_probe.needs_x86_64_v2("2.5.1")
+    assert windll_probe.needs_x86_64_v2("3.0.0")
+    assert not windll_probe.needs_x86_64_v2(None)
+    assert not windll_probe.needs_x86_64_v2("garbage")
+    print(f"{PASS} numpy 2.4 on needs x86-64-v2, older does not")
+
+
+def test_cpu_verdict_only_when_sse42_is_reported_absent():
+    old = {"ssse3": False, "sse4_1": False, "sse4_2": False, "avx": False, "avx2": False}
+    new = dict(old, ssse3=True, sse4_1=True, sse4_2=True)
+    v = windll_probe.cpu_verdict(platform="win32", machine="AMD64", features=old, version="2.5.1")
+    assert v and windll_probe.CPU_TOO_OLD in v and "2.5.1" in v, v
+    # the Rust shell matches these words case-insensitively (sidecar.rs is_cpu_too_old)
+    assert "lacks sse4.2" in v.lower(), v
+    for kwargs in (
+        dict(platform="win32", machine="AMD64", features=new, version="2.5.1"),  # CPU fine
+        dict(platform="win32", machine="AMD64", features=None, version="2.5.1"),  # unknown
+        dict(platform="win32", machine="AMD64", features=old, version="2.3.5"),  # numpy fine
+        dict(platform="win32", machine="AMD64", features=old, version=None),  # numpy unknown
+        dict(platform="win32", machine="ARM64", features=old, version="2.5.1"),  # not x86
+        dict(platform="linux", machine="x86_64", features=old, version="2.5.1"),  # not Windows
+    ):
+        assert windll_probe.cpu_verdict(**kwargs) is None, kwargs
+    print(f"{PASS} cpu verdict: only a reported-absent SSE4.2 with numpy 2.4+ on x86-64 Windows")
+
+
+def test_probe_names_the_cpu_and_its_verdict():
+    tmp = tempfile.mkdtemp()
+    try:
+        site = _fake_site(tmp)
+        load, _ = _loader_failing_on("_multiarray_umath")
+        old = {"ssse3": False, "sse4_1": False, "sse4_2": False, "avx": False, "avx2": False}
+        saved = (windll_probe._cpu_name, windll_probe.cpu_features, windll_probe.numpy_version)
+        windll_probe._cpu_name = lambda: "AMD Phenom(tm) II X4 965 Processor"
+        windll_probe.cpu_features = lambda build=None, is_present=None: dict(old)
+        windll_probe.numpy_version = lambda: "2.5.1"
+        try:
+            out = io.StringIO()
+            windll_probe.main(platform="win32", loader=load, numpy_dir=os.path.join(site, "numpy"), out=out)
+        finally:
+            windll_probe._cpu_name, windll_probe.cpu_features, windll_probe.numpy_version = saved
+        text = out.getvalue()
+        assert "[windll_probe] cpu AMD Phenom(tm) II X4 965 Processor" in text, text
+        assert "sse4_2=no" in text, text
+        assert "[windll_probe] numpy 2.5.1 needs x86-64-v2" in text, text
+        assert "[windll_probe] verdict: this processor lacks SSE4.2" in text, text
+        # the DLL lines still follow, with the extension itself failing
+        assert "FAIL numpy\\_core\\_multiarray_umath" in text.replace("/", "\\"), text
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"{PASS} probe names the CPU, its instruction sets, numpy's need and the verdict")
+
+
+def test_server_startup_on_a_cpu_without_sse42_ends_with_a_fatal_cpu_line():
+    """97358a30 end to end: the real server.py, a numpy that fails as it did
+    in the field, and the probe told the CPU has no SSE4.2. The last stderr
+    line must be the FATAL the Rust shell quotes and matches."""
+    tmp = tempfile.mkdtemp()
+    try:
+        site = _fake_site(tmp)
+        driver = (
+            "import functools, runpy, sys\n"
+            f"sys.path.insert(0, {site!r})\n"
+            f"sys.path.insert(1, {HERE!r})\n"
+            "import windll_probe\n"
+            "windll_probe.main = functools.partial(windll_probe.main, platform='win32', loader=lambda p: None)\n"
+            "old = dict(ssse3=False, sse4_1=False, sse4_2=False, avx=False, avx2=False)\n"
+            "windll_probe.cpu_verdict = functools.partial(windll_probe.cpu_verdict, platform='win32',"
+            " machine='AMD64', features=old, version='2.5.1')\n"
+            f"runpy.run_path({os.path.join(HERE, 'server.py')!r}, run_name='__main__')\n"
+        )
+        env = dict(os.environ, SINDRI_SIDECAR_PORT="1", SINDRI_DISK_CACHE="0")
+        p = subprocess.run(
+            [sys.executable, "-c", driver], cwd=HERE, env=env, capture_output=True, text=True, timeout=120
+        )
+        err = p.stderr
+        assert p.returncode == 1, (p.returncode, err)
+        assert "Traceback" in err and NUMPY_TAIL in err, err  # numpy's error still in the log
+        last = [ln.strip() for ln in err.splitlines() if ln.strip()][-1]
+        assert last == (
+            "FATAL: this processor lacks SSE4.2, which numpy 2.5.1 needs (x86-64-v2) "
+            "(DLL load failed while importing _multiarray_umath)"
+        ), f"last stderr line: {last!r}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"{PASS} server startup on a CPU without SSE4.2: a FATAL cpu line ends stderr")
+
+
 if __name__ == "__main__":
     print("windll_probe: the Windows numpy DLL diagnostic")
     test_names_the_dll_that_fails_with_its_windows_error()
@@ -222,4 +324,9 @@ if __name__ == "__main__":
     test_server_startup_prints_the_probe_and_keeps_numpys_error_last()
     test_a_probe_that_cannot_import_still_leaves_numpys_error_last()
     test_an_import_failure_that_is_not_a_dll_load_runs_no_probe()
+    test_cpu_features_are_unknown_not_absent_before_windows_2004()
+    test_needs_x86_64_v2_from_numpy_2_4_on()
+    test_cpu_verdict_only_when_sse42_is_reported_absent()
+    test_probe_names_the_cpu_and_its_verdict()
+    test_server_startup_on_a_cpu_without_sse42_ends_with_a_fatal_cpu_line()
     print("all windll_probe tests passed")

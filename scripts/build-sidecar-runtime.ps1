@@ -77,10 +77,17 @@ assert g.TIE_BAND == want, f'packaged TIE_BAND {g.TIE_BAND} != selector_tuning.j
 # packaged layout, and loads every file in it with the real ctypes.WinDLL. numpy
 # is imported first so its own loader has put the chain in place: this checks
 # the probe, and leaves numpy's load order to the `import builder` above.
+# The CPU half (97358a30) is checked on the real Windows API too: the runner
+# has SSE4.2, so the features must read as present and there must be no
+# verdict, which proves the feature read is wired, not merely silent.
 if ($smoke -eq 0) {
   & $py -c "import numpy, windll_probe
 r = windll_probe.main()
 assert len(r) >= 2 and all(err is None for _, err in r), f'windll_probe on the packaged runtime: {r}'
+f = windll_probe.cpu_features()
+assert f and f['sse4_2'], f'IsProcessorFeaturePresent read on the runner: {f}'
+assert windll_probe.numpy_version(), 'numpy version not found in the packaged metadata'
+assert windll_probe.cpu_verdict() is None, 'a CPU verdict on a runner that has SSE4.2'
 "
   $smoke = $LASTEXITCODE
 }
