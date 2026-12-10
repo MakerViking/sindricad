@@ -11064,6 +11064,7 @@ class _BlendProbeChild:
         self.crashed = False  # it died by a signal (SIGSEGV...) inside a kernel call
         self.started = time.monotonic()  # its start budget is counted from here
         self.waited_out = False  # a blend already gave up on its start (logged once)
+        self.ready_at = None  # when READY ARRIVED (set by _drain), not when a blend read it
         threading.Thread(target=self._drain, daemon=True).start()
 
     def _drain(self):
@@ -11074,6 +11075,8 @@ class _BlendProbeChild:
                 except Exception:
                     continue  # kernel/font chatter on stdout, not our protocol
                 if isinstance(rec, dict):
+                    if rec.get("ready") and self.ready_at is None:
+                        self.ready_at = time.monotonic()
                     self.replies.put(rec)
         except Exception:
             pass
@@ -11178,15 +11181,19 @@ def _blend_probe_exchange(child, recipe):
     if not child.ready:
         while True:
             now = time.monotonic()
-            if now - child.started > _BLEND_PROBE_START_MAX_S:
-                print(f"[blend-probe] start not ready after {now - child.started:.0f}s; "
-                      f"stopping it", flush=True)
-                _blend_probe_discard(kill=True)
-                return None, True  # stuck: one fresh start, as for a child that died
             left = child.started + _BLEND_PROBE_START_S - now
+            # The queue is read BEFORE anything is judged: a READY that arrived
+            # while no blend was asking (the user edits minutes after the first
+            # rebuild failed open) is sitting in it, and that child is warm, not
+            # stuck. Judging the start's age first killed exactly that child.
             try:
                 rec = child.replies.get(timeout=max(0.0, min(_BLEND_PROBE_TICK, left)))
             except queue.Empty:
+                if now - child.started > _BLEND_PROBE_START_MAX_S:
+                    print(f"[blend-probe] start not ready after {now - child.started:.0f}s; "
+                          f"stopping it", flush=True)
+                    _blend_probe_discard(kill=True)
+                    return None, True  # stuck: one fresh start, as for a child that died
                 if left <= 0:
                     if not child.waited_out:
                         child.waited_out = True
@@ -11201,8 +11208,8 @@ def _blend_probe_exchange(child, recipe):
             if rec.get("ready"):
                 child.ready = True
                 if child.waited_out:
-                    print(f"[blend-probe] ready, seen {time.monotonic() - child.started:.1f}s "
-                          f"after its start", flush=True)
+                    took = (child.ready_at or time.monotonic()) - child.started
+                    print(f"[blend-probe] ready {took:.1f}s after its start", flush=True)
                 break
 
     _BLEND_PROBE_SEQ += 1

@@ -413,6 +413,48 @@ def test_a_slow_start_costs_one_budget_and_the_next_build_is_probed():
     print(f"{PASS} a start slower than the budget costs the budget once, and the next build is probed")
 
 
+def test_a_start_that_finished_while_nobody_asked_is_warm_not_stuck():
+    """The field case after the fix: the first rebuild's blends fail open, the
+    child says READY a little later, and the user's next edit comes minutes
+    after that, past _BLEND_PROBE_START_MAX_S since the spawn. READY is sitting
+    unread in the queue; the child is warm and must be used, not killed as a
+    stuck start (review of 4fa10dd5: the age was judged before the queue was
+    read). The log line must report when READY arrived, not when it was read."""
+    _reset()
+    try:
+        builder._BLEND_PROBE_CHILD_CMD = SLOW_START  # READY after 1.5 s
+        builder._BLEND_PROBE_START_S = builder._BLEND_PROBE_TIMEOUT = 0.5
+        builder._BLEND_PROBE_TICK = 0.05
+        builder._BLEND_PROBE_START_MAX_S = 3.0  # stands in for 180 s
+        with _Spawns() as spawns:
+            err, _b, _s, _l = _build(0.10)
+            assert not err, err
+            assert spawns.n == 1 and not builder._BLEND_PROBE_CACHE
+            child = builder._BLEND_PROBE_CHILD
+            t = time.monotonic()
+            while time.monotonic() - t < 10 and child.replies.empty():
+                time.sleep(0.05)
+            assert not child.replies.empty(), "the slow start never said READY"
+            time.sleep(max(0.0, child.started + 3.5 - time.monotonic()))  # past START_MAX
+            assert spawns.procs[0].poll() is None, "the idle child died on its own"
+
+            err, _b, _s, log = _build(0.11)
+            assert not err, err
+            lines = [ln for ln in log.splitlines() if "[blend-probe]" in ln]
+            assert spawns.n == 1, f"{spawns.n} starts: a warm child was killed as stuck ({lines})"
+            assert spawns.procs[0].poll() is None, f"a warm child was stopped ({lines})"
+            assert any(e[0] is not None for e in builder._BLEND_PROBE_CACHE.values()), \
+                f"the blend after a finished start was not probed ({lines})"
+            ready = [ln for ln in lines if "] ready " in ln]
+            assert ready, f"no ready line in the log: {lines}"
+            took = float(ready[0].split("] ready ")[1].split("s")[0])
+            assert 1.0 <= took < 3.0, \
+                f"the ready line says {took}s; READY arrived about 1.5 s after the start ({ready[0]})"
+    finally:
+        _reset()
+    print(f"{PASS} a start that finished while nobody asked is used, and its log line times the start")
+
+
 def test_chatter_on_the_childs_stdout_is_not_an_answer():
     _reset()
     try:
@@ -661,6 +703,7 @@ if __name__ == "__main__":
     test_a_probe_left_broken_by_a_failed_blend_does_not_blame_the_next()
     test_a_start_that_never_finishes_fails_open()
     test_a_slow_start_costs_one_budget_and_the_next_build_is_probed()
+    test_a_start_that_finished_while_nobody_asked_is_warm_not_stuck()
     test_chatter_on_the_childs_stdout_is_not_an_answer()
     test_a_stale_reply_never_answers_a_later_recipe()
     test_an_idle_child_exits_and_the_next_probe_starts_another()
