@@ -69,7 +69,11 @@ export function installKeymap(
       if (k === "y") return onAction("redo"), e.preventDefault();
       const clip = SKETCH_CLIPBOARD[k];
       if (clip && !e.shiftKey && context() === "sketch" && !pageHasSelection()) {
-        if (onAction(clip) !== false) e.preventDefault();
+        // Ctrl+V keeps its default: that default is the engine's paste event,
+        // the one way to the system clipboard's text with no permission
+        // prompt (sketch/sketchClip.ts installSketchPaste), so a sketch
+        // copied in another window can land here.
+        if (onAction(clip) !== false && clip !== "sketch-paste") e.preventDefault();
         return;
       }
       // file shortcuts (Ctrl+S/N/O/E) are handled centrally in main.ts

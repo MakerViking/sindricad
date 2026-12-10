@@ -43,6 +43,7 @@ import { SolverOutOfMemory, SolverUnavailable } from "./solver";
 import { bodyDragCluster, dragCluster } from "./dragCluster";
 import { p2lSideFlipped, refreshStep, refreshSteps } from "../document/projectionWalk";
 import { resolveRealEntities, toSketchEntity } from "./resolve";
+import { clipAnchor, currentDocEpoch, decodeSketchClip, encodeSketchClip, isOwnNonce, newClipNonce, writeClipText, type ClipContent } from "./sketchClip";
 import { applyDrivingDimsDirect, dimBindingFor, governingDimAt, lockDimFor, measuredLocks, planDimEdit } from "./directDims";
 import { constraintDimKey, rowConstraintAt, rowSign, sketchDimRows, type SketchDimRow } from "./dimRows";
 import { alreadyRedMsg, dimConflictMsg, snapOffer, snapsInTheWay, withdrawTrial, type SketchTrial } from "./dimConflict";
@@ -6854,20 +6855,44 @@ export class SketchMode {
   }
 
   // --- the clipboard: Ctrl+C, Ctrl+X and Ctrl+V inside a sketch -----------
-  // In the app only (no OS clipboard, so no permission to ask for), and kept
-  // across sketches until the app closes: copy in one sketch, paste in the
-  // next. What is on it is a sketch Copy taken apart in time: the entities,
-  // the constraints and dimensions among them, and the bindings of those as
-  // they stood (bindingsAt), so a paste carries what a Copy carries. A paste
-  // into a sketch on another plane keeps the 2D coordinates, as Copy sketch
-  // to plane does, and then moves the copy under the pointer.
+  // Kept across sketches until the app closes: copy in one sketch, paste in
+  // the next. What is on it is a sketch Copy taken apart in time: the
+  // entities, the constraints and dimensions among them, and the bindings of
+  // those as they stood (bindingsAt), so a paste carries what a Copy carries.
+  // A paste into a sketch on another plane keeps the 2D coordinates, as Copy
+  // sketch to plane does, and then moves the copy under the pointer.
+  //
+  // A copy also goes onto the SYSTEM clipboard as text (sketchClip.ts), so
+  // another SindriCAD window, or this one after a restart, can paste it.
+  // That text carries no parameter bindings, and neither does this
+  // clipboard once another document is open (`docEpoch`): a parameter
+  // belongs to its document. `nonce` names the copy on both, so a paste
+  // knows when the system clipboard holds this window's own copy.
   private static clip: {
     entities: ResolvedEntity[];
     constraints: SketchConstraint[];
     bindings: Map<string, PendingBinding>;
     /** the middle of what was copied: what a paste puts under the pointer */
     anchor: { x: number; y: number };
+    nonce: string;
+    docEpoch: number;
   } | null = null;
+
+  /** Put `content` on this window's clipboard and the system's, as Copy
+   *  does, with no bindings (right-click a sketch > Copy sketch). Resolves
+   *  whether the system clipboard took it. Call inside the user's gesture. */
+  static copyToClipboard(content: ClipContent): Promise<boolean> {
+    const nonce = newClipNonce();
+    SketchMode.clip = {
+      entities: structuredClone(content.entities),
+      constraints: structuredClone(content.constraints),
+      bindings: new Map(),
+      anchor: clipAnchor(content.entities),
+      nonce,
+      docEpoch: currentDocEpoch(),
+    };
+    return writeClipText(encodeSketchClip(content, nonce));
+  }
 
   /** Where the pointer last was over the canvas, in client pixels: where a
    *  paste lands. */
@@ -6896,10 +6921,13 @@ export class SketchMode {
       const refs = b.refs && Object.fromEntries(Object.entries(b.refs).map(([name, at]) => [name, slots.get(at) ?? at]));
       bindings.set(slots.get(from)!, { ...b, ...(refs ? { refs } : {}) });
     }
-    const pts = sources.flatMap((e) => (e.type === "text" ? [{ x: e.x, y: e.y }] : entityPolyline(e)));
-    const xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
-    const anchor = { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 };
-    SketchMode.clip = { entities: structuredClone(sources), constraints, bindings, anchor };
+    const nonce = newClipNonce();
+    const entities = structuredClone(sources);
+    SketchMode.clip = { entities, constraints, bindings, anchor: clipAnchor(sources), nonce, docEpoch: currentDocEpoch() };
+    // the system clipboard too, for another window; inside this keydown,
+    // which is the gesture the engine asks for. This window's paste never
+    // depends on it.
+    void writeClipText(encodeSketchClip({ entities, constraints }, nonce));
     toast(t("sketch.clipboard.copied", { count: sources.length }));
     return true;
   }
@@ -6917,17 +6945,36 @@ export class SketchMode {
 
   /** Ctrl+V: a copy of the clipboard, its middle under the pointer (where it
    *  was copied from, when the pointer has not been over the canvas in this
-   *  sketch), with what a Copy carries. One undo step; the copy is selected. */
-  pasteClipboard(): boolean {
-    const clip = SketchMode.clip;
+   *  sketch), with what a Copy carries. One undo step; the copy is selected.
+   *
+   *  `osText` is the system clipboard's text, when the keystroke brought it
+   *  (sketchClip.installSketchPaste). A SindriCAD sketch copied in ANOTHER
+   *  window wins, and lands without parameter bindings; this window's own
+   *  copy, or any other text, leaves the paste to this window's clipboard.
+   *  A payload that says it is a sketch and cannot be read is refused with a
+   *  toast, and nothing is pasted. */
+  pasteClipboard(osText: string | null = null): boolean {
     if (!this.active) return false;
-    if (!clip) {
+    const os = decodeSketchClip(osText);
+    if (os.kind === "bad") {
+      toast(t(os.why === "newer" ? "sketch.clipboard.newer" : "sketch.clipboard.unreadable"));
+      return false;
+    }
+    let from: { entities: readonly ResolvedEntity[]; constraints: readonly SketchConstraint[]; anchor: { x: number; y: number }; bindings: ReadonlyMap<string, PendingBinding> };
+    const own = SketchMode.clip;
+    if (os.kind === "ok" && !isOwnNonce(os.clip.nonce)) {
+      from = { entities: os.clip.entities, constraints: os.clip.constraints, anchor: clipAnchor(os.clip.entities), bindings: new Map() };
+    } else if (own) {
+      const sameDoc = own.docEpoch === currentDocEpoch();
+      from = { ...own, bindings: sameDoc ? own.bindings : new Map() };
+      if (!sameDoc && own.bindings.size) toast(t("sketch.clipboard.pastedWithoutParams"));
+    } else {
       toast(t("sketch.clipboard.empty"));
       return false;
     }
     const at = this.lastPointer ? this.planePointAt(this.lastPointer.x, this.lastPointer.y) : null;
-    const dx = at ? at.x - clip.anchor.x : 0, dy = at ? at.y - clip.anchor.y : 0;
-    this.placeCopies(clip.entities, clip.constraints, dx, dy, clip.bindings);
+    const dx = at ? at.x - from.anchor.x : 0, dy = at ? at.y - from.anchor.y : 0;
+    this.placeCopies(from.entities, from.constraints, dx, dy, from.bindings);
     return true;
   }
 

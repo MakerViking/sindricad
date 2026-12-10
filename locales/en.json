@@ -309,6 +309,7 @@
   "context": {
     "color": "Color",
     "combineWith": "Combine with…",
+    "copySketch": "Copy sketch",
     "copySketchToPlane": "Copy sketch to plane…",
     "deleteFaceHeal": "Delete face (heal)",
     "deletePlane": "Delete plane",
@@ -1867,11 +1868,17 @@
     },
     "clipboard": {
       "copied": {
-        "one": "Copied. Ctrl+V pastes it under the pointer, in this sketch or another.",
-        "other": "Copied {count} items. Ctrl+V pastes them under the pointer, in this sketch or another."
+        "one": "Copied. Ctrl+V pastes it under the pointer in any sketch, in this window or another SindriCAD window.",
+        "other": "Copied {count} items. Ctrl+V pastes them under the pointer in any sketch, in this window or another SindriCAD window."
       },
       "empty": "Nothing to paste yet: select sketch geometry and press Ctrl+C.",
-      "nothingSelected": "Select the sketch geometry to copy first."
+      "newer": "That sketch was copied from a newer SindriCAD. Update this one to paste it.",
+      "nothingSelected": "Select the sketch geometry to copy first.",
+      "pastedWithoutParams": "Pasted. It was copied from another part, so its dimensions came across as plain numbers, not tied to that part's parameters.",
+      "sketchCopied": "Sketch copied. To paste it, open or start a sketch in any SindriCAD window and press Ctrl+V.",
+      "sketchCopiedHere": "Sketch copied, but only for this window: the system clipboard did not take it. To paste it, open or start a sketch here and press Ctrl+V.",
+      "sketchEmpty": "That sketch has nothing I can copy yet.",
+      "unreadable": "I could not paste that: the clipboard holds a SindriCAD sketch I cannot read. Copy it again and paste once more."
     },
     "constraint": {
       "alreadyPicked": "That is the point you already picked — choose the second one to mirror.",
