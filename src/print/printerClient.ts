@@ -140,7 +140,9 @@ let registryRead: Promise<PrinterConfig[]> | null = null;
 
 /** Read the printer registry once per session (a local file read in Rust, no
  *  network). Outside the desktop app, or when the read fails, there are no
- *  printers. */
+ *  printers. A failed read is NOT remembered: the next call reads the file
+ *  again, so a printers.json that was mid-save or had a typo the user then
+ *  fixed is picked up without a restart. */
 export function loadPrinters(): Promise<PrinterConfig[]> {
   registryRead ??= (async () => {
     if (!isTauri()) return (registry = []);
@@ -149,6 +151,7 @@ export function loadPrinters(): Promise<PrinterConfig[]> {
     } catch (e) {
       console.warn("printers_list failed; treating as no printer configured:", e);
       registry = [];
+      registryRead = null;
     }
     return registry;
   })();

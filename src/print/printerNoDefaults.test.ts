@@ -30,11 +30,13 @@ let invoked: { cmd: string; args: unknown }[];
 let toasts: string[];
 let pickerOpened: number;
 let registry: PrinterConfig[];
+let listFailures: number; // printers_list calls that fail before it reads
 
 function installHost() {
   invoked = [];
   toasts = [];
   pickerOpened = 0;
+  listFailures = 0;
   const g = globalThis as unknown as Record<string, unknown>;
   // No jsdom in this project (see vitest.config.ts): stand up only what the
   // printer code reads. breadcrumbs.ts registers handlers whenever `window`
@@ -57,7 +59,13 @@ function installHost() {
   vi.doMock("@tauri-apps/api/core", () => ({
     invoke: async (cmd: string, args?: unknown) => {
       invoked.push({ cmd, args });
-      if (cmd === "printers_list") return registry;
+      if (cmd === "printers_list") {
+        if (listFailures > 0) {
+          listFailures--;
+          throw { code: "Config", message: "printers.json: expected value at line 1 column 1" };
+        }
+        return registry;
+      }
       if (cmd === "printer_probe") return { online: true, klippy_state: "ready", moonraker_version: "x" };
       if (cmd === "printer_filaments") return [];
       return undefined;
@@ -211,6 +219,15 @@ describe("a configured printer (an existing printers.json)", () => {
     const pc = await import("./printerClient");
     pc.setActivePrinterId("qidi-xplus4");
     expect(await pc.resolveActivePrinterId()).toBe("u1");
+  });
+
+  it("a failed registry read is not remembered: the next call reads it again", async () => {
+    listFailures = 1; // e.g. the file was mid-save, or had a typo the user then fixed
+    const pc = await import("./printerClient");
+    expect(await pc.resolveActivePrinterId()).toBeNull();
+    expect(await pc.resolveActivePrinterId()).toBe("u1");
+    await pc.printerFilaments(null);
+    expect(printerTraffic()).toEqual([{ cmd: "printer_filaments", args: { id: "u1" } }]);
   });
 
   it("Send to Printer goes on to the file picker", async () => {
