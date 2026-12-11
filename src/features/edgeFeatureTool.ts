@@ -297,6 +297,7 @@ export class EdgeFeatureTool {
         this.awaitingRollback = false;
         this.snapshotInput(); // the rolled-back model: the edges before this feature
         this.seedGhosts(sels);
+        if (this.kind === "sweep") this.findUnseenPath();
         this.enterEditUI();
         this.pushPreview();
       } else if (this.editId) {
@@ -321,6 +322,39 @@ export class EdgeFeatureTool {
       if (line) this.addGhost(sel, line.points as Vec3[]);
       else this.unmatchedSels.push(sel);
     }
+  }
+
+  /** A sweep's path picks that seedGhosts could not place: an upstream edit
+   *  moved the rim (a taller box raises every top edge), and a curved edge
+   *  cannot be found again from its saved midpoint here. Ask the sidecar what
+   *  each one resolves to on the rolled-back model, the same resolution the
+   *  build makes, and draw it on the edge with that midpoint, so the picker
+   *  shows the path the sweep ACTUALLY follows whether or not the saved
+   *  references have been refreshed yet. The pick keeps its own selector;
+   *  only where it is drawn comes from the answer. */
+  private findUnseenPath() {
+    const editId = this.editId;
+    const pending = this.unmatchedSels.filter(
+      (s): s is Selector & { body: string } => s.kind === "edge" && typeof (s as { body?: string }).body === "string");
+    if (!editId || !pending.length) return;
+    const ask = this.store.queryReferences?.(
+      pending.map((sel) => ({ kind: "edge" as const, body: sel.body, sel })), editId);
+    if (!ask) return;
+    void ask.then((results) => {
+      if (!this.active || this.editId !== editId || !this.input) return; // closed or moved on
+      for (const r of results) {
+        const sel = pending[r.index];
+        const got = r.ok && r.entities.length === 1 ? r.entities[0]!.sel : null;
+        if (!sel || !got || got.kind !== "edge" || got.by !== "match") continue;
+        const line = this.input.byMid(got.fp.mid as Vec3);
+        if (!line || !this.unmatchedSels.includes(sel)) continue;
+        const mid = polylineMid(line.points as Vec3[]);
+        if (mid && this.ghosts.some((g) => Math.hypot(g.mid[0] - mid[0], g.mid[1] - mid[1], g.mid[2] - mid[2]) < 1e-6)) continue;
+        this.unmatchedSels = this.unmatchedSels.filter((x) => x !== sel);
+        this.addGhost(sel, line.points as Vec3[]);
+      }
+      this.viewport.requestRender();
+    }, () => {}); // unreachable sidecar: the picks stay unseen, and still commit
   }
 
   /** A saved by:"match" edge whose midpoint no longer lies within the matching
