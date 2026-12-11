@@ -13004,7 +13004,8 @@ def _handle_press_pull(f, ctx):
                     note["acknowledged"] = True
                 else:
                     note["reason"] = "the up to target is already level with the face"
-                ctx.diagnostics.append(note)
+                if ctx.diagnostics is not None:  # export / mass / interference build without one
+                    ctx.diagnostics.append(note)
                 continue
             if max(abs(lo), abs(hi)) < _PP_NO_MOVE:
                 raise ValueError(
