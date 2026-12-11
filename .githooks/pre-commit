@@ -22,8 +22,11 @@ for lock in $(git diff --cached --name-only --diff-filter=ACMR | grep -E '(^|/)u
     echo "Commit blocked: the staged $lock contains exclude-newer."
     echo ""
     echo "   That comes from a local uv cooldown setting, not from this project."
-    echo "   Either drop the change:   git restore --staged --worktree $lock"
-    echo "   or re-lock without it:    (cd $(dirname "$lock") && uv lock --no-config)"
+    echo "   Usually the lock change was not meant to be committed. Unstage it:"
+    echo "      git restore --staged $lock"
+    echo "   If it was meant to be committed, re-lock without the setting AND stage"
+    echo "   it again (re-locking alone leaves the bad copy staged):"
+    echo "      (cd $(dirname "$lock") && uv lock --no-config) && git add $lock"
     exit 1
   fi
 done
