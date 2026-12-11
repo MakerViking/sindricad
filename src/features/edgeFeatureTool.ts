@@ -5,12 +5,19 @@
 // so the preview is sidecar-driven: the un-committed feature is appended to the
 // tree via store.setPreview() and the normal rebuild pipeline renders it.
 // Commit promotes it to a real feature (records undo); Esc clears + reverts.
+//
+// The same tool picks the PATH of a sweep along body edges ("sweep" kind, Doug:
+// "select existing non-planar geometry edges for a sweep the same way you can
+// for a bevel or fillet"). Same input snapshot, ghosts, click/Shift-click
+// toggling, live preview and by:"match" commit; no arrow and no value, and
+// one click takes the edge's one smooth run (tangentPath), not a blend chain.
 
 import * as THREE from "three";
 import { Line2 } from "three/examples/jsm/lines/Line2.js";
 import type { EdgeRef } from "../viewport/edgeLines";
 import type { EdgeHit } from "../viewport/picking";
 import { BlendInputEdges } from "./blendInputEdges";
+import { tangentChain, tangentPath } from "./tangentChain";
 import { LineGeometry } from "three/examples/jsm/lines/LineGeometry.js";
 import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import type { Viewport } from "../viewport/viewport";
@@ -25,9 +32,13 @@ import { snap } from "../ui/units";
 import { axisDragDistance } from "./manipulator";
 import { HANDLE_IDLE, HANDLE_HOT } from "../viewport/colors3d";
 import { t } from "../i18n";
+import { choose } from "../ui/choice";
 
 type Phase = "pick" | "drag";
-type Kind = "fillet" | "chamfer";
+type Kind = "fillet" | "chamfer" | "sweep";
+/** What a sweep keeps of itself while its path is picked: everything but the
+ *  path edges (and the id, which the tool owns). */
+type SweepBase = Omit<Extract<Feature, { type: "sweep" }>, "id" | "pathEdges">;
 type Vec3 = [number, number, number];
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
@@ -53,6 +64,7 @@ interface GhostEdge {
 export class EdgeFeatureTool {
   active = false;
   private kind: Kind = "fillet";
+  private sweepBase: SweepBase | null = null; // the sweep being given a path (kind "sweep")
   private phase: Phase = "pick";
   private anchor = new THREE.Vector3(); // arrow origin = edge midpoint
   private axis = new THREE.Vector3(1, 0, 0); // drag axis (unit), fixed for the drag
@@ -61,6 +73,7 @@ export class EdgeFeatureTool {
   private value = 2; // radius / distance in mm
   private commitToken = 0; // bumped per commit; a stale reply is dropped
   private committing = false; // a commit is waiting for its by:"match" references
+  private choosingOp = false; // a sweep's Join/Cut/New question is open
   private previewId = ""; // id shared by the live preview and the committed feature
 
   // --- membership (create AND edit): every selected edge is a ghost line —
@@ -116,6 +129,11 @@ export class EdgeFeatureTool {
     this.boundTick = () => this.tick();
   }
 
+  /** Which feature the tool is making, for saying what is busy. */
+  get toolKind(): Kind {
+    return this.kind;
+  }
+
   private get field() {
     return this.kind === "fillet"
       ? { name: "radius", label: t("feature.dim.radius") }
@@ -148,10 +166,14 @@ export class EdgeFeatureTool {
     setPrompt(text ? t(`feature.edge.previewFailed.${this.kind}`, { text }) : this.basePrompt);
   }
 
-  start(kind: Kind, onDone: (id: string | null) => void) {
+  /** `sweep` is required with kind "sweep": the sweep (profile, operation)
+   *  whose path the picked edges become. */
+  start(kind: Kind, onDone: (id: string | null) => void, sweep?: SweepBase) {
     if (this.active) return;
+    if (kind === "sweep" && !sweep) return;
     this.active = true;
     this.kind = kind;
+    this.sweepBase = sweep ?? null;
     this.phase = "pick";
     this.onDone = onDone;
     this.tangent = null;
@@ -164,8 +186,10 @@ export class EdgeFeatureTool {
     el.addEventListener("pointerup", this.boundUp);
     window.addEventListener("keydown", this.boundKey, true);
 
-    // pre-selection (Ctrl-click): skip the pick phase and go straight to the drag
-    const pre = this.viewport.selectedEdgeSelectors();
+    // pre-selection (Ctrl-click): skip the pick phase and go straight to the drag.
+    // Not for a sweep: Sweep builds straight from a pre-selection (startSweep)
+    // and only opens the picker when there is none.
+    const pre = kind === "sweep" ? [] : this.viewport.selectedEdgeSelectors();
     if (pre.length) {
       this.beginDrag(pre, this.anchorFromSelectors(pre), null);
     } else {
@@ -217,16 +241,30 @@ export class EdgeFeatureTool {
   startEdit(featureId: string, onDone: (id: string | null) => void): boolean {
     if (this.active) return false;
     const f = this.store.document.features.find((x) => x.id === featureId);
-    if (!f || (f.type !== "fillet" && f.type !== "chamfer")) return false;
-    const value = f.type === "fillet" ? f.radius : f.distance;
-    const field = f.type === "fillet" ? "radius" : "distance";
-    if (typeof value !== "number" || this.store.isParamBound({ kind: "feature", feature: f.id, field }))
-      return false; // parameter-driven value — inspector's job
-    const sels = Array.isArray(f.edges) ? f.edges : [f.edges];
+    if (!f || (f.type !== "fillet" && f.type !== "chamfer" && f.type !== "sweep")) return false;
+    let value = 0;
+    let sels: Selector[];
+    if (f.type === "sweep") {
+      // A sweep's path edges re-open here; a sketch path or a helix has no
+      // edges to pick and stays the inspector's.
+      if (f.helixCircle || !f.pathEdges?.length) return false;
+      sels = f.pathEdges;
+    } else {
+      const v = f.type === "fillet" ? f.radius : f.distance;
+      const field = f.type === "fillet" ? "radius" : "distance";
+      if (typeof v !== "number" || this.store.isParamBound({ kind: "feature", feature: f.id, field }))
+        return false; // parameter-driven value — inspector's job
+      value = v;
+      sels = Array.isArray(f.edges) ? f.edges : [f.edges];
+    }
     if (!sels.length || !sels.every((s) => selectorPoint(s))) return false; // structural selectors — can't re-anchor
 
     this.active = true;
     this.kind = f.type;
+    if (f.type === "sweep") {
+      const { id: _id, pathEdges: _edges, ...base } = f;
+      this.sweepBase = base;
+    }
     this.phase = "drag";
     this.onDone = onDone;
     this.tangent = null;
@@ -408,130 +446,20 @@ export class EdgeFeatureTool {
     return null;
   }
 
-  // --- tangent-chain propagation (MCAD "G1 chain") --------------------------
-  // A fillet/chamfer cannot terminate mid-tangency: an edge that blends
-  // smoothly into a neighbour (e.g. a straight rim stretch meeting a rounded
-  // corner arc) drags that neighbour into the operation — OCCT has no way to
-  // end the blend at their joint. So every pick expands across
-  // tangent-continuous connections, and deselection removes the same chain.
-  //
-  // Field report 77f004a6: filleting one rim of an extruded hexagon also
-  // fillets edges nowhere near it — the other cap, and a near-duplicate ring
-  // a hair off the true one (an OCCT tessellation artefact). A tangent angle
-  // under 10 degrees was the only test, and a side/connector edge whose
-  // endpoint lands within the coincidence tolerance of a rim vertex, with a
-  // tangent that reads as parallel there, passed it regardless of which flat
-  // loop it belongs to. `EdgeRef` carries no face/kind data to tell a rim
-  // edge from a side edge directly, so the guard below infers it from the
-  // chain's own shape, but carefully: two nearly-parallel straight edges
-  // (exactly what a G1 pair is, by definition) do not pin down a plane —
-  // their cross product is near-zero and its direction is noise, so an
-  // earlier version of this guard that fit a plane from any two chain
-  // members could lock onto a wrong plane and wave a bridge straight
-  // through. Instead, a plane is only trusted when one actual edge in the
-  // chain is itself curved — 3+ sample points spanning real area, which a
-  // straight connector never has — because a real arc's own samples pin the
-  // plane without relying on a second, near-parallel edge to cross against.
-  // A straight rim stretch blending into its neighbouring fillet arc within
-  // one sketch loop stays coplanar with that arc, so that legitimate chain
-  // is unaffected; a side edge or a second ring a fraction of a millimetre
-  // away in the extrude direction is not, and no longer joins. Known
-  // limitation: a bare straight-sided loop with no arc anywhere in the chain
-  // (this report's hexagon, before any rounding exists) gives the guard
-  // nothing to anchor a plane on, so it stays inactive — Shift-click (see
-  // addSingle) is the reliable escape hatch for that case, and for a
-  // genuinely non-planar tangent loop (a blend around a 3D corner) the guard
-  // would otherwise be too strict for.
-  //
-  // The chain used to walk the model ON SCREEN, which once a preview is up is
-  // the blend itself, so the "near-duplicate ring" was most likely the
-  // preview's own fillet boundary rather than a tessellation artefact. It now
-  // walks the input edges (blendInputEdges.ts), where no preview edge can
-  // appear. The plane guard stays: a blend committed EARLIER in the timeline
-  // puts the same kind of generated edges into the input body for real.
-
-  /** All input edges tangent-connected to `start` (including `start`), walked
-   *  breadth-first across shared endpoints whose end-tangents are colinear
-   *  AND which stay in the flat plane the chain has established so far. */
-  private tangentChain(start: EdgeRef): EdgeRef[] {
+  /** The edges one click adds: a blend's whole G1 chain, held to its flat
+   *  loop (field report 77f004a6), or a sweep path's one run of edges, which
+   *  may leave any plane (tangentChain.ts). */
+  private chainFrom(start: EdgeRef): EdgeRef[] {
     const all = this.input?.refs ?? [];
     const diag = this.input?.diag ?? 100;
-    const joinTol = Math.max(1e-4, 1e-5 * diag); // endpoint coincidence
-    const G1_COS = Math.cos((10 * Math.PI) / 180); // tangents within 10°
-    const PLANE_TOL = Math.max(1e-3, 1e-4 * diag); // flatness of a rim/loop
-
-    type End = { p: Vec3; t: THREE.Vector3 }; // endpoint + unit tangent there
-    const endsOf = (l: EdgeRef): End[] => {
-      const pts = l.points as Vec3[];
-      const first = pts[0];
-      const second = pts[1];
-      const last = pts[pts.length - 1];
-      const prev = pts[pts.length - 2];
-      if (!first || !second || !last || !prev) return [];
-      const tHead = new THREE.Vector3(
-        second[0] - first[0], second[1] - first[1], second[2] - first[2]).normalize();
-      const tTail = new THREE.Vector3(
-        last[0] - prev[0], last[1] - prev[1], last[2] - prev[2]).normalize();
-      return [{ p: first, t: tHead }, { p: last, t: tTail }];
-    };
-    const chain = new Set<EdgeRef>([start]);
-    // the chain's flat plane, once an actual curved member pins one down —
-    // unset while every member so far is a straight 2-point edge, so a bare
-    // straight-sided loop stays as unguarded as it always was (see the
-    // "known limitation" note above the function).
-    let planeNormal: THREE.Vector3 | null = null;
-    let planeOffset = 0;
-    const tryEstablishPlane = (l: EdgeRef) => {
-      if (planeNormal) return;
-      const pts = l.points as Vec3[];
-      if (pts.length < 3) return; // a straight edge carries no plane of its own
-      const a = new THREE.Vector3(...pts[0]!);
-      const b = new THREE.Vector3(...pts[Math.floor(pts.length / 2)]!);
-      const c = new THREE.Vector3(...pts[pts.length - 1]!);
-      const n = b.clone().sub(a).cross(c.clone().sub(a));
-      if (n.lengthSq() < 1e-9) return; // near-collinear samples — not reliable yet
-      n.normalize();
-      planeNormal = n;
-      planeOffset = n.dot(a);
-    };
-    const inChainPlane = (l: EdgeRef): boolean => {
-      if (!planeNormal) return true;
-      for (const p of l.points as Vec3[]) {
-        const dist = Math.abs(planeNormal.dot(new THREE.Vector3(p[0], p[1], p[2])) - planeOffset);
-        if (dist > PLANE_TOL) return false;
-      }
-      return true;
-    };
-    tryEstablishPlane(start);
-
-    const queue: EdgeRef[] = [start];
-    while (queue.length) {
-      const cur = queue.pop();
-      if (!cur) break;
-      for (const ce of endsOf(cur)) {
-        for (const cand of all) {
-          if (chain.has(cand)) continue;
-          for (const oe of endsOf(cand)) {
-            const d = Math.hypot(ce.p[0] - oe.p[0], ce.p[1] - oe.p[1], ce.p[2] - oe.p[2]);
-            if (d > joinTol) continue;
-            if (Math.abs(ce.t.dot(oe.t)) < G1_COS) continue;
-            if (!inChainPlane(cand)) continue;
-            chain.add(cand);
-            tryEstablishPlane(cand);
-            queue.push(cand);
-            break;
-          }
-        }
-      }
-    }
-    return [...chain];
+    return this.kind === "sweep" ? tangentPath(start, all, diag) : tangentChain(start, all, diag);
   }
 
   /** Add an edge AND its tangent chain as ghosts (skipping already-ghosted).
    *  The whole gesture shares one chain id, so it deselects as one unit. */
   private addWithChain(line: EdgeRef) {
     const chainId = ++this.chainCounter;
-    for (const l of this.tangentChain(line)) {
+    for (const l of this.chainFrom(line)) {
       const pts = l.points as Vec3[];
       const sel = edgeSelectorFrom({ points: pts, body: l.body });
       if (!sel) continue;
@@ -567,6 +495,10 @@ export class EdgeFeatureTool {
   /** Mount the drag-phase UI (gizmo + value input) anchored to the current
    *  member set, seeded with the saved value. */
   private enterEditUI() {
+    if (this.kind === "sweep") {
+      this.prompt(t("feature.edge.editPrompt.sweep"));
+      return; // no arrow and no value: the path is all there is to edit
+    }
     const sels = this.currentSelectors();
     this.anchor.copy(this.anchorFromSelectors(sels));
     this.tangent = this.tangentFromGhosts();
@@ -615,7 +547,7 @@ export class EdgeFeatureTool {
   }
 
   private onMove(e: PointerEvent) {
-    if (this.committing) return; // the confirmed inputs are frozen while the references are read
+    if (this.committing || this.choosingOp) return; // the confirmed inputs are frozen while the references are read
     if (this.phase === "pick") {
       const hit = this.pickInput(e.clientX, e.clientY);
       this.hoverInput(hit?.edge ?? null);
@@ -650,7 +582,7 @@ export class EdgeFeatureTool {
   }
 
   private onDown(e: PointerEvent) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || this.choosingOp) return;
     if (this.committing) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -713,7 +645,7 @@ export class EdgeFeatureTool {
   }
 
   private onUp(e: PointerEvent) {
-    if (e.button !== 0 || this.phase !== "drag" || this.committing) return;
+    if (e.button !== 0 || this.phase !== "drag" || this.committing || this.choosingOp) return;
     if (this.grabbing) {
       this.grabbing = false;
       this.viewport.domElement.style.cursor = this.hovering ? "grab" : "default";
@@ -726,7 +658,15 @@ export class EdgeFeatureTool {
   }
 
   private onKey(e: KeyboardEvent) {
+    if (this.choosingOp) return; // the question owns Enter and Esc
     if (e.key === "Escape") this.cancel();
+    // A sweep path has no value box to take the Enter, so the tool does. With
+    // nothing picked yet it only says so: Esc is the way out.
+    else if (e.key === "Enter" && this.kind === "sweep" && !this.committing) {
+      e.preventDefault();
+      if (this.phase === "drag") this.commit();
+      else this.prompt(t("feature.edge.noEdges"));
+    }
   }
 
   private beginDrag(
@@ -750,6 +690,14 @@ export class EdgeFeatureTool {
         const line = this.input?.byMid(g.mid);
         if (line) this.addWithChain(line);
       }
+    }
+    if (this.kind === "sweep") {
+      // the path's members, and nothing to drag: straight to the preview
+      this.phase = "drag";
+      this.previewId = this.store.nextId();
+      this.hoverInput(null);
+      this.afterMembershipChange();
+      return;
     }
     this.anchor.copy(anchor);
     // A pre-selection (Ctrl-click, no chainSource) arrives with tangent=null —
@@ -848,7 +796,10 @@ export class EdgeFeatureTool {
   private afterMembershipChange() {
     const sels = this.currentSelectors();
     const mode = this.editId ? "editing" : "creating";
-    if (sels.length) {
+    if (sels.length && this.kind === "sweep") {
+      this.pushPreview();
+      this.prompt(t(`feature.edge.members.${mode}.sweep`, { count: sels.length }));
+    } else if (sels.length) {
       this.anchor.copy(this.anchorFromSelectors(sels));
       this.tangent = this.tangentFromGhosts();
       this.axis.copy(this.computeAxis());
@@ -865,6 +816,9 @@ export class EdgeFeatureTool {
   private buildFeature(sels: Selector[] = this.currentSelectors(), value: number = this.value): Feature {
     // 1 um rounding drops drag noise; an edit that left the value alone keeps
     // the saved number (a 1/32" radius re-opened in inches came back 0.794)
+    if (this.kind === "sweep" && this.sweepBase) {
+      return { ...this.sweepBase, id: this.previewId, type: "sweep", pathEdges: sels } as Feature;
+    }
     const v = value === this.editValue ? value : Math.round(value * 1000) / 1000;
     const edges = sels.length === 1 && sels[0] ? sels[0] : sels;
     return this.kind === "fillet"
@@ -872,18 +826,22 @@ export class EdgeFeatureTool {
       : { id: this.previewId, type: "chamfer", edges, distance: v };
   }
 
-  private commit() {
+  /** `opConfirmed`: a sweep's Join/Cut/New has been answered (askSweepOperation). */
+  private commit(opConfirmed = false) {
     if (this.phase !== "drag") return this.cancel();
     // a second confirm while the references are being read must not re-read the
     // box: the feature is the inputs the user confirmed the first time
-    if (this.committing) return;
-    const v = this.dim.getValue(this.field.name);
-    if (v != null) this.value = v;
-    if (this.value < 1e-3) return this.cancel(); // ignore zero
+    if (this.committing || this.choosingOp) return;
+    if (this.kind !== "sweep") {
+      const v = this.dim.getValue(this.field.name);
+      if (v != null) this.value = v;
+      if (this.value < 1e-3) return this.cancel(); // ignore zero
+    }
     if (this.currentSelectors().length === 0) {
       this.prompt(t("feature.edge.noEdges"));
       return; // deleting is an explicit timeline action, not an implicit empty commit
     }
+    if (this.kind === "sweep" && !opConfirmed) return this.askSweepOperation();
     // Store the edges as by:"match" fingerprints authored by the sidecar off
     // the model as it is now, not as the raw click points: a point re-binds to
     // a different edge in silence after an upstream edit. The point stays the
@@ -906,6 +864,33 @@ export class EdgeFeatureTool {
       if (!this.committing || token !== this.commitToken) return; // cancelled while reading
       this.committing = false;
       this.finishCommit(this.buildFeature(authored, confirmed));
+    });
+  }
+
+  /** Join, Cut or New Body for a sweep along edges, asked the way the helix
+   *  sweep asks it, with the operation the sweep has now first, so Enter keeps
+   *  it: Join for a new sweep (a rib on the part the edges belong to), the
+   *  saved one when re-opened, which is also how an existing sweep is switched.
+   *  Answering commits; closing the question goes back to picking edges. */
+  private askSweepOperation() {
+    const base = this.sweepBase;
+    if (!base) return;
+    const ops = [
+      { value: "join" as const, label: t("feature.op.join"), hint: t("feature.starters.solidOp.joinHint") },
+      { value: "cut" as const, label: t("feature.op.cut"), hint: t("feature.starters.solidOp.cutHint") },
+      { value: "new" as const, label: t("feature.op.newBody"), hint: t("feature.starters.solidOp.newHint") },
+    ];
+    ops.sort((a, b) => (a.value === base.operation ? -1 : b.value === base.operation ? 1 : 0));
+    this.choosingOp = true;
+    void choose(t("feature.edge.sweepOpTitle"), ops).then((op) => {
+      this.choosingOp = false;
+      if (!this.active || !this.sweepBase) return; // the tool ended meanwhile
+      if (!op) {
+        this.prompt(this.basePrompt);
+        return;
+      }
+      this.sweepBase = { ...this.sweepBase, operation: op };
+      this.commit(true);
     });
   }
 
@@ -945,6 +930,7 @@ export class EdgeFeatureTool {
     this.unsubBuild = null;
     this.editId = null;
     this.editValue = null;
+    this.sweepBase = null;
     this.awaitingRollback = false;
     this.basePrompt = "";
     this.failureText = null;
@@ -953,6 +939,7 @@ export class EdgeFeatureTool {
     this.viewport.suspendPicking = false;
     this.active = false;
     this.committing = false;
+    this.choosingOp = false;
     this.grabbing = false;
     this.hovering = false;
     setPrompt(null);

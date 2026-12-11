@@ -1022,6 +1022,13 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   // instead (#16). The profile should sit at the start of the path, roughly
   // perpendicular. A path sketch with a circle in it can be a HELIX instead:
   // the profile winds around the circle's axis (Doug 30).
+  //
+  // With no edges pre-selected and body edges on screen, the path question
+  // also offers picking them in the tool, after the sketches (Doug: "select existing non-planar
+  // geometry edges for a sweep the same way you can for a bevel or fillet"),
+  // because nothing ever told anyone the pre-selection existed. The Fillet
+  // edge picker does the picking: one click takes the edge's whole smooth run
+  // round a rim, Shift-click one edge, click a picked edge to drop it.
   async function startSweep() {
     if (busy()) return;
     const regions = overlay.selectedRegions();
@@ -1035,6 +1042,8 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     // the document. Same pre-selection the Fillet/Chamfer hint advertises, so
     // there is nothing new to learn — and it is the only route to a path that
     // does not lie in a plane, which is what was asked for.
+    // This route asks nothing, so it keeps the New Body it always made; the
+    // picker route below asks the operation and offers Join first.
     const pathEdges = viewport.selectedEdgeSelectors();
     if (pathEdges.length) {
       store.addFeature({
@@ -1045,15 +1054,32 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     }
     const all = store.document.features.filter((f) => f.type === "sketch");
     const candidates = all.filter((f) => f.id !== wr.sketchId);
+    const label = (id: string) => t("feature.starters.sweep.sketchLabel", { n: all.findIndex((f) => f.id === id) + 1 });
+    const edgesOnScreen = viewport.visibleEdgeLines().length > 0;
+    const pickEdges = () => {
+      edgeFeature.start("sweep", created, { type: "sweep", profile: wr.sketchId, operation: "join", joinTouchingOnly: true });
+      clearSelectionForCreate();
+    };
     if (candidates.length === 0) {
+      if (edgesOnScreen) return pickEdges();
       setStatus(t("feature.starters.sweep.needsPath"), "");
       return;
     }
-    const label = (id: string) => t("feature.starters.sweep.sketchLabel", { n: all.findIndex((f) => f.id === id) + 1 });
     const c0 = candidates[0];
     if (!c0) return;
     let pathId = c0.id;
-    if (candidates.length > 1) {
+    if (edgesOnScreen) {
+      const EDGES = "\u0000edges"; // not a feature id: ids never hold a NUL
+      // The sketches first: Enter takes the first option, and it has to keep
+      // doing what it did before body edges were offered.
+      const picked = await choose<string>(t("feature.starters.sweep.pickPathOrEdges"), [
+        ...candidates.map((f) => ({ value: f.id, label: label(f.id) })),
+        { value: EDGES, label: t("feature.starters.sweep.bodyEdges"), hint: t("feature.starters.sweep.bodyEdgesHint") },
+      ]);
+      if (!picked) return;
+      if (picked === EDGES) return pickEdges();
+      pathId = picked;
+    } else if (candidates.length > 1) {
       const picked = await choose<string>(t("feature.starters.sweep.pickPath"), candidates.map((f) => ({ value: f.id, label: label(f.id) })));
       if (!picked) return;
       pathId = picked;

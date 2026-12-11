@@ -95,6 +95,7 @@ from build123d import (
 from geom_select import (
     REASON_TIE_CANONICAL,
     resolve_edges,
+    resolve_edges_per_pick,
     resolve_faces,
     nearest_face_across,
     resolve_face_on_plane,
@@ -13053,11 +13054,15 @@ def _plane_crossings(path, pln, samples=64):
     return out
 
 
-def _sweep_anchored(prof, path, transition, anchor):
+def _sweep_anchored(prof, path, transition, anchor, discrete=False):
     """`sweep()` for one face list, with the profile anchored at `anchor` (a
     vertex of `path`) rather than wherever its plane meets the path. build123d's
     `Solid.sweep` has no way to say where, so this is its loop with the vertex
-    added: every wire of every face swept on its own, holes cut from the outer."""
+    added: every wire of every face swept on its own, holes cut from the outer.
+
+    `anchor` None places the profile where OCCT puts it, as `sweep()` does.
+    `discrete` carries the profile on the kernel's discrete trihedron instead of
+    its corrected Frenet frame (`_sweep_solid` says when, and why)."""
     from build123d import Part
     from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipeShell
 
@@ -13066,9 +13071,15 @@ def _sweep_anchored(prof, path, transition, anchor):
         shells = []
         for wire in [fc.outer_wire()] + fc.inner_wires():
             mk = BRepOffsetAPI_MakePipeShell(path.wrapped)
-            mk.SetMode(False)
+            if discrete:
+                mk.SetDiscreteMode()
+            else:
+                mk.SetMode(False)
             mk.SetTransitionMode(Shape._transModeDict[transition])
-            mk.Add(wire.wrapped, anchor.wrapped, False, False)
+            if anchor is not None:
+                mk.Add(wire.wrapped, anchor.wrapped, False, False)
+            else:
+                mk.Add(wire.wrapped, False, False)
             mk.Build()
             mk.MakeSolid()
             shells.append(Solid(mk.Shape()))
@@ -13086,7 +13097,12 @@ def _sweep_solid(prof, path, anchor=None):
     ValueError naming what came back if none of the modes produce one: a sweep
     that yields a zero-volume or self-intersecting body used to be committed as a
     body anyway, with `errors` empty, so the only symptom was an invisible or
-    inside-out part."""
+    inside-out part.
+
+    When the corrected Frenet frame gives no valid solid in either transition,
+    the same sweep is tried once more on the kernel's DISCRETE trihedron
+    (`_sweep_discrete`). Only then: every sweep that built before builds exactly
+    as it did."""
     outcomes = []
     for transition in _SWEEP_TRANSITIONS:
         try:
@@ -13101,11 +13117,115 @@ def _sweep_solid(prof, path, anchor=None):
             return solid
         vol = "nothing" if solid is None else f"volume {solid.volume:.3f}"
         outcomes.append(f"{transition} produced {vol}")
+    solid = _sweep_discrete(prof, path, anchor, outcomes)
+    if solid is not None:
+        return solid
     raise ValueError(
-        "Sweep could not build a solid along this path — the profile may be too "
+        "Sweep could not build a solid along this path. The profile may be too "
         "large for the path's corners, or it may cross itself as it travels. "
         f"({'; '.join(outcomes)})"
     )
+
+
+def _sweep_discrete(prof, path, anchor, outcomes):
+    """The sweep on the discrete trihedron, or None (with why in `outcomes`).
+
+    The corrected Frenet frame turns the profile as little as it can, which on
+    an open path is exactly right. On a CLOSED path that does not lie in a
+    plane it cannot come back to where it started: the frame arrives at the
+    seam turned against the profile it set off with, and the two ends of the
+    pipe do not meet. MEASURED on a part like Doug's (his sanding disc dust
+    extractor's stiffening rib), a 3x4 mm rib round the rim of a
+    120x80 r15 shroud whose top is dished by a sphere (9 edges, 377 mm, the rim
+    rising and falling 7 mm): corrected Frenet came back INVALID in both
+    transitions at 4808 mm3 with the rib out of place at 3 of 81 points along
+    the rim, so the whole sweep was refused as "too large for the path's
+    corners". The discrete trihedron gave a valid 4621 mm3 rib in place at all
+    81 (Pappus puts it near 4636). A shallower R1000 dish failed the same way, and R5000 built either way within 0.005 mm3. A fixed
+    binormal was measured too and is no use as a fallback: it refuses any path
+    with a stretch parallel to it.
+
+    A valid solid is not yet a sane one: its volume has to sit within what a
+    profile of this area and reach can sweep along this path
+    (`_sweep_volume_band`), or it is refused rather than returned. This app
+    makes printed parts, and the kernel says nothing when a pipe goes wrong."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Check
+
+    for transition in _SWEEP_TRANSITIONS:
+        try:
+            solid = _sweep_anchored(prof, path, transition, anchor, discrete=True)
+        except Exception as ex:
+            outcomes.append(f"discrete {transition} was refused ({type(ex).__name__})")
+            continue
+        if solid is None or not solid.volume > 0 or not solid.is_valid:
+            vol = "nothing" if solid is None else f"volume {solid.volume:.3f}"
+            outcomes.append(f"discrete {transition} produced {vol}")
+            continue
+        band = _sweep_volume_band(prof, path, anchor)
+        if band is not None and not band[0] <= solid.volume <= band[1]:
+            outcomes.append(f"discrete {transition} produced volume {solid.volume:.3f}, "
+                            f"outside {band[0]:.3f} to {band[1]:.3f}")
+            continue
+        # A profile reaching past the centre of a bend folds the pipe back
+        # through itself, and OCCT calls that solid valid, with a volume the
+        # fold nets out to about the right figure. `_sweep_fold` only sees a
+        # planar path. MEASURED on the same rim: a 50x6 section (25 mm in round
+        # r15 corners) came back valid at 113084 mm3 against 113100 nominal,
+        # and only this check refused it (1.1 s); 28x6, 20x6 and 4x5 pass it in
+        # 0.5 to 0.7 s.
+        if not BRepAlgoAPI_Check(solid.wrapped, False, True).IsValid():
+            outcomes.append(f"discrete {transition} crosses itself")
+            continue
+        return solid
+    return None
+
+
+def _sweep_volume_band(prof, path, anchor=None, samples=16):
+    """`(low, high)`: the volumes a sweep of `prof` along `path` can sensibly
+    have, or None when the profile cannot be measured.
+
+    A profile of area A carried along a spine of length L sweeps A*L, give or
+    take what the turns of the spine add on their outside and take away on
+    their inside: at most A times the profile's reach from the spine times the
+    angle turned (Pappus), and at a sharp corner a mitre of up to A times the
+    reach times 2*tan(half the corner). The band is that, widened by 10%. It
+    catches a pipe that is valid but folded or torn; it does not have to be
+    tight to do that, and it must never refuse a correct one."""
+    try:
+        faces = prof.faces()
+        area = sum(fc.area for fc in faces)
+        if area <= 0:
+            return None
+        pts = [v for fc in faces for e in fc.outer_wire().edges()
+               for v in (e.position_at(k / 8) for k in range(9))]
+        # The reach is measured from where the profile rides the spine (the
+        # spine point nearest its centre, or the anchor vertex), not from the
+        # spine's nearest point to each profile point: that can be closer than
+        # the lever the profile actually swings on, and would narrow the band.
+        if anchor is not None:
+            base = Vector(anchor)
+        else:
+            centre = Compound(faces).center()
+            m = 64 * max(1, len(path.edges()))
+            base = min((path.position_at(k / m) for k in range(m + 1)),
+                       key=lambda q: (q - centre).length)
+        reach = max((p - base).length for p in pts)
+        # The wire's own tangents, read in traversal order. Each step's angle
+        # counts as 2*tan(half of it), never less than the angle itself, so a
+        # sharp corner falling between two samples is charged as a mitre.
+        n = samples * max(1, len(path.edges()))
+        ts = [path.tangent_at(k / n) for k in range(n + 1)]
+        if path.is_closed:
+            ts.append(ts[0])
+        turn = 0.0
+        for t0, t1 in zip(ts, ts[1:]):
+            a = math.acos(max(-1.0, min(1.0, t0.normalized().dot(t1.normalized()))))
+            turn += 2 * math.tan(min(a, math.radians(170)) / 2)
+        nominal = area * path.length
+        slack = area * reach * turn
+        return 0.9 * (nominal - slack), 1.1 * (nominal + slack)
+    except Exception:
+        return None
 
 
 def _sweep_edge_path(f, ctx):
@@ -13127,11 +13247,27 @@ def _sweep_edge_path(f, ctx):
     """
     edges = []
     for body, sels in _group_sels_by_body(f["pathEdges"], ctx, "Sweep"):
-        found = resolve_edges(body["shape"], sels, diag=ctx.diagnostics,
-                              feature_id=f.get("id"))
+        found, per_pick = resolve_edges_per_pick(body["shape"], sels, diag=ctx.diagnostics,
+                                                 feature_id=f.get("id"))
         if not found:
             raise GeomError(f"no edge found to sweep along on {BODY_SLOT}",
                             body_id=body["id"], subject=body.get("name"))
+        # The list keeps an edge once, so two picks that each stand for ONE
+        # edge and bound the same one leave the path short with nothing on
+        # screen to explain it. Counted among single-edge picks only, so the
+        # order of the picks does not matter, and a pick that a face's or a
+        # chain's several edges already cover loses nothing. A pick that
+        # found nothing or was merged away has its own note already.
+        singles = [_edge_dedup_key(es[0]) for es in per_pick if len(es) == 1]
+        dup = len(singles) - len(set(singles))
+        if dup:
+            _skip_feature(
+                ctx.diagnostics, f, "sweep",
+                f"{dup} of the {len(sels)} path edges picked on "
+                f"{body.get('name') or 'this body'} now find the same edge as another "
+                f"pick, so the sweep follows {len(found)}. Edit the sweep and pick "
+                f"the path again.",
+            )
         edges.extend(found)
     wire, dropped, gap = _path_wire(edges)
     if wire is None:

@@ -29,6 +29,10 @@ export interface EdgeFingerprint {
   // the reference with no error anywhere.
   radius_rank?: number;
   radius_group?: number;
+  // Set on every fingerprint authored since radii were counted once each (two
+  // arcs of one split circle are one rim, not two concentric ones). Absent on
+  // older ones, which the sidecar keeps ranking edge by edge, as they were made.
+  radius_distinct?: boolean;
   // The faces the edge bounds: a plane's outward normal, or the surface kind of
   // anything curved. It is what tells a plate's top edge from its bottom edge
   // once the plate gets thicker (geom_select._edge_adj).

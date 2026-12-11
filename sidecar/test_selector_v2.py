@@ -9,7 +9,8 @@ de-dup keeps concentric edges, and that a poor match still resolves best-effort 
 recording a diagnostic.
 """
 
-from build123d import Axis, Box, Cylinder, Rot, Sphere, offset
+from build123d import Axis, Box, Compound, Cylinder, Keep, Location, Plane, Rot, Solid, Sphere, offset
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
 
 from geom_select import (
     resolve_edges,
@@ -162,6 +163,160 @@ def test_single_hole_group1_uses_abs_radius():
     print(PASS, "single-hole rim: group=1, legacy abs-radius path intact")
 
 
+def _split_pipe(ri, ro, h=5.0):
+    """A pipe cut in half through its axis and fused back WITHOUT unifying, so
+    both top rims are two half-circle arcs: the concentric group holds four
+    edges but two radii (a dished rim's seam leaves the same)."""
+    tube = Solid.make_cylinder(ro, h).cut(Solid.make_cylinder(ri, h))
+    halves = []
+    for keep in (Keep.TOP, Keep.BOTTOM):
+        piece = tube.split(Plane.XZ, keep=keep)
+        halves.append(piece if isinstance(piece, Solid) else piece.solids()[0])
+    op = BRepAlgoAPI_Fuse(halves[0].wrapped, halves[1].wrapped)
+    op.Build()
+    fused = Compound(op.Shape())
+    return fused.solids()[0] if len(fused.solids()) == 1 else fused
+
+
+def _top_arcs(part, h=5.0):
+    return [e for e in part.edges() if _edge_curve(e) == "circle" and _approx(_edge_mid(e).Z, h, 1e-6)]
+
+
+def test_split_rim_with_a_concentric_sibling():
+    # Old documents: a fingerprint saved before `radius_distinct` counted the
+    # group per EDGE (outer arc = rank 2 of 4). It must resolve exactly as it
+    # always did, so a 1.5x scale still binds the OUTER rim.
+    pipe = _split_pipe(5, 10)
+    arcs = _top_arcs(pipe)
+    assert len(arcs) == 4, f"expected 4 top arcs, got {len(arcs)}"
+    outer = next(e for e in arcs if _approx(_edge_radius(e), 10) and _edge_mid(e).Y > 0)
+    legacy = dict(edge_fp(outer, pipe))
+    legacy.pop("radius_distinct")
+    legacy["radius_rank"], legacy["radius_group"] = 2, 4
+    scaled = _split_pipe(7.5, 15)
+    got = resolve_edges(scaled, {"kind": "edge", "by": "match", "fp": legacy})
+    assert len(got) == 1 and _approx(_edge_radius(got[0]), 15, 0.01), \
+        f"a saved per-edge fingerprint must still bind the outer rim, got r={_edge_radius(got[0]) if got else None}"
+
+    # New fingerprints: two arcs of one circle share centre, radius and rank;
+    # the side of the centre tells them apart, on the part and after a scale.
+    for part, k in ((pipe, 1.0), (scaled, 1.5), (_split_pipe(3, 6), 0.6)):
+        for arc in arcs:
+            fp = edge_fp(arc, pipe)
+            assert fp.get("radius_distinct") and fp.get("radius_group") == 2, f"fp={fp}"
+            diag = []
+            got = resolve_edges(part, {"kind": "edge", "by": "match", "fp": fp}, diag, "f")
+            want_r = _edge_radius(arc) * k
+            assert len(got) == 1 and _approx(_edge_radius(got[0]), want_r, 0.01), \
+                f"x{k}: r={_edge_radius(arc)} bound r={_edge_radius(got[0]) if got else None}"
+            assert (_edge_mid(got[0]).Y > 0) == (_edge_mid(arc).Y > 0), \
+                f"x{k}: the arc on the other side of the circle was bound"
+            assert not diag, f"x{k}: a tie was reported: {diag}"
+
+    # Both halves of one rim as a list stay two edges (the sweep needs both).
+    both = [a for a in arcs if _approx(_edge_radius(a), 10)]
+    sels = [{"kind": "edge", "by": "match", "fp": edge_fp(a, pipe)} for a in both]
+    got = resolve_edges(scaled, sels)
+    assert len(got) == 2 and {_edge_mid(e).Y > 0 for e in got} == {True, False}, \
+        f"two halves of one rim must stay two edges, got {len(got)}"
+    print(PASS, "split rim with a concentric sibling: old fingerprints unchanged, arcs told apart")
+
+
+def test_split_rims_survive_a_move():
+    # Both rims of a pipe split into arcs, then the part moves. Counting radii
+    # once puts the two rims one rank step apart, and the centre cost every arc
+    # pays after an 8 mm move swamped that step: the neighbouring rim's arc on
+    # the same side fell into the tie band and the canonical order bound it in
+    # half the cases. Inside a tie the shape (rank, radius, side) decides now.
+    pipe = _split_pipe(5, 10)
+    arcs = [e for e in pipe.edges() if _edge_curve(e) == "circle"]
+    assert len(arcs) == 8, f"expected 8 arcs (2 rims x 2 halves x top/bottom), got {len(arcs)}"
+    for dx, dy in ((8, 0), (13, 0), (0, 13), (-13, 0), (20, 0)):
+        moved = pipe.moved(Location((dx, dy, 0)))
+        wrong = []
+        for arc in arcs:
+            fp = edge_fp(arc, pipe)
+            got = resolve_edges(moved, {"kind": "edge", "by": "match", "fp": fp})
+            m, g = _edge_mid(arc), _edge_mid(got[0]) if got else None
+            if (g is None or not _approx(_edge_radius(got[0]), _edge_radius(arc), 1e-6)
+                    or abs(g.X - dx - m.X) > 1e-3 or abs(g.Y - dy - m.Y) > 1e-3 or abs(g.Z - m.Z) > 1e-3):
+                wrong.append((round(_edge_radius(arc), 2), round(m.Y, 1), round(m.Z, 1)))
+        assert not wrong, f"moved ({dx},{dy}): {len(wrong)}/8 arcs bound elsewhere: {wrong}"
+    print(PASS, "split rims keep their arc after a move of up to 20 mm")
+
+
+def _bar_tube(phi, h=4.0):
+    """A pipe (r5/r10) with a 30 x 2 x 1 bar fused across its top, turned by
+    `phi` about the axis: the bar cuts both top rims into long arcs and short
+    pieces under it, and the bottom rims stay whole circles."""
+    tube = Solid.make_cylinder(10, h).cut(Solid.make_cylinder(5, h))
+    bar = Solid.make_box(30, 2, 1).moved(Location((-15, -1, h))).rotate(Axis.Z, phi)
+    return tube.fuse(bar).clean()
+
+
+def test_an_arc_never_trades_its_rim_for_a_whole_circle():
+    # Telling two arcs of one circle apart must never outweigh the rank or the
+    # centre. Weighed in with them, a short piece under the bar that the bar
+    # moved off jumped to the tube's BOTTOM rim (a whole circle paid nothing
+    # for being on the wrong side), or to the other rim's arc. It may only
+    # choose between edges the centre and rank cannot.
+    h = 4.0
+    p0 = _bar_tube(0, h)
+    top = [e for e in p0.edges() if _edge_curve(e) == "circle" and _approx(_edge_mid(e).Z, h, 1e-6)]
+    assert len(top) >= 6, f"the bar should split both top rims, got {len(top)} top arcs"
+    for phi in (45, 89):
+        for dx in (0, 9):
+            part = _bar_tube(phi, h).moved(Location((dx, 0, 0)))
+            wrong = []
+            for arc in top:
+                got = resolve_edges(part, {"kind": "edge", "by": "match", "fp": edge_fp(arc, p0)})
+                if (not got or not _approx(_edge_radius(got[0]), _edge_radius(arc), 1e-6)
+                        or not _approx(_edge_mid(got[0]).Z, h, 1e-6)):
+                    wrong.append((round(_edge_radius(arc)), round(arc.length, 2),
+                                  (round(_edge_radius(got[0])), round(_edge_mid(got[0]).Z, 1)) if got else None))
+            assert not wrong, f"bar turned {phi} deg, moved {dx}: arcs left their rim: {wrong}"
+    print(PASS, "an arc stays on its rim when a bar across it turns, never a whole circle elsewhere")
+
+
+def _wedge_pipe(cuts, h=4.0):
+    """A r5/r10 pipe built from wedges meeting at the angles in `cuts`, so
+    both rims are cut exactly there and nowhere else (a cylinder's own seam
+    would add a cut at 0 degrees and break the symmetry)."""
+    import math
+    from build123d import Edge, Face, Vector, Wire
+    def wedge(a0, a1):
+        p0 = Vector(10 * math.cos(math.radians(a0)), 10 * math.sin(math.radians(a0)), 0)
+        p1 = Vector(10 * math.cos(math.radians(a1)), 10 * math.sin(math.radians(a1)), 0)
+        arc = Edge.make_circle(10, start_angle=a0, end_angle=a1)
+        f = Face(Wire([Edge.make_line(Vector(0, 0, 0), p0), arc, Edge.make_line(p1, Vector(0, 0, 0))]))
+        return Solid.extrude(f, Vector(0, 0, h))
+    a, b = sorted(c % 360 for c in cuts)
+    op = BRepAlgoAPI_Fuse(wedge(a, b).wrapped, wedge(b, a + 360).wrapped)
+    op.Build()
+    cut = BRepAlgoAPI_Cut(op.Shape(), Solid.make_cylinder(5, h).wrapped)  # no clean: keep the cuts
+    cut.Build()
+    return Compound(cut.Shape()).solids()[0]
+
+
+def test_mirror_halves_get_the_same_verdict():
+    # Both halves of a rim turned 60 degrees: each saved half overlaps the
+    # half it binds by exactly IoU 0.5. Float noise used to put one of two
+    # mirror-image references each side of the "marginal" line (one quiet,
+    # one amber with a refresh). Same edit, same verdict.
+    pipe, turned = _wedge_pipe((0, 180)), _wedge_pipe((60, 240))
+    halves = [e for e in _top_arcs(pipe, 4.0) if _approx(_edge_radius(e), 10)]
+    assert len(halves) == 2
+    verdicts = []
+    for arc in halves:
+        diag = []
+        got = resolve_edges(turned, {"kind": "edge", "by": "match", "fp": edge_fp(arc, pipe)}, diag, "f")
+        assert len(got) == 1 and _approx(_edge_radius(got[0]), 10, 1e-6)
+        verdicts.append(tuple(sorted((d["lossy"], d["reason"]) for d in diag)))
+    assert verdicts[0] == verdicts[1], f"mirror halves judged differently: {verdicts}"
+    assert verdicts[0] and verdicts[0][0][0], f"half an arc bound should be marginal: {verdicts}"
+    print(PASS, "mirror-image halves turned 60 degrees get the same (marginal) verdict")
+
+
 def test_normal_is_planar_only():
     """by:"normal" must not return CURVED faces. A single normal only means
     something on a plane: normal_at() samples one point of a cylinder's barrel,
@@ -293,6 +448,10 @@ def main():
     test_concentric_disambiguated_and_dedup()
     test_concentric_survives_scale_mutation()
     test_single_hole_group1_uses_abs_radius()
+    test_split_rim_with_a_concentric_sibling()
+    test_split_rims_survive_a_move()
+    test_an_arc_never_trades_its_rim_for_a_whole_circle()
+    test_mirror_halves_get_the_same_verdict()
     test_face_match_picks_top()
     test_tangentchain_on_box_is_single_edge()
     test_bad_match_is_best_effort_with_diagnostic()
