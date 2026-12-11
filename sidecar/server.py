@@ -55,12 +55,24 @@ except ImportError as e:
     # numpy's last line is the cause the Rust shell shows (windll_probe.py), so
     # not even a probe that fails to import may replace it.
     if "DLL load failed" in str(e):
+        verdict = None
         try:
             import windll_probe
 
             windll_probe.main()
+            verdict = windll_probe.cpu_verdict()
         except Exception:  # noqa: BLE001
             pass
+        if verdict:
+            # 97358a30: the CPU predates the bundled numpy's instruction
+            # baseline. Then THAT is the cause, not numpy's generic DLL line:
+            # print the traceback as usual, and end stderr with a FATAL line
+            # the Rust shell quotes and recognises (sidecar.rs is_cpu_too_old).
+            traceback.print_exc()
+            first = str(e).strip().splitlines()[-1] if str(e).strip() else ""
+            first = first.removeprefix("Original error was: ").split(":")[0].strip()
+            print(f"FATAL: {verdict}" + (f" ({first})" if first else ""), file=sys.stderr, flush=True)
+            sys.exit(1)
     raise
 
 import websockets

@@ -159,7 +159,7 @@ pub struct SidecarDeath {
     pub cause: String,
     /// A translation key the frontend maps to an extra, translated sentence
     /// (`cause` itself stays the raw, untranslated diagnostic a triager needs
-    /// verbatim). Currently only ever `Some("dllInit")`, see `dll_init_hint`.
+    /// verbatim). `Some("cpuTooOld")` or `Some("dllInit")`, see `startup_hint`.
     pub hint: Option<&'static str>,
 }
 
@@ -198,12 +198,39 @@ fn classify_exit(
         // the hint there, even though the text match itself is plain and
         // testable everywhere (see `is_dll_init_failure` below).
         #[cfg(windows)]
-        let hint = is_dll_init_failure(&cause).then_some("dllInit");
+        let hint = startup_hint(&cause);
         #[cfg(not(windows))]
         let hint = None;
         return SidecarDeath { kind: "startup_failure", cause, hint };
     }
     SidecarDeath { kind: "crash", cause: describe_exit(status), hint: None }
+}
+
+/// The extra sentence for a Windows startup failure. A CPU too old for the
+/// bundled numpy is checked first: its cause also mentions the DLL that failed,
+/// and telling that user to reinstall or blame antivirus sends them nowhere.
+#[cfg(any(test, windows))]
+fn startup_hint(cause: &str) -> Option<&'static str> {
+    if is_cpu_too_old(cause) {
+        Some("cpuTooOld")
+    } else if is_dll_init_failure(cause) {
+        Some("dllInit")
+    } else {
+        None
+    }
+}
+
+/// Whether the sidecar said its CPU cannot run the bundled numpy. Field report
+/// 97358a30 (0.1.271, Windows 10): every DLL in numpy.libs loaded and numpy's
+/// own extension failed its DLL init (1114). numpy 2.4 raised its x86-64
+/// baseline to x86-64-v2 (SSE4.2, POPCNT), and on Windows a CPU without it
+/// fails right there, in the loader, with the same error antivirus would
+/// cause. sidecar/windll_probe.py asks Windows whether the CPU has SSE4.2 and,
+/// only when it is reported absent, server.py ends stderr with
+/// `FATAL: this processor lacks SSE4.2, ...` (windll_probe.CPU_TOO_OLD).
+#[cfg(any(test, windows))]
+fn is_cpu_too_old(cause: &str) -> bool {
+    cause.to_lowercase().contains("lacks sse4.2")
 }
 
 /// Whether a startup diagnostic names a DLL that is present but fails to
@@ -976,6 +1003,49 @@ Original error was: DLL load failed while importing _multiarray_umath: A dynamic
         assert_eq!(d.cause, cause);
         #[cfg(windows)]
         assert_eq!(d.hint, Some("dllInit"));
+    }
+
+    /// 97358a30: the FATAL line server.py prints when windll_probe reports a
+    /// CPU without SSE4.2 becomes the cause (a FATAL beats the last stderr
+    /// line) and picks the CPU hint, not the antivirus one, even though it
+    /// names the DLL that failed too.
+    #[test]
+    fn a_cpu_without_sse42_gets_its_own_hint_not_the_antivirus_one() {
+        let fatal = "this processor lacks SSE4.2, which numpy 2.5.1 needs (x86-64-v2) \
+                     (DLL load failed while importing _multiarray_umath)";
+        assert!(is_cpu_too_old(fatal));
+        assert!(is_dll_init_failure(fatal), "it still names the DLL failure");
+        assert_eq!(startup_hint(fatal), Some("cpuTooOld"));
+        assert_eq!(
+            startup_hint("Original error was: DLL load failed while importing _multiarray_umath: x"),
+            Some("dllInit")
+        );
+        assert_eq!(startup_hint("exit code 1"), None);
+        // the probe's own log lines name SSE4.2 too, but never with "lacks"
+        assert!(!is_cpu_too_old("[windll_probe] cpu features ssse3=yes sse4_1=yes sse4_2=yes"));
+
+        #[cfg(unix)]
+        let one = {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(1 << 8)
+        };
+        #[cfg(windows)]
+        let one = {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(1)
+        };
+        let d = classify_exit(
+            &one,
+            Some(fatal.into()),
+            false,
+            Some("Original error was: DLL load failed while importing _multiarray_umath".into()),
+        );
+        assert_eq!(d.kind, "startup_failure");
+        assert_eq!(d.cause, fatal);
+        #[cfg(windows)]
+        assert_eq!(d.hint, Some("cpuTooOld"));
+        #[cfg(not(windows))]
+        assert_eq!(d.hint, None);
     }
 
     #[cfg(windows)]
