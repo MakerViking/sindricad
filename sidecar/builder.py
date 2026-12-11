@@ -16988,8 +16988,7 @@ def _env_sig(_dir=None):
     up until the process is killed mid-test — and a half-restored builder.py
     silently shifts the checkpoint key for every user of that install."""
     global _ENV_SIG
-    if _dir is not None:
-        pass  # uncached: the caller wants THIS directory's answer, not the cached one
+    # `_dir` given: uncached, the caller wants THIS directory's answer
     if _ENV_SIG is None or _dir is not None:
         forced = os.environ.get("SINDRI_ENV_SIG")
         if forced and _dir is None:
@@ -17026,9 +17025,23 @@ def _env_sig(_dir=None):
             # offset_wedge.py builds Offset Face's wedge and shell_sandbox.py
             # runs the kernel's offsets: both decide what geometry an edit
             # leaves (a cached refusal outlived a fixed wedge, round 3).
+            #
+            # thread_standards.py and its table make every Thread's profile: a
+            # data-only fix to a thread record kept serving the old thread from
+            # warm checkpoints. The table is read through the path the module
+            # itself reads (next to it when packaged, the project root in a
+            # checkout). test_checkpoint holds that every local module builder
+            # imports is in here or exempt with a reason.
+            if _dir is None:
+                thread_table = thread_standards._PATH
+            else:
+                thread_table = os.path.join(here, "thread_standards.json")
+                if not os.path.exists(thread_table):
+                    thread_table = os.path.join(here, "..", "thread_standards.json")
             for name in ("builder.py", "geom_select.py", "tessellate.py",
                          "untrusted.py", "font_coverage.py", "import_gate.py",
-                         "selector_tuning.json", "offset_wedge.py", "shell_sandbox.py"):
+                         "selector_tuning.json", "offset_wedge.py", "shell_sandbox.py",
+                         "thread_standards.py", thread_table):
                 try:
                     with open(os.path.join(here, name), "rb") as fh:
                         h.update(fh.read())

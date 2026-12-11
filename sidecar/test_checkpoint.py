@@ -647,6 +647,74 @@ def test_body_fingerprint_carries_topology():
     print(PASS, "_body_fingerprint carries exact edge/vertex counts")
 
 
+# Local modules builder imports whose bytes are NOT in _env_sig, and why each
+# cannot change what a rebuild builds. Anything else builder imports must be
+# hashed, or a fix to it never reaches a document that already has a checkpoint.
+_ENV_SIG_EXEMPT = {
+    "blobstore": "content-addressed blob storage; a blob's key is its bytes",
+    "errors": "the code vocabulary; a rename is a wire break that ships with builder.py edits",
+    "font_guard": "decides which font files build123d may scan at import, not any geometry",
+    "geomstore": "the checkpoint store itself (serialises shapes, does not shape them)",
+    "import_budget": "the import-time triangle budget; a rebuild reads the stored blob",
+    "mesh_writers": "STL/3MF writers for import round trips and export; a rebuild reads the blob",
+    "meshblob": "stores and loads scan triangles; compose() is a plain 4x4 product",
+    "step_assembly": "reads a STEP file at import time; a rebuild reads the stored blob",
+    "sysmem": "reports free memory for messages, not geometry",
+    "texture": "texture geometry is keyed by texture.CODE_VERSION instead of its bytes",
+}
+# Hashed though builder does not import it by name (reached at runtime).
+_ENV_SIG_EXTRA = {"font_coverage"}
+
+
+def test_every_module_builder_imports_is_in_env_sig():
+    """thread_standards.py and its JSON table were imported by builder and
+    hashed by nothing, so a data-only fix to a thread record kept serving the
+    old thread from warm disk checkpoints (audit 2026-12-11). Every local module
+    builder imports is now either hashed or exempt above, with a reason."""
+    import ast
+    import re
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    src = open(os.path.join(here, "builder.py"), encoding="utf-8").read()
+    local = {n[:-3] for n in os.listdir(here) if n.endswith(".py")}
+    imported = set()
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Import):
+            imported |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            imported.add(node.module.split(".")[0])
+    imported = (imported & local) - {"builder"}
+    body = src[src.index("def _env_sig("):]
+    body = body[:body.index("\ndef ", 1)]
+    hashed = {n[:-3] for n in re.findall(r'"([a-z_]+\.py)"', body)}
+    missing = sorted((imported | _ENV_SIG_EXTRA) - hashed - set(_ENV_SIG_EXEMPT))
+    assert not missing, f"builder imports {missing} but _env_sig does not hash them"
+    stale = sorted(set(_ENV_SIG_EXEMPT) - imported)
+    assert not stale, f"exempt but no longer imported by builder: {stale}"
+
+    # and the thread table's bytes move the signature, through the path
+    # thread_standards itself reads
+    import shutil
+    import tempfile
+
+    import thread_standards
+
+    with tempfile.TemporaryDirectory() as td:
+        for n in ("builder.py", "thread_standards.py"):
+            shutil.copy(os.path.join(here, n), os.path.join(td, n))
+        shutil.copy(thread_standards._PATH, os.path.join(td, "thread_standards.json"))
+        s1 = builder._env_sig(td)
+        with open(os.path.join(td, "thread_standards.json"), "ab") as fh:
+            fh.write(b"\n")
+        s2 = builder._env_sig(td)
+        assert s2 != s1, "a thread table edit must move _env_sig"
+        with open(os.path.join(td, "thread_standards.py"), "ab") as fh:
+            fh.write(b"\n# probe\n")
+        assert builder._env_sig(td) != s2, "a thread_standards.py edit must move _env_sig"
+    print(PASS, "every module builder imports is hashed into _env_sig or exempt with a "
+                "reason; the thread table moves it")
+
+
 def test_env_sig_tracks_tuning():
     p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "selector_tuning.json")
     orig = open(p, "rb").read()
@@ -677,6 +745,7 @@ def main():
     test_body_fingerprint_carries_topology()
     test_env_sig_tracks_tuning()
     test_env_sig_tracks_builder_bytes()
+    test_every_module_builder_imports_is_in_env_sig()
     print("ALL PASS")
 
 
