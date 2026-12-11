@@ -188,7 +188,7 @@ export class Inspector {
 
   /** Put the caret on the selected feature's first field, so the double-click
    *  delivers what the tooltip promises. Scoped to featureBox rather than the
-   *  panel: the panel's first input is a global "Parameters (mm)" row, i.e.
+   *  panel: the panel's first input is a global parameter's row, i.e.
    *  editing a cylinder would type into an unrelated parameter. A no-op when
    *  nothing is selected or the type has no fields (there is no input). */
   private focusFeatureEditor() {
@@ -336,7 +336,9 @@ export class Inspector {
     }
 
     // --- parameters (user params only; model params dN live in the dialog) ---
-    this.el.appendChild(title(t("inspector.parametersTitle", { unit })));
+    // No unit in the title: each row says its own (a length its unit, an
+    // angle °, a count nothing), as the feature rows below do.
+    this.el.appendChild(title(t("inspector.parametersTitle")));
     const defs = doc.paramDefs ?? {};
     for (const [name, value] of Object.entries(doc.parameters)) {
       if (defs[name]?.target) continue; // model param — edited via its field/dim
@@ -729,7 +731,8 @@ export class Inspector {
    *  why instead of being dropped without a word. */
   private paramRow(name: string, value: number, kind: FieldKind, locked: boolean): HTMLElement {
     const shown = fieldText(value, kind);
-    return textRow(kind === "angle" ? `${name}°` : name, shown, (raw) => {
+    const suffix = kind === "length" ? ` ${getUnit()}` : kind === "angle" ? "°" : "";
+    return textRow(`${name}${suffix}`, shown, (raw) => {
       const lock = this.lockReason();
       if (lock) return lock;
       // unchanged text is the display rounding of the value, not an edit

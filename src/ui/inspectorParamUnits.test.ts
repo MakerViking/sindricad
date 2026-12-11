@@ -104,11 +104,19 @@ describe("inspector parameter rows in inches", () => {
 
   it("a length parameter still reads in the display unit, a fraction too", async () => {
     const { root, store } = await mount();
-    expect(rows(root).get("wall")!.value).toBe("0.0787");
-    await typeInto(rows(root).get("wall")!, "0.5");
+    expect(rows(root).get("wall in")!.value).toBe("0.0787");
+    await typeInto(rows(root).get("wall in")!, "0.5");
     expect(store.document.parameters.wall).toBeCloseTo(12.7, 9);
-    await typeInto(rows(root).get("wall")!, "1/16");
+    await typeInto(rows(root).get("wall in")!, "1/16");
     expect(store.document.parameters.wall).toBeCloseTo(1.5875, 9);
+  });
+
+  it("each row says its own unit, and the section title claims none for all of them", async () => {
+    // The title read "Parameters (in)" over a degree row and a count row.
+    const { root } = await mount();
+    expect([...rows(root).keys()].slice(0, 3)).toEqual(["tilt°", "holes", "wall in"]);
+    const title = root.children.find((c) => c.className === "panel-title")!;
+    expect(title.textContent).toBe("Parameters");
   });
 
   it("text the engine refuses turns the row red and says why, and stores nothing", async () => {

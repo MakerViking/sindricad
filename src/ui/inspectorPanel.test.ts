@@ -122,7 +122,7 @@ describe("inspector: where the edit gesture lands", () => {
     inspector.select("f1", true);
 
     const all = rows(root);
-    expect(all.map((r) => r.label)).toEqual(["width", "Radius mm", "Height mm", "Centre X mm", "Centre Y mm", "Centre Z mm"]);
+    expect(all.map((r) => r.label)).toEqual(["width mm", "Radius mm", "Height mm", "Centre X mm", "Centre Y mm", "Centre Z mm"]);
     expect(fakeFocus.el, "nothing was focused at all").not.toBeNull();
     expect(fakeFocus.el, "the caret is in the global `width` parameter row").not.toBe(all[0]!.input);
     expect(all.find((r) => r.input === fakeFocus.el)?.label).toBe("Radius mm");
@@ -159,7 +159,7 @@ describe("inspector: where the edit gesture lands", () => {
     expect(() => inspector.select(null, true)).not.toThrow();
     expect(() => inspector.select("ghost", true)).not.toThrow();
     expect(() => inspector.select("s1", true)).not.toThrow();
-    expect(rows(root).map((r) => r.label)).toEqual(["width"]); // empty sketch: no dims
+    expect(rows(root).map((r) => r.label)).toEqual(["width mm"]); // empty sketch: no dims
   });
 });
 
@@ -202,13 +202,13 @@ describe("inspector: rows that don't apply are not offered", () => {
     // input that swallowed the number and changed nothing (bug #88).
     const { root, inspector } = mount([plain]);
     inspector.select("p1");
-    expect(rows(root).map((r) => r.label)).toEqual(["width", "Distance mm"]);
+    expect(rows(root).map((r) => r.label)).toEqual(["width mm", "Distance mm"]);
   });
 
   it("shows Target offset once there IS a target", () => {
     const { root, inspector } = mount([upTo]);
     inspector.select("p2");
-    expect(rows(root).map((r) => r.label)).toEqual(["width", "Distance mm", "Target offset mm"]);
+    expect(rows(root).map((r) => r.label)).toEqual(["width mm", "Distance mm", "Target offset mm"]);
   });
 
   it("counts a FACE target too, not just a datum plane", () => {
@@ -724,7 +724,7 @@ describe("inspector: read-only while a tool runs", () => {
     expect(start.disabled, "fixture: this panel was drawn before the lock").toBe(false);
     start.value = "10";
     start.dispatch("change");
-    const width = rows(root).find((r) => r.label === "width")!.input;
+    const width = rows(root).find((r) => r.label === "width mm")!.input;
     width.value = "55";
     width.dispatch("change");
 
