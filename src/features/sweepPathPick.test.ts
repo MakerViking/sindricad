@@ -449,6 +449,26 @@ describe("Sweep path picker (the Fillet edge picker, sweep kind)", () => {
     expect(new Set(out)).toEqual(new Set(stale));
   });
 
+  it("Enter with nothing changed commits the path in the order it was saved", async () => {
+    // Half the picks are placed at once (their midpoint is on screen), half
+    // not (stale, nothing to ask): placing them must not reorder the saved
+    // path, which would make a no-change Enter a different document.
+    const rim = saddleRim();
+    const saved = rim.map((e, i) => {
+      if (i % 2 === 0) return edgeSelectorFrom(e)!;
+      const m = e.points[Math.floor(e.points.length / 2)]!;
+      return { kind: "edge", by: "match", body: "b1", fp: { curve: "bspline", mid: [m[0], m[1], m[2] + 10], length: 1 } };
+    }) as unknown as Selector[];
+    const h = toolHarness({ features: [{ id: "sw7", ...BASE, pathEdges: saved }] });
+    expect(h.tool.startEdit("sw7", () => {})).toBe(true);
+    h.settleRollback();
+    await flush();
+    expect(h.ghosts().length).toBe(4);
+    h.key("Enter");
+    await flush();
+    expect((h.replaced.at(-1)!.f as { pathEdges: Selector[] }).pathEdges).toEqual(saved);
+  });
+
   it("leaves a sketch-path or helix sweep to the inspector", () => {
     const h = toolHarness({ features: [
       { id: "a", ...BASE, path: "p" },

@@ -1495,7 +1495,30 @@ def resolve_edges_per_pick(part, sels, diag=None, feature_id=None):
         per_pick.append(list(es))
         for e in es:
             seen.setdefault(_edge_dedup_key(e), e)
+    _drop_shared_pick_records(sels, per_pick)
     return list(seen.values()), per_pick
+
+
+def _drop_shared_pick_records(sels, per_pick):
+    """Two picks of one list that bound the SAME edge: neither may have its
+    reference rewritten to it. A refresh or an upgrade would make both name
+    that edge for good, and a change that was only passing through (a fillet
+    suppressed under a sweep round its rim, the arcs gone and their picks on
+    the lines beside them) then outlives it: brought back, the path stays an
+    edge short per collapsed pick. Their records leave the sink, so they keep
+    the reference they were saved with and any note they pushed still shows."""
+    if UPGRADE_SINK is None:
+        return
+    owners = {}
+    for i, es in enumerate(per_pick):
+        for e in es:
+            owners.setdefault(_edge_dedup_key(e), set()).add(i)
+    for i, (s, es) in enumerate(zip(sels, per_pick)):
+        if not isinstance(s, dict) or not any(len(owners[_edge_dedup_key(e)]) > 1 for e in es):
+            continue
+        rec = UPGRADE_SINK.get(id(s))
+        if rec is not None and rec[0] is s:
+            del UPGRADE_SINK[id(s)]
 
 
 def resolve_faces(part, sel, diag=None, feature_id=None):

@@ -17461,6 +17461,13 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
         fid = d.get("feature_id") if isinstance(d, dict) else None
         if fid is not None and d.get("reason") != _gs.REASON_MARGINAL:
             blocked.add(fid)
+    # A sweep that says its path lost edges (two picks on one edge, a path in
+    # pieces) has its path picks bound to something other than what was meant:
+    # none of them is rewritten to it, refresh or upgrade. A passing upstream
+    # change (a fillet suppressed under the rim) would otherwise outlive itself
+    # in the saved path. The notes stay, unrefreshed, and say why.
+    path_lost = {d.get("feature_id") for d in diagnostics or ()
+                 if isinstance(d, dict) and d.get("kind") == "sweep"}
     out = []
     for f in document.get("features", []):
         fid = f.get("id")
@@ -17474,6 +17481,8 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
         # fillet after a widen).
         held = fid in blocked
         for field in _UPGRADE_FIELDS.get(f.get("type"), ()):
+            if field == "pathEdges" and fid in path_lost:
+                continue
             v = f.get(field)
             many = isinstance(v, list)
             for i, s in enumerate(v if many else [v]):
@@ -17486,6 +17495,12 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
                     u = {"feature": fid, "field": field, "point": list(s["point"]),
                          "kind": rec[1], "fp": rec[2]}
                 elif s.get("by") == "match":
+                    old_curve = (s.get("fp") or {}).get("curve")
+                    if rec[1] == "edge" and old_curve and rec[2].get("curve") not in (None, old_curve):
+                        # bound to another KIND of edge (an arc's pick on the line
+                        # beside it, the arc suppressed away): not the same edge
+                        # moved, so the saved reference is kept, and its note shows
+                        continue
                     u = {"feature": fid, "field": field, "kind": rec[1], "fp": rec[2],
                          "refresh": True, "old": s.get("fp")}
                     for note in (rec[4] if len(rec) > 4 else ()):

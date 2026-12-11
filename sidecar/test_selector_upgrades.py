@@ -414,6 +414,24 @@ def test_a_marginal_probe_on_another_body_is_not_offered_as_a_refresh():
     assert not [u for u in ups2 if u["feature"] == "pp" and u["field"] == "upTo"], ups2
 
 
+def test_two_picks_on_one_edge_are_never_refreshed_onto_it():
+    """Two saved picks of one fillet that now bind the SAME edge: neither is
+    refreshed to it (a refresh would make them name it for good, and a change
+    that was only passing through would outlive itself), while a third pick
+    that moved on its own is refreshed as before. The rule needs no diagnostic
+    of the feature's own: a fillet has none for this."""
+    stale = lambda mid: {"kind": "edge", "by": "match", "body": "body1",
+                         "fp": {"mid": mid, "dir": [1.0, 0.0, 0.0], "length": 20.0, "curve": "line"}}
+    fl = {"id": "fl", "type": "fillet", "radius": 1, "edges": [
+        stale([0.0, -10.0, 5.6]), stale([0.4, -10.0, 5.5]),  # both now the front top edge
+        stale([0.0, 10.0, 5.6]),                              # the back top edge, alone
+    ]}
+    _d, err, diag, _b, ups = _build([BOX1, fl])
+    assert not err, err
+    refreshed = sorted(u["index"] for u in ups if u.get("feature") == "fl" and u.get("refresh"))
+    assert refreshed == [2], (refreshed, ups, diag)
+
+
 def test_cost_of_40_picks():
     feats = [BOX1]
     for i in range(40):

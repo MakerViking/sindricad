@@ -86,6 +86,7 @@ export class EdgeFeatureTool {
   // rolled-back model arrives.
   private input: BlendInputEdges | null = null;
   private unmatchedSels: Selector[] = []; // saved selectors we couldn't visualize (kept for commit)
+  private savedPath: Selector[] | null = null; // a re-opened sweep's path, in its saved order
 
   // --- edit mode (re-opening a committed fillet/chamfer) ---
   private editId: string | null = null; // committed feature id being edited
@@ -264,6 +265,7 @@ export class EdgeFeatureTool {
     if (f.type === "sweep") {
       const { id: _id, pathEdges: _edges, ...base } = f;
       this.sweepBase = base;
+      this.savedPath = sels;
     }
     this.phase = "drag";
     this.onDone = onDone;
@@ -549,7 +551,17 @@ export class EdgeFeatureTool {
 
   /** The full member selector set (ghosted + unmatched saved selectors). */
   private currentSelectors(): Selector[] {
-    return [...this.unmatchedSels, ...this.ghosts.map((g) => g.sel)];
+    const all = [...this.unmatchedSels, ...this.ghosts.map((g) => g.sel)];
+    const saved = this.savedPath;
+    if (this.kind !== "sweep" || !saved) return all;
+    // A re-opened path commits in the order it was saved, picks added since
+    // after it: placing the picks on screen (some at once, some after the
+    // sidecar answers) must not reorder the document.
+    const rank = (sel: Selector) => {
+      const i = saved.indexOf(sel);
+      return i < 0 ? saved.length : i;
+    };
+    return all.map((sel, k) => ({ sel, k })).sort((a, b) => rank(a.sel) - rank(b.sel) || a.k - b.k).map((x) => x.sel);
   }
 
   /** Route the live preview to the right store channel: edit mode replaces the
@@ -965,6 +977,7 @@ export class EdgeFeatureTool {
     this.editId = null;
     this.editValue = null;
     this.sweepBase = null;
+    this.savedPath = null;
     this.awaitingRollback = false;
     this.basePrompt = "";
     this.failureText = null;
