@@ -100,6 +100,9 @@ jobs:
       # §5.1) — so run each directly with the synced venv's interpreter.
       # Keep this list complete: five of these (texture, checkpoint, projected,
       # val_guard, body_binding) existed for weeks without ever running in CI.
+      # scripts/check-repo-hygiene.sh (the first step of this job) now fails on
+      # any sidecar test_*.py or e2e/*.cjs that is neither listed here nor on
+      # its MANUAL_ONLY list, so a new suite cannot sit inert again.
       - name: Sidecar tests (direct __main__ invocation, not pytest)
         working-directory: sidecar
         # A worker that segfaults takes its buffered output with it: unbuffered,
