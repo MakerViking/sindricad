@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DocumentStore } from "../document/store";
 import type { GeometryBackend } from "../geometry/client";
 import type { PrinterConfig } from "./printerClient";
+import { FakeEl, installFakeDocument } from "../ui/fakeDom.testkit";
 
 const U1: PrinterConfig = {
   id: "u1",
@@ -38,7 +39,15 @@ function installHost() {
   // No jsdom in this project (see vitest.config.ts): stand up only what the
   // printer code reads. breadcrumbs.ts registers handlers whenever `window`
   // exists, so the stub carries those no-ops too.
-  g.window = { __TAURI_INTERNALS__: {}, addEventListener() {}, removeEventListener() {} };
+  g.window = {
+    __TAURI_INTERNALS__: {},
+    addEventListener() {},
+    removeEventListener() {},
+    // looked up at call time, so vi.useFakeTimers() drives them too
+    setInterval: (fn: () => void, ms: number) => setInterval(fn, ms),
+    setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
+    clearTimeout: (h: ReturnType<typeof setTimeout>) => clearTimeout(h),
+  };
   const ls = new Map<string, string>();
   g.localStorage = {
     getItem: (k: string) => ls.get(k) ?? null,
@@ -209,6 +218,65 @@ describe("a configured printer (an existing printers.json)", () => {
     await sendToPrinter(stubStore(), {} as GeometryBackend);
     expect(pickerOpened).toBe(1);
     expect(toasts).toEqual([]);
+  });
+});
+
+// The real Browser panel, rendered with one body so the Palette folder shows.
+// The header is built from markup the element stub cannot parse, so the test
+// reads the raw markup each element was given: the connection dot and the
+// sync button are either emitted or not. Returns every markup string the
+// panel holds, so "never shown" covers every render, not just the last.
+async function renderBrowserPalette(minutes: number) {
+  installFakeDocument();
+  const { BrowserTree } = await import("../ui/browserTree");
+  const store = {
+    onDocChange: () => () => {},
+    onBuild: () => () => {},
+    document: { features: [] },
+    buildState: { errorFeatureId: null, result: { mesh: { positions: [0, 0, 0] }, bodies: [{ id: "body1", name: "Body1" }] } },
+    bodyName: () => null,
+    bodyColorSlot: () => null,
+    colorPalette: [],
+    canvases: [],
+  } as unknown as DocumentStore;
+  const root = new FakeEl("div");
+  const tree = new BrowserTree(root as unknown as HTMLElement, store);
+  const seen: string[] = [];
+  const collect = (el: FakeEl) => {
+    if (el.markup) seen.push(el.markup);
+    el.children.forEach(collect);
+  };
+  tree.select(null); // first render: reaches the Palette, arms the checks
+  collect(root);
+  await vi.advanceTimersByTimeAsync(minutes * 60_000);
+  collect(root);
+  return seen.join("\n");
+}
+
+describe("the Browser palette header", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    uninstallHost();
+    delete (globalThis as unknown as Record<string, unknown>).document;
+  });
+
+  it("with no printer, shows no connection dot or sync button and sends nothing", async () => {
+    registry = [];
+    installHost();
+    const markup = await renderBrowserPalette(5);
+    expect(markup).toContain("browser.folder.palette"); // the header was rendered
+    expect(markup).not.toContain("pal-dot");
+    expect(markup).not.toContain("pal-sync");
+    expect(printerTraffic()).toEqual([]);
+  });
+
+  it("with a configured printer, shows them and talks to it", async () => {
+    registry = [U1];
+    installHost();
+    const markup = await renderBrowserPalette(1);
+    expect(markup).toContain("pal-dot");
+    expect(markup).toContain("pal-sync");
+    expect(printerTraffic()[0]).toEqual({ cmd: "printer_probe", args: { id: "u1" } });
   });
 });
 
