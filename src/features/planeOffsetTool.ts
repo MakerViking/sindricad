@@ -288,10 +288,16 @@ export class PlaneOffsetTool {
 
   private commit() {
     if (!this.active) return;
-    const v = this.dim.getValue("offset");
-    // GATE on isUserDriven: while dragging the field displays |value|, so an
-    // unguarded read-back flips a negative offset positive (abs-display trap).
-    if (v != null && this.dim.isUserDriven("offset")) this.value = v;
+    // A tracking field is not read back: while dragging it displays |value|,
+    // so reading it flips a negative offset positive (abs-display trap). Text
+    // that cannot be read is refused: falling back to the dragged offset put
+    // the plane somewhere the user did not type.
+    const typed = this.dim.readTyped("offset");
+    if (typed.kind === "unreadable") {
+      setPrompt(t("feature.badNumber"));
+      return;
+    }
+    if (typed.kind === "value") this.value = typed.value;
     const offset = this.value;
     const o = this.anchor.clone().addScaledVector(this.axis, offset);
     const def: PlaneDef = {

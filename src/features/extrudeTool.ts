@@ -2207,22 +2207,22 @@ export class ExtrudeTool {
       this.panel.setWarning(t("feature.badNumber"));
       return;
     }
-    const v = this.dim.getValue("distance");
     // The depth box beside the cursor is held to the same rule. It reads
     // names and arithmetic, so a typo (`wal*2` for `wall*2`) is an ordinary
     // way to land here, and falling back to the last depth it could read
-    // committed the seeded 10 mm with the typo still on screen.
-    if (!target && this.dim.isActive && this.dim.isEdited("distance") && v === null) {
-      this.dim.markInvalid("distance", true);
+    // committed the seeded 10 mm with the typo still on screen. With a target
+    // the depth does not matter, so it cannot stop the commit.
+    // A TRACKING box is not read back: while dragging it displays |distance|,
+    // and reading that strips the drag's sign and sends the extrude the wrong
+    // way ("Cut removed nothing" on cut-toward-body). Typed values carry their
+    // own sign and win.
+    const typed = this.dim.readTyped("distance");
+    if (typed.kind === "unreadable" && !target) {
       this.panel.setWarning(t("feature.badNumber"));
       setPrompt(t("feature.badNumber"));
       return;
     }
-    // GATE on isUserDriven: while dragging, the field displays |distance| —
-    // reading it back unconditionally strips the drag's sign and sends the
-    // extrude the wrong way ("Cut removed nothing" on cut-toward-body).
-    // Typed values (userDriven) carry their own sign and win.
-    if (v != null && this.dim.isUserDriven("distance")) this.distance = v;
+    if (typed.kind === "value") this.distance = typed.value;
     // A zero distance is refused, out loud in the panel (panelWarning); with a
     // target the distance is not read at all
     if (!target && Math.abs(this.distance) < 1e-3) {

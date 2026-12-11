@@ -7,7 +7,7 @@
 // fields are shown/parsed in the user's display unit, angles always in degrees.
 
 import { setTitle, t } from "../i18n";
-import { getUnit, fieldParams, fieldText, parseFieldExpr } from "../ui/units";
+import { getUnit, fieldParams, fieldText, onUnitChange, parseFieldExpr } from "../ui/units";
 import { icon } from "../ui/icons";
 import { isImeComposing } from "../ui/focus";
 
@@ -17,8 +17,21 @@ export interface DimFieldDef {
   kind?: "length" | "angle" | "count"; // default length; count = raw number, no unit
 }
 
+/** What a commit path reads from a field (DimInput.readTyped):
+ *  - `value`: the user's number (typed, Tab-locked or seeded), in mm/deg;
+ *  - `unreadable`: the user typed text the app cannot read; the field is now
+ *    marked red, and the tool must stay open and say feature.badNumber rather
+ *    than commit any other number;
+ *  - `tracking`: the field follows the cursor, so the tool's own (dragged)
+ *    value is the one that stands. It carries no number on purpose: a tracking
+ *    field may show |value| (the abs-display trap), so reading it back would
+ *    strip a dragged sign. */
+export type TypedRead = { kind: "value"; value: number } | { kind: "unreadable" } | { kind: "tracking" };
+
 interface Field {
   def: DimFieldDef;
+  /** the <label> holding the caption text and the input */
+  wrap: HTMLElement;
   input: HTMLInputElement;
   // false = follows the cursor; true = holds the user's typed/locked value
   userDriven: boolean;
@@ -26,6 +39,13 @@ interface Field {
    *  the text it wrote for it. That text is rounded for display, so until the
    *  user types, the value is `mm`, not the parse of it. Typing clears it. */
   wrote?: { text: string; mm: number } | undefined;
+  /** The user typed into the field since the app last wrote it. Kept apart
+   *  from `wrote` because a unit switch rewrites typed text too (unitChanged)
+   *  and records the exact value behind it there, without making it the app's. */
+  edited?: boolean;
+  /** What the user's typed text read as when it was typed, in mm: what a unit
+   *  switch rewrites it to. Null while it cannot be read. */
+  typedRead?: { text: string; mm: number | null } | undefined;
   /** Cursor tracking rewrote the text since it was last selected, which left
    *  a caret at its end: the next keystroke selects it all first. */
   selectOnKey?: boolean;
@@ -38,6 +58,8 @@ export class DimInput {
   private onCancel: (() => void) | null = null;
   private onInput: (() => void) | null = null;
   private active = false;
+  /** Undoes the unit-change subscription taken while the box is shown. */
+  private unitOff: (() => void) | null = null;
 
   constructor() {
     this.root = document.createElement("div");
@@ -118,8 +140,7 @@ export class DimInput {
     this.fields = defs.map((def) => {
       const wrap = document.createElement("label");
       wrap.className = "dim-field";
-      wrap.textContent =
-        def.kind === "angle" ? `${def.label}°` : def.kind === "count" ? def.label : `${def.label} ${getUnit()}`;
+      wrap.textContent = caption(def);
       const input = document.createElement("input");
       input.type = "text";
       input.inputMode = "decimal";
@@ -143,7 +164,7 @@ export class DimInput {
       });
       wrap.appendChild(input);
       this.root.appendChild(wrap);
-      const field: Field = { def, input, userDriven: false };
+      const field: Field = { def, wrap, input, userDriven: false };
       // A caret the user clicks into the figure is where their typing goes.
       input.addEventListener("pointerdown", () => {
         field.selectOnKey = false;
@@ -155,6 +176,11 @@ export class DimInput {
         // Anything typed is the user's number, even the very digits the app
         // showed: "50" typed over a 49.99999 measurement means 50.
         field.wrote = undefined;
+        field.edited = true;
+        field.typedRead = { text: input.value, mm: this.getValue(def.name) };
+        // A field marked unreadable stops being red once its text reads (a
+        // tool that marks as the user types re-marks it in onInput below).
+        if (input.classList.contains("invalid") && this.getValue(def.name) != null) input.classList.remove("invalid");
         markUndoTarget();
         this.onInput?.();
       });
@@ -193,6 +219,37 @@ export class DimInput {
     // too, or the field silently never holds focus and typing/Tab do nothing.
     this.focus();
     requestAnimationFrame(() => this.focus());
+    this.unitOff = onUnitChange(() => this.unitChanged());
+  }
+
+  /** The display unit changed while the box is up. The label kept saying the
+   *  old unit while the text was read in the new one, so "10" typed under "mm"
+   *  committed 254 mm after a switch to inches. A unit switch changes how a
+   *  length is WRITTEN, never which length it is: every length label now says
+   *  the new unit, and a field whose text would read differently in it (a
+   *  number, bare arithmetic; not a parameter name) is rewritten as the same
+   *  length in the new unit, whether the app wrote it or the user typed it.
+   *  The exact value behind the new text is kept (`wrote`), so the rewrite's
+   *  rounding never reaches a commit. Text that cannot be read stays as it is. */
+  private unitChanged() {
+    for (const f of this.fields) {
+      if ((f.def.kind ?? "length") !== "length") continue;
+      // Re-captioning rewrites the label's text, which in a browser takes the
+      // input out of it: put it back (the stub DOM in tests keeps it).
+      f.wrap.textContent = caption(f.def);
+      if (f.input.parentNode !== f.wrap) f.wrap.appendChild(f.input);
+      const text = f.input.value;
+      const mm =
+        f.wrote && text === f.wrote.text ? f.wrote.mm
+        : f.typedRead && text === f.typedRead.text ? f.typedRead.mm
+        : null;
+      if (mm == null) continue;
+      if (parseFieldExpr(text, "length", fieldParams()) === mm) continue; // reads the same in any unit
+      const next = fieldText(mm, "length");
+      f.input.value = next;
+      f.wrote = { text: next, mm };
+      if (f.typedRead) f.typedRead = { text: next, mm };
+    }
   }
 
   /** Focus + select the first field. show() calls it; tools whose flow keeps
@@ -264,6 +321,8 @@ export class DimInput {
       if (!f.userDriven && v != null) {
         const text = fieldText(v, f.def.kind);
         f.wrote = { text, mm: v };
+        f.edited = false;
+        f.typedRead = undefined;
         f.input.classList.remove("invalid");
         // Typing at any moment must REPLACE the live value, not append to it
         // (Fusion-style). That used to be a rewrite plus select() on every
@@ -295,6 +354,8 @@ export class DimInput {
       f.input.value = fieldText(value, f.def.kind);
       f.wrote = { text: f.input.value, mm: value };
     }
+    f.edited = false;
+    f.typedRead = undefined;
     f.input.classList.remove("invalid");
     f.userDriven = true;
     f.selectOnKey = false; // the seeded text is not the tracking figure
@@ -335,12 +396,30 @@ export class DimInput {
     return parseFieldExpr(f.input.value, f.def.kind, fieldParams());
   }
 
+  /** The field's value for a COMMIT, sorted into the three cases a commit path
+   *  has to tell apart (TypedRead). Every tool that commits from this box reads
+   *  it here, so "unreadable" means the same everywhere: the field turns red
+   *  and the tool stays open. Fillet/Chamfer and Offset Plane used to fall back
+   *  to the last dragged value instead, so a typo became a different radius or
+   *  offset with the typo still on screen. Empty text the user cleared counts
+   *  as unreadable: there is no number in it to commit. */
+  readTyped(name: string): TypedRead {
+    const f = this.fields.find((x) => x.def.name === name);
+    if (!f || !f.userDriven) return { kind: "tracking" };
+    const v = this.getValue(name);
+    if (v == null) {
+      f.input.classList.add("invalid");
+      return { kind: "unreadable" };
+    }
+    return { kind: "value", value: v };
+  }
+
   /** True when the field holds text the user TYPED, as opposed to the text the
    *  app last wrote — for callers that read `getRaw`. Keyed on typing, not on
    *  the text: typing the digits already shown is still the user's number. */
   isEdited(name: string): boolean {
     const f = this.fields.find((x) => x.def.name === name);
-    return !!f && (!f.wrote || f.input.value !== f.wrote.text);
+    return !!f && (!!f.edited || !f.wrote || f.input.value !== f.wrote.text);
   }
 
   /** Show a field as holding text the tool cannot read (red), or not. A
@@ -384,6 +463,8 @@ export class DimInput {
   }
 
   hide() {
+    this.unitOff?.();
+    this.unitOff = null;
     this.active = false;
     this.root.style.display = "none";
     this.root.innerHTML = "";
@@ -392,4 +473,9 @@ export class DimInput {
     this.onCancel = null;
     this.onInput = null;
   }
+}
+
+/** A field's caption: its label, then the unit it is typed in. */
+function caption(def: DimFieldDef): string {
+  return def.kind === "angle" ? `${def.label}°` : def.kind === "count" ? def.label : `${def.label} ${getUnit()}`;
 }
