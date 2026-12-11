@@ -1032,3 +1032,33 @@ describe("inspector: typing replaces a value and Tab moves to the next field", (
     expect(ev.defaultPrevented).toBe(false);
   });
 });
+
+describe("inspector: Enter still leaves the field", () => {
+  // Review of the Tab fix: keeping the caret after EVERY redraw meant Enter
+  // left it in the field, and the next shortcut key (E for Extrude, Delete)
+  // typed into the field instead. Only a Tab keeps the caret.
+  it("after Enter the caret is not put back in the panel", () => {
+    Object.defineProperty(document, "activeElement", { get: () => fakeFocus.el, configurable: true });
+    try {
+      const f = { id: "f2", type: "patternCircular", count: 4, angle: 360, axis: "Z" } as unknown as Feature;
+      const { store, writes } = makeStore([f]);
+      (store as unknown as { setTargetValue: (t: { field: string }, v: number) => void }).setTargetValue = (t, v) => {
+        writes.push(`field ${t.field}=${v}`);
+        (f as unknown as Record<string, number>)[t.field] = v;
+      };
+      const root = new FakeEl("div");
+      const inspector = new Inspector(root as unknown as HTMLElement, store);
+      inspector.select("f2");
+      inspector.focusEditor();
+      const count = fakeFocus.el!;
+      count.value = "6";
+      count.dispatch("keydown", { key: "Enter", shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, preventDefault() {} });
+      count.dispatch("change"); // what Enter does in a text field
+      expect(writes).toEqual(["field count=6"]);
+      const now = rows(root).map((r) => r.input);
+      expect(now.includes(fakeFocus.el!), "Enter left the caret in a field of the redrawn panel").toBe(false);
+    } finally {
+      delete (document as unknown as { activeElement?: unknown }).activeElement;
+    }
+  });
+});

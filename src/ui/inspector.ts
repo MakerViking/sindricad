@@ -206,37 +206,34 @@ export class Inspector {
 
   /** The panel's text fields in tab order, as last drawn (wireFields). */
   private fields: HTMLInputElement[] = [];
-  /** The feature the panel was last drawn for: a redraw for the SAME feature
-   *  keeps the caret in the field it was in, one for another feature does not. */
-  private drawnFor: string | null = null;
-  /** Where the caret goes once the panel is drawn again (see onFieldTab). */
-  private pendingFocus: { label: string; index: number } | null = null;
+  /** Where the caret goes while a Tab is committing a field (onFieldTab): every
+   *  draw in that time puts it there, however many the commit causes. */
+  private tabTarget: string | null = null;
+  /** Draws so far, so a Tab can tell whether its commit drew the panel. */
+  private draws = 0;
 
-  /** Draw the panel, and keep the caret where the user is typing. Every
-   *  commit draws the whole panel again, which takes away the field the caret
-   *  was in or on its way to: Tab out of a pattern's count committed it and
-   *  left the caret nowhere, so Tab never reached the angle (Doug). */
+  /** Draw the panel. Never one draw inside another: a commit draws the panel,
+   *  and the store's change notice asks for a draw too while the first is
+   *  still going, and the inner draw cleared the panel under the outer one. A
+   *  draw asked for during a draw runs once, right after it. */
   private render() {
-    // Never one draw inside another. A commit draws the panel, and the store's
-    // change notice asks for a draw too, while the first is still placing the
-    // caret: the inner draw cleared the panel under the outer one, and the
-    // caret ended up on the page instead of the next field. A draw asked for
-    // during a draw runs once, right after it.
     if (this.drawing) {
       this.drawAgain = true;
       return;
+    }
+    // A field Tab moved into keeps the caret through a redraw that lands later
+    // (a sketch dimension or a parameter commits asynchronously), until the
+    // user presses a key in it: Enter then leaves the panel as it always has.
+    let key = this.tabTarget;
+    const active = (document as { activeElement?: unknown }).activeElement;
+    if (key === null && this.tabbedInto && active === this.tabbedInto) {
+      const i = this.fields.indexOf(this.tabbedInto);
+      if (i >= 0) key = fieldKey(this.fields, i);
     }
     this.drawing = true;
     try {
       for (let pass = 0; pass < 3; pass++) {
         this.drawAgain = false;
-        if (!this.pendingFocus && this.drawnFor === this.selectedId) {
-          const active = (document as { activeElement?: unknown }).activeElement;
-          const i = this.fields.indexOf(active as HTMLInputElement);
-          const was = this.fields[i];
-          if (was) this.pendingFocus = { label: fieldLabel(was), index: i };
-        }
-        this.drawnFor = this.selectedId;
         this.renderPanel();
         this.wireFields();
         if (!this.drawAgain) break;
@@ -244,7 +241,18 @@ export class Inspector {
     } finally {
       this.drawing = false;
     }
+    this.draws++;
+    this.tabbedInto = null;
+    if (key === null) return;
+    const hit = this.fields.find((_f, i) => fieldKey(this.fields, i) === key);
+    if (hit && !hit.disabled) {
+      hit.focus();
+      hit.select();
+      this.tabbedInto = hit;
+    }
   }
+  /** The field the last Tab put the caret in, until a key is pressed in it. */
+  private tabbedInto: HTMLInputElement | null = null;
   private drawing = false;
   private drawAgain = false;
 
@@ -254,7 +262,6 @@ export class Inspector {
   private wireFields() {
     this.fields = textInputs(this.el as unknown as DomLike);
     for (const input of this.fields) {
-      input.dataset.initial = input.value;
       input.addEventListener("focus", () => input.select());
       // A click that focuses the field must not drop the selection again on
       // its mouseup; a click inside a field that already has the caret places
@@ -269,46 +276,41 @@ export class Inspector {
       });
       input.addEventListener("keydown", (e) => {
         if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) this.onFieldTab(e, input);
+        else if (input === this.tabbedInto) this.tabbedInto = null;
       });
-      // Tab commits from code (onFieldTab); the browser still owes the field a
-      // "change" of its own when it loses focus with the same text, and that one
-      // must not write the value a second time.
-      input.addEventListener("change", (e) => {
-        if (input.dataset.committed !== undefined && input.dataset.committed === input.value) e.stopImmediatePropagation?.();
-      }, true);
-    }
-    const want = this.pendingFocus;
-    this.pendingFocus = null;
-    if (!want) return;
-    const hit = this.fields.find((f) => fieldLabel(f) === want.label) ?? this.fields[want.index];
-    if (hit && !hit.disabled) {
-      hit.focus();
-      hit.select();
     }
   }
 
   /** Tab in a field: commit it if it was edited, then put the caret in the
-   *  next field (Shift+Tab: the previous one) with its text selected. The
-   *  browser's own Tab cannot do this, because the commit draws the panel
-   *  again and the field it was moving to is gone. A refused value keeps the
-   *  caret where it is, red, as Enter does. Past the last field, Tab leaves
-   *  the panel the normal way. */
+   *  next field (Shift+Tab: the previous one) with its text selected (Doug:
+   *  Tab out of a pattern's count went nowhere). The browser's own Tab cannot
+   *  do this, because the commit draws the panel again and the field it was
+   *  moving to is gone. The field is committed by blurring it, so the browser
+   *  fires its own single change event: a change sent from code left the
+   *  browser owing one more, and the value was written twice. A refused value
+   *  keeps the caret where it is, red, as Enter does. Past the last field, Tab
+   *  leaves the panel the normal way. */
   private onFieldTab(e: KeyboardEvent, input: HTMLInputElement) {
     const order = this.fields.filter((f) => !f.disabled);
     const i = order.indexOf(input);
     const next = i < 0 ? undefined : order[i + (e.shiftKey ? -1 : 1)];
     if (!next) return;
     e.preventDefault();
-    this.pendingFocus = { label: fieldLabel(next), index: this.fields.indexOf(next) };
-    if (input.value !== input.dataset.initial) {
-      input.dispatchEvent(new Event("change"));
-      input.dataset.committed = input.value;
+    const drawsBefore = this.draws;
+    this.tabTarget = fieldKey(this.fields, this.fields.indexOf(next));
+    try {
+      input.blur();
+    } finally {
+      this.tabTarget = null;
     }
-    if (!this.pendingFocus) return; // the commit drew the panel and placed the caret
-    this.pendingFocus = null;
-    if (input.classList.contains("input-error")) return;
+    if (this.draws !== drawsBefore) return; // the commit drew the panel and placed the caret
+    if (input.classList.contains("input-error")) {
+      input.focus(); // refused: stay on it, red, and say why (its title)
+      return;
+    }
     next.focus();
     next.select();
+    this.tabbedInto = next;
   }
 
   private renderPanel() {
@@ -913,6 +915,18 @@ function textInputs(root: DomLike): HTMLInputElement[] {
   };
   walk(root);
   return out;
+}
+
+/** A field's identity across a redraw: its row's label, and which of the rows
+ *  with that label it is. The label alone is not enough: two dimensions from
+ *  a hole to two sides of a plate both read "Between Circle 1 and Rectangle 1
+ *  · Distance", and matching the first sent the caret, and the next value
+ *  typed, to the wrong one. */
+function fieldKey(fields: HTMLInputElement[], i: number): string {
+  const label = fieldLabel(fields[i]!);
+  let n = 0;
+  for (let j = 0; j < i; j++) if (fieldLabel(fields[j]!) === label) n++;
+  return `${label}#${n}`;
 }
 
 /** The label of the row a field sits in: what finds "the same field" again

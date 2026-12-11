@@ -750,6 +750,40 @@ describe("inspector: the open sketch's dimensions, live", () => {
   const arc = (): ResolvedEntity => ({ id: "a1", type: "arc", x1: 50, y1: 0, x2: 0, y2: 50, mx: 50 * Math.SQRT1_2, my: 50 * Math.SQRT1_2 }) as ResolvedEntity;
   const rect = (): ResolvedEntity => ({ id: "r1", type: "rectangle", x: 40, y: 40, width: 20, height: 8 }) as ResolvedEntity;
 
+  // Review of the Tab fix: two dimensions from a hole to two sides of a plate
+  // carry the SAME row label. Tab must go to the second one, not back to the
+  // first, and the next value typed must land on the row the caret is in.
+  it("Tab between two rows with the same label goes to the second one", async () => {
+    const hole = { id: "c", type: "circle", x: 20, y: 30, radius: 3 } as ResolvedEntity;
+    const plate = { id: "r", type: "rectangle", x: 0, y: 0, width: 80, height: 50 } as ResolvedEntity;
+    const o = openSession([plate, hole], [
+      { type: "p2lDistance", id: "k0", e: "c", p: 0, line: "r~0", value: 30 } as SketchConstraint,
+      { type: "p2lDistance", id: "k1", e: "c", p: 0, line: "r~3", value: 20 } as SketchConstraint,
+    ]);
+    const ls = labels(o.root);
+    const a = ls.findIndex((l, i) => ls.indexOf(l) !== i);
+    const first = ls.indexOf(ls[a]!);
+    expect(a, `no two rows share a label, so this test tests nothing: ${JSON.stringify(ls)}`).toBeGreaterThan(-1);
+    const inputs = paramRows(o.root).map((r) => r.children.find((c) => c.tagName === "input")!);
+    Object.defineProperty(document, "activeElement", { get: () => fakeFocus.el, configurable: true });
+    try {
+      // Tab from the row just before the SECOND of the two: its target is a row
+      // whose label the first one shares
+      const from = a - 1;
+      inputs[from]!.focus();
+      inputs[from]!.value = String(Number(inputs[from]!.value) + 1);
+      inputs[from]!.dispatch("keydown", { key: "Tab", shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, preventDefault() {} });
+      await settle();
+      o.inspector.sketchChanged(); // what the session's refresh does once the commit lands (onDimsChanged)
+      const after = paramRows(o.root).map((r) => r.children.find((c) => c.tagName === "input")!);
+      expect(after[a], "the panel was not drawn again, so this proves nothing").not.toBe(inputs[a]);
+      expect(fakeFocus.el, "the caret went to the FIRST row with that label").not.toBe(after[first]);
+      expect(fakeFocus.el).toBe(after[a]);
+    } finally {
+      delete (document as unknown as { activeElement?: unknown }).activeElement;
+    }
+  });
+
   it("lists a dimension added on an arc in the open sketch, and edits it there", async () => {
     // Paul's report: the dimension was placed with the sketch open, and the
     // panel listed the document's copy, which does not have it until Finish.
