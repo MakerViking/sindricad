@@ -30971,13 +30971,16 @@ def query_geometry(document, items, prefix=False, strict=True):
                     results.append(rec)
                     continue
                 if cond:
-                    kept = query_entities(shape, kind, cond, hits[:take],
+                    # On EVERY hit, like `count`: judged on the `limit`-cut list,
+                    # the answer changed with `limit` and passed with nothing
+                    # judged once the reply budget was used up.
+                    kept = query_entities(shape, kind, cond, hits,
                                           owners=body.get("owners"),
                                           tick=progress_tick)
-                    if len(kept) != len(hits[:take]):
-                        bad = len(hits[:take]) - len(kept)
+                    if len(kept) != len(hits):
+                        bad = len(hits) - len(kept)
                         rec["error"] = (
-                            f"{bad} of {len(hits[:take])} {kind}s failed "
+                            f"{bad} of {len(hits)} {kind}s failed "
                             f"{json.dumps(cond, sort_keys=True)}")
                         rec["code"] = ERR.EXPECT_FAILED
                         results.append(rec)

@@ -663,7 +663,10 @@ Reply:
 - **One bad item never fails the call.** Indices stay aligned with the request.
 - **`expect` takes an integer or an object.** `expect: 6` asserts the count.
   `expect: {count: 1, area: {min: 390, max: 410}}` asserts the count AND requires every
-  returned entity to satisfy the remaining keys, which are ordinary `where` predicates.
+  matched entity to satisfy the remaining keys, which are ordinary `where` predicates.
+  Both are judged on everything the item matched (`count`), never on the `limit`-cut
+  `entities` list, so the answer does not change with `limit` or with how much of the
+  request's entity total earlier items used.
   Prefer the object form for an identity claim: `expect: 1` against a `by:"match"` is a
   **tautology**, because that selector always resolves exactly one — it asserts cardinality
   and is silent about which entity you got. A miss returns `ok:false` with
