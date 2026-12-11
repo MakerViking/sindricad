@@ -10,7 +10,7 @@ recording a diagnostic.
 """
 
 from build123d import Axis, Box, Compound, Cylinder, Keep, Location, Plane, Rot, Solid, Sphere, offset
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
 
 from geom_select import (
     resolve_edges,
@@ -278,6 +278,45 @@ def test_an_arc_never_trades_its_rim_for_a_whole_circle():
     print(PASS, "an arc stays on its rim when a bar across it turns, never a whole circle elsewhere")
 
 
+def _wedge_pipe(cuts, h=4.0):
+    """A r5/r10 pipe built from wedges meeting at the angles in `cuts`, so
+    both rims are cut exactly there and nowhere else (a cylinder's own seam
+    would add a cut at 0 degrees and break the symmetry)."""
+    import math
+    from build123d import Edge, Face, Vector, Wire
+    def wedge(a0, a1):
+        p0 = Vector(10 * math.cos(math.radians(a0)), 10 * math.sin(math.radians(a0)), 0)
+        p1 = Vector(10 * math.cos(math.radians(a1)), 10 * math.sin(math.radians(a1)), 0)
+        arc = Edge.make_circle(10, start_angle=a0, end_angle=a1)
+        f = Face(Wire([Edge.make_line(Vector(0, 0, 0), p0), arc, Edge.make_line(p1, Vector(0, 0, 0))]))
+        return Solid.extrude(f, Vector(0, 0, h))
+    a, b = sorted(c % 360 for c in cuts)
+    op = BRepAlgoAPI_Fuse(wedge(a, b).wrapped, wedge(b, a + 360).wrapped)
+    op.Build()
+    cut = BRepAlgoAPI_Cut(op.Shape(), Solid.make_cylinder(5, h).wrapped)  # no clean: keep the cuts
+    cut.Build()
+    return Compound(cut.Shape()).solids()[0]
+
+
+def test_mirror_halves_get_the_same_verdict():
+    # Both halves of a rim turned 60 degrees: each saved half overlaps the
+    # half it binds by exactly IoU 0.5. Float noise used to put one of two
+    # mirror-image references each side of the "marginal" line (one quiet,
+    # one amber with a refresh). Same edit, same verdict.
+    pipe, turned = _wedge_pipe((0, 180)), _wedge_pipe((60, 240))
+    halves = [e for e in _top_arcs(pipe, 4.0) if _approx(_edge_radius(e), 10)]
+    assert len(halves) == 2
+    verdicts = []
+    for arc in halves:
+        diag = []
+        got = resolve_edges(turned, {"kind": "edge", "by": "match", "fp": edge_fp(arc, pipe)}, diag, "f")
+        assert len(got) == 1 and _approx(_edge_radius(got[0]), 10, 1e-6)
+        verdicts.append(tuple(sorted((d["lossy"], d["reason"]) for d in diag)))
+    assert verdicts[0] == verdicts[1], f"mirror halves judged differently: {verdicts}"
+    assert verdicts[0] and verdicts[0][0][0], f"half an arc bound should be marginal: {verdicts}"
+    print(PASS, "mirror-image halves turned 60 degrees get the same (marginal) verdict")
+
+
 def test_normal_is_planar_only():
     """by:"normal" must not return CURVED faces. A single normal only means
     something on a plane: normal_at() samples one point of a cylinder's barrel,
@@ -412,6 +451,7 @@ def main():
     test_split_rim_with_a_concentric_sibling()
     test_split_rims_survive_a_move()
     test_an_arc_never_trades_its_rim_for_a_whole_circle()
+    test_mirror_halves_get_the_same_verdict()
     test_face_match_picks_top()
     test_tangentchain_on_box_is_single_edge()
     test_bad_match_is_best_effort_with_diagnostic()

@@ -355,6 +355,38 @@ def test_two_picks_on_one_edge_are_reported():
     print(f"  duplicate pick reported: {said[0][:90]}...")
 
 
+def test_a_pick_a_face_already_covers_is_not_a_lost_edge():
+    """The duplicate note is for two ONE-edge picks on one edge, the path then
+    short an edge. A face's edges plus one of them again loses nothing, in
+    either order; a one-edge chain and the pick it is still is a duplicate,
+    in either order."""
+    import geom_select as gs
+    feats = _shroud()
+    shape, rim = _rim_edges(feats)
+    sels = _app_selectors(feats, rim)
+    z0 = _rim_z(200, 15, 0, -40)
+    top = max((f for f in shape.faces() if any(e.is_same(rim[0]) for e in f.edges())),
+              key=lambda f: f.center().Z)
+    face_pick = {"kind": "edge", "by": "ofFace", "face": gs.face_fingerprint(top, shape), "body": "body1"}
+    chain = {"kind": "edge", "by": "tangentChain", "seed": sels[0]["fp"], "body": "body1"}
+    assert len(gs.resolve_edges(shape, face_pick)) > 1, "the face pick should stand for several edges"
+    assert len(gs.resolve_edges(shape, chain)) == 1, "this chain is the one edge it was seeded on"
+
+    def said(path):
+        doc = {"parameters": {}, "features": feats + [
+            _profile(z0),
+            {"id": "sw", "type": "sweep", "profile": "prof", "operation": "new", "pathEdges": path}]}
+        diag = []
+        rebuild(doc, diagnostics=diag)
+        return [d["reason"] for d in diag if d.get("feature_id") == "sw" and "find the same edge" in d["reason"]]
+
+    assert said([face_pick, sels[0]]) == [], "a face's edges then one of them: nothing lost"
+    assert said([sels[0], face_pick]) == [], "one edge then its face: nothing lost"
+    assert len(said([chain, sels[0]])) == 1, "a one-edge chain and its own pick are two picks on one edge"
+    assert len(said([sels[0], chain])) == 1, "the same, the other way round"
+    print("  a face's edges plus one of them again: no duplicate note, either order")
+
+
 if __name__ == "__main__":
     test_rib_round_a_dished_rim()
     test_rib_follows_the_rim_when_the_dish_changes()
@@ -362,4 +394,5 @@ if __name__ == "__main__":
     test_sweeps_that_built_before_build_the_same()
     test_a_rib_too_big_for_the_corners_is_refused()
     test_two_picks_on_one_edge_are_reported()
+    test_a_pick_a_face_already_covers_is_not_a_lost_edge()
     print("ALL PASS")

@@ -13252,15 +13252,14 @@ def _sweep_edge_path(f, ctx):
         if not found:
             raise GeomError(f"no edge found to sweep along on {BODY_SLOT}",
                             body_id=body["id"], subject=body.get("name"))
-        # The list keeps an edge once, so two picks that bound the SAME edge
-        # leave the path short with nothing on screen to explain it. Counted
-        # pick by pick; a pick that found nothing or was merged away already
-        # has its own note and is not claimed here.
-        taken, dup = set(), 0
-        for es in per_pick:
-            keys = {_edge_dedup_key(e) for e in es}
-            dup += bool(keys) and keys <= taken
-            taken |= keys
+        # The list keeps an edge once, so two picks that each stand for ONE
+        # edge and bound the same one leave the path short with nothing on
+        # screen to explain it. Counted among single-edge picks only, so the
+        # order of the picks does not matter, and a pick that a face's or a
+        # chain's several edges already cover loses nothing. A pick that
+        # found nothing or was merged away has its own note already.
+        singles = [_edge_dedup_key(es[0]) for es in per_pick if len(es) == 1]
+        dup = len(singles) - len(set(singles))
         if dup:
             _skip_feature(
                 ctx.diagnostics, f, "sweep",

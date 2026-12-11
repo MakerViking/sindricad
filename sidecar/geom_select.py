@@ -839,8 +839,13 @@ def _resolve_one(cands, cost_fn, key_fn, nth, shape_cost_fn=None, tie_by_shape=F
                     by_tie.sort(key=lambda t: t[0])
                     t_best, t_runner = by_tie[0][0], by_tie[1][0]
                     if t_runner - t_best > 1e-6:
-                        # under half of the referenced arc found: marginal
-                        lossy = best_cost > ACCEPT_MAX or t_best > 0.5
+                        # half or less of the referenced arc found: marginal.
+                        # IoU 0.5 is what plain edits give (an arc halved, a
+                        # half turned 60 degrees), so the bound is inclusive
+                        # with a float margin: two mirror-image references
+                        # must get the same verdict, and at half the
+                        # reference is worth refreshing to what it bound.
+                        lossy = best_cost > ACCEPT_MAX or t_best > 0.5 - 1e-6
                         return (by_tie[0][1], t_runner - t_best, lossy,
                                 (REASON_MARGINAL if lossy else None))
                     tied = [x for t, x in by_tie if t - t_best <= 1e-6]
