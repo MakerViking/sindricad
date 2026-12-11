@@ -2138,6 +2138,12 @@ function handleAction(action: string) {
     case "midplane":
       starters.createMidplane();
       break;
+    case "plane-angle":
+      starters.createPlaneAtAngle();
+      break;
+    case "plane-normal":
+      starters.createPlaneNormal();
+      break;
     case "import":
       void importModel(store, geometry);
       break;

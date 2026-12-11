@@ -10077,8 +10077,16 @@ def _handle_datum_plane(f, ctx):
     # plane halfway between two references, re-derived here on every rebuild so
     # it follows both. `plane` is then only the cache of where it last sat, for
     # the frontend and for an older build, which reads no `between`.
+    #
+    # `hinge` (Plane at Angle) and `normalTo` (Plane Normal to Edge) re-derive
+    # the source plane the same way, from a line or a curve (_angle_plane,
+    # _normal_plane). Absent on every datum saved before them.
     if f.get("between") is not None:
         base = _midplane(f, ctx)
+    elif f.get("hinge") is not None:
+        base = _angle_plane(f, ctx)
+    elif f.get("normalTo") is not None:
+        base = _normal_plane(f, ctx)
     else:
         base = _plane_of(_face_anchored_plane(f, ctx, "Plane") if f.get("face")
                          else f["plane"], ctx.datums)
@@ -10168,6 +10176,278 @@ def _midplane(f, ctx):
                          "them. Make them parallel again, or delete this plane.")
     gap = a.z_dir.dot(b.origin - a.origin)
     return Plane(origin=a.origin + a.z_dir * (gap / 2), x_dir=a.x_dir, z_dir=a.z_dir)
+
+
+# --- Plane at Angle and Plane Normal to Edge ---------------------------------
+# Doug: "I have a surface at an angle that I want to create a sketch
+# perpendicular to", and GH #64's "angle ... normal to a path". Both are a
+# datumPlane re-derived here on every rebuild from what was CLICKED, so they
+# follow upstream edits the way a midplane does; `plane` caches where it last
+# sat, for the frontend and for an older build that reads neither field.
+#
+# Every reference is by id or selector: a sketch line or curve by its sketch and
+# entity id (a side of a shape as `<shapeId>~<k>`, _ref_side), a body edge by a
+# by:"match" fingerprint with its body, an origin axis by name. A reference that
+# no longer resolves is REFUSED on this feature with REFERENCE_NOT_FOUND, never
+# built at the cache: a plane quietly standing where its edge used to be is the
+# silent wrong answer this file keeps refusing.
+
+_LABEL_ANGLE = "Plane at angle"
+_LABEL_NORMAL = "Plane normal to edge"
+_AXIS_DIRS = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
+
+
+def _plane_sketch(sid, f, ctx, label, what):
+    """The sketch feature `sid` and its built entry, for a plane made off one of
+    its curves. Refused, saying which way it is wrong, when the sketch is gone,
+    comes later in the timeline, or did not build. The id rides in `subject`."""
+    feats = list(ctx.features or ())
+    ids = [g.get("id") for g in feats]
+    here = ids.index(f.get("id")) if f.get("id") in ids else len(feats)
+    at = next((i for i, gid in enumerate(ids) if gid == sid), None)
+    if at is None or feats[at].get("type") != "sketch":
+        raise GeomError(f"{label}: the sketch {what} is gone (deleted, suppressed or "
+                        "rolled back). Delete this plane and make it again.",
+                        errors_mod.REFERENCE_NOT_FOUND, subject=sid)
+    if at > here:
+        raise GeomError(f"{label}: the sketch {what} comes after it in the timeline. "
+                        "Move this plane after that sketch.",
+                        errors_mod.REFERENCE_NOT_FOUND, subject=sid)
+    entry = ctx.sketches.get(sid)
+    if entry is None:
+        raise GeomError(f"{label}: the sketch {what} didn't build. Fix that sketch first.",
+                        errors_mod.REFERENCE_NOT_FOUND, subject=sid)
+    return feats[at], entry
+
+
+def _plane_edge(sel, f, ctx, label, what):
+    """The body edge a plane was made off, resolved on its own body the way an
+    extrude's edge reference is (_ref_edge), refused in this plane's words."""
+    if not isinstance(sel, dict):
+        raise GeomError(f"{label}: the edge {what} isn't a valid reference. Delete "
+                        "this plane and make it again.", errors_mod.REFERENCE_NOT_FOUND)
+    (body, sels), = _group_sels_by_body(sel, ctx, label)
+    found = resolve_edges(body["shape"], sels[0], diag=ctx.diagnostics, feature_id=f.get("id"))
+    if not found:
+        raise GeomError(f"{label}: the edge {what} wasn't found on its body any more. "
+                        "Delete this plane and make it again on the edge as it is now.",
+                        errors_mod.REFERENCE_NOT_FOUND, body_id=body["id"])
+    return found[0]
+
+
+def _hinge_line(hinge, f, ctx):
+    """The line a Plane at Angle turns about: a point on it (its middle) and its
+    unit direction, in the world.
+
+    The direction is the one the frontend wrote the cache with: a sketch line
+    runs from its first end to its second, an axis along +X, +Y or +Z, and a
+    body edge along whichever of its two senses agrees with the cache's X (the
+    hinge, as it was picked).
+
+    A body edge's sense cannot come from the edge alone. Its fingerprint `dir`
+    (_edge_dir) is sign-normalised, first component positive, so an edge
+    leaning a hair the other way across an axis reverses it: a 0.4 mm edit
+    turned a 90 degree plane round to face the other way, with no error.
+    Against the cache it holds for any edit that turns the edge less than 90
+    degrees, the way _face_anchored_plane keeps a face's normal on its cached
+    side."""
+    label, what = _LABEL_ANGLE, "it turns about"
+    kind = hinge.get("kind") if isinstance(hinge, dict) else None
+    if kind == "axis":
+        d = _AXIS_DIRS.get(hinge.get("axis"))
+        if d is None:
+            raise GeomError(f"{label}: the axis {what} isn't X, Y or Z. Delete this "
+                            "plane and make it again.", errors_mod.BAD_REQUEST)
+        return Vector(0, 0, 0), Vector(*d)
+    if kind == "sketchLine":
+        sk, entry = _plane_sketch(hinge.get("sketch"), f, ctx, label, "with the line " + what)
+        eid, side = _ref_side(hinge.get("entity"))
+        e = _ref_entity(sk, eid, ctx.val)
+        ends = _sketch_ref_line(e, ctx.val, side) if e is not None else None
+        if e is None or (side is not None and ends is None):
+            raise GeomError(f"{label}: the sketch line {what} was deleted from its "
+                            "sketch. Delete this plane and make it again.",
+                            errors_mod.REFERENCE_NOT_FOUND, subject=hinge.get("sketch"))
+        if ends is None:
+            raise ValueError(f"{label}: the sketch curve {what} isn't a straight line. "
+                             "Make it a line again, or delete this plane.")
+        a = entry["plane"].from_local_coords(ends[0])
+        b = entry["plane"].from_local_coords(ends[1])
+        if (b - a).length < 1e-9:
+            raise ValueError(f"{label}: the sketch line {what} has no length.")
+        return (a + b) * 0.5, _unit(b - a)
+    if kind == "edge":
+        e = _plane_edge(hinge.get("edge"), f, ctx, label, what)
+        if _edge_curve(e) != "line":
+            raise ValueError(f"{label}: the edge {what} isn't straight any more. Delete "
+                             "this plane and make it again on a straight edge.")
+        d = _edge_dir(e)
+        if d.dot(_plane_of(f["plane"], ctx.datums).x_dir) < 0:
+            d = d * -1.0
+        return _edge_mid(e), d
+    raise GeomError(f"{label}: the line {what} isn't a line, an edge or an axis this "
+                    "version can read.", errors_mod.BAD_REQUEST)
+
+
+def _angle_reference(ref, f, ctx):
+    """The plane a Plane at Angle measures its angle from, as a Plane, in the
+    MidplaneRef vocabulary: a base plane, a construction plane by id, a flat
+    body face (re-derived from the face, the cached plane when it no longer
+    resolves, like every face anchor), or whatever plane a sketch sits on."""
+    label = _LABEL_ANGLE
+    if not isinstance(ref, dict):
+        raise GeomError(f"{label}: the plane its angle is measured from is unreadable. "
+                        "Delete this plane and make it again.", errors_mod.BAD_REQUEST)
+    if ref.get("sketch") is not None:
+        sk, _entry = _plane_sketch(ref["sketch"], f, ctx, label, "its angle is measured from")
+        return _plane_of(_sketch_plane_ref(sk, ctx.datums), ctx.datums)
+    if ref.get("planeId") is not None:
+        pid = ref["planeId"]
+        if not isinstance(pid, str) or (pid not in PLANES and pid not in (ctx.datums or {})):
+            raise GeomError(f"{label}: the plane its angle is measured from is gone, comes "
+                            "after it in the timeline, or did not build. Fix that plane, or "
+                            "delete this one and make it again.",
+                            errors_mod.REFERENCE_NOT_FOUND, subject=pid if isinstance(pid, str) else None)
+        return _plane_of(pid, ctx.datums)
+    try:
+        if ref.get("face"):
+            return _plane_of(_face_anchored_plane({"id": f.get("id"), "plane": ref.get("plane"),
+                                                   "face": ref["face"]}, ctx, label), ctx.datums)
+        return _plane_of(ref["plane"], ctx.datums)
+    except (KeyError, TypeError, AttributeError) as e:
+        raise GeomError(f"{label}: the plane its angle is measured from is unreadable. "
+                        "Delete this plane and make it again.", errors_mod.BAD_REQUEST) from e
+
+
+def _finite_number(v, label, what):
+    """A typed number a plane reads (`angle`, `along`), refused in words when it
+    is not one: a NaN would build a plane nowhere and say nothing."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ValueError(f"{label}: {what} isn't a number.")
+    return float(v)
+
+
+def _angle_plane(f, ctx):
+    """Plane at Angle: the plane through the `hinge` line, turned `angle` degrees
+    from the reference plane `angleFrom` about that line (`flip` turns it the
+    other way). At 0 it lies level with the reference; at 90 it stands square
+    to it, which is Doug's perpendicular plane.
+
+    The reference has to be parallel to the line (containing it is the usual
+    case: an edge of a face, a line on a sketch); a line that pierces it has no
+    single angle to it, so that is REFUSED rather than read at one arbitrary
+    point. A line from a sketch measures from that sketch when no reference was
+    stored.
+
+    The frame: x along the line, so a sketch on the plane has the hinge as its
+    X axis; origin at the line's middle; normal the reference's normal turned
+    about the line (Rodrigues, with the reference normal made exactly square to
+    the line first, so 90 is square to the reference to the last bit)."""
+    label = _LABEL_ANGLE
+    hinge = f.get("hinge")
+    p, d = _hinge_line(hinge, f, ctx)
+    ref = f.get("angleFrom")
+    if ref is None and isinstance(hinge, dict) and hinge.get("kind") == "sketchLine":
+        ref = {"sketch": hinge.get("sketch")}
+    if ref is None:
+        raise ValueError(f"{label}: it has no plane to measure its angle from. Delete "
+                         "this plane and make it again.")
+    rp = _angle_reference(ref, f, ctx)
+    n = rp.z_dir
+    if abs(n.dot(d)) > _REF_PARALLEL_TOL:
+        raise ValueError(f"{label}: the line it turns about no longer lies along the "
+                         "plane its angle is measured from, so the angle has no single "
+                         "value. Pick a line on that plane, or delete this plane.")
+    n = _unit(n - d * n.dot(d))
+    deg = _finite_number(ctx.val(f.get("angle", 0)), label, "the angle")
+    rad = math.radians(-deg if f.get("flip") else deg)
+    z = _unit(n * math.cos(rad) + d.cross(n) * math.sin(rad))
+    return Plane(origin=p, x_dir=d, z_dir=z)
+
+
+def _sketch_curve_frame(path, f, ctx, s):
+    """Point, unit tangent and the sketch's normal at fraction `s` of a sketch
+    curve's length, in the world, running the way the curve was drawn: a line
+    from its first end, an arc from its first end to its second, a spline from
+    its first point, a circle from angle 0 counter-clockwise."""
+    label, what = _LABEL_NORMAL, "it stands on"
+    sk, entry = _plane_sketch(path.get("sketch"), f, ctx, label, "with the curve " + what)
+    eid, side = _ref_side(path.get("entity"))
+    e = _ref_entity(sk, eid, ctx.val)
+    ends = _sketch_ref_line(e, ctx.val, side) if e is not None and side is not None else None
+    if e is None or (side is not None and ends is None):
+        raise GeomError(f"{label}: the sketch curve {what} was deleted from its sketch. "
+                        "Delete this plane and make it again.",
+                        errors_mod.REFERENCE_NOT_FOUND, subject=path.get("sketch"))
+    if ends is not None:
+        curve = Edge.make_line((ends[0][0], ends[0][1], 0), (ends[1][0], ends[1][1], 0))
+    else:
+        edges = _entity_edges(e, ctx.val)
+        if not edges:
+            raise ValueError(f"{label}: the sketch item {what} isn't a curve. Delete this "
+                             "plane and make it again on a line, arc or spline.")
+        curve = edges[0] if len(edges) == 1 else Wire(edges)
+    if curve.length < 1e-9:
+        raise ValueError(f"{label}: the sketch curve {what} has no length.")
+    pl = entry["plane"]
+    lp, lt = curve.position_at(s), _unit(curve.tangent_at(s))
+    p = pl.from_local_coords((lp.X, lp.Y))
+    t = _unit(pl.x_dir * lt.X + pl.y_dir * lt.Y)
+    return p, t, pl.z_dir
+
+
+def _normal_plane(f, ctx):
+    """Plane Normal to Edge: the plane square to a curve (`normalTo`) at fraction
+    `along` of its length from its start (0, the start, when absent), the plane
+    a sweep profile is drawn on.
+
+    Its normal is the curve's direction there. Its in-plane frame is fixed so
+    a sketch on it does not spin: for a sketch curve, the sketch's normal is
+    the plane's Y (up in the profile is up off the path's sketch); for a body
+    edge, X is the cache's X made square to the curve (Gram-Schmidt, as
+    _face_anchored_plane keeps a face's x). The world-axis rule (Y is world
+    Z, or world Y within 26 degrees of vertical) only made the cache: re-applied
+    here, an edge steepening past 64 degrees spun the plane 90 degrees in its
+    own plane, and everything sketched on it with it.
+
+    A body edge's start is the kernel end nearer the cache's origin, which is
+    where the plane was made (always at the start). Not the fingerprint's own
+    end 0: its direction is sign-normalised and reverses when the edge leans
+    across an axis, and the plane jumped to the far end. A closed edge (a full
+    circle) has no ends: it starts at its seam, running the way the cache's
+    normal points."""
+    label = _LABEL_NORMAL
+    path = f.get("normalTo")
+    s = _finite_number(ctx.val(f.get("along", 0)), label, "the position along it")
+    if not 0.0 <= s <= 1.0:
+        raise ValueError(f"{label}: the position along it must be from 0 (the start) "
+                         "to 1 (the end).")
+    kind = path.get("kind") if isinstance(path, dict) else None
+    if kind == "sketchCurve":
+        p, t, up = _sketch_curve_frame(path, f, ctx, s)
+    elif kind == "edge":
+        e = _plane_edge(path.get("edge"), f, ctx, label, "it stands on")
+        cached = _plane_of(f["plane"], ctx.datums)
+        a0, a1 = e.position_at(0), e.position_at(1)
+        d0, d1 = (a0 - cached.origin).length, (a1 - cached.origin).length
+        if (a1 - a0).length < 1e-9 or abs(d0 - d1) < 1e-9:
+            # no nearer end: the kernel's own sense, unless it runs against the cache
+            forward = _unit(e.tangent_at(0)).dot(cached.z_dir) >= 0
+        else:
+            forward = d0 <= d1
+        u = s if forward else 1.0 - s
+        p = e.position_at(u)
+        t = _unit(e.tangent_at(u)) * (1.0 if forward else -1.0)
+        x = cached.x_dir - t * cached.x_dir.dot(t)
+        if x.length > 1e-6:
+            return Plane(origin=p, x_dir=_unit(x), z_dir=t)
+        # the curve now runs along the cache's X: no X left to keep
+        up = Vector(0, 1, 0) if abs(t.Z) > 0.9 else Vector(0, 0, 1)
+    else:
+        raise GeomError(f"{label}: the curve it stands on isn't an edge or a sketch curve "
+                        "this version can read.", errors_mod.BAD_REQUEST)
+    y = _unit(up - t * up.dot(t))
+    return Plane(origin=p, x_dir=_unit(y.cross(t)), z_dir=t)
 
 
 def _handle_extrude(f, ctx):
@@ -16348,12 +16628,14 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
         # name on purpose — it is what makes the shipped Re-pick repair cover
         # both), and a text feature registers no plane. A face-anchored split
         # registers its face's plane BEFORE its offset (_split_plane), which is
-        # what the Split Body panel re-opens on. A midplane (`between`) moves
-        # with its references, so its final placement goes out too.
+        # what the Split Body panel re-opens on. A midplane (`between`), a plane
+        # at an angle (`hinge`) and a plane normal to an edge (`normalTo`) move
+        # with their references, so their final placements go out too.
         planes.update({g["id"]: dict(datums[g["id"]]) for g in features
                        if g.get("type") in ("sketch", "datumPlane", "split")
                        and (g.get("face") or (g.get("type") == "datumPlane"
-                                              and g.get("between") is not None))
+                                              and any(g.get(k) is not None for k in
+                                                      ("between", "hinge", "normalTo"))))
                        and g.get("id") in datums})
 
     # A disjoint join (e.g. two bodies that don't touch) yields a ShapeList, which

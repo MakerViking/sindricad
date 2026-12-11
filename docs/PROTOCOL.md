@@ -211,9 +211,11 @@ Reply `result` is one of:
   sketch and datum plane (GH #52) — the feature's own `plane` is only the cache written
   when it was last edited, and the sidecar re-derives the frame from the resolved face
   each rebuild. A datum's entry is its FINAL placement, with `offset` already applied.
-  Features with no `face` are absent; a client with no entry must fall back to the
-  document's cached plane. It is read off the datum registry at the END of the build, so
-  it is complete on a checkpoint-resume too.
+  A datum re-derived from its references is in it too: a midplane (`between`), a plane
+  at an angle (`hinge`) and a plane normal to an edge (`normalTo`). Other features with
+  no `face` are absent; a client with no entry must fall back to the document's cached
+  plane. It is read off the datum registry at the END of the build, so it is complete on
+  a checkpoint-resume too, and it rides on the reply of a build that made no body.
   `featureError`/`featureErrors` are present only when one or more features failed and
   were recorded as no-ops; the geometry that *did* build is still returned (a failing
   feature never blanks the whole model). `featureError` is the most-downstream failure,
