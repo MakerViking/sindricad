@@ -481,6 +481,59 @@ def test_a_path_follows_an_upstream_edit_without_staying_amber():
     print(f"  raised box: {len(offers)} path picks refreshed, quiet after, volume {after[0]['shape'].volume:.1f}")
 
 
+def test_a_suppressed_fillet_does_not_rewrite_the_path():
+    """Suppress the fillet under a sweep round the rim, then bring it back. With
+    the fillet gone the arc picks land on the lines beside them; refreshing
+    them there made the change permanent, and the rib came back as one 30 mm
+    piece of the rim (94 mm3 of 413). No path pick may be rewritten while the
+    sweep says its path lost edges, or onto an edge another pick has, or onto
+    another kind of edge; restored, the rib is whole again."""
+    import copy
+    import server
+    W, D, HT = 40, 30, 20
+    base = [
+        {"id": "s", "type": "sketch", "plane": "XY", "entities": [
+            {"type": "rectangle", "x": 0, "y": 0, "width": W, "height": D}]},
+        {"id": "e", "type": "extrude", "sketch": "s", "distance": HT, "operation": "new"},
+    ]
+
+    def picks(doc, pts):
+        q = query_geometry({"parameters": {}, "features": doc},
+                           [{"kind": "edge", "body": "body1",
+                             "sel": {"kind": "edge", "by": "nearest", "point": list(p), "body": "body1"}}
+                            for p in pts], prefix=True)["results"]
+        return [{**r["entities"][0]["sel"], "body": "body1"} for r in q]
+
+    fl = {"id": "fl", "type": "fillet", "radius": 5,
+          "edges": picks(base, [(x, y, HT / 2) for x in (-W / 2, W / 2) for y in (-D / 2, D / 2)])}
+    A = base + [fl]
+    _p, err, bodies = rebuild({"parameters": {}, "features": A})
+    assert not err, err
+    top = [e for e in bodies[0]["shape"].edges() if min(v.Z for v in e.vertices()) > HT - 0.01]
+    assert len(top) == 8
+    prof = {"id": "prof", "type": "sketch", "plane": "YZ", "entities": [
+        {"type": "circle", "radius": 1, "x": -D / 2, "y": HT}]}
+    sw = {"id": "sw", "type": "sweep", "profile": "prof", "operation": "new", "joinTouchingOnly": True,
+          "pathEdges": picks(A, [tuple(e.position_at(0.5)) for e in top])}
+
+    def rib(features):
+        _p, err, bs = rebuild({"parameters": {}, "features": features})
+        assert not err and len(bs) == 2, (err, len(bs))
+        return min(b["shape"].volume for b in bs)
+
+    whole = rib(A + [prof, copy.deepcopy(sw)])
+    suppressed = base + [prof, copy.deepcopy(sw)]
+    r = server._rebuild_job({"parameters": {}, "features": suppressed}, 0.1)
+    offers = [u for u in r.get("selectorUpgrades") or () if u.get("feature") == "sw"]
+    assert offers == [], f"no path pick may be rewritten while the fillet is away: {offers}"
+    back = copy.deepcopy(sw)
+    for u in offers:  # what the store would land (nothing, now)
+        back["pathEdges"][u["index"]]["fp"] = u["fp"]
+    restored = rib(A + [prof, back])
+    assert abs(restored - whole) < 1e-6 * whole, f"the rib came back as {restored:.1f} mm3 of {whole:.1f}"
+    print(f"  fillet suppressed and restored: rib {restored:.1f} mm3 of {whole:.1f}, nothing rewritten")
+
+
 if __name__ == "__main__":
     test_rib_round_a_dished_rim()
     test_rib_follows_the_rim_when_the_dish_changes()
@@ -490,4 +543,5 @@ if __name__ == "__main__":
     test_two_picks_on_one_edge_are_reported()
     test_a_pick_a_face_already_covers_is_not_a_lost_edge()
     test_a_path_follows_an_upstream_edit_without_staying_amber()
+    test_a_suppressed_fillet_does_not_rewrite_the_path()
     print("ALL PASS")
