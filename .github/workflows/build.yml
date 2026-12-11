@@ -200,6 +200,9 @@ jobs:
           uv run python test_blob_rebuild.py
           uv run python test_open_bbox.py
           uv run python test_separate.py
+          # Separate bodies on an extrude: disjoint pieces become their own
+          # bodies, touching ones stay one, a legacy document keeps its numbering.
+          uv run python test_separate_bodies.py
           uv run python test_merge_solids.py
           uv run python test_join_left_out.py
           uv run python test_join_touching.py
@@ -226,9 +229,16 @@ jobs:
           uv run python test_kernel_no_shape.py
           # A midplane sits halfway between two parallel references and follows both.
           uv run python test_midplane.py
+          # Plane at Angle and Plane Normal to Edge: the placement the sidecar
+          # re-derives on every rebuild, checked to 1e-6 (Doug, GH #64).
+          uv run python test_plane_angle_normal.py
           # The edit-chain fuzz's own self-test (2 chains of 3 edits on a box, ~25 s):
           # a broken harness would report a clean product.
           uv run python tools/mesh_eval/test_chain_fuzz.py
+          # The mesh and selector evals' own arithmetic (census, rounding,
+          # rates): a wrong formula there would report a good number.
+          uv run python tools/mesh_eval/test_mesh_eval_math.py
+          uv run python tools/test_selector_eval_math.py
           uv run python test_mesh_reference.py
           uv run python test_heartbeat.py
           # The import op's progress callback must take the stalled= keyword
@@ -261,6 +271,9 @@ jobs:
           uv run python test_blend_nonmanifold.py
           uv run python test_sysmem.py
           uv run python test_export_gates.py
+          # A hidden body is left out of STL/3MF/STEP export, and an export with
+          # every body hidden refuses instead of writing them all.
+          uv run python test_export_visible.py
           # The glyph-coverage guard: it decides whether text becomes geometry
           # at all, so an unlisted suite here is exactly the "inert regression
           # protection" the comment above warns about. On a runner with no CJK
@@ -401,6 +414,10 @@ jobs:
           # agree with, plus a relative timing bound guarding field report
           # afd4e10c: a rectangle must not fork a cold interpreter to taper.
           uv run python test_extrude_taper.py
+          # The Thread tool (ISO metric, UNC/UNF, Tr): analytic volumes, mating
+          # pairs with print clearance, refusals in words. The only coverage of
+          # Thread at any layer, so unlisted it protects nothing. About 1.5 min.
+          uv run python test_thread.py
 
       # Geometry eval harnesses (fillet corpus, selector survival, real-server op
       # coverage). They are measurement oracles that always exit 0, so the script
@@ -1389,6 +1406,54 @@ jobs:
           SC_TOKEN: citoken
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/funding_pill_e2e.cjs
+
+      # Canvas (a reference image on a plane): calibrated by two clicks and a typed
+      # length, the picture's size is measured in world mm AND in a screenshot, a
+      # locked canvas does not move, and Save/Open brings it back at the same
+      # transform. A pixel check before calibrating must fail (its negative control).
+      - name: Canvas end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/canvas_e2e.cjs
+
+      # Canvas on a body face follows the face through a rebuild, goes amber when
+      # the face is gone, lets the line tool's clicks pass straight through it,
+      # and Fit frames a canvas when there is no model.
+      - name: Canvas on a face end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/canvas_face_e2e.cjs
+
+      # Field report 81d6a239 (Doug): Midplane from the ribbon, a real click on a
+      # curve of each of two sketches; the stored datum names both sketches and the
+      # rebuilt plane follows when one of them moves.
+      - name: Midplane between two sketches end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/midplane_e2e.cjs
+
+      # Field report 3ff3dc1b: a new primitive sits on the grid and its centre is
+      # typed in the inspector; read back from the rebuilt model's box and the
+      # grid's rendered height. A document saved before the fields must still
+      # build centred (the control).
+      - name: Primitive placement end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/primitive_placement_e2e.cjs
+
+      # GH #41 "the show/hide-all lag": the Sketches and Bodies eyes reuse what was
+      # drawn (same objects, nothing disposed), and after an edit, hide and show
+      # draw the edit, never the cached drawing from before it. Identity checks
+      # only: timings are printed, never gated.
+      - name: Sketch show/hide reuses the drawing end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/sketch_visibility_cache_e2e.cjs
 
       - name: Sidecar log on failure
         if: failure()
