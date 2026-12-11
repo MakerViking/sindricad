@@ -387,6 +387,100 @@ def test_a_pick_a_face_already_covers_is_not_a_lost_edge():
     print("  a face's edges plus one of them again: no duplicate note, either order")
 
 
+def _filleted_box(height):
+    """Thomas's repro: a 40 x 40 box `height` tall, R5 on its 4 vertical edges
+    (picked as the app stores picks), so the top rim is 8 edges."""
+    feats = [
+        {"id": "s", "type": "sketch", "plane": "XY", "entities": [
+            {"type": "rectangle", "x": 0, "y": 0, "width": 40, "height": 40}]},
+        {"id": "e", "type": "extrude", "sketch": "s", "distance": height, "operation": "new"},
+    ]
+    corners = [(x, y) for x in (-20, 20) for y in (-20, 20)]
+    q = query_geometry({"parameters": {}, "features": feats},
+                       [{"kind": "edge", "body": "body1",
+                         "sel": {"kind": "edge", "by": "nearest", "point": [x, y, height / 2], "body": "body1"}}
+                        for x, y in corners], prefix=True)["results"]
+    edges = [{**r["entities"][0]["sel"], "body": "body1"} for r in q]
+    return feats + [{"id": "fl", "type": "fillet", "radius": 5, "edges": edges}]
+
+
+def test_a_path_follows_an_upstream_edit_without_staying_amber():
+    """Raise the box under a sweep round its top rim: every path pick is offered
+    a refresh in the reply that resolved it, no lossy note reaches that reply,
+    and once the refresh lands the next build says nothing and builds the same
+    rib. The path picks were never offered one (pathEdges was not a refreshable
+    field), so the sweep stayed amber with 8 notes on every rebuild."""
+    import copy
+    import server
+    from geom_select import REASON_MARGINAL, resolve_edges
+
+    def reply(features):
+        r = server._rebuild_job({"parameters": {}, "features": features}, 0.1)
+        assert "error" not in r, r.get("error")
+        return r
+
+    def notes(r):
+        return [d for d in r.get("diagnostics") or () if d.get("feature_id") == "sw"]
+
+    def profile(z):  # a circle across the front top edge, at its middle
+        return {"id": "prof", "type": "sketch", "plane": "YZ", "entities": [
+            {"type": "circle", "radius": 1, "x": -20, "y": z}]}
+
+    base = _filleted_box(20)
+    _p, err, bodies = rebuild({"parameters": {}, "features": base})
+    assert not err, err
+    top = [e for e in bodies[0]["shape"].edges() if min(v.Z for v in e.vertices()) > 19.99]
+    assert len(top) == 8, f"the top rim should be 8 edges, got {len(top)}"
+    path = []
+    for e in top:
+        m = e.position_at(0.5)
+        r = query_geometry({"parameters": {}, "features": base},
+                           [{"kind": "edge", "body": "body1",
+                             "sel": {"kind": "edge", "by": "nearest", "point": [m.X, m.Y, m.Z], "body": "body1"}}],
+                           prefix=True)["results"][0]
+        path.append({**r["entities"][0]["sel"], "body": "body1"})
+    sweep = {"id": "sw", "type": "sweep", "profile": "prof", "operation": "join",
+             "joinTouchingOnly": True, "pathEdges": path}
+    first = reply(base + [profile(20), sweep])
+    assert not notes(first), notes(first)
+
+    taller = _filleted_box(30)
+    taller[-1]["edges"] = base[-1]["edges"]  # the saved fillet picks, as the document holds them
+    doc = taller + [profile(30), copy.deepcopy(sweep)]
+    r1 = reply(doc)
+    offers = [u for u in r1.get("selectorUpgrades") or ()
+              if u.get("feature") == "sw" and u.get("field") == "pathEdges" and u.get("refresh")]
+    assert sorted(u["index"] for u in offers) == list(range(8)), r1.get("selectorUpgrades")
+    assert [d for d in notes(r1) if d.get("reason") == REASON_MARGINAL] == [], notes(r1)
+    assert all(u["fp"].get("radius_distinct") or u["fp"].get("curve") == "line" for u in offers), offers
+
+    # what the store does with a refresh: same selector, the new fingerprint
+    fixed = copy.deepcopy(doc)
+    sw = next(f for f in fixed if f["id"] == "sw")
+    for u in offers:
+        assert sw["pathEdges"][u["index"]]["fp"] == u["old"]
+        sw["pathEdges"][u["index"]]["fp"] = u["fp"]
+    for u in [u for u in r1.get("selectorUpgrades") or () if u.get("feature") == "fl"]:
+        fl = next(f for f in fixed if f["id"] == "fl")
+        fl["edges"][u["index"]]["fp"] = u["fp"]
+    r2 = reply(fixed)
+    assert not notes(r2), notes(r2)
+    assert not [u for u in r2.get("selectorUpgrades") or () if u.get("feature") == "sw"], r2.get("selectorUpgrades")
+
+    # each refreshed reference binds the very edge the stale one did
+    _p, err_a, before = rebuild({"parameters": {}, "features": doc})
+    _p, err_b, after = rebuild({"parameters": {}, "features": fixed})
+    assert not err_a and not err_b, (err_a, err_b)
+    assert abs(before[0]["shape"].volume - after[0]["shape"].volume) < 1e-6 * before[0]["shape"].volume
+    _p, _e, under = rebuild({"parameters": {}, "features": taller})
+    shape = under[0]["shape"]
+    for old, new in zip(next(f for f in doc if f["id"] == "sw")["pathEdges"], sw["pathEdges"]):
+        a, = resolve_edges(shape, copy.deepcopy(old))
+        b, = resolve_edges(shape, copy.deepcopy(new))
+        assert a.is_same(b), "a refresh must keep the edge the path followed"
+    print(f"  raised box: {len(offers)} path picks refreshed, quiet after, volume {after[0]['shape'].volume:.1f}")
+
+
 if __name__ == "__main__":
     test_rib_round_a_dished_rim()
     test_rib_follows_the_rim_when_the_dish_changes()
@@ -395,4 +489,5 @@ if __name__ == "__main__":
     test_a_rib_too_big_for_the_corners_is_refused()
     test_two_picks_on_one_edge_are_reported()
     test_a_pick_a_face_already_covers_is_not_a_lost_edge()
+    test_a_path_follows_an_upstream_edit_without_staying_amber()
     print("ALL PASS")

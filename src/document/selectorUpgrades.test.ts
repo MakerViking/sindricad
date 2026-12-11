@@ -177,3 +177,54 @@ describe("selector upgrades", () => {
     });
   });
 });
+
+describe("a sweep's path picks are refreshed like a fillet's edges", () => {
+  // A path picked off a body (sweep `pathEdges`) goes stale the way a fillet's
+  // edges do when an upstream dimension moves them. The sidecar offers the
+  // refresh on field "pathEdges"; the store must land it in place, keep each
+  // pick's body, and leave a pick the user re-picked since alone.
+  const OLD = { curve: "circle", mid: [0, -20, 20], radius_distinct: true };
+  const NEW = { curve: "circle", mid: [0, -20, 30], radius_distinct: true };
+  function sweepStore(repicked = false) {
+    let n = 0;
+    const be = {
+      async rebuild(): Promise<RebuildReply> {
+        n++;
+        const up: SelectorUpgrade[] = [
+          { feature: "sw", field: "pathEdges", index: 1, kind: "edge", fp: NEW as never, refresh: true, old: OLD as never },
+        ];
+        const r = {
+          mesh: { positions: [0, 0, 0], indices: [0], faceIds: [0] }, edges: [],
+          bbox: { min: [0, 0, 0], max: [1, 1, 1] }, bodies: [],
+          ...(n === 1 ? { selectorUpgrades: up } : {}),
+        } as unknown as RebuildResult;
+        return { ok: true, result: r };
+      },
+      async init() {}, onStatus() { return () => {}; }, connected: true,
+    } as unknown as GeometryBackend;
+    const other = { kind: "edge", by: "match", body: "body1", fp: { curve: "line", mid: [0, 0, 30] } };
+    const doc = {
+      parameters: {},
+      features: [{ id: "sw", type: "sweep", profile: "prof", operation: "join", pathEdges: [
+        other,
+        { kind: "edge", by: "match", body: "body1", fp: repicked ? { curve: "circle", mid: [9, 9, 9] } : OLD },
+      ] }],
+    } as unknown as CadDocument;
+    return new DocumentStore(be, doc);
+  }
+
+  it("lands the new fingerprint at its index, keeps the body, adds no undo step", async () => {
+    const store = sweepStore();
+    await store.rebuildNow();
+    const path = feat(store, "sw").pathEdges;
+    expect(path[1]).toEqual({ kind: "edge", by: "match", body: "body1", fp: NEW });
+    expect(path[0].fp).toEqual({ curve: "line", mid: [0, 0, 30] });
+    expect(store.canUndo).toBe(false);
+  });
+
+  it("leaves a path pick re-picked since", async () => {
+    const store = sweepStore(true);
+    await store.rebuildNow();
+    expect(feat(store, "sw").pathEdges[1].fp).toEqual({ curve: "circle", mid: [9, 9, 9] });
+  });
+});

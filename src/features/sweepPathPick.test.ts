@@ -181,7 +181,8 @@ describe("tangentPath: one click follows a rim that leaves every plane", () => {
 
 // --- the tool -----------------------------------------------------------------
 
-function toolHarness(opts: { features?: Partial<Feature>[]; query?: boolean } = {}) {
+type Resolve = (items: { kind: string; body: string; sel: Selector }[]) => unknown[];
+function toolHarness(opts: { features?: Partial<Feature>[]; query?: boolean; resolve?: Resolve } = {}) {
   const rim = saddleRim();
   const all = [...walls(rim), ...rim];
   const handlers: Record<string, (e: unknown) => void> = {};
@@ -222,6 +223,10 @@ function toolHarness(opts: { features?: Partial<Feature>[]; query?: boolean } = 
               entities: [{ body: it.body, sel: { kind: "edge", by: "match", fp: { mid: (it.sel as { point: Vec3 }).point } } }],
             }))),
         }
+      : {}),
+    // or the `query` op resolving SAVED references on the rolled-back model
+    ...(opts.resolve
+      ? { queryReferences: (items: { kind: string; body: string; sel: Selector }[]) => Promise.resolve(opts.resolve!(items)) }
       : {}),
   } as unknown as DocumentStore;
   const camera = new THREE.PerspectiveCamera();
@@ -397,6 +402,51 @@ describe("Sweep path picker (the Fillet edge picker, sweep kind)", () => {
     expect(h.replaced.length).toBe(1);
     expect(h.replaced[0]!.f).toMatchObject({ id: "sw8", operation: "join", joinTouchingOnly: true });
     expect((h.replaced[0]!.f as { pathEdges: Selector[] }).pathEdges.length).toBe(8);
+  });
+
+  it("re-opened after an upstream edit moved the rim, shows the path the sweep follows", async () => {
+    // Saved before the box grew 10 mm: every fingerprint's midpoint is 10 mm
+    // above the rim now on screen, and the rim is curved, so the saved
+    // midpoints alone find none of it. The sidecar resolves each reference on
+    // the rolled-back model, as the build does, and says where it landed.
+    const rim = saddleRim();
+    const midOf = (e: RawEdge) => e.points[Math.floor(e.points.length / 2)]!;
+    const stale = rim.map((e) => {
+      const m = midOf(e);
+      return { kind: "edge", by: "match", body: "b1", fp: { curve: "bspline", mid: [m[0], m[1], m[2] + 10], length: 1 } };
+    }) as unknown as Selector[];
+    const saved = { id: "sw7", ...BASE, pathEdges: stale };
+
+    const blind = toolHarness({ features: [saved] });
+    expect(blind.tool.startEdit("sw7", () => {})).toBe(true);
+    blind.settleRollback();
+    await flush();
+    expect(blind.ghosts().length, "from the saved midpoints alone").toBe(0);
+    blind.key("Escape");
+
+    const asked: number[] = [];
+    const h = toolHarness({
+      features: [saved],
+      resolve: (items) => items.map((it, index) => {
+        asked.push(index);
+        const m = (it.sel as unknown as { fp: { mid: Vec3 } }).fp.mid;
+        return { index, ok: true, count: 1, entities: [{ body: it.body, sel: { kind: "edge", by: "match", fp: { mid: [m[0], m[1], m[2] - 10] } } }] };
+      }),
+    });
+    expect(h.tool.startEdit("sw7", () => {})).toBe(true);
+    h.settleRollback();
+    await flush();
+    expect(asked.length, "every unseen pick is asked about").toBe(8);
+    expect(h.ghosts().length, "the whole rim is drawn as the path").toBe(8);
+    const rimMids = rim.map(midOf);
+    for (const g of h.ghosts())
+      expect(rimMids.some((m) => Math.hypot(m[0] - g.mid[0], m[1] - g.mid[1], m[2] - g.mid[2]) < 0.5)).toBe(true);
+    // the saved references are kept as they are: the build refreshes them
+    h.key("Enter");
+    await flush();
+    const out = (h.replaced.at(-1)!.f as { pathEdges: Selector[] }).pathEdges;
+    expect(out).toHaveLength(8);
+    expect(new Set(out)).toEqual(new Set(stale));
   });
 
   it("leaves a sketch-path or helix sweep to the inspector", () => {

@@ -1605,7 +1605,7 @@ export interface RegionPointRefresh {
 
 export interface SelectorUpgrade {
   feature: string;
-  field: "face" | "faces" | "edges" | "upTo";
+  field: "face" | "faces" | "edges" | "upTo" | "pathEdges";
   index?: number;
   /** the pick the sidecar built from (a nearest upgrade only) */
   point?: [number, number, number];

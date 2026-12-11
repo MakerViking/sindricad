@@ -17237,6 +17237,8 @@ _RAM_SNAP_WINDOW = int(os.environ.get("SINDRI_RAM_SNAP_WINDOW", "300"))
 # only the plane): deliberately absent.
 _UPGRADE_FIELDS = {
     "fillet": ("edges",), "chamfer": ("edges",),
+    # a sweep's path picked off a body (absent on a sketch-path sweep)
+    "sweep": ("pathEdges",),
     "press-pull": ("face", "upTo"), "extrude": ("upTo",),
     "deleteFace": ("face",), "shell": ("faces",), "offsetFace": ("faces",),
     "thicken": ("faces",), "draft": ("faces",),
