@@ -1584,7 +1584,20 @@ export interface RebuildResult {
    *  `point` is the pick the sidecar built from, so a selector the user has
    *  since re-picked is left alone. `body` is the body the fingerprint was taken
    *  from (up-to targets only). */
-  selectorUpgrades?: (SelectorUpgrade | RegionPointRefresh)[];
+  selectorUpgrades?: (SelectorUpgrade | RegionPointRefresh | PlaneCacheRefresh)[];
+}
+
+/** A datum plane's cached `plane`, re-derived by the build: a plane on a body
+ *  edge reads its cache as its side and its start, so the cache follows what
+ *  the plane bound, the way a fingerprint refresh does. Written over `old` (the
+ *  cache as built) only, no undo step. */
+export interface PlaneCacheRefresh {
+  feature: string;
+  field: "plane";
+  kind: "plane";
+  refresh: true;
+  old: PlaneDef;
+  to: PlaneDef;
 }
 
 /** An extrude's stored region point that the build replaced: the area was named
@@ -1605,7 +1618,10 @@ export interface RegionPointRefresh {
 
 export interface SelectorUpgrade {
   feature: string;
-  field: "face" | "faces" | "edges" | "upTo" | "pathEdges";
+  field: "face" | "faces" | "edges" | "upTo" | "pathEdges" | "hinge" | "normalTo";
+  /** a selector nested inside `field` (a plane's `hinge.edge`, `normalTo.edge`):
+   *  the keys from the feature down to it, `field` first */
+  path?: string[];
   index?: number;
   /** the pick the sidecar built from (a nearest upgrade only) */
   point?: [number, number, number];

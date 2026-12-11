@@ -176,6 +176,84 @@ describe("selector upgrades", () => {
       expect(feat(store, "fl").edges[0].fp).toEqual(OLD);
     });
   });
+
+  describe("a datum plane's nested edge picks and its cache", () => {
+    const OLD = { curve: "line", length: 40, mid: [20, 0, 20] };
+    const NEW = { curve: "line", length: 40, mid: [20, 0, 35] };
+    const C20 = { origin: [20, 0, 20], normal: [0, -0.5, 0.866], xdir: [1, 0, 0] };
+    const C35 = { origin: [20, 0, 35], normal: [0, -0.5, 0.866], xdir: [1, 0, 0] };
+    const N20 = { origin: [0, 0, 20], normal: [0, 1, 0], xdir: [-1, 0, 0] };
+    const N35 = { origin: [0, 0, 35], normal: [0, 1, 0], xdir: [-1, 0, 0] };
+    const offers = [
+      { feature: "a1", field: "hinge", path: ["hinge", "edge"], kind: "edge", fp: NEW, refresh: true, old: OLD },
+      { feature: "a1", field: "plane", kind: "plane", refresh: true, old: C20, to: C35 },
+      { feature: "n1", field: "normalTo", path: ["normalTo", "edge"], kind: "edge", fp: NEW, refresh: true, old: OLD },
+      { feature: "n1", field: "plane", kind: "plane", refresh: true, old: N20, to: N35 },
+    ] as unknown as RebuildResult["selectorUpgrades"];
+    const FACE = { kind: "face", by: "nearest", point: [20, 1, 20], body: "body1" };
+    function build(edit?: (s: DocumentStore) => void) {
+      const seen: Record<string, any>[][] = [];
+      let n = 0;
+      const be = {
+        async rebuild(doc: CadDocument): Promise<RebuildReply> {
+          seen.push(JSON.parse(JSON.stringify(doc.features)));
+          n++;
+          return { ok: true, result: {
+            mesh: { positions: [0, 0, 0], indices: [0], faceIds: [0] }, edges: [],
+            bbox: { min: [0, 0, 0], max: [1, 1, 1] }, bodies: [],
+            ...(n === 1 ? { selectorUpgrades: offers } : {}),
+          } as unknown as RebuildResult };
+        },
+        async init() {}, onStatus() { return () => {}; }, connected: true,
+      } as unknown as GeometryBackend;
+      const doc = { parameters: {}, features: [
+        { id: "a1", type: "datumPlane", plane: C20, angle: 30,
+          hinge: { kind: "edge", edge: { kind: "edge", by: "match", fp: OLD, body: "body1" } },
+          angleFrom: { plane: { origin: [0, 0, 20], normal: [0, 0, 1], xdir: [1, 0, 0] }, face: FACE } },
+        { id: "n1", type: "datumPlane", plane: N20, along: 0.5,
+          normalTo: { kind: "edge", edge: { kind: "edge", by: "match", fp: OLD, body: "body1" } } },
+      ] } as unknown as CadDocument;
+      const store = new DocumentStore(be, doc);
+      edit?.(store);
+      return { store, seen };
+    }
+
+    it("writes the fingerprint at its path and the cache over the old one, no undo step, still saved", async () => {
+      const { store, seen } = build();
+      const before = feat(store, "a1");
+      await store.rebuildNow();
+      await store.rebuildNow();
+      const a1 = feat(store, "a1"), n1 = feat(store, "n1");
+      expect(a1.hinge).toEqual({ kind: "edge", edge: { kind: "edge", by: "match", fp: NEW, body: "body1" } });
+      expect(n1.normalTo).toEqual({ kind: "edge", edge: { kind: "edge", by: "match", fp: NEW, body: "body1" } });
+      expect(a1.plane).toEqual(C35);
+      expect(n1.plane).toEqual(N35);
+      expect(a1.angleFrom.face).toEqual(FACE); // a plane anchor: left as it is
+      // new objects all the way down (the delta wire diffs by reference); the old ones untouched
+      expect(a1).not.toBe(before);
+      expect(before.hinge.edge.fp).toEqual(OLD);
+      expect(before.plane).toEqual(C20);
+      // the rebuild after it is sent the refreshed document
+      const last = seen[seen.length - 1]!;
+      expect(last[0]!.hinge.edge.fp).toEqual(NEW);
+      expect(last[1]!.plane).toEqual(N35);
+      expect(store.canUndo).toBe(false);
+      expect(store.dirty).toBe(false);
+    });
+
+    it("leaves a pick or a cache the user has changed since", async () => {
+      const { store } = build((s) => {
+        feat(s, "a1").hinge.edge.fp = { curve: "line", length: 99 };
+        feat(s, "n1").plane = { origin: [0, 5, 20], normal: [0, 1, 0], xdir: [-1, 0, 0] };
+      });
+      await store.rebuildNow();
+      await store.rebuildNow();
+      expect(feat(store, "a1").hinge.edge.fp).toEqual({ curve: "line", length: 99 });
+      expect(feat(store, "a1").plane).toEqual(C35);
+      expect(feat(store, "n1").normalTo.edge.fp).toEqual(NEW);
+      expect(feat(store, "n1").plane).toEqual({ origin: [0, 5, 20], normal: [0, 1, 0], xdir: [-1, 0, 0] });
+    });
+  });
 });
 
 describe("a sweep's path picks are refreshed like a fillet's edges", () => {

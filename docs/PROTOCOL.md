@@ -258,11 +258,24 @@ Reply `result` is one of:
     cells or none (the point still decides there, and the note shows), nor on or after
     the first red feature. A warm checkpoint that holds such a note is resumed before
     the extrude, so a reopened document is offered it too.
+  - **Plane cache** `{ feature, field: "plane", kind: "plane", refresh: true, old, to }`:
+    a datum plane on a body edge (a Plane at Angle about an edge, a Plane Normal to
+    Edge on one) reads its cached `plane` as its side and its start, so the cache
+    follows what the plane bound. `to` is the plane as built (for a normal plane, the
+    plane at its start, along 0). Replace `plane` with `to` only while it still equals
+    `old`. Offered only when `to` differs from the cache, and on the same terms as an
+    upgrade (no diagnostic of the plane's own, before the first red feature).
+
+  A pick nested inside a field (a datum plane's `hinge.edge` and `normalTo.edge`)
+  comes as an upgrade or a refresh with `path` as well, the keys from the feature
+  down to the selector (`["hinge", "edge"]`), and `field` is `path[0]`. A client
+  that reads no `path` finds no selector at `field` and leaves the offer alone.
 
   `field` is one of `edges` (fillet, chamfer), `face` and `upTo` (press-pull), `upTo`
   (extrude), `face` (deleteFace), `faces` (shell, offsetFace, thicken, draft); `index`
-  is present when the field holds a list. Sketch, datum-plane and split `face` anchors
-  are never offered. **Before the first red feature:** a feature is offered only when
+  is present when the field holds a list; `hinge` and `normalTo` (datumPlane, with
+  `path`), and `plane` (a plane cache). Sketch, datum-plane, split and Plane at Angle
+  reference (`angleFrom.face`) face anchors are never offered. **Before the first red feature:** a feature is offered only when
   it built with no error and comes before the first feature that failed in this build.
   An upgrade also needs the feature to have no diagnostic of its own (a lossy-match
   note does not count); a refresh does not, because it only records the clear winner
