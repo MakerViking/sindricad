@@ -325,6 +325,11 @@ This file starts on 2026-08-03. For anything before that, see the
   Plane Normal to Edge stands a plane across an edge or sketch curve, at its start or
   anywhere along it, ready for a sweep profile. Both move with the edge, line or face they
   were made from when you change it (GH #64).
+- **A fillet stays on its edges when you suppress something upstream and bring it back.**
+  Suppressing an earlier fillet could move a later fillet's pick from an arc onto the
+  straight edge beside it, and two picks on a split edge could collapse onto one short
+  piece, both for good and without a word. Now a pick is only updated when it clearly found
+  the same edge again. If it can't tell, the amber note stays until you pick the edge again.
 
 ### Interface
 
