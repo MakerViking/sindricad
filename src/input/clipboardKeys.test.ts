@@ -1,5 +1,7 @@
 // Ctrl+C, Ctrl+X and Ctrl+V inside a sketch reach the app as the sketch
-// clipboard's actions (main.ts hands them to SketchMode), and nowhere else:
+// clipboard's actions (main.ts hands them to SketchMode; Ctrl+V keeps its
+// default, the engine's paste event, which carries the system clipboard's
+// text to sketch/sketchClip.ts installSketchPaste), and nowhere else:
 // not while a text field or a dimension box has the caret, not outside a
 // sketch, and not over text the user selected on the page, where they are the
 // browser's own copy and paste. The single-letter tool keys C and X (Circle,
@@ -54,10 +56,12 @@ beforeEach(() => {
 });
 
 describe("the sketch clipboard keys", () => {
-  it("Ctrl+C, Ctrl+X and Ctrl+V in a sketch are Copy, Cut and Paste, and the browser's own is held back", () => {
+  it("Ctrl+C, Ctrl+X and Ctrl+V in a sketch are Copy, Cut and Paste; the browser's copy and cut are held back", () => {
     expect(press("c", { ctrl: true })).toBe(true);
     expect(press("x", { ctrl: true })).toBe(true);
-    expect(press("v", { ctrl: true })).toBe(true);
+    // Paste keeps its default: the engine's paste event is what brings the
+    // system clipboard's text, a sketch copied in another window
+    expect(press("v", { ctrl: true })).toBe(false);
     expect(actions).toEqual(["sketch-copy", "sketch-cut", "sketch-paste"]);
   });
 

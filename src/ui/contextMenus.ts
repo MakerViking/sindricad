@@ -45,6 +45,8 @@ export interface ContextMenusDeps {
   startMirror: (planeId?: string) => Promise<void>;
   offsetPlaneFromFace: (face: PlaneDef, anchor?: Selector) => void;
   copySketchToPlane: (sketchId: string) => void;
+  /** "Copy sketch": the whole sketch onto the clipboard (sketchClip.ts) */
+  copySketch: (sketchId: string) => void;
   moveSketchPlane: (sketchId: string) => void;
   /** "Update Import from Source…" on an import's Timeline chip
    *  (src/io/importUpdate.ts). Optional: a harness without it shows no item. */
@@ -75,6 +77,7 @@ export function createContextMenus(deps: ContextMenusDeps) {
     startMirror,
     offsetPlaneFromFace,
     copySketchToPlane,
+    copySketch,
     moveSketchPlane,
     updateImport,
   } = deps;
@@ -267,9 +270,13 @@ export function createContextMenus(deps: ContextMenusDeps) {
   }
 
   /** What a sketch's right-click adds, in the Browser and on its Timeline
-   *  chip alike: copy it onto another plane, or move the plane it sits on. */
+   *  chip alike: copy it to the clipboard (to paste into a sketch here or in
+   *  another window), copy it onto another plane, or move the plane it sits
+   *  on. Copy sketch only reads the document, so it is not refused mid-tool,
+   *  and it runs inside the click: the system clipboard wants the gesture. */
   function sketchActions(sketchId: string): CtxItem[] {
     return [
+      { label: t("context.copySketch"), onClick: () => copySketch(sketchId) },
       { label: t("context.copySketchToPlane"), onClick: unlessBusy(() => copySketchToPlane(sketchId)) },
       { label: t("context.moveSketchPlane"), onClick: unlessBusy(() => moveSketchPlane(sketchId)) },
     ];

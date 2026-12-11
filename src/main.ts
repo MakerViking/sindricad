@@ -59,6 +59,7 @@ import { SketchOverlay } from "./sketch/overlay";
 import { regionUnderCursor } from "./sketch/regionUnderCursor";
 import { EDGE_HOVER } from "./viewport/colors3d";
 import { SketchMode, type SketchTool } from "./sketch/sketchMode";
+import { installSketchPaste, noteDocumentReplaced, sketchClipOfFeature } from "./sketch/sketchClip";
 import { setTextBackend } from "./sketch/textCache";
 import { solveSketch, initSolver } from "./sketch/solver";
 import { ExtrudeTool } from "./features/extrudeTool";
@@ -235,6 +236,24 @@ void checkRecovery(store);
 const overlay = new SketchOverlay();
 viewport.addToScene(overlay.group);
 const sketch = new SketchMode(viewport, overlay);
+// Ctrl+V in a sketch reads the system clipboard through the engine's own
+// paste event (sketchClip.ts): a sketch copied in another SindriCAD window
+// pastes here, and anything else leaves the paste to this window's clipboard.
+const sketchPaste = installSketchPaste(document, () => sketch.active, (text) => void sketch.pasteClipboard(text));
+
+/** Right-click a sketch > Copy sketch: the whole sketch onto this window's
+ *  clipboard and the system's, to paste with Ctrl+V into a sketch in this
+ *  window or another. Reads the document only, so it is not a busy-refused
+ *  edit. */
+function copySketchToClipboard(sketchId: string) {
+  const content = sketchClipOfFeature(store.document, sketchId);
+  if (!content) {
+    toast(t("sketch.clipboard.sketchEmpty"));
+    return;
+  }
+  void SketchMode.copyToClipboard(content).then((os) =>
+    toast(t(os ? "sketch.clipboard.sketchCopied" : "sketch.clipboard.sketchCopiedHere")));
+}
 // The window's own close (X, Alt+F4, the WM) asks before unsaved work goes
 // (#61). Installed here, past the viewport, so the GPU-fatal screen keeps an
 // instant close, and past `sketch`, which it reads. An open sketch is not in
@@ -1069,6 +1088,7 @@ const menus = createContextMenus({
   startMirror: starters.startMirror,
   offsetPlaneFromFace: starters.offsetPlaneFromFace,
   copySketchToPlane: starters.copySketchToPlane,
+  copySketch: copySketchToClipboard,
   moveSketchPlane: starters.moveSketchPlane,
   updateImport: (id) => {
     void import("./io/importUpdate").then(({ updateImportFromSource }) => updateImportFromSource(store, geometry, id));
@@ -1408,6 +1428,8 @@ store.onReplace(() => {
   for (const dismiss of failureToasts.values()) dismiss();
   failureToasts.clear();
 });
+// a sketch copy's parameter bindings belong to the document it was copied from
+store.onReplace(() => noteDocumentReplaced());
 // Mesh first, then swap: the bare mesh of a file being imported, drawn while
 // its surfaces are recognised (store.importPreview, set by io/files.ts).
 store.onImportPreview((p) => {
@@ -2048,7 +2070,10 @@ function handleAction(action: string) {
   // the line that finishes the sketch
   if (action === "sketch-copy") return void sketch.copySelection();
   if (action === "sketch-cut") return void sketch.cutSelection();
-  if (action === "sketch-paste") return void sketch.pasteClipboard();
+  // Ctrl+V: the keymap leaves its default to run, the engine's paste event,
+  // which brings the system clipboard's text (installSketchPaste); armed
+  // here, with this window's own clipboard as the fallback
+  if (action === "sketch-paste") return void sketchPaste.armKeyPaste();
   // a 3D modeling command finishes the active sketch first (mainstream MCAD behavior)
   if (sketch.active) sketch.finish(true);
 
