@@ -145,6 +145,40 @@ export function tangentChain(start: EdgeRef, all: readonly EdgeRef[], diag: numb
   return [...chain];
 }
 
+/** An edge's two ends, each with the unit direction pointing AWAY from the
+ *  edge there (head: back along the first segment, tail: on along the last).
+ *  Leaving an edge through one end means travelling along that end's `out`;
+ *  entering one through an end means travelling against it. */
+function outEndsOf(l: EdgeRef): End[] {
+  const ends = endsOf(l);
+  const [head, tail] = ends;
+  if (!head || !tail) return [];
+  return [{ p: head.p, t: head.t.clone().negate() }, tail];
+}
+
+/** The polyline point halfway along an edge's samples: with both ends, enough
+ *  to tell an edge from its coincident twin (same three points) and from the
+ *  other half of a circle (same ends, opposite middle). */
+function midOf(l: EdgeRef): Vec3 | undefined {
+  const pts = l.points as Vec3[];
+  return pts[Math.floor(pts.length / 2)];
+}
+
+/** The same curve as `b`, drawn again: both ends and the middle coincide,
+ *  either way round. A lid sitting on a box's rim has its own copy of every
+ *  rim edge, and a run that stepped onto it was walking back. */
+function sameCurve(a: EdgeRef, b: EdgeRef, tol: number): boolean {
+  const ea = endsOf(a);
+  const eb = endsOf(b);
+  const ma = midOf(a);
+  const mb = midOf(b);
+  if (ea.length < 2 || eb.length < 2 || !ma || !mb) return false;
+  const near = (x: Vec3, y: Vec3) => dist(x, y) <= tol;
+  const ends = (near(ea[0]!.p, eb[0]!.p) && near(ea[1]!.p, eb[1]!.p))
+    || (near(ea[0]!.p, eb[1]!.p) && near(ea[1]!.p, eb[0]!.p));
+  return ends && near(ma, mb);
+}
+
 /** The run of input edges a sweep path follows from `start`: out from each of
  *  its ends, edge by edge, taking at every joint the ONE edge that carries on
  *  most smoothly (end tangents within 10 degrees), until no edge does or the
@@ -155,36 +189,46 @@ export function tangentChain(start: EdgeRef, all: readonly EdgeRef[], diag: numb
  *  part rises and falls, and following it is the point. A joint where two
  *  edges carry on equally smoothly does not branch the path either: a sweep
  *  needs one spine, so the better aligned edge is taken and the other is left
- *  for a Shift-click. */
+ *  for a Shift-click.
+ *
+ *  The run only ever goes FORWARD, and only on the clicked edge's body. The
+ *  direction is signed: the next edge has to leave the joint the way the run
+ *  arrived, not merely lie along the same line, and an edge that redraws one
+ *  already on the run is never taken. Where two bodies share a rim (a lid on a
+ *  box) each has its own copy of every rim edge; an unsigned test scored the
+ *  copy of the edge just walked as a perfect continuation, and the run turned
+ *  back along it onto the other body. */
 export function tangentPath(start: EdgeRef, all: readonly EdgeRef[], diag: number): EdgeRef[] {
   const joinTol = joinTolOf(diag);
-  const used = new Set<EdgeRef>([start]);
+  const used: EdgeRef[] = [start];
+  const pool = all.filter((e) => e.body === start.body);
   const walk = (from: End | undefined): EdgeRef[] => {
     const out: EdgeRef[] = [];
-    let end = from;
+    let end = from; // the run's leading end, `t` pointing on along it
     while (end) {
-      let best: { edge: EdgeRef; other: End | undefined } | null = null;
+      let best: { edge: EdgeRef; next: End | undefined } | null = null;
       let bestDot = G1_COS;
-      for (const cand of all) {
-        if (used.has(cand)) continue;
-        const ends = endsOf(cand);
+      for (const cand of pool) {
+        if (used.includes(cand)) continue;
+        const ends = outEndsOf(cand);
         ends.forEach((oe, i) => {
           if (dist(end!.p, oe.p) > joinTol) return;
-          const d = Math.abs(end!.t.dot(oe.t));
+          const d = -end!.t.dot(oe.t); // entering cand travels against its end's `out`
           if (d < bestDot) return;
+          if (used.some((u) => sameCurve(u, cand, joinTol))) return;
           bestDot = d;
-          best = { edge: cand, other: ends[1 - i] };
+          best = { edge: cand, next: ends[1 - i] };
         });
       }
       if (!best) break;
-      const { edge, other } = best as { edge: EdgeRef; other: End | undefined };
-      used.add(edge);
+      const { edge, next } = best as { edge: EdgeRef; next: End | undefined };
+      used.push(edge);
       out.push(edge);
-      end = other;
+      end = next;
     }
     return out;
   };
-  const [head, tail] = endsOf(start);
+  const [head, tail] = outEndsOf(start);
   const forward = walk(tail);
   const backward = walk(head); // nothing left for it once a closed rim came round
   return [...backward.reverse(), start, ...forward];

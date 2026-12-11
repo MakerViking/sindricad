@@ -13251,6 +13251,19 @@ def _sweep_edge_path(f, ctx):
         if not found:
             raise GeomError(f"no edge found to sweep along on {BODY_SLOT}",
                             body_id=body["id"], subject=body.get("name"))
+        # One picked edge per selector, unless one stands for several. Fewer
+        # edges than picks means two picks bound the SAME edge and the list
+        # kept it once: the path is short an edge, so say so rather than sweep
+        # part of the rim with nothing on screen to explain it.
+        single = [s for s in sels if s.get("by") in ("match", "nearest")]
+        if len(single) == len(sels) and len(found) < len(sels):
+            _skip_feature(
+                ctx.diagnostics, f, "sweep",
+                f"{len(sels) - len(found)} of the {len(sels)} path edges picked on "
+                f"{body.get('name') or 'this body'} now find the same edge as another "
+                f"pick, so the sweep follows {len(found)}. Edit the sweep and pick "
+                f"the path again.",
+            )
         edges.extend(found)
     wire, dropped, gap = _path_wire(edges)
     if wire is None:

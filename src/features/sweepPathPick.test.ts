@@ -135,6 +135,48 @@ describe("tangentPath: one click follows a rim that leaves every plane", () => {
     const start = input.refs.find((r) => r.id === "a")!;
     expect(tangentPath(start, input.refs, input.diag).map((r) => r.id)).toEqual(["a", "on"]);
   });
+
+  it("stays on the clicked body where a lid sits on the rim, and never turns back", () => {
+    // Two bodies, one rim: each has its own copy of every rim edge. An
+    // unsigned tangent test scored the lid's copy of the edge just walked as
+    // a perfect way on, and the run doubled back onto the lid.
+    const box = saddleRim();
+    const lid = box.map((e) => ({ ...e, id: `lid-${e.id}`, body: "b2" }));
+    const input = refs([...box, ...lid]);
+    const start = input.refs.find((r) => r.id === "s1")!;
+    const path = tangentPath(start, input.refs, input.diag).map((r) => r.id);
+    expect(path).toHaveLength(8);
+    expect(new Set(path)).toEqual(new Set(box.map((e) => e.id)));
+  });
+
+  it("does not care which way each edge was drawn", () => {
+    // OCCT orients a body's edges by its faces, not by the rim: half of them
+    // run against the walk. Every edge still has to join, in order.
+    const rim = saddleRim().map((e, i) => (i % 2 ? { ...e, points: [...e.points].reverse() } : e));
+    const input = refs(rim);
+    const start = input.refs.find((r) => r.id === "s0")!;
+    const path = tangentPath(start, input.refs, input.diag).map((r) => r.id);
+    expect(path).toHaveLength(8);
+    const at = path.indexOf("s0");
+    expect([...path.slice(at), ...path.slice(0, at)]).toEqual(
+      ["s0", "c0", "s1", "c1", "s2", "c2", "s3", "c3"]);
+  });
+
+  it("a circle in two halves is two edges, not one edge and its twin", () => {
+    // Same two ends, opposite middles: the second half is the rest of the
+    // rim, and must not be taken for a copy of the first.
+    const half = (a0: number): Vec3[] =>
+      Array.from({ length: 49 }, (_, i) => {
+        const a = ((a0 + (180 * i) / 48) * Math.PI) / 180;
+        return [20 * Math.cos(a), 20 * Math.sin(a), 5 + 3 * Math.cos(2 * a)];
+      });
+    const input = refs([
+      { id: "top", points: half(0), body: "b1" },
+      { id: "bottom", points: half(180), body: "b1" },
+    ]);
+    const start = input.refs.find((r) => r.id === "top")!;
+    expect(tangentPath(start, input.refs, input.diag).map((r) => r.id).sort()).toEqual(["bottom", "top"]);
+  });
 });
 
 // --- the tool -----------------------------------------------------------------
@@ -404,13 +446,14 @@ describe("the Sweep button offers body edges for the path", () => {
     answer = (_t, o) => o[0]?.value ?? null;
   });
 
-  it("asks what to sweep along, edges first, and opens the edge picker on the profile", async () => {
+  it("asks what to sweep along, sketches first so Enter does what it did, edges after", async () => {
     const s = starter({ sketches: ["prof", "path"], edges: true });
+    answer = (_t, o) => o[o.length - 1]?.value ?? null;
     await s.starters.startSweep();
     expect(asked.map((a) => a.title)).toEqual([t("feature.starters.sweep.pickPathOrEdges")]);
     expect(asked[0]!.options.map((o) => o.label)).toEqual([
-      t("feature.starters.sweep.bodyEdges"),
       t("feature.starters.sweep.sketchLabel", { n: 2 }),
+      t("feature.starters.sweep.bodyEdges"),
     ]);
     expect(s.added).toEqual([]);
     expect(s.started.length).toBe(1);
@@ -418,9 +461,8 @@ describe("the Sweep button offers body edges for the path", () => {
     expect(s.started[0]![2], "edges of a body default to Join").toEqual({ type: "sweep", profile: "prof", operation: "join", joinTouchingOnly: true });
   });
 
-  it("choosing the sketch builds the same sketch-path sweep as before", async () => {
+  it("Enter on the question (the first option) builds the same sketch-path sweep as before", async () => {
     const s = starter({ sketches: ["prof", "path"], edges: true });
-    answer = (_t, o) => o[1]?.value ?? null;
     await s.starters.startSweep();
     expect(s.started).toEqual([]);
     expect(s.added).toEqual([{ id: "f9", type: "sweep", profile: "prof", path: "path", operation: "new", joinTouchingOnly: true }]);
@@ -440,14 +482,7 @@ describe("the Sweep button offers body edges for the path", () => {
     await s.starters.startSweep();
     expect(asked).toEqual([]);
     expect(s.started).toEqual([]);
-    expect(s.added, "pre-selected edges of a body join too").toEqual([{ id: "f9", type: "sweep", profile: "prof", pathEdges: pre, operation: "join", joinTouchingOnly: true }]);
-  });
-
-  it("pre-selected edges that belong to no body stay a New Body", async () => {
-    const pre = [{ kind: "edge", by: "nearest", point: [0, 0, 5] }] as Selector[];
-    const s = starter({ sketches: ["prof", "path"], edges: true, preselected: pre });
-    await s.starters.startSweep();
-    expect(s.added[0]).toMatchObject({ type: "sweep", operation: "new" });
+    expect(s.added, "no question asked, so the New Body it always made").toEqual([{ id: "f9", type: "sweep", profile: "prof", pathEdges: pre, operation: "new", joinTouchingOnly: true }]);
   });
 
   it("with no body edges on screen nothing changes: one sketch is used, none refuses", async () => {

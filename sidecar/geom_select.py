@@ -490,7 +490,7 @@ def _adj_ok(want, got):
 # --- concentric rank (scale-invariant rim discriminator) ---------------------
 
 
-def _rank_in_center_group(e, part, tol):
+def _rank_in_center_group(e, part, tol, distinct=False):
     """(rank, group_size) for a circle edge `e` within its shared-center group in
     `part`. rank = number of concentric siblings with strictly smaller radius
     (0 = innermost); scale-invariant under a uniform mutation. Returns (None, None)
@@ -505,7 +505,22 @@ def _rank_in_center_group(e, part, tol):
             cc, rr = _edge_center(x), _edge_radius(x)
             if cc is not None and rr is not None and _dist(cc, c) < tol:
                 sibs.append(rr)
-    return _rank_among_radii(r, sibs)
+    return (_rank_among_radii if distinct else _rank_per_edge)(r, sibs)
+
+
+def _rank_per_edge(r, radii):
+    """(rank, group_size) counting each EDGE of the shared-centre group, the way
+    every fingerprint without `radius_distinct` was authored. Kept exactly so
+    those resolve as they always did: counted the new way, a saved group size
+    never matches again for a group holding a split circle, and the scoring
+    falls to the stale absolute radius (a 1.5x scale then bound the wrong rim)."""
+    return sum(1 for rr in radii if rr < r - 1e-9), len(radii)
+
+
+def _same_radius_tol(r):
+    """How far apart two radii may be and still be one circle: relative, the
+    same figure for telling pieces apart and for ranking."""
+    return 1e-9 * max(1.0, abs(r))
 
 
 def _rank_among_radii(r, radii):
@@ -516,19 +531,25 @@ def _rank_among_radii(r, radii):
     concentric scoring, which ignores where an edge is, and the two pieces tied.
     The match then bound the same piece for both and dropped the other (a
     sweep round a dished rim followed 8 of its 9 edges). A group of one keeps
-    the plain scoring, where the midpoint tells the pieces apart."""
+    the plain scoring, where the midpoint tells the pieces apart; a real
+    concentric group tells them apart by side (`_edge_cost`).
+
+    Only for fingerprints that carry `radius_distinct` (authored since); the
+    rest keep `_rank_per_edge`."""
     distinct = []
     for rr in sorted(radii):
-        if not distinct or rr - distinct[-1] > 1e-9 + 1e-9 * abs(rr):
+        if not distinct or rr - distinct[-1] > _same_radius_tol(rr):
             distinct.append(rr)
-    return sum(1 for rr in distinct if rr < r - 1e-9), len(distinct)
+    return sum(1 for rr in distinct if rr < r - _same_radius_tol(r)), len(distinct)
 
 
-def _circle_center_groups(edges, tol):
+def _circle_center_groups(edges, tol, distinct=False):
     """Map id(e) -> (rank, group_size) for every circle edge in `edges`. Circles whose
     centers coincide within `tol` form one group; rank is the index in the group's
     ascending-radius order. Keyed by id(e), so the caller MUST score over this same
-    edge-list instance."""
+    edge-list instance. `distinct` counts radii, not edges (`_rank_among_radii`):
+    pass the fingerprint's own `radius_distinct`."""
+    rank = _rank_among_radii if distinct else _rank_per_edge
     circles = []
     for e in edges:
         if _edge_curve(e) == "circle":
@@ -538,7 +559,7 @@ def _circle_center_groups(edges, tol):
     out = {}
     for e, c, r in circles:
         sibs = [rr for (_x, cc, rr) in circles if _dist(cc, c) < tol]
-        out[id(e)] = _rank_among_radii(r, sibs)
+        out[id(e)] = rank(r, sibs)
     return out
 
 
@@ -557,9 +578,13 @@ def edge_fingerprint(e, part):
             fp["radius"] = r
         if c is not None:
             fp["center"] = [c.X, c.Y, c.Z]
-        rank, gsize = _rank_in_center_group(e, part, POS_DRIFT + REL_DRIFT * _bbox_diag(part))
+        rank, gsize = _rank_in_center_group(e, part, POS_DRIFT + REL_DRIFT * _bbox_diag(part),
+                                            distinct=True)
         if gsize is not None:
+            # counted by radius (`_rank_among_radii`); the marker is what tells
+            # resolve so, and its absence keeps older fingerprints as they were
             fp["radius_rank"], fp["radius_group"] = rank, gsize
+            fp["radius_distinct"] = True
     adj = _edge_adj(e, part) if part is not None else None
     if adj:
         fp["adj"] = adj
@@ -660,6 +685,8 @@ def _edge_cost(e, fp, tol_pos, rank_info=None, pos=True):
             r = _edge_radius(e)
             if "radius" in fp and r is not None:
                 cost += W_RAD * _rel_err(r, fp["radius"]) / LEN_REL_TOL
+        if pos and fp.get("radius_distinct"):
+            cost += _arc_side_cost(e, c, fp)
         return cost
 
     cost = W_POS * _dist(_edge_mid(e), _v(fp["mid"])) / tol_pos if pos else 0.0
@@ -678,6 +705,26 @@ def _edge_cost(e, fp, tol_pos, rank_info=None, pos=True):
         if pos and "center" in fp and c is not None:
             cost += W_POS * _dist(c, _v(fp["center"])) / tol_pos  # kills concentrics
     return cost
+
+
+def _arc_side_cost(e, c, fp):
+    """Which side of its centre an ARC sits, against the fingerprint's: two arcs
+    of one circle share centre, radius and rank, and only this tells them apart
+    in the concentric scoring. Unchanged by a scale or a move (a direction from
+    the centre), so it keeps that scoring's point. Zero unless both the
+    candidate and the referenced edge are arcs: a full circle's midpoint is
+    only where its seam happens to be."""
+    if c is None or "center" not in fp or "radius" not in fp or "length" not in fp:
+        return 0.0
+    full = lambda length, r: length >= 2 * math.pi * r * (1 - 1e-6)
+    r = _edge_radius(e)
+    if r is None or full(e.length, r) or full(fp["length"], fp["radius"]):
+        return 0.0
+    a = _edge_mid(e) - c
+    b = _v(fp["mid"]) - _v(fp["center"])
+    if a.length < 1e-12 or b.length < 1e-12:
+        return 0.0
+    return W_DIR * (1.0 - a.normalized().dot(b.normalized())) / ANG_TOL
 
 
 def _face_cost(f, fp, tol_pos, pos=True):
@@ -1339,7 +1386,7 @@ def resolve_edges(part, sel, diag=None, feature_id=None):
             if same:
                 edges = same
         tol_pos = POS_DRIFT + REL_DRIFT * _bbox_diag(part)
-        rank_of = _circle_center_groups(edges, tol_pos)
+        rank_of = _circle_center_groups(edges, tol_pos, distinct=bool(fp.get("radius_distinct")))
         # Same side of the body: an edge bounds the faces its fingerprint says.
         # After the concentric groups, which are counted over every rim.
         # Unless that side kept only PIECES of it: a joined cylinder that overhangs
@@ -1374,7 +1421,7 @@ def resolve_edges(part, sel, diag=None, feature_id=None):
         fp = ref_fp(sel["seed"])
         edges = list(part.edges())
         tol_pos = POS_DRIFT + REL_DRIFT * _bbox_diag(part)
-        rank_of = _circle_center_groups(edges, tol_pos)
+        rank_of = _circle_center_groups(edges, tol_pos, distinct=bool(fp.get("radius_distinct")))
         seed, conf, lossy, reason = _resolve_one(
             edges, lambda e: _edge_cost(e, fp, tol_pos, rank_of.get(id(e))), _canonical_key_edge, None
         )

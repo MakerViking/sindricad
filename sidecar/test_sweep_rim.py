@@ -312,10 +312,39 @@ def test_a_rib_too_big_for_the_corners_is_refused():
     print(f"  oversized rib refused: {msg[:120]}...")
 
 
+def test_two_picks_on_one_edge_are_reported():
+    """Two path picks that find the SAME edge leave the path an edge short.
+    The list keeps the edge once, so the sweep says so in its diagnostics
+    instead of following part of the rim with nothing to explain it."""
+    feats = _shroud()
+    _shape, rim = _rim_edges(feats)
+    sels = _app_selectors(feats, rim)
+    z0 = _rim_z(200, 15, 0, -40)
+    doc = {"parameters": {}, "features": feats + [
+        _profile(z0),
+        {"id": "sw", "type": "sweep", "profile": "prof", "operation": "new",
+         "pathEdges": sels + [dict(sels[0])]},
+    ]}
+    diag = []
+    rebuild(doc, diagnostics=diag)
+    said = [d["reason"] for d in diag if d.get("feature_id") == "sw"]
+    assert any("1 of the 10 path edges" in r and "follows 9" in r for r in said), said
+    # and the same rim picked once each says nothing of the kind
+    clean = {"parameters": {}, "features": feats + [
+        _profile(z0),
+        {"id": "sw", "type": "sweep", "profile": "prof", "operation": "new", "pathEdges": sels},
+    ]}
+    diag = []
+    rebuild(clean, diagnostics=diag)
+    assert not any("find the same edge" in d["reason"] for d in diag), diag
+    print(f"  duplicate pick reported: {said[0][:90]}...")
+
+
 if __name__ == "__main__":
     test_rib_round_a_dished_rim()
     test_rib_follows_the_rim_when_the_dish_changes()
     test_rib_joins_the_shroud()
     test_sweeps_that_built_before_build_the_same()
     test_a_rib_too_big_for_the_corners_is_refused()
+    test_two_picks_on_one_edge_are_reported()
     print("ALL PASS")

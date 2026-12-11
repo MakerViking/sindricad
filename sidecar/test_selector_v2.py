@@ -9,7 +9,8 @@ de-dup keeps concentric edges, and that a poor match still resolves best-effort 
 recording a diagnostic.
 """
 
-from build123d import Axis, Box, Cylinder, Rot, Sphere, offset
+from build123d import Axis, Box, Compound, Cylinder, Keep, Plane, Rot, Solid, Sphere, offset
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
 
 from geom_select import (
     resolve_edges,
@@ -162,6 +163,65 @@ def test_single_hole_group1_uses_abs_radius():
     print(PASS, "single-hole rim: group=1, legacy abs-radius path intact")
 
 
+def _split_pipe(ri, ro, h=5.0):
+    """A pipe cut in half through its axis and fused back WITHOUT unifying, so
+    both top rims are two half-circle arcs: the concentric group holds four
+    edges but two radii (a dished rim's seam leaves the same)."""
+    tube = Solid.make_cylinder(ro, h).cut(Solid.make_cylinder(ri, h))
+    halves = []
+    for keep in (Keep.TOP, Keep.BOTTOM):
+        piece = tube.split(Plane.XZ, keep=keep)
+        halves.append(piece if isinstance(piece, Solid) else piece.solids()[0])
+    op = BRepAlgoAPI_Fuse(halves[0].wrapped, halves[1].wrapped)
+    op.Build()
+    fused = Compound(op.Shape())
+    return fused.solids()[0] if len(fused.solids()) == 1 else fused
+
+
+def _top_arcs(part, h=5.0):
+    return [e for e in part.edges() if _edge_curve(e) == "circle" and _approx(_edge_mid(e).Z, h, 1e-6)]
+
+
+def test_split_rim_with_a_concentric_sibling():
+    # Old documents: a fingerprint saved before `radius_distinct` counted the
+    # group per EDGE (outer arc = rank 2 of 4). It must resolve exactly as it
+    # always did, so a 1.5x scale still binds the OUTER rim.
+    pipe = _split_pipe(5, 10)
+    arcs = _top_arcs(pipe)
+    assert len(arcs) == 4, f"expected 4 top arcs, got {len(arcs)}"
+    outer = next(e for e in arcs if _approx(_edge_radius(e), 10) and _edge_mid(e).Y > 0)
+    legacy = dict(edge_fp(outer, pipe))
+    legacy.pop("radius_distinct")
+    legacy["radius_rank"], legacy["radius_group"] = 2, 4
+    scaled = _split_pipe(7.5, 15)
+    got = resolve_edges(scaled, {"kind": "edge", "by": "match", "fp": legacy})
+    assert len(got) == 1 and _approx(_edge_radius(got[0]), 15, 0.01), \
+        f"a saved per-edge fingerprint must still bind the outer rim, got r={_edge_radius(got[0]) if got else None}"
+
+    # New fingerprints: two arcs of one circle share centre, radius and rank;
+    # the side of the centre tells them apart, on the part and after a scale.
+    for part, k in ((pipe, 1.0), (scaled, 1.5), (_split_pipe(3, 6), 0.6)):
+        for arc in arcs:
+            fp = edge_fp(arc, pipe)
+            assert fp.get("radius_distinct") and fp.get("radius_group") == 2, f"fp={fp}"
+            diag = []
+            got = resolve_edges(part, {"kind": "edge", "by": "match", "fp": fp}, diag, "f")
+            want_r = _edge_radius(arc) * k
+            assert len(got) == 1 and _approx(_edge_radius(got[0]), want_r, 0.01), \
+                f"x{k}: r={_edge_radius(arc)} bound r={_edge_radius(got[0]) if got else None}"
+            assert (_edge_mid(got[0]).Y > 0) == (_edge_mid(arc).Y > 0), \
+                f"x{k}: the arc on the other side of the circle was bound"
+            assert not diag, f"x{k}: a tie was reported: {diag}"
+
+    # Both halves of one rim as a list stay two edges (the sweep needs both).
+    both = [a for a in arcs if _approx(_edge_radius(a), 10)]
+    sels = [{"kind": "edge", "by": "match", "fp": edge_fp(a, pipe)} for a in both]
+    got = resolve_edges(scaled, sels)
+    assert len(got) == 2 and {_edge_mid(e).Y > 0 for e in got} == {True, False}, \
+        f"two halves of one rim must stay two edges, got {len(got)}"
+    print(PASS, "split rim with a concentric sibling: old fingerprints unchanged, arcs told apart")
+
+
 def test_normal_is_planar_only():
     """by:"normal" must not return CURVED faces. A single normal only means
     something on a plane: normal_at() samples one point of a cylinder's barrel,
@@ -293,6 +353,7 @@ def main():
     test_concentric_disambiguated_and_dedup()
     test_concentric_survives_scale_mutation()
     test_single_hole_group1_uses_abs_radius()
+    test_split_rim_with_a_concentric_sibling()
     test_face_match_picks_top()
     test_tangentchain_on_box_is_single_edge()
     test_bad_match_is_best_effort_with_diagnostic()
