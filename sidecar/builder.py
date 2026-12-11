@@ -10819,6 +10819,18 @@ def _group_sels_by_body(sel, ctx, label):
 # _probe_tapers.
 _BLEND_PROBE_TIMEOUT = 25.0
 _BLEND_PROBE_TICK = 1.0  # how long the wait below goes between liveness ticks
+# How long a STARTING child may hold up blends, in total over its whole start,
+# not per blend. Field report 4fa10dd5 (0.1.277, an old Windows laptop): a
+# 15-feature part with a thread and four blends after it took 117.7 s to
+# rebuild, against 4 s here. Each blend gave the cold child the full 25 s to say
+# READY, then killed it, and the next blend started a fresh one: four blends,
+# four kills, 100 s of waiting, and no probe ever ran. Now one child is started,
+# the blends that come while it is still importing fail open (they always did,
+# after the wait), and it is kept: the next build finds it warm.
+_BLEND_PROBE_START_S = 25.0
+# A start still not READY after this long is stuck, not slow: it is killed and
+# the next blend starts another.
+_BLEND_PROBE_START_MAX_S = 180.0
 # (brep, edge indices, kind) -> [largest size that COMPLETED, {sizes that timed
 # out}]. Deliberately not keyed on the size — see _probe_blend.
 _BLEND_PROBE_CACHE = {}
@@ -11050,6 +11062,9 @@ class _BlendProbeChild:
         self.held = None  # digest of the body this child last answered on (it keeps it loaded)
         self.built = None  # its last answer: the blend built (True) or raised (False)
         self.crashed = False  # it died by a signal (SIGSEGV...) inside a kernel call
+        self.started = time.monotonic()  # its start budget is counted from here
+        self.waited_out = False  # a blend already gave up on its start (logged once)
+        self.ready_at = None  # when READY ARRIVED (set by _drain), not when a blend read it
         threading.Thread(target=self._drain, daemon=True).start()
 
     def _drain(self):
@@ -11060,6 +11075,8 @@ class _BlendProbeChild:
                 except Exception:
                     continue  # kernel/font chatter on stdout, not our protocol
                 if isinstance(rec, dict):
+                    if rec.get("ready") and self.ready_at is None:
+                        self.ready_at = time.monotonic()
                     self.replies.put(rec)
         except Exception:
             pass
@@ -11154,15 +11171,55 @@ def _blend_probe_exchange(child, recipe):
     global _BLEND_PROBE_SEQ
     import queue
 
+    # A child still importing is waited for FIRST, and only up to what is left
+    # of its own start budget (_BLEND_PROBE_START_S, counted from its spawn):
+    # a start that is not ready inside it is the machine, not the blend, so this
+    # blend fails open. The child is NOT killed for being slow. Killing it made
+    # every later blend pay a fresh cold start and the whole budget again, and
+    # on a machine whose start is longer than the budget no probe ever ran
+    # (field report 4fa10dd5, see _BLEND_PROBE_START_S).
+    if not child.ready:
+        while True:
+            now = time.monotonic()
+            left = child.started + _BLEND_PROBE_START_S - now
+            # The queue is read BEFORE anything is judged: a READY that arrived
+            # while no blend was asking (the user edits minutes after the first
+            # rebuild failed open) is sitting in it, and that child is warm, not
+            # stuck. Judging the start's age first killed exactly that child.
+            try:
+                rec = child.replies.get(timeout=max(0.0, min(_BLEND_PROBE_TICK, left)))
+            except queue.Empty:
+                if now - child.started > _BLEND_PROBE_START_MAX_S:
+                    print(f"[blend-probe] start not ready after {now - child.started:.0f}s; "
+                          f"stopping it", flush=True)
+                    _blend_probe_discard(kill=True)
+                    return None, True  # stuck: one fresh start, as for a child that died
+                if left <= 0:
+                    if not child.waited_out:
+                        child.waited_out = True
+                        print(f"[blend-probe] start not ready after {now - child.started:.1f}s; "
+                              f"blends build unprobed until it is", flush=True)
+                    return None, False
+                progress_tick(keep_index=True)  # see the liveness note below
+                continue
+            if rec is None:
+                _blend_probe_discard(kill=True)
+                return None, True
+            if rec.get("ready"):
+                child.ready = True
+                if child.waited_out:
+                    took = (child.ready_at or time.monotonic()) - child.started
+                    print(f"[blend-probe] ready {took:.1f}s after its start", flush=True)
+                break
+
     _BLEND_PROBE_SEQ += 1
     n = _BLEND_PROBE_SEQ
     line = json.dumps(dict(recipe, id=n)) + "\n"
     child.served += 1
 
-    # From a thread: a cold child imports build123d BEFORE it reads stdin and a
-    # BREP is routinely larger than a pipe buffer, so writing inline would block
-    # this thread for the whole of the start, which is most of what there is to
-    # tick through.
+    # From a thread: a BREP is routinely larger than a pipe buffer, so writing
+    # inline would block this thread while the child reads it, which is time
+    # there is to tick through.
     def _feed():
         try:
             child.proc.stdin.write(line)
@@ -11171,15 +11228,15 @@ def _blend_probe_exchange(child, recipe):
             pass  # the child died; EOF on its stdout is what decides
 
     threading.Thread(target=_feed, daemon=True).start()
-    # The budget restarts at READY, so the kernel always gets all of it: a 16 s
-    # cold start used to leave a slow machine 9 s of the 25. A start that is not
-    # ready inside its own budget is the machine, not the blend, so it fails open.
+    # The budget starts at READY (the recipe is only sent then), so the kernel
+    # always gets all of it: a 16 s cold start used to leave a slow machine 9 s
+    # of the 25.
     deadline = time.monotonic() + _BLEND_PROBE_TIMEOUT
     while True:
         left = deadline - time.monotonic()
         if left <= 0:
             _blend_probe_discard(kill=True)
-            return (False if child.ready else None), False  # False: the hang this exists for
+            return False, False  # the hang this exists for
         try:
             rec = child.replies.get(timeout=min(_BLEND_PROBE_TICK, left))
         except queue.Empty:
@@ -11193,13 +11250,10 @@ def _blend_probe_exchange(child, recipe):
             progress_tick(keep_index=True)
             continue
         if rec is None:
-            child.crashed = child.ready and _died_by_signal(child.proc)
+            child.crashed = _died_by_signal(child.proc)
             _blend_probe_discard(kill=True)
-            return None, not child.ready
-        if rec.get("ready") and not child.ready:
-            child.ready = True
-            deadline = time.monotonic() + _BLEND_PROBE_TIMEOUT
-        elif rec.get("id") == n and rec.get("need"):
+            return None, False
+        if rec.get("id") == n and rec.get("need"):
             return "need", False
         elif rec.get("id") == n and "blend" in rec:
             child.built = bool(rec["blend"])  # True built, False raised (_blend_probe_built)

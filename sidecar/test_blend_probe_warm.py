@@ -36,6 +36,11 @@ PY = sys.executable
 _READY = 'import sys, json, time; print(json.dumps({"ready": True}), flush=True)\n'
 SLEEPER = [PY, "-c", _READY + "time.sleep(60)  # blend_probe fake: ready, then never answers"]
 NEVER_READY = [PY, "-c", "import time; time.sleep(60)  # blend_probe fake: a start that never ends"]
+# A start slower than the budget that DOES finish, then answers every recipe:
+# the old Windows laptop of field report 4fa10dd5.
+SLOW_START = [PY, "-c", "import time; time.sleep(1.5)\n" + _READY + (
+    "for line in sys.stdin:  # blend_probe fake\n"
+    "    print('\\n' + json.dumps({'id': json.loads(line)['id'], 'blend': True}), flush=True)\n")]
 DIES_AT_START = [PY, "-c", "pass  # blend_probe fake: exits before it is ready"]
 DIES_ANSWERING = [PY, "-c", _READY + "sys.stdin.readline()  # blend_probe fake: dies on the recipe"]
 _SEGV = "import os, signal; os.kill(os.getpid(), signal.SIGSEGV)"
@@ -74,7 +79,8 @@ STALE = [PY, "-c", _READY + (
 
 _SAVED = {k: getattr(builder, k) for k in (
     "_BLEND_PROBE_CHILD_CMD", "_BLEND_PROBE_TIMEOUT", "_BLEND_PROBE_TICK",
-    "_BLEND_PROBE_IDLE_S", "_BLEND_PROBE_RECYCLE")}
+    "_BLEND_PROBE_IDLE_S", "_BLEND_PROBE_RECYCLE", "_BLEND_PROBE_START_S",
+    "_BLEND_PROBE_START_MAX_S")}
 
 
 def _reset():
@@ -145,6 +151,29 @@ def _build(f4_distance):
     with contextlib.redirect_stdout(out):
         _part, err, bodies = builder.rebuild_cached(_doc(f4_distance))
     return err, bodies, time.monotonic() - t, out.getvalue()
+
+
+class _AskClock:
+    """Seconds spent inside _blend_probe_ask, and how many asks."""
+
+    def __enter__(self):
+        self.total, self.n = 0.0, 0
+        self._ask = builder._blend_probe_ask
+
+        def timed(*a, **k):
+            t = time.monotonic()
+            try:
+                return self._ask(*a, **k)
+            finally:
+                self.total += time.monotonic() - t
+                self.n += 1
+
+        builder._blend_probe_ask = timed
+        return self
+
+    def __exit__(self, *_exc):
+        builder._blend_probe_ask = self._ask
+        return False
 
 
 def _probe_entry():
@@ -315,19 +344,115 @@ def test_a_probe_left_broken_by_a_failed_blend_does_not_blame_the_next():
 
 
 def test_a_start_that_never_finishes_fails_open():
-    """A machine too slow to import inside the budget is not a hang in the blend."""
+    """A machine too slow to import inside the budget is not a hang in the blend.
+    The start is not killed for being slow, and the budget is spent once per
+    start, not once per blend; only a start past _BLEND_PROBE_START_MAX_S is
+    taken for stuck, killed, and replaced by one fresh start."""
     _reset()
     try:
         builder._BLEND_PROBE_CHILD_CMD = NEVER_READY
-        builder._BLEND_PROBE_TIMEOUT, builder._BLEND_PROBE_TICK = 1.0, 0.1
-        with _Spawns() as spawns:
+        builder._BLEND_PROBE_START_S, builder._BLEND_PROBE_TICK = 1.0, 0.1
+        with _Spawns() as spawns, _AskClock() as clock:
             err, _b, _s, _l = _build(0.10)
-        assert not err, f"a slow start refused a valid chamfer: {err}"
-        assert spawns.n == 1 and spawns.procs[0].poll() is not None, "the stuck start was left running"
-        assert builder._BLEND_PROBE_CHILD is None and not builder._BLEND_PROBE_CACHE
+            assert not err, f"a slow start refused a valid chamfer: {err}"
+            assert spawns.n == 1 and spawns.procs[0].poll() is None, "a slow start was killed"
+            assert builder._BLEND_PROBE_CHILD is not None and not builder._BLEND_PROBE_CACHE
+            assert clock.total >= 0.9, f"the first blend did not give the start its budget ({clock.total:.2f}s)"
+            err, _b, _s, _l = _build(0.11)
+            assert not err, err
+            assert spawns.n == 1, f"{spawns.n} starts: a second blend restarted a start in progress"
+            assert clock.total < 1.5, \
+                f"the second blend waited the start budget again ({clock.total:.2f}s of asking in all)"
+
+            builder._BLEND_PROBE_START_MAX_S = 0.0  # now it has been starting for too long
+            err, _b, _s, _l = _build(0.12)
+            assert not err, err
+            assert spawns.procs[0].poll() is not None, "a stuck start was left running"
+            assert spawns.n == 2, f"{spawns.n} starts: expected exactly one fresh start for a stuck one"
     finally:
         _reset()
-    print(f"{PASS} a start past the deadline is killed and fails open")
+    print(f"{PASS} a start past its budget fails open once, is kept, and is replaced only when stuck")
+
+
+def test_a_slow_start_costs_one_budget_and_the_next_build_is_probed():
+    """Field report 4fa10dd5 (0.1.277, Windows): a thread then four blends took
+    117.7 s to rebuild. Every blend gave a cold child the whole budget, killed
+    it, and the next blend started another, so no probe ever answered and each
+    rebuild paid the budget once per blend. RED before: two blends in one build
+    started two interpreters and waited twice; the build after started a third."""
+    _reset()
+    try:
+        builder._BLEND_PROBE_CHILD_CMD = SLOW_START  # READY after 1.5 s
+        builder._BLEND_PROBE_START_S = builder._BLEND_PROBE_TIMEOUT = 0.5
+        builder._BLEND_PROBE_TICK = 0.05
+        two = _doc(0.10)
+        two["features"].append({"id": "f5", "type": "chamfer", "edges": _sel((0, -15, -9)),
+                                "distance": 0.2})
+        with _Spawns() as spawns, _AskClock() as clock:
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                _part, err, _bodies = builder.rebuild_cached(two)
+            assert not err, f"a slow start refused a valid chamfer: {err}"
+            assert clock.n == 2, f"{clock.n} probes: the document no longer probes both blends"
+            assert spawns.n == 1, f"{spawns.n} interpreters started for two blends in one build"
+            assert clock.total < 0.9, f"two blends waited {clock.total:.2f}s on one start of budget 0.5s"
+            assert "[blend-probe] start not ready" in log.getvalue(), "the slow start left no trace in the log"
+
+            child = builder._BLEND_PROBE_CHILD
+            t = time.monotonic()
+            while time.monotonic() - t < 10 and child.replies.empty():
+                time.sleep(0.05)  # the start finishes in the background
+            two["features"][-1]["distance"] = 0.25  # the next edit
+            builder._CACHE = {"feature_sigs": [], "snaps": [], "global_sig": None}
+            _part, err, _bodies = builder.rebuild_cached(two)
+            assert not err, err
+            assert spawns.n == 1, f"{spawns.n} interpreters: the warm child was not the one asked"
+            assert any(e[0] is not None for e in builder._BLEND_PROBE_CACHE.values()), \
+                "the next build's blends were still not probed"
+    finally:
+        _reset()
+    print(f"{PASS} a start slower than the budget costs the budget once, and the next build is probed")
+
+
+def test_a_start_that_finished_while_nobody_asked_is_warm_not_stuck():
+    """The field case after the fix: the first rebuild's blends fail open, the
+    child says READY a little later, and the user's next edit comes minutes
+    after that, past _BLEND_PROBE_START_MAX_S since the spawn. READY is sitting
+    unread in the queue; the child is warm and must be used, not killed as a
+    stuck start (review of 4fa10dd5: the age was judged before the queue was
+    read). The log line must report when READY arrived, not when it was read."""
+    _reset()
+    try:
+        builder._BLEND_PROBE_CHILD_CMD = SLOW_START  # READY after 1.5 s
+        builder._BLEND_PROBE_START_S = builder._BLEND_PROBE_TIMEOUT = 0.5
+        builder._BLEND_PROBE_TICK = 0.05
+        builder._BLEND_PROBE_START_MAX_S = 3.0  # stands in for 180 s
+        with _Spawns() as spawns:
+            err, _b, _s, _l = _build(0.10)
+            assert not err, err
+            assert spawns.n == 1 and not builder._BLEND_PROBE_CACHE
+            child = builder._BLEND_PROBE_CHILD
+            t = time.monotonic()
+            while time.monotonic() - t < 10 and child.replies.empty():
+                time.sleep(0.05)
+            assert not child.replies.empty(), "the slow start never said READY"
+            time.sleep(max(0.0, child.started + 3.5 - time.monotonic()))  # past START_MAX
+            assert spawns.procs[0].poll() is None, "the idle child died on its own"
+
+            err, _b, _s, log = _build(0.11)
+            assert not err, err
+            lines = [ln for ln in log.splitlines() if "[blend-probe]" in ln]
+            assert spawns.n == 1, f"{spawns.n} starts: a warm child was killed as stuck ({lines})"
+            assert spawns.procs[0].poll() is None, f"a warm child was stopped ({lines})"
+            assert any(e[0] is not None for e in builder._BLEND_PROBE_CACHE.values()), \
+                f"the blend after a finished start was not probed ({lines})"
+            ready = [ln for ln in lines if "] ready " in ln]
+            assert ready, f"no ready line in the log: {lines}"
+            took = float(ready[0].split("] ready ")[1].split("s")[0])
+            assert 1.0 <= took < 3.0, \
+                f"the ready line says {took}s; READY arrived about 1.5 s after the start ({ready[0]})"
+    finally:
+        _reset()
+    print(f"{PASS} a start that finished while nobody asked is used, and its log line times the start")
 
 
 def test_chatter_on_the_childs_stdout_is_not_an_answer():
@@ -577,6 +702,8 @@ if __name__ == "__main__":
     test_one_crash_then_an_answer_builds()
     test_a_probe_left_broken_by_a_failed_blend_does_not_blame_the_next()
     test_a_start_that_never_finishes_fails_open()
+    test_a_slow_start_costs_one_budget_and_the_next_build_is_probed()
+    test_a_start_that_finished_while_nobody_asked_is_warm_not_stuck()
     test_chatter_on_the_childs_stdout_is_not_an_answer()
     test_a_stale_reply_never_answers_a_later_recipe()
     test_an_idle_child_exits_and_the_next_probe_starts_another()
