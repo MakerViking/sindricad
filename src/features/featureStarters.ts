@@ -1036,10 +1036,14 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     // the document. Same pre-selection the Fillet/Chamfer hint advertises, so
     // there is nothing new to learn — and it is the only route to a path that
     // does not lie in a plane, which is what was asked for.
+    // Edges of a body mean a rib or a groove on that body: Join by default
+    // (joinTouchingOnly keeps it to what it touches), New only for edges that
+    // belong to no body.
     const pathEdges = viewport.selectedEdgeSelectors();
     if (pathEdges.length) {
+      const operation = pathEdges.every((s) => s.body) ? "join" : "new";
       store.addFeature({
-        id: store.nextId(), type: "sweep", profile: wr.sketchId, pathEdges, operation: "new", joinTouchingOnly: true,
+        id: store.nextId(), type: "sweep", profile: wr.sketchId, pathEdges, operation, joinTouchingOnly: true,
       } as Feature);
       viewport.clearSelection(); // consumed — leaving it lit would re-apply on the next run
       return;
@@ -1049,7 +1053,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     const label = (id: string) => t("feature.starters.sweep.sketchLabel", { n: all.findIndex((f) => f.id === id) + 1 });
     const edgesOnScreen = viewport.visibleEdgeLines().length > 0;
     const pickEdges = () => {
-      edgeFeature.start("sweep", created, { type: "sweep", profile: wr.sketchId, operation: "new", joinTouchingOnly: true });
+      edgeFeature.start("sweep", created, { type: "sweep", profile: wr.sketchId, operation: "join", joinTouchingOnly: true });
       clearSelectionForCreate();
     };
     if (candidates.length === 0) {

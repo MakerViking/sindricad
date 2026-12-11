@@ -32,6 +32,7 @@ import { snap } from "../ui/units";
 import { axisDragDistance } from "./manipulator";
 import { HANDLE_IDLE, HANDLE_HOT } from "../viewport/colors3d";
 import { t } from "../i18n";
+import { choose } from "../ui/choice";
 
 type Phase = "pick" | "drag";
 type Kind = "fillet" | "chamfer" | "sweep";
@@ -72,6 +73,7 @@ export class EdgeFeatureTool {
   private value = 2; // radius / distance in mm
   private commitToken = 0; // bumped per commit; a stale reply is dropped
   private committing = false; // a commit is waiting for its by:"match" references
+  private choosingOp = false; // a sweep's Join/Cut/New question is open
   private previewId = ""; // id shared by the live preview and the committed feature
 
   // --- membership (create AND edit): every selected edge is a ghost line —
@@ -545,7 +547,7 @@ export class EdgeFeatureTool {
   }
 
   private onMove(e: PointerEvent) {
-    if (this.committing) return; // the confirmed inputs are frozen while the references are read
+    if (this.committing || this.choosingOp) return; // the confirmed inputs are frozen while the references are read
     if (this.phase === "pick") {
       const hit = this.pickInput(e.clientX, e.clientY);
       this.hoverInput(hit?.edge ?? null);
@@ -580,7 +582,7 @@ export class EdgeFeatureTool {
   }
 
   private onDown(e: PointerEvent) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || this.choosingOp) return;
     if (this.committing) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -643,7 +645,7 @@ export class EdgeFeatureTool {
   }
 
   private onUp(e: PointerEvent) {
-    if (e.button !== 0 || this.phase !== "drag" || this.committing) return;
+    if (e.button !== 0 || this.phase !== "drag" || this.committing || this.choosingOp) return;
     if (this.grabbing) {
       this.grabbing = false;
       this.viewport.domElement.style.cursor = this.hovering ? "grab" : "default";
@@ -656,6 +658,7 @@ export class EdgeFeatureTool {
   }
 
   private onKey(e: KeyboardEvent) {
+    if (this.choosingOp) return; // the question owns Enter and Esc
     if (e.key === "Escape") this.cancel();
     // A sweep path has no value box to take the Enter, so the tool does. With
     // nothing picked yet it only says so: Esc is the way out.
@@ -823,11 +826,12 @@ export class EdgeFeatureTool {
       : { id: this.previewId, type: "chamfer", edges, distance: v };
   }
 
-  private commit() {
+  /** `opConfirmed`: a sweep's Join/Cut/New has been answered (askSweepOperation). */
+  private commit(opConfirmed = false) {
     if (this.phase !== "drag") return this.cancel();
     // a second confirm while the references are being read must not re-read the
     // box: the feature is the inputs the user confirmed the first time
-    if (this.committing) return;
+    if (this.committing || this.choosingOp) return;
     if (this.kind !== "sweep") {
       const v = this.dim.getValue(this.field.name);
       if (v != null) this.value = v;
@@ -837,6 +841,7 @@ export class EdgeFeatureTool {
       this.prompt(t("feature.edge.noEdges"));
       return; // deleting is an explicit timeline action, not an implicit empty commit
     }
+    if (this.kind === "sweep" && !opConfirmed) return this.askSweepOperation();
     // Store the edges as by:"match" fingerprints authored by the sidecar off
     // the model as it is now, not as the raw click points: a point re-binds to
     // a different edge in silence after an upstream edit. The point stays the
@@ -859,6 +864,33 @@ export class EdgeFeatureTool {
       if (!this.committing || token !== this.commitToken) return; // cancelled while reading
       this.committing = false;
       this.finishCommit(this.buildFeature(authored, confirmed));
+    });
+  }
+
+  /** Join, Cut or New Body for a sweep along edges, asked the way the helix
+   *  sweep asks it, with the operation the sweep has now first, so Enter keeps
+   *  it: Join for a new sweep (a rib on the part the edges belong to), the
+   *  saved one when re-opened, which is also how an existing sweep is switched.
+   *  Answering commits; closing the question goes back to picking edges. */
+  private askSweepOperation() {
+    const base = this.sweepBase;
+    if (!base) return;
+    const ops = [
+      { value: "join" as const, label: t("feature.op.join"), hint: t("feature.starters.solidOp.joinHint") },
+      { value: "cut" as const, label: t("feature.op.cut"), hint: t("feature.starters.solidOp.cutHint") },
+      { value: "new" as const, label: t("feature.op.newBody"), hint: t("feature.starters.solidOp.newHint") },
+    ];
+    ops.sort((a, b) => (a.value === base.operation ? -1 : b.value === base.operation ? 1 : 0));
+    this.choosingOp = true;
+    void choose(t("feature.edge.sweepOpTitle"), ops).then((op) => {
+      this.choosingOp = false;
+      if (!this.active || !this.sweepBase) return; // the tool ended meanwhile
+      if (!op) {
+        this.prompt(this.basePrompt);
+        return;
+      }
+      this.sweepBase = { ...this.sweepBase, operation: op };
+      this.commit(true);
     });
   }
 
@@ -907,6 +939,7 @@ export class EdgeFeatureTool {
     this.viewport.suspendPicking = false;
     this.active = false;
     this.committing = false;
+    this.choosingOp = false;
     this.grabbing = false;
     this.hovering = false;
     setPrompt(null);

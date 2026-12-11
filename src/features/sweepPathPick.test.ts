@@ -225,12 +225,16 @@ function toolHarness(opts: { features?: Partial<Feature>[]; query?: boolean } = 
   return { tool, rim, press, key, ghosts, previews, added, replaced, settleRollback };
 }
 
-const BASE = { type: "sweep" as const, profile: "prof", operation: "new" as const, joinTouchingOnly: true as const };
+// what the Sweep button hands the picker for edges of a body (featureStarters)
+const BASE = { type: "sweep" as const, profile: "prof", operation: "join" as const, joinTouchingOnly: true as const };
+const OP_ORDER = (o: { value: string }[]) => o.map((x) => x.value);
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
 describe("Sweep path picker (the Fillet edge picker, sweep kind)", () => {
   beforeEach(() => {
     prompts.length = 0;
+    asked.length = 0;
+    answer = (_t, o) => o[0]?.value ?? null;
   });
 
   it("one click on the rim previews a sweep along all 8 rim edges, and Enter commits it", async () => {
@@ -240,19 +244,48 @@ describe("Sweep path picker (the Fillet edge picker, sweep kind)", () => {
     h.press("s1");
     expect(h.ghosts().length).toBe(8);
     const preview = h.previews.at(-1) as Extract<Feature, { type: "sweep" }>;
-    expect(preview).toMatchObject({ id: "sw1", type: "sweep", profile: "prof", operation: "new" });
+    expect(preview, "a rib on the body previews joined").toMatchObject({ id: "sw1", type: "sweep", profile: "prof", operation: "join" });
     expect(preview.pathEdges?.length).toBe(8);
     expect(preview.pathEdges!.every((s) => s.kind === "edge" && s.by === "nearest" && s.body === "b1")).toBe(true);
     expect(prompts.at(-1)).toBe(t("feature.edge.members.creating.sweep", { count: 8 }));
     h.key("Enter");
     await flush();
+    expect(asked.map((a) => a.title)).toEqual([t("feature.edge.sweepOpTitle")]);
+    expect(OP_ORDER(asked[0]!.options), "Join first, so Enter joins the rib to the part").toEqual(["join", "cut", "new"]);
     expect(h.added.length).toBe(1);
     const sw = h.added[0] as Extract<Feature, { type: "sweep" }>;
-    expect(sw).toMatchObject({ ...BASE, id: "sw1" });
+    expect(sw).toMatchObject({ ...BASE, id: "sw1", operation: "join", joinTouchingOnly: true });
     expect(sw.pathEdges!.length).toBe(8);
     expect(sw.pathEdges!.every((s) => s.by === "match"), "a click must be stored as an edge reference, never a point").toBe(true);
     expect("path" in sw, "an edge path names no sketch").toBe(false);
     expect(h.tool.active).toBe(false);
+  });
+
+  it("the operation answered is the one saved: Cut", async () => {
+    const h = toolHarness();
+    h.tool.start("sweep", () => {}, BASE);
+    h.press("s1");
+    answer = () => "cut";
+    h.key("Enter");
+    await flush();
+    expect(h.added.length).toBe(1);
+    expect(h.added[0]).toMatchObject({ type: "sweep", operation: "cut" });
+  });
+
+  it("closing the operation question goes back to picking, with the edges kept", async () => {
+    const h = toolHarness();
+    h.tool.start("sweep", () => {}, BASE);
+    h.press("s1");
+    answer = () => null;
+    h.key("Enter");
+    await flush();
+    expect(h.added.length).toBe(0);
+    expect(h.tool.active).toBe(true);
+    expect(h.ghosts().length).toBe(8);
+    answer = (_t, o) => o[0]?.value ?? null;
+    h.key("Enter");
+    await flush();
+    expect(h.added[0]).toMatchObject({ type: "sweep", operation: "join" });
   });
 
   it("Shift-click takes just the clicked edge, not its run", () => {
@@ -288,7 +321,7 @@ describe("Sweep path picker (the Fillet edge picker, sweep kind)", () => {
     expect(h.added.length).toBe(0);
   });
 
-  it("re-opens a sweep along edges with its path picked, and replaces it in place", () => {
+  it("re-opens a sweep along edges with its path picked, and replaces it in place", async () => {
     const rim = saddleRim();
     const pathEdges = rim.slice(0, 3).map((e) => edgeSelectorFrom(e)!) as Selector[];
     const saved = { id: "sw7", ...BASE, operation: "join" as const, pathEdges };
@@ -299,10 +332,29 @@ describe("Sweep path picker (the Fillet edge picker, sweep kind)", () => {
     expect(prompts.at(-1)).toBe(t("feature.edge.editPrompt.sweep"));
     h.press("s2", true); // one more edge, on its own
     h.key("Enter");
+    await flush();
     expect(h.replaced.length).toBe(1);
     expect(h.replaced[0]!.id).toBe("sw7");
     expect(h.replaced[0]!.f).toMatchObject({ id: "sw7", type: "sweep", profile: "prof", operation: "join" });
     expect((h.replaced[0]!.f as { pathEdges: Selector[] }).pathEdges.length).toBe(4);
+  });
+
+  it("re-opening an older New Body sweep offers New first, and switches it to Join in place", async () => {
+    const rim = saddleRim();
+    const pathEdges = rim.map((e) => edgeSelectorFrom(e)!) as Selector[];
+    const saved = { id: "sw8", ...BASE, operation: "new" as const, pathEdges };
+    const h = toolHarness({ features: [saved] });
+    expect(h.tool.startEdit("sw8", () => {})).toBe(true);
+    h.settleRollback();
+    answer = (_t, o) => {
+      expect(OP_ORDER(o), "the saved operation comes first, so Enter keeps it").toEqual(["new", "join", "cut"]);
+      return "join";
+    };
+    h.key("Enter");
+    await flush();
+    expect(h.replaced.length).toBe(1);
+    expect(h.replaced[0]!.f).toMatchObject({ id: "sw8", operation: "join", joinTouchingOnly: true });
+    expect((h.replaced[0]!.f as { pathEdges: Selector[] }).pathEdges.length).toBe(8);
   });
 
   it("leaves a sketch-path or helix sweep to the inspector", () => {
@@ -363,7 +415,7 @@ describe("the Sweep button offers body edges for the path", () => {
     expect(s.added).toEqual([]);
     expect(s.started.length).toBe(1);
     expect(s.started[0]![0]).toBe("sweep");
-    expect(s.started[0]![2]).toEqual({ type: "sweep", profile: "prof", operation: "new", joinTouchingOnly: true });
+    expect(s.started[0]![2], "edges of a body default to Join").toEqual({ type: "sweep", profile: "prof", operation: "join", joinTouchingOnly: true });
   });
 
   it("choosing the sketch builds the same sketch-path sweep as before", async () => {
@@ -388,7 +440,14 @@ describe("the Sweep button offers body edges for the path", () => {
     await s.starters.startSweep();
     expect(asked).toEqual([]);
     expect(s.started).toEqual([]);
-    expect(s.added).toEqual([{ id: "f9", type: "sweep", profile: "prof", pathEdges: pre, operation: "new", joinTouchingOnly: true }]);
+    expect(s.added, "pre-selected edges of a body join too").toEqual([{ id: "f9", type: "sweep", profile: "prof", pathEdges: pre, operation: "join", joinTouchingOnly: true }]);
+  });
+
+  it("pre-selected edges that belong to no body stay a New Body", async () => {
+    const pre = [{ kind: "edge", by: "nearest", point: [0, 0, 5] }] as Selector[];
+    const s = starter({ sketches: ["prof", "path"], edges: true, preselected: pre });
+    await s.starters.startSweep();
+    expect(s.added[0]).toMatchObject({ type: "sweep", operation: "new" });
   });
 
   it("with no body edges on screen nothing changes: one sketch is used, none refuses", async () => {

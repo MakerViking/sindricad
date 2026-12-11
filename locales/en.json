@@ -569,6 +569,7 @@
         "fillet": "⚠ fillet failed: {text}",
         "sweep": "⚠ sweep failed: {text}"
       },
+      "sweepOpTitle": "Sweep operation",
       "waitForBuild": "Rebuilding the model · select an edge once it has finished · Esc to cancel"
     },
     "extrude": {
