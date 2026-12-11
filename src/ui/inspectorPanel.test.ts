@@ -916,3 +916,119 @@ describe("inspector: why the selected feature failed", () => {
     expect(shown(failure(root))).toBeNull();
   });
 });
+
+// Doug (2026-12-11): a Circular Pattern lands in the Inspector with its count
+// at 4, and he had to highlight the 4 before he could type; Tab then went
+// nowhere instead of to the angle. In every tool panel the text is selected so
+// typing replaces it, and Tab moves on. The commit draws the whole panel again,
+// so the browser's own Tab lost the field it was moving to.
+describe("inspector: typing replaces a value and Tab moves to the next field", () => {
+  const pattern = () => ({ id: "f2", type: "patternCircular", count: 4, angle: 360, axis: "Z" }) as unknown as Feature;
+
+  // The caret is wherever focus() last went, as the panel reads it back through
+  // document.activeElement to keep it across a redraw. Scoped to this block:
+  // other suites set or delete activeElement themselves.
+  beforeEach(() => {
+    Object.defineProperty(document, "activeElement", { get: () => fakeFocus.el, configurable: true });
+  });
+  afterEach(() => {
+    delete (document as unknown as { activeElement?: unknown }).activeElement;
+  });
+
+  /** What the browser hands a keydown listener for Tab. */
+  function tab(shift = false) {
+    return { key: "Tab", shiftKey: shift, ctrlKey: false, altKey: false, metaKey: false, defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; } };
+  }
+
+  /** A store whose writes land in the feature, so a redraw shows them. */
+  function mountLive(f: Feature) {
+    const root = new FakeEl("div");
+    const { store, writes } = makeStore([f]);
+    // Like the real store: a write tells the panel at once, so the panel's
+    // change listener draws it again INSIDE the commit's own draw. That nesting
+    // is what lost the caret in the real app.
+    let notify = () => {};
+    const s = store as unknown as { onDocChange: (fn: () => void) => () => void; setTargetValue: (t: { field: string }, v: number) => void };
+    s.onDocChange = (fn) => ((notify = fn), () => {});
+    s.setTargetValue = (t, v) => {
+      writes.push(`field ${t.field}=${v}`);
+      (f as unknown as Record<string, number>)[t.field] = v;
+      notify();
+    };
+    const inspector = new Inspector(root as unknown as HTMLElement, store);
+    return { root, inspector, writes };
+  }
+
+  const isAllSelected = (el: FakeEl) => el.selectionStart === 0 && el.selectionEnd === el.value.length && el.value.length > 0;
+
+  it("opens a new pattern with its count selected, so typing replaces the 4", () => {
+    const { root, inspector } = mountLive(pattern());
+    inspector.select("f2");
+    inspector.focusEditor();
+    const [count] = rows(root).slice(1);
+    expect(fakeFocus.el).toBe(count!.input);
+    expect(count!.input.value).toBe("4");
+    expect(isAllSelected(fakeFocus.el!), "the 4 is not selected: typing would append to it").toBe(true);
+  });
+
+  it("Tab after typing a count commits it and puts the caret in the angle, selected", () => {
+    const { root, inspector, writes } = mountLive(pattern());
+    inspector.select("f2");
+    inspector.focusEditor();
+    const count = fakeFocus.el!;
+    count.value = "8";
+    count.dispatch("input");
+    const ev = tab();
+    count.dispatch("keydown", ev);
+
+    expect(writes).toEqual(["field count=8"]);
+    expect(ev.defaultPrevented).toBe(true);
+    // The panel was drawn again: the caret is in the NEW angle field, on screen.
+    const [newCount, angle] = rows(root).slice(1);
+    expect(newCount!.input.value).toBe("8");
+    expect(fakeFocus.el, "Tab left the caret nowhere").toBe(angle!.input);
+    expect(angle!.input.value).toBe("360");
+    expect(isAllSelected(angle!.input), "the 360 is not selected").toBe(true);
+  });
+
+  it("Tab without an edit moves on and writes nothing", () => {
+    const { root, inspector, writes } = mountLive(pattern());
+    inspector.select("f2");
+    inspector.focusEditor();
+    fakeFocus.el!.dispatch("keydown", tab());
+    expect(writes).toEqual([]);
+    expect(fakeFocus.el).toBe(rows(root).slice(1)[1]!.input);
+  });
+
+  it("Shift+Tab goes back to the previous field", () => {
+    const { root, inspector } = mountLive(pattern());
+    inspector.select("f2");
+    const [count, angle] = rows(root).slice(1);
+    angle!.input.dispatch("keydown", tab(true));
+    expect(fakeFocus.el).toBe(count!.input);
+  });
+
+  it("a refused value keeps the caret where it is, as Enter does", () => {
+    const { root, inspector, writes } = mountLive(pattern());
+    // an expression naming no parameter: the store refuses it with a reason
+    (inspector as unknown as { store: { setTargetExpr: () => string } }).store.setTargetExpr = () => "Unknown parameter abc";
+    inspector.select("f2");
+    const [count] = rows(root).slice(1);
+    fakeFocus.el = count!.input;
+    count!.input.value = "abc";
+    count!.input.dispatch("keydown", tab());
+    expect(writes).toEqual([]);
+    expect(count!.input.classList.contains("input-error")).toBe(true);
+    expect(fakeFocus.el).toBe(count!.input);
+  });
+
+  it("Tab past the last field leaves the panel the normal way", () => {
+    const { root, inspector } = mountLive(pattern());
+    inspector.select("f2");
+    const all = rows(root);
+    const ev = tab();
+    all[all.length - 1]!.input.dispatch("keydown", ev);
+    expect(ev.defaultPrevented).toBe(false);
+  });
+});

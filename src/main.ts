@@ -1041,6 +1041,7 @@ const starters = createFeatureStarters({
   setStatus,
   selectFeature,
   refreshInspector: () => inspector.refresh(),
+  focusInspector: () => inspector.focusEditor(),
   noteCommitted,
   isSketchConsumed,
   getSelectedFeature: () => selectedFeature,

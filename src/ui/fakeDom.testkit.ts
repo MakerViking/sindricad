@@ -98,6 +98,13 @@ export class FakeEl {
   dispatch(type: string, ev?: unknown) {
     for (const fn of this.handlers[type] ?? []) fn(ev);
   }
+  /** EventTarget.dispatchEvent: runs this element's own handlers (no capture
+   *  or bubbling here). A component that commits a field from code, the way the
+   *  browser does on blur, dispatches a "change" this way. */
+  dispatchEvent(ev: { type: string }): boolean {
+    this.dispatch(ev.type, ev);
+    return true;
+  }
   querySelector(sel: string): FakeEl | null {
     for (const c of this.children) {
       if (c.tagName === sel) return c;

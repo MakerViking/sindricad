@@ -97,6 +97,11 @@ export interface FeatureStartersDeps {
   /** Draw the inspector again without changing what it shows: a tool stopped,
    *  so it is no longer read-only (Inspector.lockReason). */
   refreshInspector: () => void;
+  /** Put the caret in the selected feature's first Inspector field, its text
+   *  selected so typing replaces it. For a feature that is made with defaults
+   *  and then edited in the Inspector (a body pattern): Doug had to highlight
+   *  the 4 before he could type his own count. */
+  focusInspector?: () => void;
   noteCommitted: (id: string | null) => void;
   isSketchConsumed: (id: string) => boolean;
   getSelectedFeature: () => string | null;
@@ -132,6 +137,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     setStatus,
     selectFeature,
     refreshInspector,
+    focusInspector,
     noteCommitted,
     getSelectedFeature,
     setPlanePick,
@@ -1393,6 +1399,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       store.addFeature({ id, type: "patternCircular", count: 4, angle: 360, axis: "Z" } as Feature);
     }
     selectFeature(id); // land in the inspector, where the counts and spacing are
+    focusInspector?.(); // ...with the first count selected, so typing replaces it
   }
 
   function startExtrude() {

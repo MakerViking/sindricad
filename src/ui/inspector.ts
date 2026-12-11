@@ -192,10 +192,126 @@ export class Inspector {
     const box = this.featureBox;
     if (!box) return;
     box.scrollIntoView({ block: "nearest" });
-    box.querySelector<HTMLInputElement>("input")?.focus();
+    const input = box.querySelector<HTMLInputElement>("input");
+    input?.focus();
+    input?.select(); // typing replaces the default, as in every tool panel
   }
 
+  /** The caret into the selected feature's first field, text selected: for a
+   *  feature just made with defaults that the user edits here (a body
+   *  pattern's count). */
+  focusEditor() {
+    this.focusFeatureEditor();
+  }
+
+  /** The panel's text fields in tab order, as last drawn (wireFields). */
+  private fields: HTMLInputElement[] = [];
+  /** The feature the panel was last drawn for: a redraw for the SAME feature
+   *  keeps the caret in the field it was in, one for another feature does not. */
+  private drawnFor: string | null = null;
+  /** Where the caret goes once the panel is drawn again (see onFieldTab). */
+  private pendingFocus: { label: string; index: number } | null = null;
+
+  /** Draw the panel, and keep the caret where the user is typing. Every
+   *  commit draws the whole panel again, which takes away the field the caret
+   *  was in or on its way to: Tab out of a pattern's count committed it and
+   *  left the caret nowhere, so Tab never reached the angle (Doug). */
   private render() {
+    // Never one draw inside another. A commit draws the panel, and the store's
+    // change notice asks for a draw too, while the first is still placing the
+    // caret: the inner draw cleared the panel under the outer one, and the
+    // caret ended up on the page instead of the next field. A draw asked for
+    // during a draw runs once, right after it.
+    if (this.drawing) {
+      this.drawAgain = true;
+      return;
+    }
+    this.drawing = true;
+    try {
+      for (let pass = 0; pass < 3; pass++) {
+        this.drawAgain = false;
+        if (!this.pendingFocus && this.drawnFor === this.selectedId) {
+          const active = (document as { activeElement?: unknown }).activeElement;
+          const i = this.fields.indexOf(active as HTMLInputElement);
+          const was = this.fields[i];
+          if (was) this.pendingFocus = { label: fieldLabel(was), index: i };
+        }
+        this.drawnFor = this.selectedId;
+        this.renderPanel();
+        this.wireFields();
+        if (!this.drawAgain) break;
+      }
+    } finally {
+      this.drawing = false;
+    }
+  }
+  private drawing = false;
+  private drawAgain = false;
+
+  /** Make every text field in the panel behave like a tool panel's: focus
+   *  selects its text so typing replaces it, and Tab commits it and moves on
+   *  to the next field, even though the commit draws the panel again. */
+  private wireFields() {
+    this.fields = textInputs(this.el as unknown as DomLike);
+    for (const input of this.fields) {
+      input.dataset.initial = input.value;
+      input.addEventListener("focus", () => input.select());
+      // A click that focuses the field must not drop the selection again on
+      // its mouseup; a click inside a field that already has the caret places
+      // the caret as usual.
+      let focusing = false;
+      input.addEventListener("mousedown", () => {
+        focusing = (document as { activeElement?: unknown }).activeElement !== input;
+      });
+      input.addEventListener("mouseup", (e) => {
+        if (focusing) e.preventDefault();
+        focusing = false;
+      });
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) this.onFieldTab(e, input);
+      });
+      // Tab commits from code (onFieldTab); the browser still owes the field a
+      // "change" of its own when it loses focus with the same text, and that one
+      // must not write the value a second time.
+      input.addEventListener("change", (e) => {
+        if (input.dataset.committed !== undefined && input.dataset.committed === input.value) e.stopImmediatePropagation?.();
+      }, true);
+    }
+    const want = this.pendingFocus;
+    this.pendingFocus = null;
+    if (!want) return;
+    const hit = this.fields.find((f) => fieldLabel(f) === want.label) ?? this.fields[want.index];
+    if (hit && !hit.disabled) {
+      hit.focus();
+      hit.select();
+    }
+  }
+
+  /** Tab in a field: commit it if it was edited, then put the caret in the
+   *  next field (Shift+Tab: the previous one) with its text selected. The
+   *  browser's own Tab cannot do this, because the commit draws the panel
+   *  again and the field it was moving to is gone. A refused value keeps the
+   *  caret where it is, red, as Enter does. Past the last field, Tab leaves
+   *  the panel the normal way. */
+  private onFieldTab(e: KeyboardEvent, input: HTMLInputElement) {
+    const order = this.fields.filter((f) => !f.disabled);
+    const i = order.indexOf(input);
+    const next = i < 0 ? undefined : order[i + (e.shiftKey ? -1 : 1)];
+    if (!next) return;
+    e.preventDefault();
+    this.pendingFocus = { label: fieldLabel(next), index: this.fields.indexOf(next) };
+    if (input.value !== input.dataset.initial) {
+      input.dispatchEvent(new Event("change"));
+      input.dataset.committed = input.value;
+    }
+    if (!this.pendingFocus) return; // the commit drew the panel and placed the caret
+    this.pendingFocus = null;
+    if (input.classList.contains("input-error")) return;
+    next.focus();
+    next.select();
+  }
+
+  private renderPanel() {
     const doc = this.store.document;
     const unit = getUnit();
     this.el.innerHTML = "";
@@ -778,3 +894,33 @@ function targetRow(value: string, onClear: () => void, locked: boolean, keys: Ta
   row.append(lab, cell);
   return row;
 }
+
+/** The little of the DOM textInputs walks: the real thing and the test stub both have it. */
+interface DomLike {
+  tagName: string;
+  type?: string;
+  children: ArrayLike<DomLike>;
+}
+
+/** Every text <input> under `root`, in document order (= tab order here). */
+function textInputs(root: DomLike): HTMLInputElement[] {
+  const out: HTMLInputElement[] = [];
+  const walk = (el: DomLike) => {
+    for (const c of Array.from(el.children)) {
+      if (c.tagName.toLowerCase() === "input" && c.type === "text") out.push(c as unknown as HTMLInputElement);
+      else walk(c);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+/** The label of the row a field sits in: what finds "the same field" again
+ *  after the panel is drawn anew (an index alone shifts when a row appears). */
+function fieldLabel(input: HTMLInputElement): string {
+  const row = input.parentNode as unknown as DomLike | null;
+  if (!row) return "";
+  const label = Array.from(row.children).find((c) => c.tagName.toLowerCase() === "label") as { textContent?: string } | undefined;
+  return label?.textContent ?? "";
+}
+
