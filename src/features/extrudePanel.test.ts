@@ -270,6 +270,17 @@ describe("creating an extrude from the panel", () => {
     expect(h.added[0]).toMatchObject({ distance: 4 });
   });
 
+  it("a depth it cannot read does not stop an extrude up to a target, which does not use the depth", () => {
+    const h = harness();
+    h.create();
+    expect(h.typeDepth("wal*2").classList.contains("invalid")).toBe(true);
+    h.internals.onKey(h.keyAt("t"));
+    h.click(); // the plane under the cursor is the target
+    h.ok();
+    expect(h.added).toHaveLength(1);
+    expect(h.added[0]).toMatchObject({ upToPlane: "d1" });
+  });
+
   it("OK with a distance of 0 says why nothing happens", () => {
     const h = harness();
     h.create();

@@ -34,7 +34,7 @@ import { distToSeg, paramOnSeg } from "../sketch/geom2d";
 import type { SketchPlane } from "../sketch/plane";
 import type { ResolvedEntity } from "../sketch/snap";
 import { lastClickAt, regionKey, regionUnderCursor, type LastClick } from "../sketch/regionUnderCursor";
-import { DimInput } from "../sketch/dimInput";
+import { DimInput, type TypedRead } from "../sketch/dimInput";
 import { round } from "../ui/units";
 import { setPrompt } from "../ui/prompt";
 import { axisDragDistance, pixelDistanceToSegment } from "./manipulator";
@@ -2211,13 +2211,14 @@ export class ExtrudeTool {
     // names and arithmetic, so a typo (`wal*2` for `wall*2`) is an ordinary
     // way to land here, and falling back to the last depth it could read
     // committed the seeded 10 mm with the typo still on screen. With a target
-    // the depth does not matter, so it cannot stop the commit.
+    // the depth does not matter, so the box is not read at all: it can neither
+    // stop the commit nor be marked red for it (it is hidden then anyway).
     // A TRACKING box is not read back: while dragging it displays |distance|,
     // and reading that strips the drag's sign and sends the extrude the wrong
     // way ("Cut removed nothing" on cut-toward-body). Typed values carry their
     // own sign and win.
-    const typed = this.dim.readTyped("distance");
-    if (typed.kind === "unreadable" && !target) {
+    const typed: TypedRead = target ? { kind: "tracking" } : this.dim.readTyped("distance");
+    if (typed.kind === "unreadable") {
       this.panel.setWarning(t("feature.badNumber"));
       setPrompt(t("feature.badNumber"));
       return;
