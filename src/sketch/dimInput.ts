@@ -342,7 +342,10 @@ export class DimInput {
   /** Pre-fill a field AND lock it (userDriven) so cursor tracking can't clobber
    *  the value — used when re-opening a feature for editing, where the saved
    *  value must hold until the user deliberately retypes or drags a handle.
-   *  Text goes in verbatim: a parameter-bound field reopens its formula. */
+   *  Text goes in verbatim: a parameter-bound field reopens its formula. A
+   *  unit switch leaves such text as it is while it relabels the field, so
+   *  seed a NUMBER as a number: as text, "10" stayed under a caption that now
+   *  said "in". */
   seed(name: string, value: number | string) {
     const f = this.fields.find((x) => x.def.name === name);
     if (!f) return;
@@ -426,6 +429,17 @@ export class DimInput {
    *  value the app writes into it (`seed`, cursor tracking) clears it. */
   markInvalid(name: string, on: boolean) {
     this.fields.find((x) => x.def.name === name)?.input.classList.toggle("invalid", on);
+  }
+
+  /** The exact value behind the field's text when the APP wrote that text (a
+   *  seed, cursor tracking, or a unit switch rewriting typed text in the new
+   *  unit), null once the user has typed over it. For a caller that reads
+   *  `getRaw` through an expression path: the app's text is a number rounded
+   *  for display, so its parse is not the value it was written for (25 mm
+   *  typed, then a switch to inches, reads back from "0.9843" as 25.00122). */
+  writtenValue(name: string): number | null {
+    const f = this.fields.find((x) => x.def.name === name);
+    return f?.wrote && f.input.value === f.wrote.text ? f.wrote.mm : null;
   }
 
   /** the field's RAW text, untouched — for callers that route input through the
