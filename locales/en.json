@@ -1871,6 +1871,7 @@
         "one": "Copied. Ctrl+V pastes it under the pointer in any sketch, in this window or another SindriCAD window.",
         "other": "Copied {count} items. Ctrl+V pastes them under the pointer in any sketch, in this window or another SindriCAD window."
       },
+      "copiedHere": "The system clipboard did not take that copy, so Ctrl+V pastes it only in this window.",
       "empty": "Nothing to paste yet: select sketch geometry and press Ctrl+C.",
       "newer": "That sketch was copied from a newer SindriCAD. Update this one to paste it.",
       "nothingSelected": "Select the sketch geometry to copy first.",

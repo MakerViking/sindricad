@@ -274,16 +274,41 @@ describe("Ctrl+V through the engine's paste event", () => {
     expect(pasted).toEqual([null]);
   });
 
+  it("ignores a paste event no Ctrl+V armed: a middle click (the pan button) on Linux pastes the primary selection", () => {
+    const { pasted, fire, tick } = rig();
+    const ev = fire('{"sindricad":"sketch-clip"}');
+    fire("whatever is selected");
+    tick();
+    expect(pasted).toEqual([]);
+    expect(ev.preventDefault).not.toHaveBeenCalled();
+  });
+
+  it("pastes once per Ctrl+V: a paste event after the fallback ran, or a second one, is ignored", () => {
+    const late = rig();
+    late.paste.armKeyPaste();
+    late.tick(); // the engine was slow: the fallback pasted this window's clipboard
+    late.fire("late text");
+    expect(late.pasted).toEqual([null]);
+    const twice = rig();
+    twice.paste.armKeyPaste();
+    twice.fire("first");
+    twice.fire("second");
+    twice.tick();
+    expect(twice.pasted).toEqual(["first"]);
+  });
+
   it("leaves a paste into a text field, or outside a sketch, alone", () => {
     const had = g.HTMLInputElement;
     class FakeInput {}
     g.HTMLInputElement = FakeInput;
     try {
-      const { pasted, fire } = rig();
+      const { paste, pasted, fire } = rig();
+      paste.armKeyPaste();
       const ev = fire("12.5", new FakeInput());
       expect(pasted).toEqual([]);
       expect(ev.preventDefault).not.toHaveBeenCalled();
       const outside = rig(false);
+      outside.paste.armKeyPaste();
       outside.fire("text");
       expect(outside.pasted).toEqual([]);
     } finally {

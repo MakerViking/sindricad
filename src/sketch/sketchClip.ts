@@ -417,7 +417,8 @@ interface PasteEventLike {
  *  default action), and `paste(text)` runs with it. An engine that fires no
  *  paste event leaves the armed fallback to run `paste(null)` on the next
  *  tick: the window's own clipboard, as before. A paste into a text field is
- *  the field's. */
+ *  the field's. A paste event no keystroke armed (a middle click on Linux
+ *  pastes the primary selection) is not a sketch paste and is left alone. */
 export function installSketchPaste(
   target: { addEventListener(type: "paste", fn: (e: PasteEventLike) => void): void },
   sketchActive: () => boolean,
@@ -427,7 +428,10 @@ export function installSketchPaste(
   let armed = 0; // the keystroke the fallback belongs to; 0: none pending
   let seq = 0;
   target.addEventListener("paste", (e) => {
-    if (!sketchActive() || isEditableTarget(e.target)) return;
+    // only the paste a Ctrl+V keystroke armed, and only before its fallback
+    // ran: WebKitGTK also fires paste for a middle click (the primary
+    // selection), and the middle button pans in a sketch
+    if (!armed || !sketchActive() || isEditableTarget(e.target)) return;
     e.preventDefault();
     armed = 0; // this keystroke is answered: its fallback stands down
     let text: string | null = null;

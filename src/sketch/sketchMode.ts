@@ -6876,7 +6876,20 @@ export class SketchMode {
     anchor: { x: number; y: number };
     nonce: string;
     docEpoch: number;
+    /** the system clipboard refused this copy, so whatever it holds is
+     *  older than this copy: a paste here takes this one */
+    systemRefused?: boolean;
   } | null = null;
+
+  /** Write the clipboard's `nonce` copy to the system clipboard; when the
+   *  system refuses it, mark that copy so a paste in this window does not
+   *  take the older sketch the system clipboard still holds. */
+  private static writeSystemClip(content: ClipContent, nonce: string): Promise<boolean> {
+    return writeClipText(encodeSketchClip(content, nonce)).then((ok) => {
+      if (!ok && SketchMode.clip?.nonce === nonce) SketchMode.clip.systemRefused = true;
+      return ok;
+    });
+  }
 
   /** Put `content` on this window's clipboard and the system's, as Copy
    *  does, with no bindings (right-click a sketch > Copy sketch). Resolves
@@ -6891,7 +6904,7 @@ export class SketchMode {
       nonce,
       docEpoch: currentDocEpoch(),
     };
-    return writeClipText(encodeSketchClip(content, nonce));
+    return SketchMode.writeSystemClip(content, nonce);
   }
 
   /** Where the pointer last was over the canvas, in client pixels: where a
@@ -6927,7 +6940,9 @@ export class SketchMode {
     // the system clipboard too, for another window; inside this keydown,
     // which is the gesture the engine asks for. This window's paste never
     // depends on it.
-    void writeClipText(encodeSketchClip({ entities, constraints }, nonce));
+    void SketchMode.writeSystemClip({ entities, constraints }, nonce).then((ok) => {
+      if (!ok) toast(t("sketch.clipboard.copiedHere"));
+    });
     toast(t("sketch.clipboard.copied", { count: sources.length }));
     return true;
   }
@@ -6950,7 +6965,9 @@ export class SketchMode {
    *  `osText` is the system clipboard's text, when the keystroke brought it
    *  (sketchClip.installSketchPaste). A SindriCAD sketch copied in ANOTHER
    *  window wins, and lands without parameter bindings; this window's own
-   *  copy, or any other text, leaves the paste to this window's clipboard.
+   *  copy, or any other text, leaves the paste to this window's clipboard,
+   *  as does a copy here the system clipboard refused (what it holds is
+   *  older).
    *  A payload that says it is a sketch and cannot be read is refused with a
    *  toast, and nothing is pasted. */
   pasteClipboard(osText: string | null = null): boolean {
@@ -6962,7 +6979,7 @@ export class SketchMode {
     }
     let from: { entities: readonly ResolvedEntity[]; constraints: readonly SketchConstraint[]; anchor: { x: number; y: number }; bindings: ReadonlyMap<string, PendingBinding> };
     const own = SketchMode.clip;
-    if (os.kind === "ok" && !isOwnNonce(os.clip.nonce)) {
+    if (os.kind === "ok" && !isOwnNonce(os.clip.nonce) && !own?.systemRefused) {
       from = { entities: os.clip.entities, constraints: os.clip.constraints, anchor: clipAnchor(os.clip.entities), bindings: new Map() };
     } else if (own) {
       const sameDoc = own.docEpoch === currentDocEpoch();

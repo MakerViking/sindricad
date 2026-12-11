@@ -197,6 +197,34 @@ describe("Copy and Paste between SindriCAD windows", () => {
     await second.live.settle();
     expect(userLines(second.live)).toHaveLength(1);
   });
+
+  it("when the system clipboard refuses a copy, an older sketch still on it does not win here, and the copy says so", async () => {
+    const older = fromAnotherWindow(await copyTheL()); // the L, from another window, on the system clipboard
+    refuse = true;
+    const first = await open();
+    first.live.s.selected.add("far");
+    toasts.length = 0;
+    expect(first.s.copySelection()).toBe(true);
+    await new Promise((r) => setTimeout(r, 0)); // the refusal settles
+    expect(toasts).toContain(t("sketch.clipboard.copiedHere"));
+    const second = await open([], []);
+    second.live.move(5, 50);
+    expect(second.s.pasteClipboard(older)).toBe(true);
+    await second.live.settle();
+    // the far line just copied here, not the older L
+    expect(userLines(second.live).map((l) => [l.x1, l.y1, l.x2, l.y2])).toEqual([[0, 50, 10, 50]]);
+    // a copy the system clipboard does take puts the other window's copy back in charge
+    refuse = false;
+    second.live.s.selected.clear();
+    second.live.s.selected.add(userLines(second.live)[0]!.id);
+    expect(second.s.copySelection()).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    const third = await open([], []);
+    third.live.move(10, 5);
+    expect(third.s.pasteClipboard(older)).toBe(true);
+    await third.live.settle();
+    expect(userLines(third.live)).toHaveLength(2);
+  });
 });
 
 describe("right-click a sketch > Copy sketch", () => {
