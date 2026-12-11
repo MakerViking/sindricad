@@ -1385,6 +1385,8 @@ def test_draft_beside_a_fillet_is_refused_not_broken():
         _p, e, bodies = rebuild({"parameters": {}, "features": [box, fillet, draft]})
         assert [x.get("code") for x in e] == ["draftBroken"], (ang, e)
         assert e[0]["feature_id"] == "dr" and e[0].get("body_id") == "body1", e
+        # the app's sentence names the angle the prose names
+        assert e[0].get("angle") == ang and f"Draft at {ang}°" in e[0]["message"], e
         out = bodies[0]["shape"]
         assert BRepCheck_Analyzer(out.wrapped).IsValid(), f"{ang} deg: the broken draft was kept"
         assert abs(out.volume - vol_before) < 1e-6, (ang, out.volume, vol_before)

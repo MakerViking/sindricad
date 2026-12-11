@@ -14913,7 +14913,8 @@ def _refuse_broken_draft(body, out, angle):
             "could not slope the face cleanly where it meets the faces around it, "
             "often a fillet. Nothing was changed. Try a smaller angle, or draft "
             "before rounding the edges.",
-            errors_mod.DRAFT_BROKEN, body_id=body["id"], subject=body.get("name"))
+            errors_mod.DRAFT_BROKEN, body_id=body["id"], subject=body.get("name"),
+            angle=float(angle))
 
 
 def _thicken_patches(patches, depth, op, part):
@@ -16811,6 +16812,12 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
             _ref = getattr(ex, "feature_ref", None)
             if isinstance(_ref, str):
                 entry["feature_ref"] = _ref
+            # A value in degrees the sentence names (draftBroken). Ours; a
+            # non-finite float would not survive JSON, so it is left out.
+            _angle = getattr(ex, "angle", None)
+            if (isinstance(_angle, (int, float)) and not isinstance(_angle, bool)
+                    and math.isfinite(_angle)):
+                entry["angle"] = float(_angle)
             errors.append(entry)
         except Exception as ex:
             # Anything NOT a hand-authored ValueError is an unexpected internal

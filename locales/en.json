@@ -377,11 +377,11 @@
       "cancelled": "cancelled",
       "connectionLost": "geometry engine connection lost",
       "cutLostProjection": "Cut removed nothing: its profile is placed by a projected edge in {sketch} that lost the edge it was projected from (drawn amber), so the profile may not be where you meant it. Edit {sketch}, delete the amber edge, pick the edge again with Project, then move the profile back where you want it and dimension it to the new edge. If the profile is already where you meant it, drag the other way, or use Join.",
-      "draftBroken": "Draft came back broken on {body}: the geometry kernel could not slope the face cleanly where it meets the faces around it, often a fillet. Nothing was changed. Try a smaller angle, or draft before rounding the edges.",
       "cutOnlyHidden": {
         "one": "This cut removed nothing: the only body it reaches is {body}, which was hidden when you made the cut, so I left it alone. To cut it, delete this cut, show {body} and make the cut again.",
         "other": "This cut removed nothing: the only bodies it reaches, {body} and others ({count} in all), were hidden when you made the cut, so I left them alone. To cut them, delete this cut, show them and make the cut again."
       },
+      "draftBroken": "Draft at {angle}° came back broken on {body}: the geometry kernel could not slope the face cleanly where it meets the faces around it, often a fillet. Nothing was changed. Try a smaller angle, or draft before rounding the edges.",
       "engineUnavailable": "the geometry engine is not running; restart SindriCAD",
       "exportCancelled": "export cancelled",
       "importCancelled": "import cancelled",
