@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -83,50 +83,37 @@ fn registry_path(app: &AppHandle) -> PResult<PathBuf> {
     Ok(dir.join("printers.json"))
 }
 
-/// The user's two machines, seeded on first run (the file is then user-owned and
-/// editable through the commands). The Qidi's Moonraker sits on :10088.
-fn seed_registry() -> Vec<PrinterConfig> {
-    vec![
-        PrinterConfig {
-            id: "u1".into(),
-            name: "Snapmaker U1".into(),
-            host: "192.168.0.46".into(),
-            port: 7125,
-            kind: PrinterKind::MoonrakerU1,
-            webcam_port: 80,
-        },
-        PrinterConfig {
-            id: "qidi-xplus4".into(),
-            name: "Qidi X-Plus 4".into(),
-            host: "192.168.0.76".into(),
-            port: 10088,
-            kind: PrinterKind::Moonraker,
-            webcam_port: 80,
-        },
-    ]
+/// A fresh install has NO printers. The registry used to be seeded with the
+/// developer's own two machines (LAN addresses included), so every install
+/// showed a red "printer offline" dot, polled that address in the background,
+/// and aimed Send to Printer at it. A missing printers.json now becomes an
+/// empty list; an existing file is read as it is and never rewritten here.
+fn read_registry(app: &AppHandle) -> PResult<Vec<PrinterConfig>> {
+    read_registry_at(&registry_path(app)?)
 }
 
-fn read_registry(app: &AppHandle) -> PResult<Vec<PrinterConfig>> {
-    let path = registry_path(app)?;
-    match std::fs::read_to_string(&path) {
+fn read_registry_at(path: &Path) -> PResult<Vec<PrinterConfig>> {
+    match std::fs::read_to_string(path) {
         Ok(s) => serde_json::from_str(&s)
             .map_err(|e| PrinterError::new(ErrCode::Config, format!("printers.json: {e}"))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let seed = seed_registry();
-            write_registry(app, &seed)?;
-            Ok(seed)
+            write_registry_at(path, &[])?;
+            Ok(Vec::new())
         }
         Err(e) => Err(PrinterError::new(ErrCode::Config, e.to_string())),
     }
 }
 
 fn write_registry(app: &AppHandle, list: &[PrinterConfig]) -> PResult<()> {
-    let path = registry_path(app)?;
+    write_registry_at(&registry_path(app)?, list)
+}
+
+fn write_registry_at(path: &Path, list: &[PrinterConfig]) -> PResult<()> {
     let tmp = path.with_extension("json.tmp");
     let json = serde_json::to_string_pretty(list)
         .map_err(|e| PrinterError::new(ErrCode::Config, e.to_string()))?;
     std::fs::write(&tmp, json).map_err(|e| PrinterError::new(ErrCode::Config, e.to_string()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| PrinterError::new(ErrCode::Config, e.to_string()))
+    std::fs::rename(&tmp, path).map_err(|e| PrinterError::new(ErrCode::Config, e.to_string()))
 }
 
 /// A host must be a bare IP/hostname — never a URL. Rejecting scheme/slash/@/space
@@ -709,5 +696,49 @@ mod tests {
         let old = r#"{"id":"u1","name":"U1","host":"192.168.0.46","port":7125,"kind":"MoonrakerU1"}"#;
         let cfg: PrinterConfig = serde_json::from_str(old).unwrap();
         assert_eq!(cfg.webcam_port, 80);
+    }
+
+    /// A scratch directory under the OS temp dir, never the real app-data dir.
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sindri-printers-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_registry_reads_empty_and_writes_an_empty_list() {
+        // A fresh install must not inherit anybody's printers: no entries,
+        // no LAN address, and the file it leaves behind holds an empty list.
+        let dir = scratch_dir("missing");
+        let path = dir.join("printers.json");
+        assert!(!path.exists());
+        let list = read_registry_at(&path).unwrap();
+        assert!(list.is_empty(), "fresh registry should be empty, got {list:?}");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<PrinterConfig>>(&on_disk).unwrap().len(), 0);
+        assert!(!on_disk.contains("192.168."), "no LAN address may be written: {on_disk}");
+        // a second read sees the same empty list, not a late seed
+        assert!(read_registry_at(&path).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn existing_registry_is_read_and_left_byte_for_byte() {
+        // A machine that already has printers.json keeps it exactly as it is.
+        let dir = scratch_dir("existing");
+        let path = dir.join("printers.json");
+        let original = r#"[{"id":"u1","name":"Snapmaker U1","host":"192.168.0.46","port":7125,"kind":"MoonrakerU1"}]"#;
+        std::fs::write(&path, original).unwrap();
+        let list = read_registry_at(&path).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "u1");
+        assert_eq!(list[0].host, "192.168.0.46");
+        assert_eq!(list[0].kind, PrinterKind::MoonrakerU1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
