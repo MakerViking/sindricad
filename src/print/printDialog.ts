@@ -9,7 +9,7 @@
 import { esc } from "../ui/escape";
 import { icon } from "../ui/icons";
 import { t } from "../i18n";
-import type { StartOpts, ToolheadFilament } from "./printerClient";
+import { toolheadName, type StartOpts, type ToolheadFilament } from "./printerClient";
 
 export interface LogicalSlot {
   index: number; // palette slot index = logical gcode tool Tn
@@ -65,8 +65,7 @@ export function filamentMappingDialog(
 
     const swatch = (c: string) => `<span class="print-swatch" style="background:${esc(c)}"></span>`;
     const thLabel = (th: ToolheadFilament) => {
-      const name = `${th.vendor} ${th.material}`.trim() || t("print.mapping.toolheadN", { n: th.index + 1 });
-      const params = { n: th.index + 1, name };
+      const params = { n: th.index + 1, name: toolheadName(th) };
       return th.present ? t("print.mapping.toolheadLabel", params) : t("print.mapping.toolheadLabelEmpty", params);
     };
 
