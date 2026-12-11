@@ -848,6 +848,80 @@ def test_a_planes_edge_picks_and_cache_are_refreshed_and_the_note_goes():
     print(PASS, "taller box: hinge.edge, normalTo.edge and both caches refreshed, no note; then clean")
 
 
+def _filleted(depth, corners):
+    """A box 40 wide, `depth` deep, 20 tall, with R5 fillets on the vertical
+    edges at `corners`; the fillet's id is fl."""
+    pts = [(0, 0), (40, 0), (40, depth), (0, depth)]
+    box = [{"id": "s0", "type": "sketch", "plane": "XY", "entities": [
+        {"id": f"b{i}", "type": "line", "x1": pts[i][0], "y1": pts[i][1],
+         "x2": pts[(i + 1) % 4][0], "y2": pts[(i + 1) % 4][1]} for i in range(4)]},
+        {"id": "e0", "type": "extrude", "sketch": "s0", "distance": 20, "operation": "new"}]
+
+    def vert(x, y):
+        return lambda e: (e.geom_type.name == "LINE" and abs(e.center().X - x) < 1e-6
+                          and abs(e.center().Y - y) < 1e-6 and abs(e.center().Z - 10) < 1e-6)
+    return box + [{"id": "fl", "type": "fillet", "radius": 5,
+                   "edges": [_fp_edge(box, vert(x, y)) for x, y in corners]}]
+
+
+def _arc_normal(model, depth):
+    """A plane normal to the top fillet arc at the corner (0, 0), halfway
+    along, with the cache the world rule makes at its kernel start."""
+    isarc = lambda e: (e.geom_type.name == "CIRCLE" and abs(e.center().Z - 20) < 1e-6
+                       and e.center().X < 20 and e.center().Y < depth / 2)
+    _p, _e, bodies, _pl = _build(model)
+    arc = next(e for e in _body(bodies, "body1")["shape"].edges() if isarc(e))
+    t0 = _unit(list(arc.tangent_at(0)))
+    n1 = _normal("n1", {"kind": "edge", "edge": _fp_edge(model, isarc)}, along=0.5)
+    n1["plane"] = {"origin": list(arc.position_at(0)), "normal": t0, "xdir": _unit(_cross([0, 0, 1], t0))}
+    return n1
+
+
+def _suppress_round_trip(model, planes):
+    """Build, build with the fillet suppressed (the store leaves it out) and
+    apply what that offers, build with it back and apply what that offers,
+    build once more: the planes before and at the end, and the suppressed reply."""
+    _fresh_worker()
+    before = _reply(model + planes)
+    supp = _reply([f for f in model if f["id"] != "fl"] + planes)
+    planes = _apply_offers(planes, supp.get("selectorUpgrades") or [])
+    back = _reply(model + planes)
+    planes = _apply_offers(planes, back.get("selectorUpgrades") or [])
+    end = _reply(model + planes)
+    return before["planes"], end["planes"], supp, end
+
+
+def test_suppressing_a_fillet_does_not_move_a_plane_for_good():
+    """Suppress the fillet a plane's edge came from, apply what the build
+    offers, unsuppress: each plane is exactly where it was. A box with R5
+    fillets on its four vertical edges, a plane normal to a top fillet arc
+    halfway and a Plane at Angle about the top front edge; and a 40 x 20 box
+    with one filleted corner, where the arc's fingerprint has one clear
+    straight edge to fall on (on the square box it ties, which offered
+    nothing). That one was refreshed onto the line and stayed there, silently.
+    Now a bind onto another kind of curve is not refreshed and its lossy note
+    shows while the fillet is suppressed."""
+    square = _filleted(40, [(0, 0), (40, 0), (40, 40), (0, 40)])
+    front = lambda e: e.geom_type.name == "LINE" and abs(e.center().Y) < 1e-6 and abs(e.center().Z - 20) < 1e-6
+    hinge = _fp_edge(square, front)
+    a1 = _angle("a1", {"kind": "edge", "edge": hinge},
+                {"plane": _TOP20, "face": {"kind": "face", "by": "nearest",
+                                           "point": [20.0, 20.0, 20.0], "body": "body1"}}, angle=30)
+    a1["plane"] = _ts_angle_cache(hinge["fp"]["mid"], hinge["fp"]["dir"], [0, 0, 1], 30)
+    one = _filleted(20, [(0, 0)])
+    for model, planes in ((square, [a1, _arc_normal(square, 40)]), (one, [_arc_normal(one, 20)])):
+        before, end, supp, last = _suppress_round_trip(model, planes)
+        for k in before:
+            for part in ("origin", "normal", "xdir"):
+                assert _close(end[k][part], before[k][part], 1e-9), (k, before[k], end[k])
+        assert not last.get("selectorUpgrades") and not last.get("diagnostics"), (
+            last.get("selectorUpgrades"), last.get("diagnostics"))
+        # suppressed, the arc's plane is not quietly somewhere else
+        assert not [u for u in supp.get("selectorUpgrades") or () if u["feature"] == "n1"], supp.get("selectorUpgrades")
+        assert [d for d in supp.get("diagnostics") or () if d.get("feature_id") == "n1"], supp.get("diagnostics")
+    print(PASS, "fillet suppressed and back: both planes exactly where they were; the arc's plane says so meanwhile")
+
+
 def test_a_reopened_document_with_a_lossy_plane_still_refreshes():
     """Saved at 35 tall with the planes' edges still fingerprinted at 20, and
     reopened in a new worker: the disk checkpoint replays the lossy notes
@@ -1088,6 +1162,7 @@ def main():
     test_a_normal_plane_unsure_of_its_start_says_so_and_is_not_refreshed()
     test_the_angle_reference_face_binds_the_moved_top_not_the_nearer_wall()
     test_a_reopened_document_with_a_lossy_plane_still_refreshes()
+    test_suppressing_a_fillet_does_not_move_a_plane_for_good()
     test_normal_to_a_sketch_line_arc_and_spline()
     test_normal_to_a_curve_follows_it_and_a_profile_on_it_builds()
     test_normal_to_a_body_edge_start_middle_end_and_it_follows()

@@ -17471,8 +17471,22 @@ def _nested_upgrades(f, sink, held):
     regardless). A plane reads its edge's old middle (the fingerprint's `mid`)
     together with its cache to tell the edge's start (_edge_start), so the two
     are refreshed together or not at all; and a plane that is unsure of its
-    start must not cement the guess."""
+    start must not cement the guess.
+
+    A match pick that bound a different KIND of curve than it was saved on (an
+    arc's fingerprint now on a line) holds them all too, and keeps its lossy
+    note showing. That is a guess on a model that may be passing: suppress the
+    fillet that made the arc and the arc's fingerprint lands on a straight edge;
+    refreshed, it stayed there after the fillet came back, the plane moved to
+    the line for good, and nothing said so. Holding only the cache (refreshing
+    the edge alone) would not do: the two are read as a pair."""
     fid, out = f.get("id"), []
+    for _path, s in _nested_picks(f):
+        rec = sink.get(id(s))
+        old = s.get("fp") if s.get("by") == "match" else None
+        if (rec is not None and rec[0] is s and isinstance(old, dict) and isinstance(rec[2], dict)
+                and old.get("curve") and rec[2].get("curve") and old["curve"] != rec[2]["curve"]):
+            held = True
     for path, s in _nested_picks(f):
         rec = sink.get(id(s))
         if rec is None or rec[0] is not s or held:

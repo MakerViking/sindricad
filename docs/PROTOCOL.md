@@ -273,7 +273,10 @@ Reply `result` is one of:
   Unlike a top-level refresh, a nested one is NOT offered while the plane has a
   diagnostic of its own (such as `planeStartUnsure`, a normal plane unsure which end
   of its edge it starts at): the plane reads its edge's fingerprint `mid` together
-  with its cache, so both are refreshed together or not at all.
+  with its cache, so both are refreshed together or not at all. Nor while its pick
+  bound a different kind of curve than it was saved on (an arc's fingerprint on a
+  line, as when the fillet that made the arc is suppressed): its lossy note shows
+  instead, and the pick finds the arc again when the fillet is back.
 
   `field` is one of `edges` (fillet, chamfer), `face` and `upTo` (press-pull), `upTo`
   (extrude), `face` (deleteFace), `faces` (shell, offsetFace, thicken, draft); `index`
