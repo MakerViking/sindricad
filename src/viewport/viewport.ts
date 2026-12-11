@@ -48,6 +48,8 @@ import {
   type PivotMode,
 } from "./orbitPivot";
 import { loadMouseLayout, saveMouseLayout, type MouseLayout } from "./mouseLayout";
+import { loadGroundGrid, saveGroundGrid } from "./groundGridSetting";
+import { MAX_SHOT_SIDE, renderShot, type ShotImage, type ShotOptions } from "./presentationShot";
 import { setPrompt } from "../ui/prompt";
 import { t } from "../i18n";
 import { setSketchLineResolution } from "../sketch/overlay";
@@ -323,6 +325,7 @@ export class Viewport {
     this.progressive = new ProgressiveModel(this.scene.modelGroup, disposeBody);
     this.scene.scene.add(this.datumGroup);
     this.scene.scene.add(this.caps.root);
+    this.syncGroundGrid();
     const rect = canvas.getBoundingClientRect();
     this.rig = createCameraRig(canvas, rect.width / rect.height);
     this.rig.setMouseLayout(loadMouseLayout()); // GitHub #76, before any press
@@ -3086,7 +3089,8 @@ export class Viewport {
       this.rig.setProjectionMode("ortho");
       this.sketchOrtho = true;
     }
-    this.scene.grid.group.visible = false; // hide the world ground grid; only the sketch grid shows
+    this.inSketchView = true; // hides the world ground grid; only the sketch grid shows
+    this.syncGroundGrid();
     this.setModelDimmed(true);
     this.requestRender();
   }
@@ -3096,12 +3100,28 @@ export class Viewport {
       this.rig.setProjectionMode(this.sketchPrevMode); // restore projection mode
       this.sketchOrtho = false;
     }
-    this.scene.grid.group.visible = true;
+    this.inSketchView = false;
+    this.syncGroundGrid();
     this.rig.restoreUp();
     this.setModelDimmed(false);
     this.requestRender();
   }
   private sketchPrevMode: ProjectionMode = "auto";
+  /** View > Ground Grid (persisted); the grid also steps aside in a sketch. */
+  private groundGrid = loadGroundGrid();
+  private inSketchView = false;
+  private syncGroundGrid() {
+    this.scene.grid.group.visible = this.groundGrid && !this.inSketchView;
+  }
+  get groundGridOn(): boolean {
+    return this.groundGrid;
+  }
+  setGroundGrid(on: boolean) {
+    this.groundGrid = on;
+    saveGroundGrid(on);
+    this.syncGroundGrid();
+    this.requestRender();
+  }
   private sketchOrtho = false; // currently in the sketch's forced flat (ortho) view
 
   setModelDimmed(on: boolean) {
@@ -3191,6 +3211,65 @@ export class Viewport {
       render: this.scene.renderer.info.render,
       seam: { ms: this.seamMs, skipped: this.seamSkipped },
     });
+  }
+
+  /** File > Save Image: the bodies alone, shaded, at the size asked for, with
+   *  no grid, ViewCube, highlight or construction geometry (presentationShot.ts
+   *  says exactly what is left out). Renders through the live canvas and puts
+   *  everything back, then redraws the live frame in the same task, so the
+   *  viewport never shows the in-between state. */
+  presentationImage(opts: ShotOptions): ShotImage {
+    const renderer = this.scene.renderer;
+    const gl = renderer.getContext();
+    const dims = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array | number[] | null;
+    const maxSide = Math.min(
+      MAX_SHOT_SIDE,
+      Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)) || MAX_SHOT_SIDE,
+      Number(dims?.[0]) || MAX_SHOT_SIDE,
+      Number(dims?.[1]) || MAX_SHOT_SIDE,
+    );
+    this.syncDepthRange(true);
+    this.syncSectionCaps();
+    const model = this.model;
+    let grabCanvas: HTMLCanvasElement | null = null;
+    try {
+      return renderShot(
+        {
+          renderer,
+          scene: this.scene.scene,
+          camera: this.rig.active,
+          viewSize: { ...this.viewSize },
+          devicePixelRatio: window.devicePixelRatio || 1,
+          maxSide,
+          bodies: model?.bodies ?? [],
+          edges: model ? edgeObjects(model) : [],
+          keep: [this.caps.root],
+          setLineResolution: (w, h) => setEdgeResolution(model, new THREE.Vector2(w, h)),
+          restoreLineResolution: () => setEdgeResolution(model, this.resolution),
+          grab: (w, h) => {
+            // Same task as the render: the drawing buffer is not preserved.
+            // Drawn scaled into a 2D canvas, which is the supersample filter.
+            grabCanvas ??= document.createElement("canvas");
+            grabCanvas.width = w;
+            grabCanvas.height = h;
+            const ctx = grabCanvas.getContext("2d", { willReadFrequently: true })!;
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = "high";
+            ctx.clearRect(0, 0, w, h);
+            ctx.drawImage(this.canvas, 0, 0, w, h);
+            return ctx.getImageData(0, 0, w, h).data;
+          },
+        },
+        opts,
+      );
+    } finally {
+      // the live frame, now, so the next composite shows it and not the shot
+      this.syncDepthRange(true);
+      this.syncSectionCaps();
+      this.scene.renderer.render(this.scene.scene, this.rig.active);
+      this.cube.render(this.rig.active, this.viewSize);
+      this.requestRender();
+    }
   }
 
   screenshotPNG(): string {

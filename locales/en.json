@@ -1054,6 +1054,7 @@
       "openDocument": "Couldn't open document: {reason}",
       "printExport": "Print export failed: {reason}",
       "save": "Couldn't save {path}: {reason}",
+      "saveImage": "Couldn't save {path}: {reason}",
       "unreadableFile": "unreadable file"
     },
     "export": {
@@ -1106,6 +1107,7 @@
       "allSupported": "All supported",
       "document": "SindriCAD Document",
       "meshCad": "Mesh / CAD",
+      "png": "PNG image",
       "project3mf": "3MF project"
     },
     "import": {
@@ -1447,6 +1449,7 @@
       "openInOrca": "Open in OrcaSlicer…",
       "save": "Save",
       "saveAs": "Save As…",
+      "saveImage": "Save Image…",
       "sendToPrinter": "Send to Printer…",
       "title": "File"
     },
@@ -1478,6 +1481,7 @@
         "restart": "Restart SindriCAD to apply this graphics setting.",
         "shaderOffset": "Graphics fix: edge offset done by SindriCAD"
       },
+      "groundGrid": "Ground Grid",
       "iso": "Isometric View",
       "mouse": {
         "middleOrbits": "Mouse: middle-drag orbits, Shift+middle-drag pans",
@@ -1700,6 +1704,27 @@
     "moreFamilyTools": "More {name} tools",
     "moreTools": "More tools",
     "toolWithKey": "{label} ({key})"
+  },
+  "saveImage": {
+    "background": "Background",
+    "bg": {
+      "transparent": "Transparent",
+      "transparentTitle": "No background: the pixels around the model are see-through",
+      "viewport": "Viewport",
+      "viewportTitle": "The viewport's own background colour",
+      "white": "White"
+    },
+    "edges": "Edges",
+    "failed": "I couldn't make the image: {reason}",
+    "finishSketch": "Finish the sketch first: an open sketch dims the bodies.",
+    "saved": "Saved a {w} × {h} image to {path}",
+    "show": "Show",
+    "size": "Size",
+    "sizeFhd": "1920 × 1080 (Full HD)",
+    "sizeUhd": "3840 × 2160 (4K)",
+    "sizeWindow": "Window ({w} × {h})",
+    "sizeWindow2x": "2× window ({w} × {h})",
+    "title": "Save Image"
   },
   "settings": {
     "agent": {
