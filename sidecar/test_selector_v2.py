@@ -245,6 +245,39 @@ def test_split_rims_survive_a_move():
     print(PASS, "split rims keep their arc after a move of up to 20 mm")
 
 
+def _bar_tube(phi, h=4.0):
+    """A pipe (r5/r10) with a 30 x 2 x 1 bar fused across its top, turned by
+    `phi` about the axis: the bar cuts both top rims into long arcs and short
+    pieces under it, and the bottom rims stay whole circles."""
+    tube = Solid.make_cylinder(10, h).cut(Solid.make_cylinder(5, h))
+    bar = Solid.make_box(30, 2, 1).moved(Location((-15, -1, h))).rotate(Axis.Z, phi)
+    return tube.fuse(bar).clean()
+
+
+def test_an_arc_never_trades_its_rim_for_a_whole_circle():
+    # Telling two arcs of one circle apart must never outweigh the rank or the
+    # centre. Weighed in with them, a short piece under the bar that the bar
+    # moved off jumped to the tube's BOTTOM rim (a whole circle paid nothing
+    # for being on the wrong side), or to the other rim's arc. It may only
+    # choose between edges the centre and rank cannot.
+    h = 4.0
+    p0 = _bar_tube(0, h)
+    top = [e for e in p0.edges() if _edge_curve(e) == "circle" and _approx(_edge_mid(e).Z, h, 1e-6)]
+    assert len(top) >= 6, f"the bar should split both top rims, got {len(top)} top arcs"
+    for phi in (45, 89):
+        for dx in (0, 9):
+            part = _bar_tube(phi, h).moved(Location((dx, 0, 0)))
+            wrong = []
+            for arc in top:
+                got = resolve_edges(part, {"kind": "edge", "by": "match", "fp": edge_fp(arc, p0)})
+                if (not got or not _approx(_edge_radius(got[0]), _edge_radius(arc), 1e-6)
+                        or not _approx(_edge_mid(got[0]).Z, h, 1e-6)):
+                    wrong.append((round(_edge_radius(arc)), round(arc.length, 2),
+                                  (round(_edge_radius(got[0])), round(_edge_mid(got[0]).Z, 1)) if got else None))
+            assert not wrong, f"bar turned {phi} deg, moved {dx}: arcs left their rim: {wrong}"
+    print(PASS, "an arc stays on its rim when a bar across it turns, never a whole circle elsewhere")
+
+
 def test_normal_is_planar_only():
     """by:"normal" must not return CURVED faces. A single normal only means
     something on a plane: normal_at() samples one point of a cylinder's barrel,
@@ -378,6 +411,7 @@ def main():
     test_single_hole_group1_uses_abs_radius()
     test_split_rim_with_a_concentric_sibling()
     test_split_rims_survive_a_move()
+    test_an_arc_never_trades_its_rim_for_a_whole_circle()
     test_face_match_picks_top()
     test_tangentchain_on_box_is_single_edge()
     test_bad_match_is_best_effort_with_diagnostic()

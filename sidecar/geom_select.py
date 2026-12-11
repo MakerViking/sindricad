@@ -532,7 +532,8 @@ def _rank_among_radii(r, radii):
     The match then bound the same piece for both and dropped the other (a
     sweep round a dished rim followed 8 of its 9 edges). A group of one keeps
     the plain scoring, where the midpoint tells the pieces apart; a real
-    concentric group tells them apart by side (`_edge_cost`).
+    concentric group ties them exactly, and the overlap of their spans
+    decides inside the tie (`_arc_overlap_cost`).
 
     Only for fingerprints that carry `radius_distinct` (authored since); the
     rest keep `_rank_per_edge`."""
@@ -685,8 +686,6 @@ def _edge_cost(e, fp, tol_pos, rank_info=None, pos=True):
             r = _edge_radius(e)
             if "radius" in fp and r is not None:
                 cost += W_RAD * _rel_err(r, fp["radius"]) / LEN_REL_TOL
-        if pos and fp.get("radius_distinct"):
-            cost += _arc_side_cost(e, c, fp)
         return cost
 
     cost = W_POS * _dist(_edge_mid(e), _v(fp["mid"])) / tol_pos if pos else 0.0
@@ -707,24 +706,32 @@ def _edge_cost(e, fp, tol_pos, rank_info=None, pos=True):
     return cost
 
 
-def _arc_side_cost(e, c, fp):
-    """Which side of its centre an ARC sits, against the fingerprint's: two arcs
-    of one circle share centre, radius and rank, and only this tells them apart
-    in the concentric scoring. Unchanged by a scale or a move (a direction from
-    the centre), so it keeps that scoring's point. Zero unless both the
-    candidate and the referenced edge are arcs: a full circle's midpoint is
-    only where its seam happens to be."""
-    if c is None or "center" not in fp or "radius" not in fp or "length" not in fp:
-        return 0.0
-    full = lambda length, r: length >= 2 * math.pi * r * (1 - 1e-6)
-    r = _edge_radius(e)
-    if r is None or full(e.length, r) or full(fp["length"], fp["radius"]):
-        return 0.0
+def _arc_overlap_cost(e, fp):
+    """1 - how much of the referenced arc's stretch of its circle `e` covers,
+    as intersection over union of the two angular spans (0 = the same arc,
+    1 = no overlap). Two arcs of one circle share centre, radius and rank, so
+    the concentric scoring ties them exactly; this is what tells them apart,
+    and ONLY there (`_resolve_one`'s `tie_cost_fn`), never against a rank or a
+    centre. Unchanged by a scale or a move. A full circle against a short arc
+    covers all of it but is mostly elsewhere, so it scores the arc's share of
+    the circle, not a free 0. None when either is not a circle."""
+    if _edge_curve(e) != "circle" or "center" not in fp or "radius" not in fp or "length" not in fp:
+        return None
+    c, r = _edge_center(e), _edge_radius(e)
+    if c is None or r is None or r <= 0 or fp["radius"] <= 0:
+        return None
+    half_a = min(math.pi, e.length / (2 * r))
+    half_b = min(math.pi, fp["length"] / (2 * fp["radius"]))
     a = _edge_mid(e) - c
     b = _v(fp["mid"]) - _v(fp["center"])
     if a.length < 1e-12 or b.length < 1e-12:
-        return 0.0
-    return W_DIR * (1.0 - a.normalized().dot(b.normalized())) / ANG_TOL
+        return None
+    d = math.acos(max(-1.0, min(1.0, a.normalized().dot(b.normalized()))))
+    # on a circle the spans can meet on both sides of it
+    over = max(0.0, half_a + half_b - d) + max(0.0, half_a + half_b - (2 * math.pi - d))
+    over = min(over, 2 * half_a, 2 * half_b)
+    union = 2 * half_a + 2 * half_b - over
+    return 1.0 - over / union if union > 0 else None
 
 
 def _face_cost(f, fp, tol_pos, pos=True):
@@ -770,7 +777,8 @@ def _canonical_key_face(f):
 RESCUE_SHAPE_MIN = 10.0
 
 
-def _resolve_one(cands, cost_fn, key_fn, nth, shape_cost_fn=None, tie_by_shape=False):
+def _resolve_one(cands, cost_fn, key_fn, nth, shape_cost_fn=None, tie_by_shape=False,
+                 tie_cost_fn=None):
     """Score `cands`, return (best_entity_or_None, confidence, lossy, reason).
 
     Best-effort: returns the lowest-cost candidate. A near-tie is broken by `nth`
@@ -794,7 +802,12 @@ def _resolve_one(cands, cost_fn, key_fn, nth, shape_cost_fn=None, tie_by_shape=F
     two rims one rank step apart instead of two; after a part moved 8 mm the
     centre cost every candidate pays swamped that step, the neighbouring rim
     fell inside the tie band, and the canonical order (by X) bound it in half
-    the cases. Rank, radius and side still told the right rim apart.
+    the cases. Rank and radius still told the right rim apart.
+
+    `tie_cost_fn` (with `tie_by_shape`) then orders what is still tied on
+    shape: two arcs of one circle (`_arc_overlap_cost`). Strictly after
+    position and shape, so it can only choose between candidates those could
+    not, and never outweighs a rank or a centre.
     """
     if not cands:
         return None, 0.0, True, "no candidates on this body"
@@ -820,6 +833,17 @@ def _resolve_one(cands, cost_fn, key_fn, nth, shape_cost_fn=None, tie_by_shape=F
                 lossy = best_cost > ACCEPT_MAX
                 return by_shape[0][1], s_margin, lossy, (REASON_MARGINAL if lossy else None)
             tied = [x for c, x in by_shape if (c - s_best) / (s_runner + 1e-9) < TIE_BAND]
+            if tie_cost_fn is not None and len(tied) > 1:
+                by_tie = [(tie_cost_fn(x), x) for x in tied]
+                if all(t is not None for t, _x in by_tie):
+                    by_tie.sort(key=lambda t: t[0])
+                    t_best, t_runner = by_tie[0][0], by_tie[1][0]
+                    if t_runner - t_best > 1e-6:
+                        # under half of the referenced arc found: marginal
+                        lossy = best_cost > ACCEPT_MAX or t_best > 0.5
+                        return (by_tie[0][1], t_runner - t_best, lossy,
+                                (REASON_MARGINAL if lossy else None))
+                    tied = [x for t, x in by_tie if t - t_best <= 1e-6]
         tied.sort(key=key_fn)
         idx = nth if (isinstance(nth, int) and 0 <= nth < len(tied)) else 0
         reason = REASON_TIE_NTH if nth is not None else REASON_TIE_CANONICAL
@@ -1352,29 +1376,7 @@ def resolve_edges(part, sel, diag=None, feature_id=None):
 
     # a list of selectors (multi-edge fillet/chamfer): union, de-duplicated.
     if isinstance(sel, list):
-        # A pick on a corner (`_on_a_corner`) named an edge that is gone. When
-        # the corner lies on other edges of this same selection, what it meant
-        # is already selected (a sliver merged into its picked neighbours), so
-        # it is left out with a note; otherwise it is refused, never rebound.
-        got = []
-        for s in sel:
-            if isinstance(s, dict) and s.get("by") == "nearest":
-                won, p, corner = _nearest_edge(part, s, diag, feature_id)
-                got.append((s, [won], p if corner else None))
-            else:
-                got.append((s, resolve_edges(part, s, diag, feature_id), None))
-        seen = {}
-        for i, (s, es, corner) in enumerate(got):
-            if corner is not None:
-                others = [e for j, (_, o, c) in enumerate(got) if j != i and c is None for e in o]
-                if not any(o.distance_to(corner) <= VANISHED_EDGE_TOL for o in others):
-                    _refuse_a_corner_pick(part, s, corner, diag, feature_id)
-                _push_diag(diag, feature_id, "edge", 0, 0.0, True, REASON_MERGED_PICK,
-                           at=s.get("point"))
-                continue
-            for e in es:
-                seen.setdefault(_edge_dedup_key(e), e)
-        return list(seen.values())
+        return resolve_edges_per_pick(part, sel, diag, feature_id)[0]
 
     by = sel.get("by")
     if by == "axis":
@@ -1424,6 +1426,7 @@ def resolve_edges(part, sel, diag=None, feature_id=None):
             edges, lambda e: _edge_cost(e, fp, tol_pos, rank_of.get(id(e))), _canonical_key_edge, sel.get("nth"),
             shape_cost_fn=lambda e: _edge_cost(e, fp, tol_pos, rank_of.get(id(e)), pos=False),
             tie_by_shape=bool(fp.get("radius_distinct")),
+            tie_cost_fn=lambda e: _arc_overlap_cost(e, fp),
         )
         note = _push_diag(diag, feature_id, "edge", 1 if best else 0, conf, lossy, reason)
         _note_refresh(sel, "edge", best, reason, lambda e: edge_fingerprint(e, part), note,
@@ -1451,6 +1454,43 @@ def resolve_edges(part, sel, diag=None, feature_id=None):
         _push_diag(diag, feature_id, "edge", len(chain), conf, lossy, reason)
         return chain
     raise errors.GeomError(f"unknown edge selector: {by}", errors.BAD_REQUEST)
+
+
+
+def resolve_edges_per_pick(part, sels, diag=None, feature_id=None):
+    """A list of edge selectors resolved the way `resolve_edges` does it, also
+    returning what each pick found on its own: (union, per_pick), per_pick[i]
+    the edges selector i bound ([] for a pick left out as merged). Lets a
+    caller tell two picks that bound the same edge from one that was dropped,
+    without resolving anything twice."""
+    if part is None:
+        raise errors.GeomError("no part to select edges from", errors.REFERENCE_NOT_FOUND)
+
+    # A pick on a corner (`_on_a_corner`) named an edge that is gone. When
+    # the corner lies on other edges of this same selection, what it meant
+    # is already selected (a sliver merged into its picked neighbours), so
+    # it is left out with a note; otherwise it is refused, never rebound.
+    got = []
+    for s in sels:
+        if isinstance(s, dict) and s.get("by") == "nearest":
+            won, p, corner = _nearest_edge(part, s, diag, feature_id)
+            got.append((s, [won], p if corner else None))
+        else:
+            got.append((s, resolve_edges(part, s, diag, feature_id), None))
+    seen, per_pick = {}, []
+    for i, (s, es, corner) in enumerate(got):
+        if corner is not None:
+            others = [e for j, (_, o, c) in enumerate(got) if j != i and c is None for e in o]
+            if not any(o.distance_to(corner) <= VANISHED_EDGE_TOL for o in others):
+                _refuse_a_corner_pick(part, s, corner, diag, feature_id)
+            _push_diag(diag, feature_id, "edge", 0, 0.0, True, REASON_MERGED_PICK,
+                       at=s.get("point"))
+            per_pick.append([])
+            continue
+        per_pick.append(list(es))
+        for e in es:
+            seen.setdefault(_edge_dedup_key(e), e)
+    return list(seen.values()), per_pick
 
 
 def resolve_faces(part, sel, diag=None, feature_id=None):
