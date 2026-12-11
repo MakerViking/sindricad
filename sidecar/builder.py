@@ -15510,7 +15510,9 @@ def _handle_move(f, ctx):
             # edit, because snapshots share body sub-objects by reference.
             import meshblob
 
-            loc = Pos(dx, dy, dz) * Rot(rx, ry, rz)
+            # `rot`, not a bare Rot: it turns about the move's pivot, as the
+            # solid below does. A bare Rot turned a scan about the world origin.
+            loc = Pos(dx, dy, dz) * rot
             t = loc.wrapped.Transformation()
             m = [[t.Value(r, c) for c in range(1, 5)] for r in range(1, 4)] + [[0, 0, 0, 1]]
             tgt["mesh"] = {**tgt["mesh"], "xf": meshblob.compose(tgt["mesh"]["xf"], m)}
