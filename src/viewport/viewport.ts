@@ -48,6 +48,8 @@ import {
   type PivotMode,
 } from "./orbitPivot";
 import { loadMouseLayout, saveMouseLayout, type MouseLayout } from "./mouseLayout";
+import { loadGroundGrid, saveGroundGrid } from "./groundGridSetting";
+import { MAX_SHOT_SIDE, renderShot, type ShotImage, type ShotOptions } from "./presentationShot";
 import { setPrompt } from "../ui/prompt";
 import { t } from "../i18n";
 import { setSketchLineResolution } from "../sketch/overlay";
@@ -305,6 +307,9 @@ export class Viewport {
    *  beforeNextDraw. */
   private preDraw: (() => void)[] = [];
   private wakeFlip = false; // see wakeNextFrame
+  /** A size change seen since the last frame, applied by flushResize at the
+   *  start of the next one. See requestResize. */
+  private resizePending = false;
 
   /** Which point the view swings around when you orbit (GitHub #17). Persisted,
    *  and re-resolved at every drag start — "under the cursor" only means
@@ -323,6 +328,7 @@ export class Viewport {
     this.progressive = new ProgressiveModel(this.scene.modelGroup, disposeBody);
     this.scene.scene.add(this.datumGroup);
     this.scene.scene.add(this.caps.root);
+    this.syncGroundGrid();
     const rect = canvas.getBoundingClientRect();
     this.rig = createCameraRig(canvas, rect.width / rect.height);
     this.rig.setMouseLayout(loadMouseLayout()); // GitHub #76, before any press
@@ -340,12 +346,14 @@ export class Viewport {
     });
 
     this.resize();
-    window.addEventListener("resize", () => this.resize());
+    // Both triggers only ASK for a resize; the next frame applies it once. See
+    // requestResize for why (TA 0f5c7eb7).
+    window.addEventListener("resize", () => this.requestResize());
     // Re-measure on ANY canvas size change, not just window resizes: the initial
     // layout often settles a frame or two after construction (especially under
     // remote desktops / fractional scaling), and without this the camera keeps a
     // stale aspect and the first fit lands the model off-screen.
-    new ResizeObserver(() => this.resize()).observe(this.canvas);
+    new ResizeObserver(() => this.requestResize()).observe(this.canvas);
     // The pointer position at the moment a gesture starts, for the cursor
     // orbit pivot (see applyOrbitPivot).
     window.addEventListener(
@@ -3086,7 +3094,8 @@ export class Viewport {
       this.rig.setProjectionMode("ortho");
       this.sketchOrtho = true;
     }
-    this.scene.grid.group.visible = false; // hide the world ground grid; only the sketch grid shows
+    this.inSketchView = true; // hides the world ground grid; only the sketch grid shows
+    this.syncGroundGrid();
     this.setModelDimmed(true);
     this.requestRender();
   }
@@ -3096,12 +3105,28 @@ export class Viewport {
       this.rig.setProjectionMode(this.sketchPrevMode); // restore projection mode
       this.sketchOrtho = false;
     }
-    this.scene.grid.group.visible = true;
+    this.inSketchView = false;
+    this.syncGroundGrid();
     this.rig.restoreUp();
     this.setModelDimmed(false);
     this.requestRender();
   }
   private sketchPrevMode: ProjectionMode = "auto";
+  /** View > Ground Grid (persisted); the grid also steps aside in a sketch. */
+  private groundGrid = loadGroundGrid();
+  private inSketchView = false;
+  private syncGroundGrid() {
+    this.scene.grid.group.visible = this.groundGrid && !this.inSketchView;
+  }
+  get groundGridOn(): boolean {
+    return this.groundGrid;
+  }
+  setGroundGrid(on: boolean) {
+    this.groundGrid = on;
+    saveGroundGrid(on);
+    this.syncGroundGrid();
+    this.requestRender();
+  }
   private sketchOrtho = false; // currently in the sketch's forced flat (ortho) view
 
   setModelDimmed(on: boolean) {
@@ -3146,6 +3171,31 @@ export class Viewport {
   snapStep(at: THREE.Vector3, fine = false): number {
     const step = niceStep(this.pixelWorldSize(at) * 8); // ~8px granularity
     return fine ? step / 100 : step;
+  }
+
+  /** Note that the canvas may have changed size; the next frame re-measures it
+   *  once (flushResize). Applying it on the spot, as both triggers used to,
+   *  reallocated the WebGL drawing buffer (multisampled colour plus depth and
+   *  stencil, at device pixels) several times per frame while a window edge was
+   *  dragged. Measured in Chromium over 80 window resize steps: 175 resize()
+   *  calls and about 1.2 real reallocations per step, because the window
+   *  `resize` event and the ResizeObserver both fired, and the ribbon's own
+   *  re-pack then changed its height in the same frame, so the canvas got an
+   *  intermediate size and then the final one. Field report TA 0f5c7eb7 (an
+   *  Nvidia Quadro on WebKitGTK with shared-memory buffers) froze while the
+   *  window was being resized; every one of those reallocations is also a
+   *  buffer WebKit has to re-create and hand to its compositor. One per frame,
+   *  at the size the layout settled on, is all a frame can show anyway. */
+  private requestResize() {
+    this.resizePending = true;
+  }
+
+  /** Apply a resize asked for since the last frame. The render loop runs it
+   *  first thing, before the camera update and the draw that depend on it. */
+  private flushResize() {
+    if (!this.resizePending) return;
+    this.resizePending = false;
+    this.resize();
   }
 
   private resize() {
@@ -3193,7 +3243,67 @@ export class Viewport {
     });
   }
 
+  /** File > Save Image: the bodies alone, shaded, at the size asked for, with
+   *  no grid, ViewCube, highlight or construction geometry (presentationShot.ts
+   *  says exactly what is left out). Renders through the live canvas and puts
+   *  everything back, then redraws the live frame in the same task, so the
+   *  viewport never shows the in-between state. */
+  presentationImage(opts: ShotOptions): ShotImage {
+    const renderer = this.scene.renderer;
+    const gl = renderer.getContext();
+    const dims = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array | number[] | null;
+    const maxSide = Math.min(
+      MAX_SHOT_SIDE,
+      Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)) || MAX_SHOT_SIDE,
+      Number(dims?.[0]) || MAX_SHOT_SIDE,
+      Number(dims?.[1]) || MAX_SHOT_SIDE,
+    );
+    this.syncDepthRange(true);
+    this.syncSectionCaps();
+    const model = this.model;
+    let grabCanvas: HTMLCanvasElement | null = null;
+    try {
+      return renderShot(
+        {
+          renderer,
+          scene: this.scene.scene,
+          camera: this.rig.active,
+          viewSize: { ...this.viewSize },
+          devicePixelRatio: window.devicePixelRatio || 1,
+          maxSide,
+          bodies: model?.bodies ?? [],
+          edges: model ? edgeObjects(model) : [],
+          keep: [this.caps.root],
+          setLineResolution: (w, h) => setEdgeResolution(model, new THREE.Vector2(w, h)),
+          restoreLineResolution: () => setEdgeResolution(model, this.resolution),
+          grab: (w, h) => {
+            // Same task as the render: the drawing buffer is not preserved.
+            // Drawn scaled into a 2D canvas, which is the supersample filter.
+            grabCanvas ??= document.createElement("canvas");
+            grabCanvas.width = w;
+            grabCanvas.height = h;
+            const ctx = grabCanvas.getContext("2d", { willReadFrequently: true })!;
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = "high";
+            ctx.clearRect(0, 0, w, h);
+            ctx.drawImage(this.canvas, 0, 0, w, h);
+            return ctx.getImageData(0, 0, w, h).data;
+          },
+        },
+        opts,
+      );
+    } finally {
+      // the live frame, now, so the next composite shows it and not the shot
+      this.syncDepthRange(true);
+      this.syncSectionCaps();
+      this.scene.renderer.render(this.scene.scene, this.rig.active);
+      this.cube.render(this.rig.active, this.viewSize);
+      this.requestRender();
+    }
+  }
+
   screenshotPNG(): string {
+    this.flushResize(); // a size change the loop has not applied yet
     this.syncDepthRange(true);
     this.syncSectionCaps();
     this.scene.renderer.render(this.scene.scene, this.rig.active);
@@ -3212,6 +3322,9 @@ export class Viewport {
     // keep scheduling, so a transient camera/geometry glitch can't freeze the
     // whole app (the rAF used to be unreachable after a throw).
     try {
+      // A size change since the last frame, applied once (requestResize). It
+      // sets needsRender, so this same frame draws at the new size.
+      this.flushResize();
       const dt = this.clock.getDelta();
       void this.store; // lazily wire the store subscription once it exists
       // The ViewCube drives the camera through camera-controls' own animated

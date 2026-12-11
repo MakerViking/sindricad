@@ -16,6 +16,7 @@ import { watchGlRenderer } from "./diagnostics/glRenderer";
 import { COMPAT_SWITCHES, compatSwitches, setCompatSwitch } from "./viewport/gpuQuirks";
 import { DocumentStore, EMPTY_DOCUMENT } from "./document/store";
 import { soleFeatureForBody } from "./document/bodyMaker";
+import { hiddenAsConsumed, sketchConsumers } from "./document/sketchConsumers";
 import { Timeline } from "./ui/timeline";
 import { isEditableTarget, isImeComposing } from "./ui/focus";
 import { BrowserTree } from "./ui/browserTree";
@@ -32,7 +33,8 @@ import { initSpaceMouse, setSpaceMouseConfig, getSpaceMouseMode, setSpaceMouseMo
 import { SpaceMouseSettings } from "./ui/spaceMouseSettings";
 import { openShortcutSettings } from "./ui/shortcutSettings";
 import { CanvasTool } from "./features/canvasTool";
-import { saveDocument, saveDocumentAs, openDocument, openDocumentAtPath, exportModel, exportBody, exportPrintProject, importModel, insertPartFromFile, confirmDiscardChanges, saveToCurrentPath, exportVisibleTo } from "./io/files";
+import { saveDocument, saveDocumentAs, openDocument, openDocumentAtPath, exportModel, exportBody, exportPrintProject, importModel, insertPartFromFile, confirmDiscardChanges, saveToCurrentPath, exportVisibleTo, writeImageFile } from "./io/files";
+import { SaveImagePanel } from "./ui/saveImage";
 import { openInOrca, sendToPrinter } from "./print/printFlow";
 import { activePrinterId } from "./print/printerClient";
 import { setPrinterPillClick } from "./print/printStatusLine";
@@ -59,6 +61,7 @@ import { SketchOverlay } from "./sketch/overlay";
 import { regionUnderCursor } from "./sketch/regionUnderCursor";
 import { EDGE_HOVER } from "./viewport/colors3d";
 import { SketchMode, type SketchTool } from "./sketch/sketchMode";
+import { installSketchPaste, noteDocumentReplaced, sketchClipOfFeature } from "./sketch/sketchClip";
 import { setTextBackend } from "./sketch/textCache";
 import { solveSketch, initSolver } from "./sketch/solver";
 import { ExtrudeTool } from "./features/extrudeTool";
@@ -235,6 +238,36 @@ void checkRecovery(store);
 const overlay = new SketchOverlay();
 viewport.addToScene(overlay.group);
 const sketch = new SketchMode(viewport, overlay);
+// Ctrl+V in a sketch reads the system clipboard through the engine's own
+// paste event (sketchClip.ts): a sketch copied in another SindriCAD window
+// pastes here, and anything else leaves the paste to this window's clipboard.
+const sketchPaste = installSketchPaste(document, () => sketch.active, (text) => void sketch.pasteClipboard(text));
+
+/** Right-click a sketch > Copy sketch: the whole sketch onto this window's
+ *  clipboard and the system's, to paste with Ctrl+V into a sketch in this
+ *  window or another. Reads the document only, so it is not a busy-refused
+ *  edit. */
+function copySketchToClipboard(sketchId: string) {
+  const content = sketchClipOfFeature(store.document, sketchId);
+  if (!content) {
+    toast(t("sketch.clipboard.sketchEmpty"));
+    return;
+  }
+  void SketchMode.copyToClipboard(content).then((os) =>
+    toast(t(os ? "sketch.clipboard.sketchCopied" : "sketch.clipboard.sketchCopiedHere")));
+}
+// File > Save Image (Doug: a clean shaded picture for presentations). The shot
+// is the viewport's; this panel only asks for the options and writes the PNG.
+const saveImagePanel = new SaveImagePanel({
+  render: (opts) => viewport.presentationImage(opts),
+  viewSize: () => {
+    const r = viewport.domElement.getBoundingClientRect();
+    return { width: r.width, height: r.height };
+  },
+  docName: () => store.fileName,
+  blocked: () => (sketch.active ? t("saveImage.finishSketch") : null),
+  write: (bytes, name) => writeImageFile(bytes, name),
+});
 // The window's own close (X, Alt+F4, the WM) asks before unsaved work goes
 // (#61). Installed here, past the viewport, so the GPU-fatal screen keeps an
 // instant close, and past `sketch`, which it reads. An open sketch is not in
@@ -661,6 +694,7 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
       { separator: true, label: "" },
       { label: t("menu.file.export"), shortcut: "Ctrl+E", onClick: () => void exportModel(store, geometry) },
       { label: t("menu.file.exportPrint"), onClick: () => void exportPrintProject(store, geometry) },
+      { label: t("menu.file.saveImage"), onClick: () => handleAction("save-image") },
       { separator: true, label: "" },
       { label: t("menu.file.openInOrca"), onClick: () => void openInOrca(store, geometry) },
       { label: t("menu.file.sendToPrinter"), onClick: () => void sendToPrinter(store, geometry) },
@@ -698,6 +732,7 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
     label: t("menu.view.title"),
     items: [
       { label: t("menu.view.sidePanels"), checked: () => !panelsHidden, onClick: () => handleAction("toggle-panels") },
+      { label: t("menu.view.groundGrid"), checked: () => viewport.groundGridOn, onClick: () => handleAction("toggle-ground-grid") },
       { separator: true, label: "" },
       // What the middle mouse button does (GitHub #76). Alt+left-drag follows it.
       { label: t("menu.view.mouse.middleOrbits"), checked: () => viewport.mouseLayout() === "middleOrbits", onClick: () => viewport.setMouseLayout("middleOrbits") },
@@ -978,6 +1013,7 @@ const NON_REPEATABLE = new Set([
   "fit", "iso", "top", "front", "right", "persp",
   "selmode", "selmode-faces", "selmode-bodies",
   "hide-selected", "show-all-bodies", "toggle-panels",
+  "save-image", "toggle-ground-grid",
 ]);
 let lastAction: string | null = null;
 // Side-panel visibility (View > Side Panels): session-only, not persisted —
@@ -1069,6 +1105,7 @@ const menus = createContextMenus({
   startMirror: starters.startMirror,
   offsetPlaneFromFace: starters.offsetPlaneFromFace,
   copySketchToPlane: starters.copySketchToPlane,
+  copySketch: copySketchToClipboard,
   moveSketchPlane: starters.moveSketchPlane,
   updateImport: (id) => {
     void import("./io/importUpdate").then(({ updateImportFromSource }) => updateImportFromSource(store, geometry, id));
@@ -1113,18 +1150,14 @@ tree.onSketchOnPlane = (plane) => {
 // default so the solid's edges stay clear; toggle from the browser tree). The
 // explicit overrides live in the store so they persist with the .sindri file. ---
 function isSketchConsumed(id: string): boolean {
-  return store.document.features.some(
-    (f) =>
-      (f.type === "extrude" && f.sketch === id) ||
-      (f.type === "revolve" && f.sketch === id) ||
-      (f.type === "sweep" && (f.profile === id || f.path === id)) ||
-      (f.type === "loft" &&
-        (!!f.sketches?.includes(id) || !!f.profiles?.some((p) => p.sketch === id))),
-  );
+  return sketchConsumers(store.document.features, id).length > 0;
 }
 function isSketchVisible(id: string): boolean {
   if (extrude.forcedSketchId === id) return true; // being edited — regions must exist
-  return store.sketchVisibilityOverride(id) ?? !isSketchConsumed(id);
+  // Not hidden before the feature that consumes it is drawn (sketchConsumers.ts).
+  // The build that draws it repaints the overlay (store.onBuild below).
+  return store.sketchVisibilityOverride(id)
+    ?? !hiddenAsConsumed(store.document.features, id, (f) => store.awaitsBuild(f));
 }
 overlay.sketchVisible = isSketchVisible;
 // Face-anchored sketches draw where the LAST REBUILD put them, not where their
@@ -1408,6 +1441,8 @@ store.onReplace(() => {
   for (const dismiss of failureToasts.values()) dismiss();
   failureToasts.clear();
 });
+// a sketch copy's parameter bindings belong to the document it was copied from
+store.onReplace(() => noteDocumentReplaced());
 // Mesh first, then swap: the bare mesh of a file being imported, drawn while
 // its surfaces are recognised (store.importPreview, set by io/files.ts).
 store.onImportPreview((p) => {
@@ -1637,6 +1672,11 @@ geometry.onStatus((connected) => {
     // report of a dead engine: after "Try again" the flag stays set until one
     // does, so the status line is never optimistic on the strength of a click.
     engineDown = false;
+    // Connected is not ready: the engine's worker may still be starting, and
+    // on a slow machine's first launch that took minutes (report 7e758483).
+    // "connecting" in red was no longer true, and said nothing about waiting.
+    // The rebuild below settles it to "ready" or to what went wrong.
+    setStatus(t("status.engineStarting"), "");
     // A load whose build the dropped connection failed is still owed its Fit
     // and cue, and this rebuild of the same document pays them (loadDebts.ts).
     void store.rebuildNow();
@@ -2037,6 +2077,11 @@ function handleAction(action: string) {
     appEl.classList.toggle("panels-hidden", panelsHidden);
     return;
   }
+  // View > Ground Grid and File > Save Image change nothing in the model, so
+  // like Side Panels they must not finish an open sketch on the way. Save Image
+  // only opens its panel here; OK says so if a sketch is still open then.
+  if (action === "toggle-ground-grid") return void viewport.setGroundGrid(!viewport.groundGridOn);
+  if (action === "save-image") return void saveImagePanel.show();
   // Undo/redo must be handled BEFORE the finish-the-sketch line below. They are
   // not 3D modeling commands: letting Ctrl+Z fall through would commit the sketch
   // and THEN undo it as a whole — which is the exact bug in-sketch undo exists to
@@ -2048,7 +2093,10 @@ function handleAction(action: string) {
   // the line that finishes the sketch
   if (action === "sketch-copy") return void sketch.copySelection();
   if (action === "sketch-cut") return void sketch.cutSelection();
-  if (action === "sketch-paste") return void sketch.pasteClipboard();
+  // Ctrl+V: the keymap leaves its default to run, the engine's paste event,
+  // which brings the system clipboard's text (installSketchPaste); armed
+  // here, with this window's own clipboard as the fallback
+  if (action === "sketch-paste") return void sketchPaste.armKeyPaste();
   // a 3D modeling command finishes the active sketch first (mainstream MCAD behavior)
   if (sketch.active) sketch.finish(true);
 

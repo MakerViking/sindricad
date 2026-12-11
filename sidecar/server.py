@@ -55,12 +55,24 @@ except ImportError as e:
     # numpy's last line is the cause the Rust shell shows (windll_probe.py), so
     # not even a probe that fails to import may replace it.
     if "DLL load failed" in str(e):
+        verdict = None
         try:
             import windll_probe
 
             windll_probe.main()
+            verdict = windll_probe.cpu_verdict()
         except Exception:  # noqa: BLE001
             pass
+        if verdict:
+            # 97358a30: the CPU predates the bundled numpy's instruction
+            # baseline. Then THAT is the cause, not numpy's generic DLL line:
+            # print the traceback as usual, and end stderr with a FATAL line
+            # the Rust shell quotes and recognises (sidecar.rs is_cpu_too_old).
+            traceback.print_exc()
+            first = str(e).strip().splitlines()[-1] if str(e).strip() else ""
+            first = first.removeprefix("Original error was: ").split(":")[0].strip()
+            print(f"FATAL: {verdict}" + (f" ({first})" if first else ""), file=sys.stderr, flush=True)
+            sys.exit(1)
     raise
 
 import websockets
@@ -2610,7 +2622,25 @@ def _new_pool():
         return pool
     _warm = (gen, fut)
     _watch_warmup(fut, gen)
+    _log_warmup_time(fut, gen)
     return pool
+
+
+def _log_warmup_time(fut, gen, now=time.monotonic):
+    """Say in the log how long the worker took to come up. Until it does, every
+    build waits, with the socket already connected. Field report 7e758483 (a
+    Windows first launch) had a body built minutes after the extrude that made
+    it, and nothing in the log said the engine was the wait. A done-callback,
+    not _watch_warmup's task: at launch the pool is built before the event loop
+    runs, so that task is never created."""
+    t0 = now()
+
+    def _done(f):
+        if f.cancelled() or f.exception() is not None:
+            return  # a failed bring-up has its own report (_note_init_failure)
+        print(f"[worker] ready in {now() - t0:.1f}s (pool {gen})", flush=True)
+
+    fut.add_done_callback(_done)
 
 
 def _worker_came_up(gen=None) -> bool:

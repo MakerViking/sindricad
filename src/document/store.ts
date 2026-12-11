@@ -508,6 +508,13 @@ export class DocumentStore {
   private path: string | null = null; // current file path (null = unsaved)
   private isDirty = false; // unsaved changes since last save/open/new
   private rollback: number | null = null; // # of active features (null = all); timeline marker
+  /** Ids of the features the model on screen accounts for: the document the
+   *  last finished build was SENT, or, until one of this document finishes,
+   *  the features it was opened or created with. A feature added since is not
+   *  drawn yet (awaitsBuild). Field report 7e758483: an Extrude committed
+   *  while the engine was still starting hid its sketch as consumed at once,
+   *  and the body only came minutes later, so "everything disappeared". */
+  private accounted = new Set<string>();
   private suppressed = new Set<string>(); // feature ids skipped on rebuild (suppress)
   private sketchVis = new Overlay<boolean>("sketchVisibility"); // explicit per-sketch show/hide overrides
   private bodyVis = new Overlay<boolean>("bodyVisibility"); // explicit per-body show/hide overrides (id → visible)
@@ -580,6 +587,7 @@ export class DocumentStore {
   ) {
     this.doc = clone(initial);
     migrateDocument(this.doc); // the seed doc skips load(); normalize it the same way
+    this.accountFor(this.doc.features);
     this.idFloor = highestFeatureNumber(this.doc.features);
     // long-rebuild progress frames -> live "building 57/103" in the timeline
     geometry.onProgress?.((feature, meshed, meshTotal, stalled) => {
@@ -909,6 +917,7 @@ export class DocumentStore {
     this.undoStack = [];
     this.redoStack = [];
     this.doc = clone(EMPTY_DOCUMENT);
+    this.accountFor(this.doc.features);
     this.idFloor = 0; // a new document starts its ids again
     this.rollback = null;
     this.rearmProjectionValve(); // valve state must never cross documents
@@ -3165,6 +3174,9 @@ export class DocumentStore {
     if (canvases.length) this.doc.canvases = canvases;
     pruneProvenance(this.doc);
     stampCapturedVisibility(this.doc.features);
+    // An opened document's own features are not "added": its consumed
+    // sketches stay hidden while it builds, as they always have.
+    this.accountFor(this.doc.features);
     this.markDirty(); // openDocument clears this via markSaved() once the path is known
     this.discardModelForReplacement();
     for (const fn of this.replaceListeners) fn("load");
@@ -3269,6 +3281,18 @@ export class DocumentStore {
     for (const fn of this.abortListeners) fn(this.buildEpoch);
   }
 
+  private accountFor(features: readonly Feature[]) {
+    this.accounted = new Set(features.map((f) => f.id));
+  }
+
+  /** `id` was added after the model on screen was built, so nothing it makes
+   *  is drawn yet: true from the edit that adds it until a build that was sent
+   *  it finishes. A build that fails outright keeps it true, since the screen
+   *  still shows the model from before it. */
+  awaitsBuild(id: string): boolean {
+    return !this.accounted.has(id);
+  }
+
   private settledBuild(reply: RebuildReply, generation: number): RebuildState {
     const done = {
       building: false, progress: null, meshed: null, meshTotal: null, stalled: null,
@@ -3342,6 +3366,8 @@ export class DocumentStore {
             // model on screen. Tell the viewport to drop it before this result —
             // which on a failure is the PREVIOUS document — renders over the top.
             if (this.build.streamed !== null && !reply.ok) this.emitBuildAbort();
+            // A failed or stopped build keeps the previous model, and so what it accounts for.
+            if (reply.ok) this.accountFor(sentFeatures);
             this.build = this.settledBuild(reply, sent);
             if (this.placeCarriedColors()) this.markDirty();
             this.emitBuild();
@@ -3394,8 +3420,10 @@ export class DocumentStore {
     try {
       this.emitBuildStarted();
       const sent = this.gen;
+      const sentFeatures = this.doc.features.slice();
       const reply = await ca(this.effectiveDoc());
       if (this.build.streamed !== null && !reply.ok) this.emitBuildAbort();
+      if (reply.ok) this.accountFor(sentFeatures);
       this.build = this.settledBuild(reply, sent);
       if (this.placeCarriedColors()) this.markDirty();
       this.emitBuild();

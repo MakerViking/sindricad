@@ -1,4 +1,5 @@
-// A sketch's right-click carries "Copy sketch to plane…" and "Move sketch
+// A sketch's right-click carries "Copy sketch" (to the clipboard, for a
+// paste in this window or another), "Copy sketch to plane…" and "Move sketch
 // plane…" on BOTH surfaces that show a sketch: its Browser row and its
 // Timeline chip. Any other feature's chip does not.
 //
@@ -47,6 +48,7 @@ function setup() {
     toolBusy: () => false,
     setStatus: () => {},
     copySketchToPlane: (id: string) => chosen.push(`copy ${id}`),
+    copySketch: (id: string) => chosen.push(`clip ${id}`),
     moveSketchPlane: (id: string) => chosen.push(`move ${id}`),
   } as never);
   return { store, menus, chosen };
@@ -59,11 +61,12 @@ const rightClick = (el: FakeEl): CtxItem[] => {
   return opened.at(-1)!;
 };
 const labels = (items: CtxItem[]) => items.map((i) => i.label);
+const CLIP = t("context.copySketch");
 const COPY = t("context.copySketchToPlane");
 const MOVE = t("context.moveSketchPlane");
 
 describe("a sketch's right-click menu", () => {
-  it("on its Timeline chip offers Copy and Move, wired to that sketch; an extrude's chip does not", () => {
+  it("on its Timeline chip offers Copy sketch, Copy to plane and Move, wired to that sketch; an extrude's chip does not", () => {
     const { store, menus, chosen } = setup();
     const root = new FakeEl("div");
     const timeline = new Timeline(root as unknown as HTMLElement, store);
@@ -73,18 +76,21 @@ describe("a sketch's right-click menu", () => {
     expect(sketchChip && extrudeChip, "the timeline rendered no chips").toBeTruthy();
 
     const items = rightClick(sketchChip!);
+    expect(labels(items)).toContain(CLIP);
     expect(labels(items)).toContain(COPY);
     expect(labels(items)).toContain(MOVE);
+    items.find((i) => i.label === CLIP)!.onClick!();
     items.find((i) => i.label === COPY)!.onClick!();
     items.find((i) => i.label === MOVE)!.onClick!();
-    expect(chosen).toEqual(["copy s1", "move s1"]);
+    expect(chosen).toEqual(["clip s1", "copy s1", "move s1"]);
 
     const other = labels(rightClick(extrudeChip!));
+    expect(other).not.toContain(CLIP);
     expect(other).not.toContain(COPY);
     expect(other).not.toContain(MOVE);
   });
 
-  it("on its Browser row offers Copy and Move ahead of Edit", () => {
+  it("on its Browser row offers Copy sketch, Copy to plane and Move ahead of Edit", () => {
     const { store, menus, chosen } = setup();
     const root = new FakeEl("div");
     const tree = new BrowserTree(root as unknown as HTMLElement, store);
@@ -96,9 +102,10 @@ describe("a sketch's right-click menu", () => {
     const rows = byClass(root, "feature-row tree-child");
     expect(rows, "the Browser rendered the wrong rows").toHaveLength(4);
     const items = rightClick(rows[3]!);
-    expect(labels(items).slice(0, 3)).toEqual([COPY, MOVE, t("common.edit")]);
+    expect(labels(items).slice(0, 4)).toEqual([CLIP, COPY, MOVE, t("common.edit")]);
     items[0]!.onClick!();
     items[1]!.onClick!();
-    expect(chosen).toEqual(["copy s1", "move s1"]);
+    items[2]!.onClick!();
+    expect(chosen).toEqual(["clip s1", "copy s1", "move s1"]);
   });
 });

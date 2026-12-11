@@ -193,6 +193,26 @@ describe("sidecarDeathMessage", () => {
     expect(m).not.toContain(": .");
   });
 
+  it("tells a user whose CPU is too old that, not to reinstall or blame antivirus", () => {
+    // 97358a30: numpy's extension failed its DLL init on a CPU without SSE4.2.
+    // The antivirus/reinstall advice is the wrong errand for that user.
+    const cause =
+      "this processor lacks SSE4.2, which numpy 2.5.1 needs (x86-64-v2) (DLL load failed while importing _multiarray_umath)";
+    const cpu = sidecarDeathMessage({ kind: "startup_failure", cause, hint: "cpuTooOld" });
+    expect(cpu).toContain("SSE4.2");
+    expect(cpu).toContain("lacks SSE4.2"); // the cause rides along for triage
+    expect(cpu.toLowerCase()).toContain("will not fix");
+    expect(cpu).not.toContain("usually means antivirus");
+
+    const dll = sidecarDeathMessage({
+      kind: "startup_failure",
+      cause: "Original error was: DLL load failed while importing _multiarray_umath",
+      hint: "dllInit",
+    });
+    expect(dll).toContain("antivirus");
+    expect(dll).not.toContain("SSE4.2");
+  });
+
   it("keeps calling a crash a crash, and a taken port a taken port", () => {
     const crash = sidecarDeathMessage({ kind: "crash", cause: "killed by SIGSEGV (11)" });
     expect(crash).toContain("crashed");

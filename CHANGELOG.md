@@ -99,6 +99,10 @@ This file starts on 2026-08-03. For anything before that, see the
 - **A double-click on a dimension badge no longer gets lost on a slow or busy machine.** I
   lay the rebuilt badges out at once instead of on the next frame, and time the two clicks by
   when you made them, not when the app got to them.
+- **Copy a sketch into another part or another SindriCAD window.** Ctrl+C in a sketch now
+  also goes to the system clipboard, so you can paste it with Ctrl+V into a sketch in
+  another part or in another SindriCAD window. Right-click a sketch and pick Copy sketch to
+  copy all of it without opening it.
 
 ### Modelling
 
@@ -300,6 +304,13 @@ This file starts on 2026-08-03. For anything before that, see the
 - **A Join never loses material.** When the geometry kernel could not merge two shapes, a
   Join could come back with less than it started with, even nothing, and the body was
   replaced without a word. It now stops with an error and leaves the bodies as they were.
+- **A part with several fillets or chamfers rebuilds in seconds on a slow computer.** Each
+  fillet or chamfer waited up to 25 seconds for a safety check that was still starting up,
+  so reopening a simple part could take minutes. Now that wait happens at most once, and
+  later edits use the check properly.
+- **Extruding while the geometry engine is still starting no longer makes everything
+  vanish.** Your sketch now stays on screen until the body made from it appears. The status
+  pill now says the geometry engine is starting, instead of the old red "connecting" message.
 
 ### Interface
 
@@ -471,6 +482,10 @@ This file starts on 2026-08-03. For anything before that, see the
   library gets that library's bed temperatures rather than another brand's. When I
   have to use another printer than your active one, or a process or filament of
   yours can't be read, you are told which one and why.
+- **File > Save Image saves a clean shaded picture of your model.** It writes a PNG with no
+  grid, ViewCube, highlights or construction planes. You can pick the viewport background,
+  white or transparent, and the size: the window's, 2×, 1920×1080 or 4K. View > Ground Grid
+  now turns the grid under the model off, and remembers it.
 
 ### App
 
@@ -489,6 +504,13 @@ This file starts on 2026-08-03. For anything before that, see the
   longer. It now asks you instead, the way a slow step in the timeline does: Wait gives it more
   time (the button says how much, at least 5 minutes) and asks again if it is still stuck after
   that, and Stop ends it cleanly, adds nothing, and leaves the file ready to import again.
+- **On Windows, a processor too old for the geometry engine is named as the cause.** If the
+  engine cannot start because the processor lacks SSE4.2, I now say so plainly instead of
+  suggesting antivirus or a damaged install, and the log names the processor.
+- **Resizing the window does less work per step.** The 3D view is no longer resized several
+  times in one frame while you drag. On Linux I also added a guard that may reduce one way the
+  window can get stuck following the mouse after a resize. I have not been able to
+  reproduce the reported freeze, so this is a mitigation, not a confirmed fix.
 
 ## 0.1.274 (2026-10-29)
 
