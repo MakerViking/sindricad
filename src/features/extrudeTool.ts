@@ -170,7 +170,7 @@ type CarriedRegion = RegionRef & {
  *  straight, and on a slot's round end, which is no side: no side then comes
  *  within `maxPx`. A side hidden behind a body at this pixel (`hidden`) is
  *  not one, as committedCurveAt has it. */
-function lineUnderCursor(
+export function lineUnderCursor(
   e: ResolvedEntity,
   plane: SketchPlane,
   cx: number,

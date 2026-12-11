@@ -51,6 +51,19 @@ function isBlindExtrude(f: Feature): boolean {
   return f.type === "extrude" && !hasUpToTarget(f);
 }
 
+/** A Plane at Angle: a datum plane turned about a line (`hinge`). Its angle
+ *  only exists on that kind of plane; the inspector also draws its Flip
+ *  direction toggle from this. */
+export function isAnglePlane(f: Feature): boolean {
+  return f.type === "datumPlane" && f.hinge !== undefined;
+}
+
+/** A Plane Normal to Edge: a datum plane square to a curve (`normalTo`), at
+ *  Position along (0 the start, 1 the end) of it. */
+export function isNormalPlane(f: Feature): boolean {
+  return f.type === "datumPlane" && f.normalTo !== undefined;
+}
+
 /** A sweep whose path is a helix around a circle (`helixCircle`). Its pitch and
  *  turns only exist on that kind of sweep; the inspector also draws its
  *  Left-hand and Flip toggles from this. */
@@ -112,7 +125,13 @@ export const FEATURE_NUM_FIELDS: Partial<Record<Feature["type"], NumFieldRow[]>>
   revolve: [["angle", t("inspector.field.angle"), "angle"]],
   // Turns is a real number, not an integer: 10.5 turns is a valid thread.
   sweep: [["pitch", t("inspector.field.pitch"), "length", isHelixSweep], ["turns", t("inspector.field.turns"), "count", isHelixSweep]],
-  datumPlane: [["offset", t("inspector.field.offset"), "length"]],
+  // Angle and Position along only exist on a plane at an angle (`hinge`) and a
+  // plane normal to an edge (`normalTo`).
+  datumPlane: [
+    ["offset", t("inspector.field.offset"), "length"],
+    ["angle", t("inspector.field.angle"), "angle", isAnglePlane],
+    ["along", t("inspector.field.along"), "count", isNormalPlane],
+  ],
   // A split's offset moves the cut along its plane's normal, the same number
   // the Split Body panel's Offset field and arrow set. Listed here so a split
   // is editable in the inspector too, and so a parameter can drive it.

@@ -125,6 +125,10 @@ const PATHS = {
   offsetPlane: `<path d="M3 8l8-4 10 4-8 4z"/><path d="M3 15l8-4 10 4-8 4z" stroke-dasharray="2 2"/>`,
   // two planes with a dashed one halfway between them
   midplane: `<path d="M3 6l8-3 10 3-8 3z"/><path d="M3 12l8-3 10 3-8 3z" stroke-dasharray="2 2"/><path d="M3 18l8-3 10 3-8 3z"/>`,
+  // a flat plane, a plane standing on its back edge, and the angle between them
+  planeAngle: `<path d="M3 17l8-3 10 3-8 3z"/><path d="M11 14V4l10 3v10"/><path d="M7.5 15.3a4 4 0 0 1 3.5-4.8"/>`,
+  // a curving path with a plane standing square across it
+  planeNormal: `<path d="M2 19c5 0 8-2.5 10-7s5-7 10-7"/><path d="M8 7.5l6-3v11l-6 3z"/>`,
 
   // print pipeline
   print: `<path d="M6 9V3h12v6"/><rect x="4" y="9" width="16" height="8" rx="1"/><rect x="7" y="14" width="10" height="6"/><circle cx="17" cy="12" r="0.9" fill="currentColor"/>`,

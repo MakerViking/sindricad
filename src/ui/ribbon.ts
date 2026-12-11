@@ -112,6 +112,10 @@ export const MODEL: Group[] = [
         hint: t("ribbon.hint.datumPlane") },
       { action: "midplane", label: t("tool.midplane"), iconName: "midplane",
         hint: t("ribbon.hint.midplane") },
+      { action: "plane-angle", label: t("tool.planeAngle"), iconName: "planeAngle",
+        hint: t("ribbon.hint.planeAngle") },
+      { action: "plane-normal", label: t("tool.planeNormal"), iconName: "planeNormal",
+        hint: t("ribbon.hint.planeNormal") },
     ],
   },
   {

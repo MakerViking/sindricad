@@ -1,0 +1,559 @@
+"""Plane at Angle and Plane Normal to Edge (sidecar).
+
+Doug: "Is there a way to create a datum plane perpendicular to another datum
+plane? I have a surface at an angle that I want to create a sketch
+perpendicular to." GH #64 asked for the same family: an angle plane and a plane
+normal to a path.
+
+Both are a datumPlane the sidecar re-derives on every rebuild from what was
+clicked, so they follow upstream edits:
+  hinge + angleFrom + angle (+ flip)   the plane through a line, turned from a
+                                       reference plane about that line
+  normalTo + along                     the plane square to a curve at a
+                                       fraction of its length
+
+The oracle is the resolved placement in the wire's `planes` map (what the
+viewport draws and every sketch on the plane uses) and, where it matters, the
+solid built on it. Numbers are checked to 1e-6, the bar the request set.
+
+Run: uv run python test_plane_angle_normal.py
+"""
+
+import copy
+import json
+import math
+import os
+import sys
+
+os.environ.setdefault("SINDRI_DISK_CACHE", "0")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import builder  # noqa: E402
+from geom_select import edge_fingerprint  # noqa: E402
+
+PASS = "  ok"
+TOL = 1e-6
+SQ5 = math.sqrt(5.0)
+
+
+# --- vectors ------------------------------------------------------------------
+
+def _sub(a, b):
+    return [a[i] - b[i] for i in range(3)]
+
+
+def _dot(a, b):
+    return sum(a[i] * b[i] for i in range(3))
+
+
+def _cross(a, b):
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
+def _close(a, b, tol=TOL):
+    return all(abs(a[i] - b[i]) <= tol for i in range(3))
+
+
+def _dist_to_plane(p, pl):
+    return abs(_dot(_sub(p, pl["origin"]), pl["normal"]))
+
+
+# --- the model ----------------------------------------------------------------
+
+def _wedge(rise=10.0, depth=20.0, lift=0.0):
+    """Doug's "surface at an angle": a 40 wide block, 30 tall at x=0 and `rise`
+    tall at x=40, `depth` deep. Drawn on XZ (local (u, v) is world (u, 0, v))
+    and extruded along -Y, so it spans y in [-depth, 0] and its top is a SLOPE
+    from (0, y, 30) down to (40, y, rise). `lift` raises the whole slope."""
+    return [
+        {"id": "s0", "type": "sketch", "plane": "XZ", "entities": [
+            {"id": "l1", "type": "line", "x1": 0, "y1": 0, "x2": 40, "y2": 0},
+            {"id": "l2", "type": "line", "x1": 40, "y1": 0, "x2": 40, "y2": rise + lift},
+            {"id": "l3", "type": "line", "x1": 40, "y1": rise + lift, "x2": 0, "y2": 30 + lift},
+            {"id": "l4", "type": "line", "x1": 0, "y1": 30 + lift, "x2": 0, "y2": 0},
+        ]},
+        {"id": "e0", "type": "extrude", "sketch": "s0", "distance": depth, "operation": "new"},
+    ]
+
+
+def _slope_normal(rise=10.0):
+    """The slope's outward (upward) unit normal."""
+    dz = 30.0 - rise
+    n = [dz, 0.0, 40.0]
+    m = math.sqrt(_dot(n, n))
+    return [c / m for c in n]
+
+
+def _slope_plane(rise=10.0):
+    """What the face pick caches for the slope: the world origin projected onto
+    its plane, its outward normal, an in-plane x."""
+    n = _slope_normal(rise)
+    k = _dot(n, [0.0, 0.0, 30.0])
+    return {"origin": [n[i] * k for i in range(3)], "normal": n, "xdir": [0.0, 1.0, 0.0]}
+
+
+def _slope_face(rise=10.0):
+    """The face anchor the app stores for a click in the middle of the slope."""
+    return {"kind": "face", "by": "nearest", "point": [20.0, -10.0, (30.0 + rise) / 2], "body": "body1"}
+
+
+SQUARE = [{"id": "r1", "type": "rectangle", "x": 0, "y": 0, "width": 4, "height": 4}]
+
+
+def _build(features, cached=False):
+    diag, planes = [], {}
+    doc = {"parameters": {}, "features": copy.deepcopy(features)}
+    fn = builder.rebuild_cached if cached else builder.rebuild
+    part, errors, bodies = fn(doc, diagnostics=diag, planes=planes)
+    return part, errors, bodies, planes
+
+
+def _body(bodies, bid):
+    return next(b for b in bodies if b["id"] == bid)
+
+
+def _fp_edge(features, pred, body="body1"):
+    """A by:"match" edge reference AUTHORED THE WAY THE APP AUTHORS IT: off the
+    real kernel edge, by the fingerprint the query op returns."""
+    _p, errors, bodies, _pl = _build(features)
+    assert not errors, errors
+    b = _body(bodies, body)
+    hits = [e for e in b["shape"].edges() if pred(e)]
+    assert len(hits) == 1, f"the test meant one edge, found {len(hits)}"
+    return {"kind": "edge", "by": "match", "fp": edge_fingerprint(hits[0], b["shape"]), "body": body}
+
+
+def _is_line_at(x, z):
+    """The straight edge running along Y at (x, *, z)."""
+    def pred(e):
+        if e.geom_type.name != "LINE":
+            return False
+        a, b = e.position_at(0), e.position_at(1)
+        return all(abs(p.X - x) < 1e-6 and abs(p.Z - z) < 1e-6 for p in (a, b))
+    return pred
+
+
+def _angle(fid, hinge, ref, angle=90, **more):
+    f = {"id": fid, "type": "datumPlane", "plane": "XY", "hinge": copy.deepcopy(hinge),
+         "angle": angle}
+    if ref is not None:
+        f["angleFrom"] = copy.deepcopy(ref)
+    f.update(more)
+    return f
+
+
+def _normal(fid, path, along=None, **more):
+    f = {"id": fid, "type": "datumPlane", "plane": "XY", "normalTo": copy.deepcopy(path)}
+    if along is not None:
+        f["along"] = along
+    f.update(more)
+    return f
+
+
+def _sketch_on(plane_id, sid="s9", entities=None):
+    return {"id": sid, "type": "sketch", "planeId": plane_id, "plane": "XY",
+            "entities": copy.deepcopy(entities or SQUARE)}
+
+
+def _mine(errors, fid):
+    return [e for e in errors if e.get("feature_id") == fid]
+
+
+# --- Plane at Angle -----------------------------------------------------------
+
+def test_dougs_case_square_to_the_slope_through_its_edge():
+    """Doug's flow end to end: an offset plane off the slope, a plane at 90
+    degrees through the slope's lower edge measured from the slope, and a sketch
+    on it that extrudes. The plane is square to the slope to 1e-6, contains the
+    edge to 1e-6, and has the edge as its X axis."""
+    lower = _fp_edge(_wedge(), _is_line_at(40, 10))
+    feats = _wedge() + [
+        {"id": "d1", "type": "datumPlane", "plane": _slope_plane(), "face": _slope_face(), "offset": 5},
+        _angle("a1", {"kind": "edge", "edge": lower}, {"plane": _slope_plane(), "face": _slope_face()}),
+        _sketch_on("a1"),
+        {"id": "e1", "type": "extrude", "sketch": "s9", "distance": 2, "operation": "new"},
+    ]
+    _p, errors, bodies, planes = _build(feats)
+    assert errors == [], errors
+    a1, n = planes["a1"], _slope_normal()
+    assert abs(_dot(a1["normal"], n)) < TOL, ("not square to the slope", a1, n)
+    for p in ([40.0, 0.0, 10.0], [40.0, -20.0, 10.0]):
+        assert _dist_to_plane(p, a1) < TOL, ("the edge is off the plane", p, a1)
+    assert _close(a1["xdir"], [0.0, 1.0, 0.0]), a1
+    assert _close(a1["origin"], [40.0, -10.0, 10.0]), a1
+    # the hinge (+Y) crossed with the slope normal, Rodrigues at 90 degrees
+    assert _close(a1["normal"], _cross([0.0, 1.0, 0.0], n)), a1
+    # the offset datum is the slope moved 5 along its normal; a1 is square to it too
+    assert abs(_dot(planes["d1"]["normal"], a1["normal"])) < TOL
+    assert len([b for b in bodies if b.get("shape") is not None]) == 2, [b["id"] for b in bodies]
+    print(PASS, "Doug's case: 90 degrees through the slope's edge, square to it, on the edge")
+
+
+def test_square_to_the_offset_datum_through_a_line_on_its_sketch():
+    """Doug's other gesture: a line drawn on the sketch that sits on the offset
+    datum, no reference picked (the line's sketch is the default). The plane is
+    square to the datum, so square to the slope, and contains the line."""
+    feats = _wedge() + [
+        {"id": "d1", "type": "datumPlane", "plane": _slope_plane(), "face": _slope_face(), "offset": 5},
+        {"id": "s1", "type": "sketch", "planeId": "d1", "plane": "XY", "entities": [
+            {"id": "ln", "type": "line", "x1": -10, "y1": 2, "x2": 10, "y2": 2}]},
+        _angle("a1", {"kind": "sketchLine", "sketch": "s1", "entity": "ln"}, None),
+    ]
+    _p, errors, _b, planes = _build(feats)
+    assert errors == [], errors
+    a1, d1 = planes["a1"], planes["d1"]
+    assert abs(_dot(a1["normal"], d1["normal"])) < TOL, (a1, d1)
+    assert abs(_dot(a1["normal"], _slope_normal())) < TOL
+    # both ends of the line, in the world, lie on the plane
+    o, x, n = d1["origin"], d1["xdir"], d1["normal"]
+    y = _cross(n, x)
+    for u in (-10.0, 10.0):
+        p = [o[i] + x[i] * u + y[i] * 2.0 for i in range(3)]
+        assert _dist_to_plane(p, a1) < TOL, (p, a1)
+    print(PASS, "a line on the offset plane's sketch, its sketch as the default reference")
+
+
+def test_angle_flip_and_offset():
+    """About the X axis from XY: 0 is XY itself, 90 stands up with normal
+    X x Z = -Y, 30 tilts the normal toward -Y by 30 degrees, Flip turns it the
+    other way, and Offset still moves the result along its own normal."""
+    x_axis = {"kind": "axis", "axis": "X"}
+    cases = [
+        (0, False, [0.0, 0.0, 1.0]),
+        (90, False, [0.0, -1.0, 0.0]),
+        (90, True, [0.0, 1.0, 0.0]),
+        (30, False, [0.0, -0.5, math.sqrt(3) / 2]),
+        (30, True, [0.0, 0.5, math.sqrt(3) / 2]),
+    ]
+    for deg, flip, want in cases:
+        more = {"flip": True} if flip else {}
+        _p, errors, _b, planes = _build([_angle("a1", x_axis, {"plane": "XY"}, angle=deg, **more)])
+        assert errors == [], errors
+        assert _close(planes["a1"]["normal"], want), (deg, flip, planes["a1"])
+        assert _close(planes["a1"]["origin"], [0, 0, 0]) and _close(planes["a1"]["xdir"], [1, 0, 0])
+    _p, errors, _b, planes = _build([_angle("a1", x_axis, {"plane": "XY"}, angle=90, offset=7)])
+    assert errors == [] and _close(planes["a1"]["origin"], [0.0, -7.0, 0.0]), (errors, planes)
+    print(PASS, "angle 0/30/90, Flip, and Offset along the turned normal")
+
+
+def test_angle_from_a_parameter():
+    """The angle is a Num: a parameter can drive it."""
+    doc = {"parameters": {"tilt": 45},
+           "features": [_angle("a1", {"kind": "axis", "axis": "X"}, {"plane": "XY"}, angle="tilt")]}
+    planes = {}
+    _p, errors, _b = builder.rebuild(doc, planes=planes)
+    assert errors == [], errors
+    h = math.sqrt(0.5)
+    assert _close(planes["a1"]["normal"], [0.0, -h, h]), planes["a1"]
+    print(PASS, "a parameter drives the angle")
+
+
+def test_angle_plane_follows_the_sketch_line():
+    """The line moves (its sketch's datum moves, then the line itself is
+    redrawn): the plane moves with it, without the plane feature changing."""
+    def feats(up, y):
+        return [
+            {"id": "d1", "type": "datumPlane", "plane": "XY", "offset": up},
+            {"id": "s1", "type": "sketch", "planeId": "d1", "plane": "XY", "entities": [
+                {"id": "ln", "type": "line", "x1": 0, "y1": y, "x2": 10, "y2": y}]},
+            _angle("a1", {"kind": "sketchLine", "sketch": "s1", "entity": "ln"}, {"sketch": "s1"}),
+        ]
+    for up, y in ((0, 0), (12, 0), (12, 5)):
+        _p, errors, _b, planes = _build(feats(up, y))
+        assert errors == [], errors
+        a1 = planes["a1"]
+        assert _close(a1["origin"], [5.0, y, up]), (up, y, a1)
+        assert _close(a1["normal"], [0.0, -1.0, 0.0]), a1
+    print(PASS, "follows its sketch line when the line or its sketch's plane moves")
+
+
+def test_angle_plane_follows_the_body_edge():
+    """The block gets taller and deeper: the slope's lower edge moves up 4 and
+    gets longer, and the plane square to the slope moves with it. (A face
+    anchor does not follow a face that TILTS, planeTilted, so the edit keeps
+    the slope's angle: that is every face anchor's rule, not this plane's.)"""
+    lower = _fp_edge(_wedge(), _is_line_at(40, 10))
+    for lift, depth in ((0.0, 20.0), (4.0, 20.0), (4.0, 30.0)):
+        feats = _wedge(depth=depth, lift=lift) + [
+            _angle("a1", {"kind": "edge", "edge": lower},
+                   {"plane": _slope_plane(), "face": {**_slope_face(), "point": [20.0, -10.0, 20.0 + lift]}}),
+        ]
+        _p, errors, _b, planes = _build(feats)
+        assert errors == [], (lift, depth, errors)
+        a1 = planes["a1"]
+        assert abs(_dot(a1["normal"], _slope_normal())) < TOL, (lift, a1)
+        assert _close(a1["origin"], [40.0, -depth / 2, 10.0 + lift]), (lift, depth, a1)
+    print(PASS, "follows the body when the slope's edge moves and grows")
+
+
+def test_a_line_that_pierces_the_reference_is_refused():
+    """The Z axis pierces XY: no single angle between them. Refused in words,
+    no plane registered, and a sketch on it fails rather than landing on XY."""
+    _p, errors, _b, planes = _build([
+        _angle("a1", {"kind": "axis", "axis": "Z"}, {"plane": "XY"}),
+        _sketch_on("a1"),
+    ])
+    mine = _mine(errors, "a1")
+    assert len(mine) == 1 and mine[0]["message"].startswith("Plane at angle:"), errors
+    assert "no single value" in mine[0]["message"], mine
+    assert "a1" not in planes, planes
+    assert _mine(errors, "s9"), errors
+    print(PASS, "a line through the reference plane: refused, in words")
+
+
+def _code(err):
+    return err.get("code") or (err.get("error") or {}).get("code")
+
+
+def test_unresolvable_references_are_coded_errors():
+    """Every way a reference can be gone is an error ON THIS FEATURE, coded
+    referenceNotFound, never a plane at the cached placement."""
+    line = {"kind": "sketchLine", "sketch": "s1", "entity": "ln"}
+    s1 = {"id": "s1", "type": "sketch", "plane": "XY", "entities": [
+        {"id": "ln", "type": "line", "x1": 0, "y1": 0, "x2": 10, "y2": 0}]}
+    lower = _fp_edge(_wedge(), _is_line_at(40, 10))
+    cases = [
+        ("a deleted sketch", [_angle("a1", line, None)], "is gone"),
+        ("a sketch later in the timeline", [_angle("a1", line, None), s1], "comes after it"),
+        ("a line deleted from its sketch",
+         [dict(s1, entities=[]), _angle("a1", line, None)], "was deleted from its sketch"),
+        ("a reference plane that is gone", [s1, _angle("a1", line, {"planeId": "nope"})], "is gone"),
+        ("a body that is not there", [_angle("a1", {"kind": "edge", "edge": lower}, {"plane": "XY"})], ""),
+        ("a deleted path sketch", [_normal("n1", {"kind": "sketchCurve", "sketch": "s1", "entity": "ln"})], "is gone"),
+    ]
+    for what, feats, words in cases:
+        fid = feats[-1]["id"] if feats[-1]["type"] == "datumPlane" else "a1"
+        _p, errors, _b, planes = _build(feats + [_sketch_on(fid)])
+        mine = _mine(errors, fid)
+        assert len(mine) == 1, (what, errors)
+        assert words in mine[0]["message"], (what, mine)
+        assert fid not in planes, (what, planes)
+        assert _mine(errors, "s9"), (what, "a sketch on it must not build", errors)
+        if what != "a body that is not there":
+            assert _code(mine[0]) == "referenceNotFound", (what, mine)
+            assert mine[0]["message"].startswith(("Plane at angle:", "Plane normal to edge:")), (what, mine)
+    print(PASS, f"{len(cases)} unresolvable references: an error on the plane, coded, no plane")
+
+
+def test_a_drifted_edge_says_so_on_the_plane():
+    """A by:"match" edge reference never comes back empty while its body is
+    there: it degrades to the nearest edge with a low-confidence diagnostic,
+    as every edge reference in the app does (the amber chip and its Re-pick).
+    What matters here is that it is said ON THIS PLANE, not silently."""
+    lower = _fp_edge(_wedge(), _is_line_at(40, 10))
+    far = copy.deepcopy(lower)
+    far["fp"]["mid"] = [40.0, -10.0, 300.0]
+    for f in (_angle("a1", {"kind": "edge", "edge": far}, {"plane": _slope_plane(), "face": _slope_face()}),
+              _normal("a1", {"kind": "edge", "edge": far})):
+        diag, planes = [], {}
+        builder.rebuild({"parameters": {}, "features": _wedge() + [f]}, diagnostics=diag, planes=planes)
+        mine = [d for d in diag if d.get("feature_id") == "a1"]
+        assert mine and any(d.get("lossy") for d in mine), diag
+    print(PASS, "a drifted edge: a lossy-match diagnostic on the plane itself")
+
+
+# --- Plane Normal to Edge -----------------------------------------------------
+
+def _path_sketch(entities, plane="XY"):
+    return {"id": "p1", "type": "sketch", "plane": plane, "entities": copy.deepcopy(entities)}
+
+
+def _curve(eid):
+    return {"kind": "sketchCurve", "sketch": "p1", "entity": eid}
+
+
+def test_normal_to_a_sketch_line_arc_and_spline():
+    """Start and middle of a line, an arc and a spline on XY. The plane's normal
+    is the curve's direction there and the sketch's normal (+Z) is its Y."""
+    h = math.sqrt(0.5)
+    ents = [
+        {"id": "ln", "type": "line", "x1": 0, "y1": 0, "x2": 10, "y2": 0},
+        # a quarter circle r 10 about the origin, from (10, 0) to (0, 10)
+        {"id": "ar", "type": "arc", "x1": 10, "y1": 0, "x2": 0, "y2": 10, "mx": 10 * h, "my": 10 * h},
+        # symmetric about x = 10, so its middle is (10, 5) heading +X
+        {"id": "sp", "type": "spline", "points": [{"x": 0, "y": 0}, {"x": 10, "y": 5}, {"x": 20, "y": 0}]},
+    ]
+    cases = [
+        ("line", "ln", 0, [0, 0, 0], [1, 0, 0], TOL),
+        ("line", "ln", 0.5, [5, 0, 0], [1, 0, 0], TOL),
+        ("line", "ln", 1, [10, 0, 0], [1, 0, 0], TOL),
+        ("arc", "ar", 0, [10, 0, 0], [0, 1, 0], TOL),
+        ("arc", "ar", 0.5, [10 * h, 10 * h, 0], [-h, h, 0], TOL),
+        ("spline", "sp", 0, [0, 0, 0], None, TOL),
+        # the length is integrated numerically: the middle by length is (10, 5)
+        # by symmetry to ~1e-4, and the plane is square to the curve wherever it is
+        ("spline", "sp", 0.5, [10, 5, 0], [1, 0, 0], 2e-4),
+        ("spline", "sp", 1, [20, 0, 0], None, TOL),
+    ]
+    for what, eid, s, at, tangent, tol in cases:
+        _p, errors, _b, planes = _build([_path_sketch(ents), _normal("n1", _curve(eid), along=s)])
+        assert errors == [], (what, s, errors)
+        n1 = planes["n1"]
+        assert _close(n1["origin"], at, tol), (what, s, n1)
+        if tangent is not None:
+            assert _close(n1["normal"], tangent, tol), (what, s, n1)
+        # Y is the path sketch's normal: X = Y x normal
+        assert _close(n1["xdir"], _cross([0, 0, 1], n1["normal"]), 1e-9), (what, s, n1)
+    print(PASS, f"{len(cases)} positions on a line, an arc and a spline: on the curve, square to it")
+
+
+def test_normal_to_a_curve_follows_it_and_a_profile_on_it_builds():
+    """The path sketch moves up 8: the plane follows; a profile sketched on the
+    plane is square to the path."""
+    for z in (0.0, 8.0):
+        feats = [
+            {"id": "d0", "type": "datumPlane", "plane": "XY", "offset": z},
+            dict(_path_sketch([{"id": "ln", "type": "line", "x1": 0, "y1": 0, "x2": 0, "y2": 30}]),
+                 planeId="d0"),
+            _normal("n1", _curve("ln"), along=0),
+            _sketch_on("n1"),
+            {"id": "e1", "type": "extrude", "sketch": "s9", "distance": 30, "operation": "new"},
+        ]
+        _p, errors, bodies, planes = _build(feats)
+        assert errors == [], errors
+        assert _close(planes["n1"]["origin"], [0, 0, z]), planes["n1"]
+        assert _close(planes["n1"]["normal"], [0, 1, 0]), planes["n1"]
+        bb = _body(bodies, "body1")["shape"].bounding_box()
+        assert abs(bb.min.Y) < TOL and abs(bb.max.Y - 30) < TOL, (bb.min, bb.max)
+        assert abs(bb.min.Z - (z - 2)) < TOL and abs(bb.max.Z - (z + 2)) < TOL, (bb.min, bb.max)
+    print(PASS, "follows its path sketch, and a profile on it extrudes along the path")
+
+
+def test_normal_to_a_body_edge_start_middle_end_and_it_follows():
+    """A vertical box edge, by:"match": start is the bottom (the fingerprint's
+    end 0), Y is world Y on an edge that steep, and the box getting taller
+    moves the end-of-edge plane with it."""
+    def box(h):
+        return [
+            {"id": "s0", "type": "sketch", "plane": "XY",
+             "entities": [{"type": "rectangle", "width": 10, "height": 10, "x": 0, "y": 0}]},
+            {"id": "e0", "type": "extrude", "sketch": "s0", "distance": h, "operation": "new"},
+        ]
+    def vertical(e):
+        c = e.center()
+        return e.geom_type.name == "LINE" and abs(c.X - 5) < 1e-6 and abs(c.Y - 5) < 1e-6
+    edge = {"kind": "edge", "edge": _fp_edge(box(15), vertical)}
+    for h in (15.0, 25.0):
+        for s, z in ((0, 0.0), (0.5, h / 2), (1, h)):
+            _p, errors, _b, planes = _build(box(h) + [_normal("n1", edge, along=s)])
+            assert errors == [], (h, s, errors)
+            n1 = planes["n1"]
+            assert _close(n1["origin"], [5, 5, z]), (h, s, n1)
+            assert _close(n1["normal"], [0, 0, 1]), (h, s, n1)
+            assert _close(n1["xdir"], [1, 0, 0]), (h, s, n1)
+    print(PASS, "a body edge: start, middle and end, following the body")
+
+
+def test_normal_to_a_curved_body_edge():
+    """The top circle of a cylinder (closed, starts at its seam): the plane
+    is square to the circle there and its origin is on the circle."""
+    feats = [
+        {"id": "s0", "type": "sketch", "plane": "XY",
+         "entities": [{"id": "c", "type": "circle", "x": 0, "y": 0, "radius": 8}]},
+        {"id": "e0", "type": "extrude", "sketch": "s0", "distance": 5, "operation": "new"},
+    ]
+    top = _fp_edge(feats, lambda e: e.geom_type.name == "CIRCLE" and abs(e.center().Z - 5) < 1e-6)
+    for s in (0, 0.25, 0.5):
+        _p, errors, _b, planes = _build(feats + [_normal("n1", {"kind": "edge", "edge": top}, along=s)])
+        assert errors == [], errors
+        n1 = planes["n1"]
+        o = n1["origin"]
+        assert abs(math.hypot(o[0], o[1]) - 8) < TOL and abs(o[2] - 5) < TOL, n1
+        # square to the circle: the normal is horizontal and perpendicular to the radius
+        assert abs(n1["normal"][2]) < TOL and abs(_dot(n1["normal"], [o[0], o[1], 0])) < TOL, n1
+    print(PASS, "a circle edge: on the circle, square to it")
+
+
+def test_position_out_of_range_is_refused():
+    for s in (-0.1, 1.5):
+        _p, errors, _b, planes = _build([
+            _path_sketch([{"id": "ln", "type": "line", "x1": 0, "y1": 0, "x2": 10, "y2": 0}]),
+            _normal("n1", _curve("ln"), along=s),
+        ])
+        mine = _mine(errors, "n1")
+        assert len(mine) == 1 and "from 0 (the start) to 1 (the end)" in mine[0]["message"], errors
+        assert "n1" not in planes
+    print(PASS, "a position outside 0..1: refused, in words")
+
+
+# --- documents ----------------------------------------------------------------
+
+def test_round_trip_and_resume():
+    """Through JSON and back the document builds the same planes, and an
+    incremental rebuild that resumes after the planes still reports them."""
+    feats = [
+        _path_sketch([{"id": "ln", "type": "line", "x1": 0, "y1": 0, "x2": 10, "y2": 0}]),
+        _angle("a1", {"kind": "sketchLine", "sketch": "p1", "entity": "ln"}, {"sketch": "p1"}, angle=60, flip=True),
+        _normal("n1", _curve("ln"), along=0.25, offset=1),
+        _sketch_on("n1"),
+    ]
+    _p, errors, _b, first = _build(feats)
+    assert errors == [], errors
+    back = json.loads(json.dumps(feats))
+    assert back == feats
+    _p, errors, _b, again = _build(back)
+    assert errors == [] and again == first, (errors, again, first)
+    _p, errors, _b, warm = _build(back, cached=True)
+    edited = copy.deepcopy(back)
+    edited[-1]["entities"][0]["width"] = 6
+    _p, errors2, _b, warm2 = _build(edited, cached=True)
+    assert errors == [] and errors2 == [] and warm == first and warm2 == first, (warm, warm2)
+    print(PASS, "JSON round trip and an incremental rebuild give the same planes")
+
+
+def test_a_document_with_no_body_still_reports_the_planes():
+    """Sketches and planes only: the reply has no body, and it used to drop
+    `planes` with it, so a plane at an angle to a sketch line, or normal to a
+    sketch curve, stayed DRAWN at its cache while everything on it was built at
+    the real placement."""
+    import server
+    doc = {"parameters": {}, "features": [
+        _path_sketch([{"id": "ln", "type": "line", "x1": 0, "y1": 0, "x2": 10, "y2": 0}]),
+        _angle("a1", {"kind": "sketchLine", "sketch": "p1", "entity": "ln"}, {"sketch": "p1"}, angle=30),
+        _normal("n1", _curve("ln"), along=0.5),
+    ]}
+    out = server._rebuild_job(doc, 0.1)
+    assert out.get("bodies") == [], out
+    assert set(out.get("planes", {})) == {"a1", "n1"}, out
+    assert _close(out["planes"]["n1"]["origin"], [5, 0, 0]), out["planes"]
+    print(PASS, "a document with no body still reports its re-derived planes")
+
+
+def test_an_ordinary_datum_plane_is_unchanged():
+    """Every datum saved before these has no hinge or normalTo: it builds as
+    it always did, and is absent from `planes` unless face-anchored."""
+    _p, errors, bodies, planes = _build([
+        {"id": "d1", "type": "datumPlane", "plane": "XY", "offset": 12},
+        _sketch_on("d1"),
+        {"id": "e1", "type": "extrude", "sketch": "s9", "distance": 2, "operation": "new"},
+    ])
+    assert errors == [] and planes == {}, (errors, planes)
+    bb = _body(bodies, "body1")["shape"].bounding_box()
+    assert (round(bb.min.Z, 9), round(bb.max.Z, 9)) == (12.0, 14.0)
+    print(PASS, "an ordinary datum plane builds as before")
+
+
+def main():
+    print("Plane at Angle / Plane Normal to Edge")
+    test_dougs_case_square_to_the_slope_through_its_edge()
+    test_square_to_the_offset_datum_through_a_line_on_its_sketch()
+    test_angle_flip_and_offset()
+    test_angle_from_a_parameter()
+    test_angle_plane_follows_the_sketch_line()
+    test_angle_plane_follows_the_body_edge()
+    test_a_line_that_pierces_the_reference_is_refused()
+    test_unresolvable_references_are_coded_errors()
+    test_a_drifted_edge_says_so_on_the_plane()
+    test_normal_to_a_sketch_line_arc_and_spline()
+    test_normal_to_a_curve_follows_it_and_a_profile_on_it_builds()
+    test_normal_to_a_body_edge_start_middle_end_and_it_follows()
+    test_normal_to_a_curved_body_edge()
+    test_position_out_of_range_is_refused()
+    test_round_trip_and_resume()
+    test_a_document_with_no_body_still_reports_the_planes()
+    test_an_ordinary_datum_plane_is_unchanged()
+    print("ALL PASS")
+
+
+if __name__ == "__main__":
+    main()

@@ -1225,7 +1225,14 @@ def _rebuild_job(document, tolerance, known=None):
         # holding only a scan must still go on to the payloads below. Returning
         # here dropped it, and a scan imported into an empty document showed
         # nothing and said nothing (0.1.241-0.1.243).
+        #
+        # The planes ride along for the same reason: a document of sketches and
+        # planes only still draws its re-derived planes (a midplane, a plane at
+        # an angle to a sketch line, a plane normal to a sketch curve) from
+        # them, and without them each stayed drawn at its cached placement.
         result = {"protocol": 2, "bodies": [], "bbox": None}
+        if planes:
+            result["planes"] = planes
         if proj:
             result["projectionUpdates"] = proj
         return result

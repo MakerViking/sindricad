@@ -15,7 +15,7 @@ import { resolveRealEntities } from "../sketch/resolve";
 import { selOwners } from "../sketch/selection";
 import { dimRowLabel, rowSign, sketchDimRows, type SketchDimRow } from "../sketch/dimRows";
 import { isNumericLiteral } from "../params/parse";
-import { FEATURE_NUM_FIELDS as NUM_FIELDS, hasUpToTarget, isHelixSweep } from "../document/numFields";
+import { FEATURE_NUM_FIELDS as NUM_FIELDS, hasUpToTarget, isAnglePlane, isHelixSweep } from "../document/numFields";
 import type { FieldKind } from "../document/numFields";
 import { icon } from "./icons";
 import { t, setText, setTitle } from "../i18n";
@@ -346,6 +346,16 @@ export class Inspector {
           toggleRow(key, sweep[flag] === true, (on) => this.whenUnlocked(() => this.store.setFeatureFlag(f.id, flag, on)), locked),
         );
       }
+    }
+
+    // A plane at an angle turns the other way about its line with Flip: at 90
+    // that is the same plane facing the other way, so its offset and anything
+    // sketched on it go to the other side. Same flag write as the helix's.
+    if (isAnglePlane(f)) {
+      box.appendChild(
+        toggleRow("inspector.field.flipDirection", (f as { flip?: boolean }).flip === true,
+          (on) => this.whenUnlocked(() => this.store.setFeatureFlag(f.id, "flip", on)), locked),
+      );
     }
 
     // Symmetric is a yes/no, so it is not a FEATURE_NUM_FIELDS row either.

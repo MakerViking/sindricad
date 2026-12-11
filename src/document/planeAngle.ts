@@ -1,0 +1,103 @@
+// Plane at Angle and Plane Normal to Edge: the frontend's half of the
+// arithmetic (Doug: "a datum plane perpendicular to another datum plane", GH #64
+// "angle ... normal to a path").
+//
+// The sidecar re-derives both every rebuild from what was clicked
+// (builder._angle_plane, builder._normal_plane) and reports where each really
+// sits in `RebuildResult.planes`. This module computes the CACHE written into
+// `plane` when the plane is made, with the same conventions, so the plane is
+// drawn in the right place before the first rebuild answers and an older build,
+// which reads neither field, places it where it was made. It also lets the pick
+// refuse a reference the line pierces the moment it is clicked, with the
+// sidecar's tolerance.
+
+import type { PlaneDef } from "../types";
+
+export type V3 = [number, number, number];
+
+/** How far off lying along its reference a hinge line may be: the sine of the
+ *  angle between the line and the reference plane. The sidecar's
+ *  _REF_PARALLEL_TOL, so the pick and the rebuild refuse the same lines. */
+export const HINGE_ON_PLANE_TOL = 1e-4;
+
+const dot = (a: readonly number[], b: readonly number[]) => a[0]! * b[0]! + a[1]! * b[1]! + a[2]! * b[2]!;
+const cross = (a: readonly number[], b: readonly number[]): V3 => [
+  a[1]! * b[2]! - a[2]! * b[1]!,
+  a[2]! * b[0]! - a[0]! * b[2]!,
+  a[0]! * b[1]! - a[1]! * b[0]!,
+];
+const sub = (a: readonly number[], b: readonly number[]): V3 => [a[0]! - b[0]!, a[1]! - b[1]!, a[2]! - b[2]!];
+const scale = (a: readonly number[], k: number): V3 => [a[0]! * k, a[1]! * k, a[2]! * k];
+const add = (a: readonly number[], b: readonly number[]): V3 => [a[0]! + b[0]!, a[1]! + b[1]!, a[2]! + b[2]!];
+const len = (a: readonly number[]) => Math.hypot(a[0]!, a[1]!, a[2]!);
+export const unit3 = (a: readonly number[]): V3 => {
+  const l = len(a);
+  return l > 1e-12 ? [a[0]! / l, a[1]! / l, a[2]! / l] : [a[0]!, a[1]!, a[2]!];
+};
+
+/** The direction an origin axis names. */
+export const AXIS_DIR: Record<"X" | "Y" | "Z", V3> = { X: [1, 0, 0], Y: [0, 1, 0], Z: [0, 0, 1] };
+
+/** Plane at Angle: the plane through the line at `p` running along `d`, turned
+ *  `deg` degrees about the line from the reference plane with normal `n`
+ *  (`flip` turns it the other way). Null when the line pierces the reference:
+ *  then the angle between them has no single value.
+ *
+ *  The frame is the sidecar's: x along the line, origin `p` (the line's
+ *  middle), normal the reference normal made square to the line and turned
+ *  about it (Rodrigues), so at 90 it is `d x n`. */
+export function planeAtAngle(p: V3, d: V3, n: V3, deg: number, flip = false): PlaneDef | null {
+  const du = unit3(d);
+  const nu = unit3(n);
+  if (Math.abs(dot(nu, du)) > HINGE_ON_PLANE_TOL) return null;
+  const n0 = unit3(sub(nu, scale(du, dot(nu, du))));
+  const rad = ((flip ? -deg : deg) * Math.PI) / 180;
+  const z = unit3(add(scale(n0, Math.cos(rad)), scale(cross(du, n0), Math.sin(rad))));
+  return { origin: [...p], normal: z, xdir: du };
+}
+
+/** Put a body edge's polyline in the order the sidecar reads the edge: from
+ *  the end its fingerprint direction puts first (builder._edge_end's end 0),
+ *  measured from the fingerprint's middle. A closed one stays as it is. */
+export function orientLikeFingerprint(points: readonly V3[], mid: V3, dir: V3): V3[] {
+  const out = points.map((q) => [...q] as V3);
+  const first = out[0], last = out[out.length - 1];
+  if (!first || !last || len(sub(first, last)) < 1e-9) return out;
+  return dot(sub(first, mid), dir) <= dot(sub(last, mid), dir) ? out : out.reverse();
+}
+
+/** Plane Normal to Edge: the plane square to the polyline `points` at
+ *  fraction `s` (0..1) of its length. Its Y is `up` made square to the curve:
+ *  the path sketch's normal for a sketch curve, and for a body edge (`up`
+ *  null) world Z, or world Y on an edge within 26 degrees of vertical, as the
+ *  sidecar has it. Null for a curve with no length.
+ *
+ *  A polyline is only an approximation of an arc or a spline, which is fine
+ *  for what this is: the cache, until the sidecar's exact placement arrives. */
+export function planeNormalTo(points: readonly V3[], s: number, up: V3 | null): PlaneDef | null {
+  const segs: { a: V3; b: V3; l: number }[] = [];
+  for (let i = 0; i + 1 < points.length; i++) {
+    const a = points[i]!, b = points[i + 1]!;
+    const l = len(sub(b, a));
+    if (l > 1e-12) segs.push({ a, b, l });
+  }
+  const total = segs.reduce((acc, g) => acc + g.l, 0);
+  if (!(total > 1e-9)) return null;
+  const want = Math.max(0, Math.min(1, s)) * total;
+  let run = 0;
+  let seg = segs[segs.length - 1]!;
+  let k = 1;
+  for (const g of segs) {
+    if (run + g.l >= want) {
+      seg = g;
+      k = (want - run) / g.l;
+      break;
+    }
+    run += g.l;
+  }
+  const t = unit3(sub(seg.b, seg.a));
+  const origin = add(seg.a, scale(sub(seg.b, seg.a), k));
+  const pref: V3 = up ?? (Math.abs(t[2]) > 0.9 ? [0, 1, 0] : [0, 0, 1]);
+  const y = unit3(sub(pref, scale(t, dot(pref, t))));
+  return { origin, normal: t, xdir: unit3(cross(y, t)) };
+}
