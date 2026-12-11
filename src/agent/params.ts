@@ -9,7 +9,7 @@
 
 import type { CadDocument, ParamDef } from "../types";
 import * as params from "../params/engine";
-import type { FieldKind } from "../document/numFields";
+import { unitKind } from "../document/numFields";
 import { noteParamRename, paramConsent, withMoves, type OpContext } from "./context";
 import { refuse } from "./result";
 import { t } from "../i18n";
@@ -18,9 +18,6 @@ export type ParamOp =
   | { op: "param.set"; name: string; expr: number | string; unit?: ParamDef["unit"]; comment?: string }
   | { op: "param.delete"; name: string }
   | { op: "param.rename"; from: string; to: string };
-
-const kindOf = (unit: ParamDef["unit"] | undefined): FieldKind =>
-  unit === "deg" ? "angle" : unit === "count" ? "count" : "length";
 
 export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpContext): void {
   const defs = params.defsOf(draft);
@@ -37,7 +34,7 @@ export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpC
           ctx.noops.push(i);
           return;
         }
-        const v = params.validateExpr(draft, o.name, expr, kindOf(def.unit));
+        const v = params.validateExpr(draft, o.name, expr, unitKind(def.unit));
         if (!v.ok) refuse("badExpression", `ops[${i}].expr: ${v.error}`, { at: { op: i, path: `ops[${i}].expr` } });
         const consent = paramConsent(draft, ctx, o.name);
         if (consent.ask) ctx.asks.push(withMoves(t("agent.ask.paramSet", { name: o.name, from: def.expr, to: expr }), consent.moves));
@@ -48,7 +45,7 @@ export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpC
       } else {
         const bad = params.validateName(defs, o.name);
         if (bad) refuse("badName", `ops[${i}].name: ${bad}`, { at: { op: i, path: `ops[${i}].name` } });
-        const v = params.validateExpr(draft, o.name, expr, kindOf(o.unit));
+        const v = params.validateExpr(draft, o.name, expr, unitKind(o.unit));
         if (!v.ok) refuse("badExpression", `ops[${i}].expr: ${v.error}`, { at: { op: i, path: `ops[${i}].expr` } });
         params.commitParamExpr(draft, o.name, expr, o.unit ?? "mm");
         if (v.ok) params.defsOf(draft)[o.name]!.value = v.value;

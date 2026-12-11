@@ -131,6 +131,18 @@ export function fieldText(mm: number, kind: FieldKind = "length"): string {
   return fmtNumber(displayValue(mm, kind), kind === "length" ? lengthDecimals() : 3);
 }
 
+/** A value of any field kind as a reader sees it: the number written the way
+ *  the active locale writes it, then its unit ("12.7 mm", "30°", "6"). A
+ *  length converts to the display unit; an angle and a count never convert.
+ *  The one place a parameter's value is formatted for reading (the Parameters
+ *  dialog's Value column, the fx tooltips in the inspector): those used to
+ *  write a length in millimetres whatever the display unit, and without the
+ *  locale's decimal separator. */
+export function fmtFieldValue(v: number, kind: FieldKind = "length"): string {
+  if (kind === "length") return fmtLength(v);
+  return kind === "angle" ? `${fieldText(v, "angle")}°` : fieldText(v, "count");
+}
+
 /** Arrow-key steps round to this many places — only enough to strip float fuzz. */
 const STEP_DECIMALS = 9;
 

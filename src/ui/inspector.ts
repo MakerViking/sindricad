@@ -8,14 +8,14 @@
 import type { DocumentStore } from "../document/store";
 import type { Feature, Num, ParamTarget } from "../types";
 import { FEATURE_META, planeLabel, refLabel } from "./featureMeta";
-import { getUnit, onUnitChange, round, fieldText, isPlainNumber, parseField, fmtNumber, canonicalDecimal, dimValueOk, storedDimExpr } from "./units";
+import { getUnit, onUnitChange, fieldText, fieldExpr, fmtFieldValue, isPlainNumber, parseField, canonicalDecimal, dimValueOk, storedDimExpr } from "./units";
 import { validatedInput, keystrokeGuard } from "./liveInputs";
 import { isImeComposing } from "./focus";
 import { resolveRealEntities } from "../sketch/resolve";
 import { selOwners } from "../sketch/selection";
 import { dimRowLabel, rowSign, sketchDimRows, type SketchDimRow } from "../sketch/dimRows";
 import { isNumericLiteral } from "../params/parse";
-import { FEATURE_NUM_FIELDS as NUM_FIELDS, fieldRangeError, hasUpToTarget, isAnglePlane, isHelixSweep } from "../document/numFields";
+import { FEATURE_NUM_FIELDS as NUM_FIELDS, fieldRangeError, hasUpToTarget, isAnglePlane, isHelixSweep, unitKind } from "../document/numFields";
 import type { FieldKind } from "../document/numFields";
 import { icon } from "./icons";
 import { t, setText, setTitle } from "../i18n";
@@ -341,7 +341,7 @@ export class Inspector {
     for (const [name, value] of Object.entries(doc.parameters)) {
       if (defs[name]?.target) continue; // model param — edited via its field/dim
       const issue = this.store.paramIssues[name];
-      const row = numberRow(name, value, (mm) => this.whenUnlocked(() => this.store.setParam(name, mm)), locked);
+      const row = this.paramRow(name, value, unitKind(defs[name]?.unit), locked);
       if (issue) {
         row.classList.add("param-stale");
         row.title = issue;
@@ -452,7 +452,7 @@ export class Inspector {
       );
       if (bound && this.store.isParamBound(target)) {
         row.classList.add("fx-row");
-        row.title = `${bound.name} = ${bound.expr} = ${fmtNumber(round(bound.value))}`;
+        row.title = `${bound.name} = ${bound.expr} = ${fmtFieldValue(bound.value, kind)}`;
       }
       box.appendChild(row);
     }
@@ -594,7 +594,7 @@ export class Inspector {
       }, locked || row.driven);
       if (fx) {
         el.classList.add("fx-row");
-        el.title = `${b!.name ?? ""}${b!.name ? " = " : ""}${b!.expr} = ${fmtNumber(round(row.valueMm))}`;
+        el.title = `${b!.name ?? ""}${b!.name ? " = " : ""}${b!.expr} = ${fmtFieldValue(row.valueMm, row.kind)}`;
       }
       if (row.driven) el.title = t("sketch.dimension.title.reference");
       const lab = el.children[0] as HTMLElement;
@@ -720,6 +720,29 @@ export class Inspector {
     return this.store.setTargetExpr(target, storedDimExpr(raw, kind), kind);
   }
 
+  /** A user parameter's row. The value is shown and typed as the KIND of
+   *  parameter it is: a length in the display unit, an angle in degrees, a
+   *  count as a plain number. Every row used to be a length, so in inches a
+   *  30 typed into an angle parameter stored 762 and a 6 typed into a count
+   *  stored 152.4. The write goes through setParamExpr, so text the engine
+   *  refuses (an unknown name, a unit on a count) turns the row red and says
+   *  why instead of being dropped without a word. */
+  private paramRow(name: string, value: number, kind: FieldKind, locked: boolean): HTMLElement {
+    const shown = fieldText(value, kind);
+    return textRow(kind === "angle" ? `${name}°` : name, shown, (raw) => {
+      const lock = this.lockReason();
+      if (lock) return lock;
+      // unchanged text is the display rounding of the value, not an edit
+      if (raw === shown) return null;
+      // A plain number is in the row's unit; anything else reads by the
+      // fieldExpr rule (bare arithmetic in the row's unit, names canonical).
+      // Text that does not parse goes to the engine as typed, so its own
+      // message is the one shown.
+      const expr = isPlainNumber(raw) ? String(parseField(raw, kind)) : (fieldExpr(raw, kind) ?? raw);
+      return this.store.setParamExpr(name, expr);
+    }, locked);
+  }
+
   /** An offset of 0 typed into a split saved before the Split Body panel.
    *  Such a split has no `offset` key (the field shows blank), and the key's
    *  absence is what makes the sidecar rebuild it the old way
@@ -754,42 +777,6 @@ function title(text: string, spaced = false): HTMLElement {
   if (spaced) t.style.marginTop = "14px";
   t.textContent = text;
   return t;
-}
-
-/** A length row: shows `mm` in the display unit, reports an edit back in mm.
- *  `onChange` answers like validatedInput's commit: an error message to show
- *  (the row turns red and says it), or null when the value was taken. */
-function numberRow(label: string, mm: number, onChange: (mm: number) => string | null, locked: boolean): HTMLElement {
-  const row = document.createElement("div");
-  row.className = "param-row";
-  const lab = document.createElement("label");
-  lab.textContent = label;
-  const input = document.createElement("input");
-  // TEXT, not `type="number"`, and the reason is the comma: a number input
-  // whose text is not a valid dot-decimal literal reports its value as the
-  // EMPTY STRING, so "1,5" typed under an English webview reaches this handler
-  // as "" — indistinguishable from a cleared field. Text plus inputMode keeps
-  // the numeric keypad on touch and lets parseNumber apply the app's one rule.
-  input.type = "text";
-  input.inputMode = "decimal";
-  const shown = fieldText(mm);
-  input.value = shown;
-  input.disabled = locked;
-  input.addEventListener("input", () => input.classList.remove("input-error"));
-  input.addEventListener("change", () => {
-    // unchanged text is the display rounding of `mm`, not an edit — the same
-    // rule as the feature rows in render()
-    if (input.value === shown) return;
-    const v = parseField(input.value);
-    if (v === null) return;
-    const err = onChange(v);
-    if (err) {
-      input.classList.add("input-error");
-      input.title = err;
-    }
-  });
-  row.append(lab, input);
-  return row;
 }
 
 /** A sketch dimension's row: a text row whose label also carries the name of
