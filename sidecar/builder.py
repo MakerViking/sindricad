@@ -47,7 +47,10 @@ import zipfile
 from collections import ChainMap
 from dataclasses import dataclass
 
-import font_guard  # noqa: F401  MUST precede build123d — see font_guard.py
+# Importing font_guard guards NOTHING by itself: font_guard.ensure() must run
+# before this module imports build123d. The worker's initializer does that, and
+# so must every `python -c` probe child that imports builder (test_font_guard).
+import font_guard  # noqa: F401
 
 from build123d import (
     Rectangle,
@@ -27583,7 +27586,11 @@ def _probe_tapers(faces, depth, angle_deg):
     verdicts = {}
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-c", "import builder; builder._taper_probe_main()"],
+            # font_guard first, as the blend probe and the worker do: a bare
+            # `import builder` dies on one unreadable system font, and every
+            # face would then read as a taper that does not work.
+            [sys.executable, "-c",
+             "import font_guard; font_guard.ensure(); import builder; builder._taper_probe_main()"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, cwd=os.path.dirname(os.path.abspath(__file__)),
         )
@@ -27643,9 +27650,11 @@ def _probe_tapers(faces, depth, angle_deg):
 
 def _taper_probe_main():
     """Entry point of the taper probe subprocess:
-    `python -c "import builder; builder._taper_probe_main()"` with the recipe as
-    JSON on stdin. One JSON line per face; a face that takes the process down
-    simply never reports, and the parent reads that as unusable."""
+    `python -c "import font_guard; font_guard.ensure(); import builder;
+    builder._taper_probe_main()"` with the recipe as JSON on stdin. One JSON
+    line per face; a face that takes the process down simply never reports,
+    and the parent reads that as unusable."""
+    _die_with_worker()
     recipe = json.loads(sys.stdin.read())
     depth, angle = recipe["depth"], recipe["angle"]
     for i, b64 in enumerate(recipe["faces"]):
@@ -27685,8 +27694,9 @@ def _probe_glyphs(recipe):
 
 
 def _bevel_probe_main():
-    """Entry point of the probe subprocess: `python -c "import builder;
-    builder._bevel_probe_main()"` with the recipe as JSON on stdin.
+    """Entry point of the probe subprocess: `python -c "import font_guard;
+    font_guard.ensure(); import builder; builder._bevel_probe_main()"` with the
+    recipe as JSON on stdin.
 
     Prints a `try` line BEFORE each attempt and a `done` line after. That
     ordering is the whole mechanism: when the kernel takes the process down
@@ -27700,6 +27710,7 @@ def _bevel_probe_main():
     a wrapped line breaks any positional guess. Index needs no mapping and is
     exactly what the caller has in hand.
     """
+    _die_with_worker()
     recipe = json.load(sys.stdin)
     glyphs = _probe_glyphs(recipe)
     angle = _taper_angle(recipe["radius"], recipe["depth"])
@@ -27745,7 +27756,9 @@ def _probe_bevels(recipe):
     verdicts = {}
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", "import builder; builder._bevel_probe_main()"],
+            # font_guard first: see _probe_tapers
+            [sys.executable, "-c",
+             "import font_guard; font_guard.ensure(); import builder; builder._bevel_probe_main()"],
             input=json.dumps(recipe), capture_output=True, text=True,
             cwd=os.path.dirname(os.path.abspath(__file__)),
             timeout=_BEVEL_PROBE_TIMEOUT,
