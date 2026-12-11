@@ -14880,9 +14880,34 @@ def _handle_draft(f, ctx):
         if not faces:
             raise GeomError(f"no face found to draft on {BODY_SLOT}",
                             body_id=body["id"], subject=body.get("name"))
-        staged.append((body, _draft(body["shape"], faces, angle, axis)))
+        out = _draft(body["shape"], faces, angle, axis)
+        _refuse_broken_draft(body, out, angle)
+        staged.append((body, out))
     for body, shape in staged:
         body["shape"] = shape
+
+
+def _refuse_broken_draft(body, out, angle):
+    """The draft kernel can hand back a broken solid with no error: a face
+    beside a fillet drafted at 10 or 30 degrees came back BRepCheck-invalid,
+    and the feature went green on a body that prints wrong (audit 2026-12-11).
+    Refused like `_shell`'s broken walls, and only when the body going in was
+    sound: an already-broken body is a different problem. No volume bound: a
+    draft can legitimately add or remove a lot."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+
+    try:
+        broken = (not out.solids() or out.volume <= 0
+                  or not BRepCheck_Analyzer(out.wrapped).IsValid())
+    except Exception:
+        broken = True
+    if broken and BRepCheck_Analyzer(body["shape"].wrapped).IsValid():
+        raise GeomError(
+            f"Draft at {angle:g}° came back broken on {BODY_SLOT}: the geometry kernel "
+            "could not slope the face cleanly where it meets the faces around it, "
+            "often a fillet. Nothing was changed. Try a smaller angle, or draft "
+            "before rounding the edges.",
+            errors_mod.DRAFT_BROKEN, body_id=body["id"], subject=body.get("name"))
 
 
 def _thicken_patches(patches, depth, op, part):

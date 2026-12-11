@@ -1366,6 +1366,38 @@ def test_modify_tools():
     print(f"  modify-tools OK: shell {shell_vol:.0f}, rect×3, circular×4, draft {p.volume:.0f}")
 
 
+def test_draft_beside_a_fillet_is_refused_not_broken():
+    """Draft had no result check: a 30 deg draft on a face beside a fillet came
+    back as an INVALID solid with no error (audit 2026-12-11), so the feature
+    went green on a body that prints wrong. It is refused now, with its code,
+    and the body is left as the fillet made it."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+
+    box = {"id": "b", "type": "box", "length": 20, "width": 20, "height": 20}
+    fillet = {"id": "fl", "type": "fillet", "radius": 2,
+              "edges": {"kind": "edge", "by": "nearest", "point": [10, 10, 0]}}
+    _p, e, before = rebuild({"parameters": {}, "features": [box, fillet]})
+    assert not e, e
+    vol_before = before[0]["shape"].volume
+    for ang in (10, 30):
+        draft = {"id": "dr", "type": "draft", "angle": ang, "axis": "Z",
+                 "faces": {"kind": "face", "by": "normal", "dir": [1, 0, 0]}}
+        _p, e, bodies = rebuild({"parameters": {}, "features": [box, fillet, draft]})
+        assert [x.get("code") for x in e] == ["draftBroken"], (ang, e)
+        assert e[0]["feature_id"] == "dr" and e[0].get("body_id") == "body1", e
+        out = bodies[0]["shape"]
+        assert BRepCheck_Analyzer(out.wrapped).IsValid(), f"{ang} deg: the broken draft was kept"
+        assert abs(out.volume - vol_before) < 1e-6, (ang, out.volume, vol_before)
+    # a plain box still drafts green at 10 deg (test_modify_tools) and at 30
+    _s, base = _box(1, 20, 20, 20)
+    draft = {"id": "dr", "type": "draft", "angle": 30, "axis": "Z",
+             "faces": {"kind": "face", "by": "normal", "dir": [1, 0, 0]}}
+    p, e, _ = rebuild({"parameters": {}, "features": base + [draft]})
+    assert not e, e
+    assert BRepCheck_Analyzer(p.wrapped).IsValid() and p.volume < 8000 - 1
+    print("  draft beside a fillet: refused (draftBroken), body untouched; plain box still drafts")
+
+
 def test_offset_face_and_thicken():
     """Offset Face moves selected faces along their normals (single and multi-face,
     the latter exercising resolve_faces' list branch); Thicken gives faces a wall.
@@ -5818,6 +5850,7 @@ if __name__ == "__main__":
     test_primitives()
     test_primitive_centre()
     test_modify_tools()
+    test_draft_beside_a_fillet_is_refused_not_broken()
     test_offset_face_and_thicken()
     test_offset_ladder()
     test_retune_radially()

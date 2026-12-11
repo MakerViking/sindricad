@@ -101,6 +101,8 @@ PLANE_START_UNSURE = "planeStartUnsure"     # a Plane Normal to Edge's edge move
 UP_TO_LEVEL = "upToLevel"  # warning: an up-to target is already level with the face (kept as satisfied, rebuild only)
 BLEND_CORNER_TAKEN = "blendCornerTaken"  # an edge runs into a corner the earlier fillet/chamfer `feature_ref` already shaped
 BLEND_EDGE_NOT_TWO_FACES = "blendEdgeNotTwoFaces"  # a picked edge is where more (or fewer) than two faces of the body meet; refused before the kernel is asked
+# Draft error (the feature changed nothing, so it is red):
+DRAFT_BROKEN = "draftBroken"  # the draft of a face of {body} came back as a broken solid; nothing was changed
 
 ALL = frozenset({
     AMBIGUOUS_REFERENCE, REFERENCE_NOT_FOUND, CANCELLED, TIMED_OUT, STALLED,
@@ -116,7 +118,7 @@ ALL = frozenset({
     SEPARATE_DROPPED_SURFACES, SEPARATE_DROPPED_FACES, CUT_ONLY_HIDDEN, CUT_LOST_PROJECTION,
     JOIN_ONLY_HIDDEN, JOIN_PIECES_LEFT_OUT, JOIN_PIECES_APART, INSERT_NOTHING_BUILT, INSERT_NO_BODIES,
     BLEND_CORNER_TAKEN, BLEND_EDGE_NOT_TWO_FACES, MIRROR_NO_PLANE, UP_TO_LEVEL, REGION_REBOUND,
-    PLANE_START_UNSURE, KERNEL_NO_SHAPE,
+    PLANE_START_UNSURE, KERNEL_NO_SHAPE, DRAFT_BROKEN,
 })
 
 # --- import result gate (import_gate.py) --------------------------------------
