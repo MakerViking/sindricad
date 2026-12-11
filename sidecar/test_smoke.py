@@ -3729,6 +3729,32 @@ def test_peek_counts_every_model_part_of_a_3mf():
           f"part placed twice, {got3:,} for a mixed plate, split zip bomb refused")
 
 
+def test_peek_counts_a_binary_stl_whose_header_says_solid():
+    """A binary STL's 80-byte header is free text, and SolidWorks starts it
+    with "solid". The peek took that for ASCII, found no "facet normal" lines
+    and counted 0, so a 200k-triangle file skipped the 150k guard and went into
+    sew/unify, the path the import code itself calls the crash and hang path.
+    The size identity (84 + 50 n) tells the two apart (_is_ascii_stl)."""
+    d = tempfile.mkdtemp()
+    n = 7
+    tri = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0)
+    binary = os.path.join(d, "solidworks.stl")
+    with open(binary, "wb") as fh:
+        fh.write(b"solid SolidWorks binary export".ljust(80, b" ") + struct.pack("<I", n) + tri * n)
+    assert os.path.getsize(binary) == 84 + 50 * n
+    got = builder._peek_triangle_count(binary, "stl")
+    assert got == n, f"a binary STL with a 'solid' header counted {got} triangles, not {n}"
+    # an ASCII STL is still counted by its facets
+    ascii_ = os.path.join(d, "ascii.stl")
+    facet = ("facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\n"
+             "vertex 0 1 0\nendloop\nendfacet\n")
+    with open(ascii_, "w") as fh:
+        fh.write("solid part\n" + facet * 3 + "endsolid part\n")
+    got_a = builder._peek_triangle_count(ascii_, "stl")
+    assert got_a == 3, f"ASCII STL counted {got_a}"
+    print(f"  STL peek OK: binary with a 'solid' header {got}, ASCII {got_a}")
+
+
 def test_a_loose_shell_is_judged_as_a_body_of_its_own():
     """A mesh file mixing a watertight and a non-watertight object.
 
@@ -5840,6 +5866,7 @@ if __name__ == "__main__":
     test_replane_survives_a_region_it_cannot_rebuild()
     test_the_face_limit_is_judged_per_body()
     test_peek_counts_every_model_part_of_a_3mf()
+    test_peek_counts_a_binary_stl_whose_header_says_solid()
     test_a_loose_shell_is_judged_as_a_body_of_its_own()
     test_unify_body()
     test_error_continues()

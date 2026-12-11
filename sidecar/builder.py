@@ -7089,7 +7089,10 @@ def _peek_triangle_count(path, fmt):
         if fmt == "stl":
             with open(path, "rb") as fh:
                 head = fh.read(84)
-            if head[:5].lower() == b"solid":
+            # Not the leading "solid" alone: SolidWorks writes BINARY files whose
+            # free-text header starts with it, and those counted 0 triangles and
+            # walked past the cap. _is_ascii_stl judges by the size identity.
+            if _is_ascii_stl(path):
                 with open(path, "rb") as fh:
                     return _count_stream(fh, b"facet normal", cap, MAX_IMPORT_SCAN_BYTES)
             import struct  # binary STL: uint32 triangle count at byte 80
