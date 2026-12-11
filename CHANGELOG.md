@@ -311,8 +311,27 @@ This file starts on 2026-08-03. For anything before that, see the
 - **Extruding while the geometry engine is still starting no longer makes everything
   vanish.** Your sketch now stays on screen until the body made from it appears. The status
   pill now says the geometry engine is starting, instead of the old red "connecting" message.
+- **Sweep along the edges of a body.** Sweep now asks what the profile should follow: a
+  sketch path as before, or edges of a body. Pick edges the way you pick them for a fillet:
+  one click follows an edge and every edge it runs smoothly into, so a whole rim takes one
+  click, and Shift-click takes just that edge. The path does not have to be flat, which
+  makes ribs and lips along a curved rim possible. You choose Join, Cut or New Body.
+  Editing the sweep opens its path again so you can change the edges. The path follows the part
+  when you edit it upstream, and a closed rim that bends in 3D, which used to fail, now
+  builds.
+- **Plane at Angle and Plane Normal to Edge.** Two new planes under Construct. Plane at
+  Angle turns about a straight edge, sketch line or origin axis, at an angle to a face or
+  plane, starting at 90°, so you can stand a plane square to another plane along a line.
+  Plane Normal to Edge stands a plane across an edge or sketch curve, at its start or
+  anywhere along it, ready for a sweep profile. Both move with the edge, line or face they
+  were made from when you change it (GH #64).
 
 ### Interface
+
+- **Tab moves between Inspector fields, and a value you click into is selected.** Typing
+  now replaces the number instead of adding to it, and Tab commits it and moves to the next
+  field with that value selected. A new pattern opens with its count ready to type over.
+  Enter still leaves the field as before.
 
 - **S opens the command palette.** Press S anywhere, in a model or in a sketch, and a search box opens at your cursor. Type to filter every command, use the arrows to move, and press Enter to run the top one (GH #77). Sketch no longer has a key: use the ribbon, the palette, or L/C/R/A/P. In a sketch, Escape takes you back to Select. Either can get a key back in Help > Customize Shortcuts, and Ctrl+K still opens the palette.
 
