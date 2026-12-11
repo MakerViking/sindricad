@@ -64,6 +64,18 @@ export function isNormalPlane(f: Feature): boolean {
   return f.type === "datumPlane" && f.normalTo !== undefined;
 }
 
+/** Why `value` cannot go into `target`, or null when it can: only Position
+ *  along has a range, 0 (the start) to 1 (the end). The sidecar refuses
+ *  anything else on every build, but a row that takes 1.5 and then turns the
+ *  plane red is the wrong place to learn it, so the Inspector asks this first,
+ *  for a typed number and for a formula's value alike. */
+export function fieldRangeError(doc: CadDocument, target: ParamTarget, value: number): string | null {
+  if (target.kind !== "feature" || target.field !== "along") return null;
+  const f = doc.features.find((x) => x.id === target.feature);
+  if (!f || !isNormalPlane(f)) return null;
+  return value >= 0 && value <= 1 ? null : t("inspector.field.alongRange");
+}
+
 /** A sweep whose path is a helix around a circle (`helixCircle`). Its pitch and
  *  turns only exist on that kind of sweep; the inspector also draws its
  *  Left-hand and Flip toggles from this. */

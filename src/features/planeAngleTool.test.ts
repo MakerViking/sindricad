@@ -397,6 +397,25 @@ describe("the saved plane", () => {
     expect(Object.keys(ordinary!).sort()).toEqual(["face", "id", "offset", "plane", "type"]);
   });
 
+  it("refuses a Position along outside 0 to 1, typed or as a formula, and keeps the old value", async () => {
+    const { fieldRangeError } = await import("../document/numFields");
+    const w = world(dougDoc());
+    w.starters.createPlaneNormal();
+    await w.click({ curve: { sketch: "s1", entity: "ln" } });
+    const p = w.datums().find((d) => d.normalTo)!;
+    const target = { kind: "feature" as const, feature: p.id, field: "along" };
+    const why = t("inspector.field.alongRange");
+    // the Inspector's typed-number path asks this before it writes
+    expect(fieldRangeError(w.store.document, target, 1.5)).toBe(why);
+    expect(fieldRangeError(w.store.document, target, -0.1)).toBe(why);
+    expect(fieldRangeError(w.store.document, target, 1)).toBeNull();
+    // a formula is refused by the store, on its value
+    expect(w.store.setTargetExpr(target, "3/2", "count")).toBe(why);
+    expect(w.datums().find((d) => d.id === p.id)!.along).toBe(0);
+    // the same field name on another feature is not this field
+    expect(fieldRangeError(w.store.document, { kind: "feature", feature: "d1", field: "along" }, 5)).toBeNull();
+  });
+
   it("a plane at an angle measured from a construction plane counts as that plane's user", async () => {
     const { ownDatumOf } = await import("../document/sketchPlaneEdits");
     const feats: Feature[] = [

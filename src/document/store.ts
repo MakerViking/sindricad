@@ -23,7 +23,7 @@ import type { FieldKind } from "./numFields";
 import { sketchHealthMessage } from "../sketch/sketchHealth";
 
 const SKETCH_HEALTH_MIN_GAP_MS = 150;
-import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, hasUpToTarget, paramValueOfDim, releaseFromGrid, restOnGrid, writeTarget } from "./numFields";
+import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, fieldRangeError, hasUpToTarget, paramValueOfDim, releaseFromGrid, restOnGrid, writeTarget } from "./numFields";
 import { p2lSideFlipped, paramStep, paramSteps, refreshStep, refreshSteps } from "./projectionWalk";
 import { applyPointCarry, type PointCarry } from "./pointCarry";
 import { sketchLabel } from "./sketchLabel";
@@ -2300,6 +2300,8 @@ export class DocumentStore {
     const bound = params.boundParam(this.doc, target);
     const c = params.classifyExprInput(this.doc, raw, kind, bound);
     if (!c.ok) return c.error;
+    const range = fieldRangeError(this.doc, target, c.value);
+    if (range) return range;
     this.queueParamCommit((d) => {
       releaseFromGrid(d, target);
       if (c.name) params.commitNamedFieldExpr(d, target, c.name, c.expr, kind);

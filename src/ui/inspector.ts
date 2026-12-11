@@ -15,7 +15,7 @@ import { resolveRealEntities } from "../sketch/resolve";
 import { selOwners } from "../sketch/selection";
 import { dimRowLabel, rowSign, sketchDimRows, type SketchDimRow } from "../sketch/dimRows";
 import { isNumericLiteral } from "../params/parse";
-import { FEATURE_NUM_FIELDS as NUM_FIELDS, hasUpToTarget, isAnglePlane, isHelixSweep } from "../document/numFields";
+import { FEATURE_NUM_FIELDS as NUM_FIELDS, fieldRangeError, hasUpToTarget, isAnglePlane, isHelixSweep } from "../document/numFields";
 import type { FieldKind } from "../document/numFields";
 import { icon } from "./icons";
 import { t, setText, setTitle } from "../i18n";
@@ -586,6 +586,8 @@ export class Inspector {
     if (isPlainNumber(raw)) {
       const value = parseField(raw, kind)!;
       if (value === 0 && this.isOldSplitOffset(target)) return null;
+      const range = fieldRangeError(this.store.document, target, value);
+      if (range) return range;
       this.store.setTargetValue(target, value, kind);
       return null;
     }

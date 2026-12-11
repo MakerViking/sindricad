@@ -352,6 +352,130 @@ def test_a_drifted_edge_says_so_on_the_plane():
     print(PASS, "a drifted edge: a lossy-match diagnostic on the plane itself")
 
 
+# --- the frame survives an upstream edit (review of 457ea51) ------------------
+# The cache the frontend writes when the plane is made (src/document/planeAngle.ts),
+# ported line for line: the sidecar keeps the plane on the SIDE and the FRAME of
+# that cache, so these build what the app would have saved.
+
+def _unit(v):
+    m = math.sqrt(_dot(v, v))
+    return [c / m for c in v]
+
+
+def _ts_angle_cache(mid, d, n, deg, flip=False):
+    """planeAtAngle: x along the hinge as picked, normal turned from `n`."""
+    d, n = _unit(d), _unit(n)
+    n0 = _unit([n[i] - d[i] * _dot(n, d) for i in range(3)])
+    r = math.radians(-deg if flip else deg)
+    c = _cross(d, n0)
+    z = _unit([n0[i] * math.cos(r) + c[i] * math.sin(r) for i in range(3)])
+    return {"origin": list(mid), "normal": z, "xdir": d}
+
+
+def _ts_normal_cache(a, b):
+    """planeNormalTo at the start of the straight edge a -> b, world-axis Y."""
+    t = _unit(_sub(b, a))
+    pref = [0.0, 1.0, 0.0] if abs(t[2]) > 0.9 else [0.0, 0.0, 1.0]
+    y = _unit([pref[i] - t[i] * _dot(pref, t) for i in range(3)])
+    return {"origin": list(a), "normal": t, "xdir": _unit(_cross(y, t))}
+
+
+def _quad(k):
+    """A 30 x 20 quad on XY extruded 10; its left side runs (0, 0) -> (k, 20)."""
+    return [
+        {"id": "s0", "type": "sketch", "plane": "XY", "entities": [
+            {"id": "q1", "type": "line", "x1": 0, "y1": 0, "x2": 30, "y2": 0},
+            {"id": "q2", "type": "line", "x1": 30, "y1": 0, "x2": 30, "y2": 20},
+            {"id": "q3", "type": "line", "x1": 30, "y1": 20, "x2": k, "y2": 20},
+            {"id": "q4", "type": "line", "x1": k, "y1": 20, "x2": 0, "y2": 0},
+        ]},
+        {"id": "e0", "type": "extrude", "sketch": "s0", "distance": 10, "operation": "new"},
+    ]
+
+
+def _top_left(k):
+    def pred(e):
+        c = e.center()
+        return e.geom_type.name == "LINE" and abs(c.Z - 10) < 1e-6 and abs(c.X - k / 2) < 1e-6 and abs(c.Y - 10) < 1e-6
+    return pred
+
+
+def test_a_body_edge_that_leans_the_other_way_keeps_the_planes_side():
+    """The edge (0,0,10) -> (k,20,10), picked at k = +0.2 and then edited to
+    k = -0.2. Its fingerprint direction is sign-normalised (first component made
+    positive), so it reverses across x = 0 although the edge only leaned 1.1
+    degrees. The plane at an angle must stay on the side it was made on, and
+    the plane normal to the edge must stay at the end it was made at."""
+    sel = _fp_edge(_quad(0.2), _top_left(0.2))
+    fp = sel["fp"]
+    top = {"plane": {"origin": [0, 0, 10], "normal": [0, 0, 1], "xdir": [1, 0, 0]}}
+    hinge = {"kind": "edge", "edge": sel}
+    for deg in (90, 30):
+        cache = _ts_angle_cache(fp["mid"], fp["dir"], [0, 0, 1], deg)
+        want = None
+        for k in (0.2, -0.2):
+            f = _angle("a1", hinge, top, angle=deg, offset=5)
+            f["plane"] = cache
+            _p, errors, _b, planes = _build(_quad(k) + [f])
+            assert errors == [], (deg, k, errors)
+            a1 = planes["a1"]
+            if want is None:
+                want = a1
+            assert _dot(a1["normal"], want["normal"]) > 0.999, ("the plane turned over", deg, k, a1, want)
+            assert _dot(a1["xdir"], want["xdir"]) > 0.999, ("the hinge reversed", deg, k, a1, want)
+            # the edge itself moves 0.2 in x; a plane that turned over moves 10
+            assert abs(a1["origin"][0] - want["origin"][0]) < 0.5, ("the plane jumped sides", deg, k, a1, want)
+    a, b = [0.0, 0.0, 10.0], [0.2, 20.0, 10.0]
+    nf = _normal("n1", {"kind": "edge", "edge": sel}, along=0)
+    nf["plane"] = _ts_normal_cache(a, b)
+    for k in (0.2, -0.2):
+        _p, errors, _b, planes = _build(_quad(k) + [nf])
+        assert errors == [], errors
+        n1 = planes["n1"]
+        assert _close(n1["origin"], [0, 0, 10]), ("the start jumped to the other end", k, n1)
+        assert n1["normal"][1] > 0.99, ("the normal flipped", k, n1)
+    print(PASS, "an edge whose fingerprint direction reverses: same side, same end")
+
+
+def _triangle(deg):
+    """A right triangle on XZ (local (u, v) is world (u, 0, v)) with a 10 mm
+    base and its hypotenuse rising at `deg` degrees, extruded 10 along -Y."""
+    h = 10 * math.tan(math.radians(deg))
+    return [
+        {"id": "s0", "type": "sketch", "plane": "XZ", "entities": [
+            {"id": "t1", "type": "line", "x1": 0, "y1": 0, "x2": 10, "y2": 0},
+            {"id": "t2", "type": "line", "x1": 10, "y1": 0, "x2": 0, "y2": h},
+            {"id": "t3", "type": "line", "x1": 0, "y1": h, "x2": 0, "y2": 0},
+        ]},
+        {"id": "e0", "type": "extrude", "sketch": "s0", "distance": 10, "operation": "new"},
+    ]
+
+
+def test_a_normal_plane_does_not_spin_when_its_edge_steepens():
+    """The front hypotenuse, authored at 63 degrees (|t.z| 0.891, the world-Z
+    rule) and re-tilted to 65 (|t.z| 0.906, past the 0.9 switch to world Y).
+    The plane's X must stay where it was, carried square onto the new
+    direction, not turn 90 degrees in its plane."""
+    def hyp(e):
+        c = e.center()
+        return e.geom_type.name == "LINE" and abs(c.Y) < 1e-6 and abs(c.X - 5) < 1e-6 and c.Z > 1
+    sel = _fp_edge(_triangle(63), hyp)
+    h = 10 * math.tan(math.radians(63))
+    fp = sel["fp"]
+    ends = [[10.0, 0.0, 0.0], [0.0, 0.0, h]]
+    a, b = sorted(ends, key=lambda q: _dot(_sub(q, fp["mid"]), fp["dir"]))
+    f = _normal("n1", {"kind": "edge", "edge": sel}, along=0.5)
+    f["plane"] = _ts_normal_cache(a, b)
+    got = {}
+    for deg in (63, 65):
+        _p, errors, _b, planes = _build(_triangle(deg) + [f])
+        assert errors == [], (deg, errors)
+        got[deg] = planes["n1"]
+    assert _dot(got[63]["xdir"], f["plane"]["xdir"]) > 1 - 1e-9, ("not the cache's frame", got[63], f["plane"])
+    assert _dot(got[65]["xdir"], got[63]["xdir"]) > 0.999, ("the plane spun in its own plane", got)
+    print(PASS, "a body edge steepening past 64 degrees: the normal plane's X stays put")
+
+
 # --- Plane Normal to Edge -----------------------------------------------------
 
 def _path_sketch(entities, plane="XY"):
@@ -544,6 +668,8 @@ def main():
     test_a_line_that_pierces_the_reference_is_refused()
     test_unresolvable_references_are_coded_errors()
     test_a_drifted_edge_says_so_on_the_plane()
+    test_a_body_edge_that_leans_the_other_way_keeps_the_planes_side()
+    test_a_normal_plane_does_not_spin_when_its_edge_steepens()
     test_normal_to_a_sketch_line_arc_and_spline()
     test_normal_to_a_curve_follows_it_and_a_profile_on_it_builds()
     test_normal_to_a_body_edge_start_middle_end_and_it_follows()

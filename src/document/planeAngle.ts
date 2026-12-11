@@ -69,8 +69,14 @@ export function orientLikeFingerprint(points: readonly V3[], mid: V3, dir: V3): 
 /** Plane Normal to Edge: the plane square to the polyline `points` at
  *  fraction `s` (0..1) of its length. Its Y is `up` made square to the curve:
  *  the path sketch's normal for a sketch curve, and for a body edge (`up`
- *  null) world Z, or world Y on an edge within 26 degrees of vertical, as the
- *  sidecar has it. Null for a curve with no length.
+ *  null) world Z, or world Y on an edge within 26 degrees of vertical. Null
+ *  for a curve with no length.
+ *
+ *  For a body edge the world-axis rule only makes this cache. From then on
+ *  the sidecar keeps the cache's frame: its X carried square onto the edge as
+ *  it is now, and its origin naming the end the plane starts from. Re-applying
+ *  the rule on every build spun the plane 90 degrees when an edge steepened
+ *  past 64 degrees, and a sign-normalised direction moved it to the far end.
  *
  *  A polyline is only an approximation of an arc or a spline, which is fine
  *  for what this is: the cache, until the sidecar's exact placement arrives. */

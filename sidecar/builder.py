@@ -10239,9 +10239,17 @@ def _hinge_line(hinge, f, ctx):
     unit direction, in the world.
 
     The direction is the one the frontend wrote the cache with: a sketch line
-    runs from its first end to its second, a body edge along its fingerprint's
-    sign-normalised `dir` (_edge_dir, so a rebuilt edge the kernel reversed
-    still gives the same plane), an axis along +X, +Y or +Z."""
+    runs from its first end to its second, an axis along +X, +Y or +Z, and a
+    body edge along whichever of its two senses agrees with the cache's X (the
+    hinge, as it was picked).
+
+    A body edge's sense cannot come from the edge alone. Its fingerprint `dir`
+    (_edge_dir) is sign-normalised, first component positive, so an edge
+    leaning a hair the other way across an axis reverses it: a 0.4 mm edit
+    turned a 90 degree plane round to face the other way, with no error.
+    Against the cache it holds for any edit that turns the edge less than 90
+    degrees, the way _face_anchored_plane keeps a face's normal on its cached
+    side."""
     label, what = _LABEL_ANGLE, "it turns about"
     kind = hinge.get("kind") if isinstance(hinge, dict) else None
     if kind == "axis":
@@ -10272,7 +10280,10 @@ def _hinge_line(hinge, f, ctx):
         if _edge_curve(e) != "line":
             raise ValueError(f"{label}: the edge {what} isn't straight any more. Delete "
                              "this plane and make it again on a straight edge.")
-        return _edge_mid(e), _edge_dir(e)
+        d = _edge_dir(e)
+        if d.dot(_plane_of(f["plane"], ctx.datums).x_dir) < 0:
+            d = d * -1.0
+        return _edge_mid(e), d
     raise GeomError(f"{label}: the line {what} isn't a line, an edge or an axis this "
                     "version can read.", errors_mod.BAD_REQUEST)
 
@@ -10392,13 +10403,18 @@ def _normal_plane(f, ctx):
     Its normal is the curve's direction there. Its in-plane frame is fixed so
     a sketch on it does not spin: for a sketch curve, the sketch's normal is
     the plane's Y (up in the profile is up off the path's sketch); for a body
-    edge, Y is world Z, or world Y on an edge within 26 degrees of vertical,
-    made square to the curve.
+    edge, X is the cache's X made square to the curve (Gram-Schmidt, as
+    _face_anchored_plane keeps a face's x). The world-axis rule (Y is world
+    Z, or world Y within 26 degrees of vertical) only made the cache: re-applied
+    here, an edge steepening past 64 degrees spun the plane 90 degrees in its
+    own plane, and everything sketched on it with it.
 
-    A body edge's start is the end its fingerprint direction puts first
-    (_edge_end's end 0), not the kernel's own start, so the plane stays at the
-    same end however the rebuilt edge is oriented. A closed edge (a full
-    circle) has no ends and starts at its seam."""
+    A body edge's start is the kernel end nearer the cache's origin, which is
+    where the plane was made (always at the start). Not the fingerprint's own
+    end 0: its direction is sign-normalised and reverses when the edge leans
+    across an axis, and the plane jumped to the far end. A closed edge (a full
+    circle) has no ends: it starts at its seam, running the way the cache's
+    normal points."""
     label = _LABEL_NORMAL
     path = f.get("normalTo")
     s = _finite_number(ctx.val(f.get("along", 0)), label, "the position along it")
@@ -10410,12 +10426,21 @@ def _normal_plane(f, ctx):
         p, t, up = _sketch_curve_frame(path, f, ctx, s)
     elif kind == "edge":
         e = _plane_edge(path.get("edge"), f, ctx, label, "it stands on")
+        cached = _plane_of(f["plane"], ctx.datums)
         a0, a1 = e.position_at(0), e.position_at(1)
-        start = _edge_end(e, 0)
-        forward = (a1 - a0).length < 1e-9 or (start - a0).length <= (start - a1).length
+        d0, d1 = (a0 - cached.origin).length, (a1 - cached.origin).length
+        if (a1 - a0).length < 1e-9 or abs(d0 - d1) < 1e-9:
+            # no nearer end: the kernel's own sense, unless it runs against the cache
+            forward = _unit(e.tangent_at(0)).dot(cached.z_dir) >= 0
+        else:
+            forward = d0 <= d1
         u = s if forward else 1.0 - s
         p = e.position_at(u)
         t = _unit(e.tangent_at(u)) * (1.0 if forward else -1.0)
+        x = cached.x_dir - t * cached.x_dir.dot(t)
+        if x.length > 1e-6:
+            return Plane(origin=p, x_dir=_unit(x), z_dir=t)
+        # the curve now runs along the cache's X: no X left to keep
         up = Vector(0, 1, 0) if abs(t.Z) > 0.9 else Vector(0, 0, 1)
     else:
         raise GeomError(f"{label}: the curve it stands on isn't an edge or a sketch curve "
