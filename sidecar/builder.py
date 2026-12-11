@@ -10361,6 +10361,8 @@ def _angle_plane(f, ctx):
     deg = _finite_number(ctx.val(f.get("angle", 0)), label, "the angle")
     rad = math.radians(-deg if f.get("flip") else deg)
     z = _unit(n * math.cos(rad) + d.cross(n) * math.sin(rad))
+    if isinstance(hinge, dict) and hinge.get("kind") == "edge":
+        _plane_cache_refresh(f, _plane_spec(p, d, z))
     return Plane(origin=p, x_dir=d, z_dir=z)
 
 
@@ -10393,6 +10395,38 @@ def _sketch_curve_frame(path, f, ctx, s):
     p = pl.from_local_coords((lp.X, lp.Y))
     t = _unit(pl.x_dir * lt.X + pl.y_dir * lt.Y)
     return p, t, pl.z_dir
+
+
+def _plane_cache_refresh(f, spec):
+    """Offer `spec` as datum `f`'s new cached `plane` (a {kind: "plane",
+    refresh} entry in the reply's selectorUpgrades, written over the cache it
+    was built from only), when it differs from the cache.
+
+    A plane on a body edge reads its cache as its side and its start: which way
+    a hinge runs, which end a normal plane starts at, the frame it carries.
+    Each holds for an edit that turns the edge less than about 90 degrees from
+    the CACHE, so a cache left where the plane was made would give way after a
+    few edits that each turned it a little, while the edge's fingerprint
+    (refreshed each build) kept following. Refreshed, the cache follows what the
+    plane bound the way the fingerprint does, and only one edit's turn counts.
+
+    For a normal plane `spec` is the plane at the start (along 0), what the app
+    wrote: the start is what the cache says. Only for picks on body edges, the
+    only ones that read the cache. A face the angle is measured from
+    (angleFrom.face) keeps its pick point and plane, like a sketch on a face:
+    it binds only faces facing the cached way, in-plane nearest the point, so a
+    face that slid along its normal is still the one found."""
+    import geom_select as _gs
+    sink, cache = _gs.UPGRADE_SINK, f.get("plane")
+    if sink is None or not isinstance(cache, dict):
+        return
+    try:
+        if all(len(cache[k]) == 3 and all(abs(a - b) <= 1e-9 for a, b in zip(cache[k], spec[k]))
+               for k in ("origin", "xdir", "normal")):
+            return
+    except (KeyError, TypeError):
+        return
+    sink[id(cache)] = (cache, "plane", spec)
 
 
 # Plane Normal to Edge on a body edge: how much better one sense's START
@@ -10503,7 +10537,11 @@ def _normal_plane(f, ctx):
         p, t, up = _sketch_curve_frame(path, f, ctx, s)
     elif kind == "edge":
         e = _plane_edge(path.get("edge"), f, ctx, label, "it stands on")
-        p, t, x = _edge_normal_frame(e, _plane_of(f["plane"], ctx.datums), s)
+        cached = _plane_of(f["plane"], ctx.datums)
+        p, t, x = _edge_normal_frame(e, cached, s)
+        p0, t0, x0 = (p, t, x) if s == 0 else _edge_normal_frame(e, cached, 0.0)
+        if x0 is not None:
+            _plane_cache_refresh(f, _plane_spec(p0, x0, t0))
         if x is not None:
             return Plane(origin=p, x_dir=x, z_dir=t)
         # no X survived the carry (a cusp in the edge): the world rule instead
@@ -17173,6 +17211,28 @@ _UPGRADE_FIELDS = {
 }
 
 
+# Selectors NESTED inside a feature's field, by path: a plane's line or curve
+# picked off a body edge. Apart from _UPGRADE_FIELDS (top-level fields) so that
+# table and the offers it makes stay exactly as they were; an offer for one of
+# these carries `path` beside `field` (path[0]), and an app that predates it
+# finds no selector at `field` and leaves the offer alone. A Plane at Angle's
+# reference face (angleFrom.face) is a plane anchor like a sketch's `face`:
+# deliberately absent (_plane_cache_refresh says how it is kept).
+_NESTED_UPGRADE_PATHS = {
+    "datumPlane": (("hinge", "edge"), ("normalTo", "edge")),
+}
+
+
+def _nested_picks(f):
+    """(path, selector) for every selector at one of `f`'s nested paths."""
+    for path in _NESTED_UPGRADE_PATHS.get(f.get("type"), ()):
+        v = f
+        for k in path:
+            v = v.get(k) if isinstance(v, dict) else None
+        if isinstance(v, dict):
+            yield path, v
+
+
 # Prefix hashes of features whose `by:"nearest"` picks were resolved by a completed
 # build and offered NOTHING (a tie, a red feature, a diagnostic): their resume cap
 # is lifted for good. A feature that WAS offered stays unseen, so a build that
@@ -17192,7 +17252,7 @@ def _has_pick(f, by):
         for s in (v if isinstance(v, list) else [v]):
             if isinstance(s, dict) and s.get("by") == by:
                 return True
-    return False
+    return any(s.get("by") == by for _path, s in _nested_picks(f))
 
 
 def _has_nearest_pick(f):
@@ -17302,6 +17362,44 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
                 out.append(u)
         if f.get("type") == "extrude":
             out.extend(_region_point_refreshes(f, sink))
+        if f.get("type") in _NESTED_UPGRADE_PATHS:
+            out.extend(_nested_upgrades(f, sink, held))
+    return out
+
+
+def _nested_upgrades(f, sink, held):
+    """_collect_selector_upgrades' offers for feature `f`'s nested picks
+    (_NESTED_UPGRADE_PATHS), the same offers a top-level pick gets plus `path`,
+    and the refresh of its cached plane (_plane_cache_refresh). `held`: the
+    feature has a diagnostic of its own, which keeps its nearest picks and its
+    cache as they are; a refresh of a match pick is offered regardless."""
+    fid, out = f.get("id"), []
+    for path, s in _nested_picks(f):
+        rec = sink.get(id(s))
+        if rec is None or rec[0] is not s:
+            continue
+        if s.get("by") == "nearest":
+            if held:
+                continue
+            u = {"feature": fid, "field": path[0], "path": list(path),
+                 "point": list(s["point"]), "kind": rec[1], "fp": rec[2]}
+        elif s.get("by") == "match":
+            u = {"feature": fid, "field": path[0], "path": list(path), "kind": rec[1],
+                 "fp": rec[2], "refresh": True, "old": s.get("fp")}
+            for note in (rec[4] if len(rec) > 4 else ()):
+                if isinstance(note, dict):
+                    note["refreshed"] = True
+        else:
+            continue
+        if len(rec) > 3 and rec[3] is not None:
+            u["body"] = rec[3]
+        out.append(u)
+    cache = f.get("plane")
+    rec = sink.get(id(cache)) if isinstance(cache, dict) else None
+    if rec is not None and rec[0] is cache and rec[1] == "plane" and not held:
+        out.append({"feature": fid, "field": "plane", "kind": "plane", "refresh": True,
+                    "old": {k: list(v) if isinstance(v, list) else v for k, v in cache.items()},
+                    "to": rec[2]})
     return out
 
 

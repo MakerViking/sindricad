@@ -634,6 +634,158 @@ def test_a_plane_made_before_these_rules_rebuilds_as_it_was_made():
     print(PASS, "planes made by the first version rebuild exactly where they were made")
 
 
+# --- refreshing a plane's nested edge picks and its cache (real-app smoke) ----
+
+def _block(h):
+    """A 40 x 40 box, `h` tall, from a sketch: its top front edge runs along X
+    at y 0, z h; its top left edge along Y at x 0, z h."""
+    pts = [(0, 0), (40, 0), (40, 40), (0, 40)]
+    return [
+        {"id": "s0", "type": "sketch", "plane": "XY", "entities": [
+            {"id": f"b{i}", "type": "line", "x1": pts[i][0], "y1": pts[i][1],
+             "x2": pts[(i + 1) % 4][0], "y2": pts[(i + 1) % 4][1]} for i in range(4)]},
+        {"id": "e0", "type": "extrude", "sketch": "s0", "distance": h, "operation": "new"},
+    ]
+
+
+def _top_front(e):
+    c = e.center()
+    return e.geom_type.name == "LINE" and abs(c.Y) < 1e-6 and abs(c.Z - 20) < 1e-6
+
+
+def _top_left_edge(e):
+    c = e.center()
+    return e.geom_type.name == "LINE" and abs(c.X) < 1e-6 and abs(c.Z - 20) < 1e-6
+
+
+_TOP20 = {"origin": [0.0, 0.0, 20.0], "normal": [0.0, 0.0, 1.0], "xdir": [1.0, 0.0, 0.0]}
+
+
+def _smoke_planes(face_point=(20.0, 20.0, 20.0)):
+    """The smoke test's planes, made on the box at height 20 the way the app
+    makes them: Plane at Angle 30 about the top front edge from the top face
+    (a clicked point on it), and a plane normal to the top left edge, halfway."""
+    hinge = _fp_edge(_block(20), _top_front)
+    a1 = _angle("a1", {"kind": "edge", "edge": hinge},
+                {"plane": _TOP20, "face": {"kind": "face", "by": "nearest",
+                                           "point": list(face_point), "body": "body1"}}, angle=30)
+    a1["plane"] = _ts_angle_cache(hinge["fp"]["mid"], hinge["fp"]["dir"], [0, 0, 1], 30)
+    n1 = _normal("n1", {"kind": "edge", "edge": _fp_edge(_block(20), _top_left_edge)}, along=0.5)
+    n1["plane"] = _ts_normal_cache([0.0, 0.0, 20.0], [0.0, 40.0, 20.0])
+    return [a1, n1]
+
+
+def _fresh_worker():
+    builder._CACHE = {"feature_sigs": [], "snaps": [], "global_sig": None}
+    builder._UPGRADE_SEEN.clear()
+    builder._REFRESH_SEEN.clear()
+
+
+def _reply(features):
+    import server
+    reply = server._rebuild_job({"parameters": {}, "features": copy.deepcopy(features)}, 0.1)
+    assert "error" not in reply, reply.get("error")
+    return reply
+
+
+def _apply_offers(features, ups):
+    """What the store does: a nested refresh writes `fp` at `path` over `old`,
+    a plane refresh writes `to` over the cache `old`."""
+    feats = copy.deepcopy(features)
+    for u in ups:
+        f = next(x for x in feats if x["id"] == u["feature"])
+        if u["kind"] == "plane":
+            assert f["plane"] == u["old"], (f["plane"], u)
+            f["plane"] = copy.deepcopy(u["to"])
+            continue
+        holder = f
+        for k in u["path"][:-1]:
+            holder = holder[k]
+        sel = holder[u["path"][-1]]
+        assert sel["by"] == "match" and sel["fp"] == u["old"], (sel, u)
+        sel["fp"] = copy.deepcopy(u["fp"])
+    return feats
+
+
+def test_a_planes_edge_picks_and_cache_are_refreshed_and_the_note_goes():
+    """The smoke test: the box goes from 20 to 35 tall. Both planes follow, and
+    the reply offers a refresh for each nested edge pick (path hinge.edge and
+    normalTo.edge) and for each cached plane, and leaves the lossy-match notes
+    out. With the offers applied the next build is clean (no note, nothing
+    offered) and the planes stay exactly where they were. Unchanged, the
+    document offers nothing at all, so opening it does not dirty it."""
+    _fresh_worker()
+    planes = _smoke_planes()
+    first = _reply(_block(20) + planes)
+    assert not first.get("selectorUpgrades") and not first.get("diagnostics"), (
+        first.get("selectorUpgrades"), first.get("diagnostics"))
+
+    taller = _block(35) + planes
+    reply = _reply(taller)
+    assert not reply.get("featureErrors") and not reply.get("featureError"), reply.get("featureErrors")
+    ups = reply.get("selectorUpgrades") or []
+    got = sorted((u["feature"], tuple(u.get("path") or (u["field"],))) for u in ups)
+    assert got == [("a1", ("hinge", "edge")), ("a1", ("plane",)),
+                   ("n1", ("normalTo", "edge")), ("n1", ("plane",))], ups
+    assert all(u.get("refresh") for u in ups), ups
+    assert not [d for d in reply.get("diagnostics") or () if d.get("feature_id") in ("a1", "n1")], \
+        reply.get("diagnostics")
+    built = reply["planes"]
+    assert abs(built["a1"]["origin"][2] - 35) < 1e-6 and abs(built["n1"]["origin"][2] - 35) < 1e-6, built
+
+    fixed = _apply_offers(taller, ups)
+    again = _reply(fixed)
+    assert not again.get("selectorUpgrades") and not again.get("diagnostics"), (
+        again.get("selectorUpgrades"), again.get("diagnostics"))
+    for k in ("a1", "n1"):
+        for part in ("origin", "normal", "xdir"):
+            assert _close(again["planes"][k][part], built[k][part], 1e-9), (k, again["planes"][k], built[k])
+    # the refreshed cache is the plane as built: a1's own, n1's at its start
+    a1 = next(f for f in fixed if f["id"] == "a1")
+    n1 = next(f for f in fixed if f["id"] == "n1")
+    assert _close(a1["plane"]["origin"], built["a1"]["origin"]) and _close(a1["plane"]["normal"], built["a1"]["normal"]), a1["plane"]
+    assert _close(n1["plane"]["origin"], [0, 0, 35]) and _close(n1["plane"]["normal"], [0, 1, 0]), n1["plane"]
+    print(PASS, "taller box: hinge.edge, normalTo.edge and both caches refreshed, no note; then clean")
+
+
+def test_a_reopened_document_with_a_lossy_plane_still_refreshes():
+    """Saved at 35 tall with the planes' edges still fingerprinted at 20, and
+    reopened in a new worker: the disk checkpoint replays the lossy notes
+    without resolving the picks, so the resume must stop at the planes for the
+    refresh to be offered and the notes to go."""
+    import test_selector_upgrades as U
+    doc = _block(35) + _smoke_planes()
+    with U._disk_cache():
+        _fresh_worker()
+        U._build(copy.deepcopy(doc))       # the session that saved it: checkpoints written
+        _fresh_worker()                    # app restart, same document
+        reply, where = U._quiet(_reply, doc)
+        assert where and where[1] == "disk", where
+        paths = sorted(tuple(u["path"]) for u in reply.get("selectorUpgrades") or () if u.get("path"))
+        assert paths == [("hinge", "edge"), ("normalTo", "edge")], (where, reply.get("selectorUpgrades"))
+        assert not reply.get("diagnostics"), reply.get("diagnostics")
+    print(PASS, "reopened from a warm checkpoint: the planes' picks are still refreshed, no note")
+
+
+def test_the_angle_reference_face_binds_the_moved_top_not_the_nearer_wall():
+    """The reference face is a point clicked on the top at z 20, 1 mm in from
+    the front. At 35 tall the point is inside the body, 1 mm from the front
+    wall and 15 mm under the top. The plane still measures from the TOP: its
+    normal is +Z turned 30 degrees about the hinge. From the front wall
+    (facing -Y) it would lean 30 degrees off -Y instead."""
+    _fresh_worker()
+    planes = _smoke_planes(face_point=(20.0, 1.0, 20.0))
+    reply = _reply(_block(35) + planes)
+    a1 = reply["planes"]["a1"]
+    x = a1["xdir"]
+    assert _close([abs(v) for v in x], [1, 0, 0]), a1
+    s30, c30 = 0.5, math.sqrt(3) / 2
+    want = [0.0, -s30 * x[0], c30]  # +Z turned about the hinge (x) by 30
+    assert _close(a1["normal"], want), (a1, want)
+    assert _close(a1["origin"], [20, 0, 35]), a1
+    print(PASS, "the reference face is the moved top, not the front wall nearer its point")
+
+
 # --- Plane Normal to Edge -----------------------------------------------------
 
 def _path_sketch(entities, plane="XY"):
@@ -831,6 +983,9 @@ def main():
     test_a_normal_plane_carried_round_a_curved_edge_stays_upright()
     test_a_normal_plane_keeps_its_start_when_the_edge_moves_or_grows_far()
     test_a_plane_made_before_these_rules_rebuilds_as_it_was_made()
+    test_a_planes_edge_picks_and_cache_are_refreshed_and_the_note_goes()
+    test_the_angle_reference_face_binds_the_moved_top_not_the_nearer_wall()
+    test_a_reopened_document_with_a_lossy_plane_still_refreshes()
     test_normal_to_a_sketch_line_arc_and_spline()
     test_normal_to_a_curve_follows_it_and_a_profile_on_it_builds()
     test_normal_to_a_body_edge_start_middle_end_and_it_follows()
