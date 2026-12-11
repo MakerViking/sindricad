@@ -586,7 +586,7 @@ def test_a_normal_plane_keeps_its_start_when_the_edge_moves_or_grows_far():
     sel = _fp_edge(_box(0, 20), left(0, 20))
     f = _normal("n1", {"kind": "edge", "edge": sel}, along=0)
     f["plane"] = _ts_normal_cache([0.0, 0.0, 10.0], [0.0, 20.0, 10.0])
-    for y0, y1 in ((0, 20), (-12, 8), (-30, 20)):
+    for y0, y1 in ((0, 20), (-12, 8), (-18, 2), (-30, 20), (-100, 20)):
         _p, errors, _b, planes = _build(_box(y0, y1) + [f])
         assert errors == [], (y0, y1, errors)
         n1 = planes["n1"]
@@ -632,6 +632,106 @@ def test_a_plane_made_before_these_rules_rebuilds_as_it_was_made():
         for k in ("origin", "normal", "xdir"):
             assert _close(planes["n1"][k], cache[k], 1e-9), (k, planes["n1"], cache)
     print(PASS, "planes made by the first version rebuild exactly where they were made")
+
+
+def _pie(sweep, turn, r=20.0):
+    """A pie slice of radius r and `sweep` degrees on XY, its arc from angle
+    `turn` to `turn` + sweep, extruded 5: `turn` rotates the whole slice about Z."""
+    a0, a1, am = (math.radians(turn + k * sweep) for k in (0.0, 1.0, 0.5))
+    p0 = (r * math.cos(a0), r * math.sin(a0))
+    p1 = (r * math.cos(a1), r * math.sin(a1))
+    return [
+        {"id": "s0", "type": "sketch", "plane": "XY", "entities": [
+            {"id": "l0", "type": "line", "x1": 0, "y1": 0, "x2": p0[0], "y2": p0[1]},
+            {"id": "a", "type": "arc", "x1": p0[0], "y1": p0[1], "x2": p1[0], "y2": p1[1],
+             "mx": r * math.cos(am), "my": r * math.sin(am)},
+            {"id": "l1", "type": "line", "x1": p1[0], "y1": p1[1], "x2": 0, "y2": 0},
+        ]},
+        {"id": "e0", "type": "extrude", "sketch": "s0", "distance": 5, "operation": "new"},
+    ]
+
+
+def _rot_z(v, deg):
+    c, s_ = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return [v[0] * c - v[1] * s_, v[0] * s_ + v[1] * c, v[2]]
+
+
+def test_a_normal_plane_on_a_turned_arc_keeps_its_start():
+    """The review's sweep: a pie slice's top arc of 90, 120, 150 and 170
+    degrees, the plane at its start (either end, the cache the world rule
+    makes there), then the whole slice turned -80 to +80 degrees about Z in
+    steps of 10. The plane stays at the turned start, facing the turned way,
+    every time; so it does for arcs of 150, 155 and 200 degrees turned 4 and
+    10 degrees either way. Choosing the end by direction alone took the far
+    end once the arc turned toward it far enough (90 degrees: from 50)."""
+    top = lambda e: e.geom_type.name == "CIRCLE" and abs(e.center().Z - 5) < 1e-6
+    wrong = []
+    cases = [(sweep, range(-80, 81, 10)) for sweep in (90, 120, 150, 170)]
+    # and the arcs whose two ends leave in nearly the same direction, a small edit each way
+    cases += [(sweep, (-10, -4, 4, 10)) for sweep in (150, 155, 200)]
+    for sweep, turns in cases:
+        _p, _e, bodies, _pl = _build(_pie(sweep, 0))
+        edge = next(e for e in _body(bodies, "body1")["shape"].edges() if top(e))
+        sel = _fp_edge(_pie(sweep, 0), top)
+        for k in (0.0, 1.0):  # each end as the start
+            start = list(edge.position_at(k))
+            t0 = _unit([v * (1 if k == 0 else -1) for v in edge.tangent_at(k)])
+            cache = {"origin": start, "normal": t0, "xdir": _unit(_cross([0, 0, 1], t0))}
+            f = _normal("n1", {"kind": "edge", "edge": sel}, along=0)
+            f["plane"] = cache
+            for turn in turns:
+                _p, errors, _b, planes = _build(_pie(sweep, turn) + [f])
+                n1 = planes.get("n1")
+                if errors or not n1 or not _close(n1["origin"], _rot_z(start, turn), 1e-5) \
+                        or not _close(n1["normal"], _rot_z(t0, turn), 1e-5):
+                    wrong.append((sweep, k, turn, errors, n1))
+    assert not wrong, (len(wrong), wrong[:4])
+    print(PASS, "arcs of 90..170 degrees turned -80..80 and 150..200 turned 4 and 10, from either end: 160 starts kept")
+
+
+def _plate(turn):
+    """A plate 40 wide, 20 deep, 40 tall; its left top edge (0, 0, 40) ->
+    (0, 20, 40), the whole plate turned `turn` degrees about Z through that
+    edge's far end (0, 20). Wide and tall so the turned edge is still the one
+    its fingerprint finds (on a 2 mm bar the neighbouring end edge, turned to
+    lie the old way, took the match from 75 degrees)."""
+    def r(x, y):
+        c, s_ = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+        return (x * c - (y - 20) * s_, x * s_ + (y - 20) * c + 20)
+    pts = [r(0, 0), r(40, 0), r(40, 20), r(0, 20)]
+    return [
+        {"id": "s0", "type": "sketch", "plane": "XY", "entities": [
+            {"id": f"b{i}", "type": "line", "x1": pts[i][0], "y1": pts[i][1],
+             "x2": pts[(i + 1) % 4][0], "y2": pts[(i + 1) % 4][1]} for i in range(4)]},
+        {"id": "e0", "type": "extrude", "sketch": "s0", "distance": 40, "operation": "new"},
+    ]
+
+
+def test_a_normal_plane_unsure_of_its_start_says_so_and_is_not_refreshed():
+    """The limit: a straight edge has no bend to tell its ends apart, and one
+    turned 90 degrees or more about its far end reads the same as one reversed.
+    Turned 75 degrees the two ends score within _NORMAL_START_SURE: the plane is
+    built at the likelier end and says, in its own note (planeStartUnsure), that
+    it may have taken the other; its edge and cache are not refreshed, so the
+    guess is not cemented and the note stays. Turned 40 degrees it is sure: no
+    note of its own."""
+    left = lambda e: (e.geom_type.name == "LINE" and abs(e.center().X) < 1e-6
+                      and abs(e.center().Y - 10) < 1e-6 and abs(e.center().Z - 40) < 1e-6)
+    f = _normal("n1", {"kind": "edge", "edge": _fp_edge(_plate(0), left)}, along=0)
+    f["plane"] = _ts_normal_cache([0.0, 0.0, 40.0], [0.0, 20.0, 40.0])
+    _fresh_worker()
+    sure = _reply(_plate(40) + [f])
+    assert not [d for d in sure.get("diagnostics") or () if d.get("code") == "planeStartUnsure"], sure.get("diagnostics")
+    assert _close(sure["planes"]["n1"]["origin"], [20 * math.sin(math.radians(40)), 20 - 20 * math.cos(math.radians(40)), 40]), sure["planes"]
+    _fresh_worker()
+    reply = _reply(_plate(75) + [f])
+    notes = [d for d in reply.get("diagnostics") or () if d.get("code") == "planeStartUnsure"]
+    assert len(notes) == 1 and notes[0]["feature_id"] == "n1", reply.get("diagnostics")
+    assert not [u for u in reply.get("selectorUpgrades") or () if u["feature"] == "n1"], reply.get("selectorUpgrades")
+    o = reply["planes"]["n1"]["origin"]
+    ends = [[20 * math.sin(math.radians(75)), 20 - 20 * math.cos(math.radians(75)), 40.0], [0.0, 20.0, 40.0]]
+    assert any(_close(o, e, 1e-5) for e in ends), (o, ends)
+    print(PASS, "a straight edge turned 75 degrees about its far end: built at an end, says so, not refreshed")
 
 
 # --- refreshing a plane's nested edge picks and its cache (real-app smoke) ----
@@ -746,6 +846,80 @@ def test_a_planes_edge_picks_and_cache_are_refreshed_and_the_note_goes():
     assert _close(a1["plane"]["origin"], built["a1"]["origin"]) and _close(a1["plane"]["normal"], built["a1"]["normal"]), a1["plane"]
     assert _close(n1["plane"]["origin"], [0, 0, 35]) and _close(n1["plane"]["normal"], [0, 1, 0]), n1["plane"]
     print(PASS, "taller box: hinge.edge, normalTo.edge and both caches refreshed, no note; then clean")
+
+
+def _filleted(depth, corners):
+    """A box 40 wide, `depth` deep, 20 tall, with R5 fillets on the vertical
+    edges at `corners`; the fillet's id is fl."""
+    pts = [(0, 0), (40, 0), (40, depth), (0, depth)]
+    box = [{"id": "s0", "type": "sketch", "plane": "XY", "entities": [
+        {"id": f"b{i}", "type": "line", "x1": pts[i][0], "y1": pts[i][1],
+         "x2": pts[(i + 1) % 4][0], "y2": pts[(i + 1) % 4][1]} for i in range(4)]},
+        {"id": "e0", "type": "extrude", "sketch": "s0", "distance": 20, "operation": "new"}]
+
+    def vert(x, y):
+        return lambda e: (e.geom_type.name == "LINE" and abs(e.center().X - x) < 1e-6
+                          and abs(e.center().Y - y) < 1e-6 and abs(e.center().Z - 10) < 1e-6)
+    return box + [{"id": "fl", "type": "fillet", "radius": 5,
+                   "edges": [_fp_edge(box, vert(x, y)) for x, y in corners]}]
+
+
+def _arc_normal(model, depth):
+    """A plane normal to the top fillet arc at the corner (0, 0), halfway
+    along, with the cache the world rule makes at its kernel start."""
+    isarc = lambda e: (e.geom_type.name == "CIRCLE" and abs(e.center().Z - 20) < 1e-6
+                       and e.center().X < 20 and e.center().Y < depth / 2)
+    _p, _e, bodies, _pl = _build(model)
+    arc = next(e for e in _body(bodies, "body1")["shape"].edges() if isarc(e))
+    t0 = _unit(list(arc.tangent_at(0)))
+    n1 = _normal("n1", {"kind": "edge", "edge": _fp_edge(model, isarc)}, along=0.5)
+    n1["plane"] = {"origin": list(arc.position_at(0)), "normal": t0, "xdir": _unit(_cross([0, 0, 1], t0))}
+    return n1
+
+
+def _suppress_round_trip(model, planes):
+    """Build, build with the fillet suppressed (the store leaves it out) and
+    apply what that offers, build with it back and apply what that offers,
+    build once more: the planes before and at the end, and the suppressed reply."""
+    _fresh_worker()
+    before = _reply(model + planes)
+    supp = _reply([f for f in model if f["id"] != "fl"] + planes)
+    planes = _apply_offers(planes, supp.get("selectorUpgrades") or [])
+    back = _reply(model + planes)
+    planes = _apply_offers(planes, back.get("selectorUpgrades") or [])
+    end = _reply(model + planes)
+    return before["planes"], end["planes"], supp, end
+
+
+def test_suppressing_a_fillet_does_not_move_a_plane_for_good():
+    """Suppress the fillet a plane's edge came from, apply what the build
+    offers, unsuppress: each plane is exactly where it was. A box with R5
+    fillets on its four vertical edges, a plane normal to a top fillet arc
+    halfway and a Plane at Angle about the top front edge; and a 40 x 20 box
+    with one filleted corner, where the arc's fingerprint has one clear
+    straight edge to fall on (on the square box it ties, which offered
+    nothing). That one was refreshed onto the line and stayed there, silently.
+    Now a bind onto another kind of curve is not refreshed and its lossy note
+    shows while the fillet is suppressed."""
+    square = _filleted(40, [(0, 0), (40, 0), (40, 40), (0, 40)])
+    front = lambda e: e.geom_type.name == "LINE" and abs(e.center().Y) < 1e-6 and abs(e.center().Z - 20) < 1e-6
+    hinge = _fp_edge(square, front)
+    a1 = _angle("a1", {"kind": "edge", "edge": hinge},
+                {"plane": _TOP20, "face": {"kind": "face", "by": "nearest",
+                                           "point": [20.0, 20.0, 20.0], "body": "body1"}}, angle=30)
+    a1["plane"] = _ts_angle_cache(hinge["fp"]["mid"], hinge["fp"]["dir"], [0, 0, 1], 30)
+    one = _filleted(20, [(0, 0)])
+    for model, planes in ((square, [a1, _arc_normal(square, 40)]), (one, [_arc_normal(one, 20)])):
+        before, end, supp, last = _suppress_round_trip(model, planes)
+        for k in before:
+            for part in ("origin", "normal", "xdir"):
+                assert _close(end[k][part], before[k][part], 1e-9), (k, before[k], end[k])
+        assert not last.get("selectorUpgrades") and not last.get("diagnostics"), (
+            last.get("selectorUpgrades"), last.get("diagnostics"))
+        # suppressed, the arc's plane is not quietly somewhere else
+        assert not [u for u in supp.get("selectorUpgrades") or () if u["feature"] == "n1"], supp.get("selectorUpgrades")
+        assert [d for d in supp.get("diagnostics") or () if d.get("feature_id") == "n1"], supp.get("diagnostics")
+    print(PASS, "fillet suppressed and back: both planes exactly where they were; the arc's plane says so meanwhile")
 
 
 def test_a_reopened_document_with_a_lossy_plane_still_refreshes():
@@ -983,9 +1157,12 @@ def main():
     test_a_normal_plane_carried_round_a_curved_edge_stays_upright()
     test_a_normal_plane_keeps_its_start_when_the_edge_moves_or_grows_far()
     test_a_plane_made_before_these_rules_rebuilds_as_it_was_made()
+    test_a_normal_plane_on_a_turned_arc_keeps_its_start()
     test_a_planes_edge_picks_and_cache_are_refreshed_and_the_note_goes()
+    test_a_normal_plane_unsure_of_its_start_says_so_and_is_not_refreshed()
     test_the_angle_reference_face_binds_the_moved_top_not_the_nearer_wall()
     test_a_reopened_document_with_a_lossy_plane_still_refreshes()
+    test_suppressing_a_fillet_does_not_move_a_plane_for_good()
     test_normal_to_a_sketch_line_arc_and_spline()
     test_normal_to_a_curve_follows_it_and_a_profile_on_it_builds()
     test_normal_to_a_body_edge_start_middle_end_and_it_follows()
