@@ -112,6 +112,19 @@ export class FakeEl {
   }
   focus() {
     fakeFocus.el = this;
+    this.valueAtFocus = this.value;
+  }
+  /** The text the field had when it got the caret: a real input fires
+   *  "change" on blur only when the text differs from it. */
+  private valueAtFocus: string | undefined;
+  /** <input>.blur(): the caret leaves, and an edited field commits (its
+   *  "change"), the way the browser does it. */
+  blur() {
+    if (fakeFocus.el === this) fakeFocus.el = null;
+    if (this.value !== this.valueAtFocus) {
+      this.valueAtFocus = this.value;
+      this.dispatch("change");
+    }
   }
   /** The caret/selection range, as a real <input> reports it. Modelled rather
    *  than stubbed because a handler can legitimately branch on it: the dim
