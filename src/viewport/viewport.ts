@@ -307,6 +307,9 @@ export class Viewport {
    *  beforeNextDraw. */
   private preDraw: (() => void)[] = [];
   private wakeFlip = false; // see wakeNextFrame
+  /** A size change seen since the last frame, applied by flushResize at the
+   *  start of the next one. See requestResize. */
+  private resizePending = false;
 
   /** Which point the view swings around when you orbit (GitHub #17). Persisted,
    *  and re-resolved at every drag start — "under the cursor" only means
@@ -343,12 +346,14 @@ export class Viewport {
     });
 
     this.resize();
-    window.addEventListener("resize", () => this.resize());
+    // Both triggers only ASK for a resize; the next frame applies it once. See
+    // requestResize for why (TA 0f5c7eb7).
+    window.addEventListener("resize", () => this.requestResize());
     // Re-measure on ANY canvas size change, not just window resizes: the initial
     // layout often settles a frame or two after construction (especially under
     // remote desktops / fractional scaling), and without this the camera keeps a
     // stale aspect and the first fit lands the model off-screen.
-    new ResizeObserver(() => this.resize()).observe(this.canvas);
+    new ResizeObserver(() => this.requestResize()).observe(this.canvas);
     // The pointer position at the moment a gesture starts, for the cursor
     // orbit pivot (see applyOrbitPivot).
     window.addEventListener(
@@ -3168,6 +3173,31 @@ export class Viewport {
     return fine ? step / 100 : step;
   }
 
+  /** Note that the canvas may have changed size; the next frame re-measures it
+   *  once (flushResize). Applying it on the spot, as both triggers used to,
+   *  reallocated the WebGL drawing buffer (multisampled colour plus depth and
+   *  stencil, at device pixels) several times per frame while a window edge was
+   *  dragged. Measured in Chromium over 80 window resize steps: 175 resize()
+   *  calls and about 1.2 real reallocations per step, because the window
+   *  `resize` event and the ResizeObserver both fired, and the ribbon's own
+   *  re-pack then changed its height in the same frame, so the canvas got an
+   *  intermediate size and then the final one. Field report TA 0f5c7eb7 (an
+   *  Nvidia Quadro on WebKitGTK with shared-memory buffers) froze while the
+   *  window was being resized; every one of those reallocations is also a
+   *  buffer WebKit has to re-create and hand to its compositor. One per frame,
+   *  at the size the layout settled on, is all a frame can show anyway. */
+  private requestResize() {
+    this.resizePending = true;
+  }
+
+  /** Apply a resize asked for since the last frame. The render loop runs it
+   *  first thing, before the camera update and the draw that depend on it. */
+  private flushResize() {
+    if (!this.resizePending) return;
+    this.resizePending = false;
+    this.resize();
+  }
+
   private resize() {
     const rect = this.canvas.getBoundingClientRect();
     const w = Math.max(1, rect.width);
@@ -3273,6 +3303,7 @@ export class Viewport {
   }
 
   screenshotPNG(): string {
+    this.flushResize(); // a size change the loop has not applied yet
     this.syncDepthRange(true);
     this.syncSectionCaps();
     this.scene.renderer.render(this.scene.scene, this.rig.active);
@@ -3291,6 +3322,9 @@ export class Viewport {
     // keep scheduling, so a transient camera/geometry glitch can't freeze the
     // whole app (the rAF used to be unreachable after a throw).
     try {
+      // A size change since the last frame, applied once (requestResize). It
+      // sets needsRender, so this same frame draws at the new size.
+      this.flushResize();
       const dt = this.clock.getDelta();
       void this.store; // lazily wire the store subscription once it exists
       // The ViewCube drives the camera through camera-controls' own animated
