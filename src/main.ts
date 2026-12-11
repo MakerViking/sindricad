@@ -16,6 +16,7 @@ import { watchGlRenderer } from "./diagnostics/glRenderer";
 import { COMPAT_SWITCHES, compatSwitches, setCompatSwitch } from "./viewport/gpuQuirks";
 import { DocumentStore, EMPTY_DOCUMENT } from "./document/store";
 import { soleFeatureForBody } from "./document/bodyMaker";
+import { hiddenAsConsumed, sketchConsumers } from "./document/sketchConsumers";
 import { Timeline } from "./ui/timeline";
 import { isEditableTarget, isImeComposing } from "./ui/focus";
 import { BrowserTree } from "./ui/browserTree";
@@ -1149,18 +1150,14 @@ tree.onSketchOnPlane = (plane) => {
 // default so the solid's edges stay clear; toggle from the browser tree). The
 // explicit overrides live in the store so they persist with the .sindri file. ---
 function isSketchConsumed(id: string): boolean {
-  return store.document.features.some(
-    (f) =>
-      (f.type === "extrude" && f.sketch === id) ||
-      (f.type === "revolve" && f.sketch === id) ||
-      (f.type === "sweep" && (f.profile === id || f.path === id)) ||
-      (f.type === "loft" &&
-        (!!f.sketches?.includes(id) || !!f.profiles?.some((p) => p.sketch === id))),
-  );
+  return sketchConsumers(store.document.features, id).length > 0;
 }
 function isSketchVisible(id: string): boolean {
   if (extrude.forcedSketchId === id) return true; // being edited — regions must exist
-  return store.sketchVisibilityOverride(id) ?? !isSketchConsumed(id);
+  // Not hidden before the feature that consumes it is drawn (sketchConsumers.ts).
+  // The build that draws it repaints the overlay (store.onBuild below).
+  return store.sketchVisibilityOverride(id)
+    ?? !hiddenAsConsumed(store.document.features, id, (f) => store.awaitsBuild(f));
 }
 overlay.sketchVisible = isSketchVisible;
 // Face-anchored sketches draw where the LAST REBUILD put them, not where their
@@ -1675,6 +1672,11 @@ geometry.onStatus((connected) => {
     // report of a dead engine: after "Try again" the flag stays set until one
     // does, so the status line is never optimistic on the strength of a click.
     engineDown = false;
+    // Connected is not ready: the engine's worker may still be starting, and
+    // on a slow machine's first launch that took minutes (report 7e758483).
+    // "connecting" in red was no longer true, and said nothing about waiting.
+    // The rebuild below settles it to "ready" or to what went wrong.
+    setStatus(t("status.engineStarting"), "");
     // A load whose build the dropped connection failed is still owed its Fit
     // and cue, and this rebuild of the same document pays them (loadDebts.ts).
     void store.rebuildNow();
