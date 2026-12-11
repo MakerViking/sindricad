@@ -10395,6 +10395,90 @@ def _sketch_curve_frame(path, f, ctx, s):
     return p, t, pl.z_dir
 
 
+# Plane Normal to Edge on a body edge: how much better one sense's START
+# direction has to agree with the cached normal before it decides which end is
+# the start. 1 - cos(26 deg) ~ 0.1: below that the two ends leave in nearly the
+# same direction (an arc of about 154 to 206 degrees, an S-bend), the cache
+# cannot tell them apart, and the nearer end decides instead.
+_NORMAL_SENSE_MARGIN = 0.1
+# Parallel-transport steps over the whole edge: 2.8 degrees a step round a full
+# circle, each a minimal rotation, so the frame cannot flip between two of them.
+_NORMAL_TRANSPORT_STEPS = 128
+
+
+def _rotate_min(v, a, b, keep=None):
+    """`v` turned by the smallest rotation that takes unit `a` onto unit `b`
+    (Rodrigues). When a and b are opposite every half turn about an axis square
+    to a is as small: turn about `keep` (when square to a), so it stays put."""
+    c = a.dot(b)
+    if c < -1.0 + 1e-9:
+        k = keep if keep is not None and abs(keep.dot(a)) < 1e-6 else None
+        if k is None:
+            k = a.cross(Vector(1, 0, 0) if abs(a.X) < 0.9 else Vector(0, 1, 0))
+        k = _unit(k)
+        return k * (2.0 * k.dot(v)) - v
+    w = a.cross(b)
+    return v * c + w.cross(v) + w * (w.dot(v) / (1.0 + c))
+
+
+def _edge_normal_frame(e, cached, s):
+    """The point, direction and X of a Plane Normal to Edge on body edge `e`, at
+    fraction `s` of its length from its start, carrying the cached plane's frame.
+
+    The start: the end whose leaving direction agrees best with the cache's
+    normal (the plane was made at the start, facing along the edge). Not the
+    fingerprint's end 0 (its direction is sign-normalised and reverses when the
+    edge leans across an axis) and not the end nearer the cache's origin (a body
+    moved back more than half the edge, or an edge grown at its start, put the
+    far end nearer). Only when the two ends leave in about the same direction
+    (_NORMAL_SENSE_MARGIN) does the nearer end decide. A closed edge has no
+    ends: it starts at its seam, running the way the cache's normal points.
+
+    The frame: the cache's X turned by the smallest rotation from the cache's
+    normal onto the start direction, then carried along the curve in small
+    minimal rotations (parallel transport). Projecting the start's X straight
+    onto the direction further along reversed once the curve had turned past a
+    quarter turn and flipped the plane over."""
+    cz, cx = _unit(cached.z_dir), _unit(cached.x_dir)
+    a0, a1 = e.position_at(0), e.position_at(1)
+    t_a = _unit(e.tangent_at(0))
+    if (a1 - a0).length < 1e-9:
+        forward = t_a.dot(cz) >= 0
+    else:
+        t_b = _unit(e.tangent_at(1)) * -1.0
+        d_a, d_b = t_a.dot(cz), t_b.dot(cz)
+        if abs(d_a - d_b) > _NORMAL_SENSE_MARGIN:
+            forward = d_a > d_b
+        else:
+            n0, n1 = (a0 - cached.origin).length, (a1 - cached.origin).length
+            forward = n0 <= n1 if abs(n0 - n1) > 1e-9 else d_a >= d_b
+    sign = 1.0 if forward else -1.0
+
+    def tangent(k):  # the direction at fraction k from the chosen start
+        return _unit(e.tangent_at(k if forward else 1.0 - k)) * sign
+
+    def square(x, t):
+        x = x - t * x.dot(t)
+        return _unit(x) if x.length > 1e-9 else None
+
+    t = tangent(0.0)
+    x = square(_rotate_min(cx, cz, t, keep=_unit(cz.cross(cx))), t)
+    if x is not None and s > 0 and e.geom_type != GeomType.LINE:
+        n = max(1, math.ceil(s * _NORMAL_TRANSPORT_STEPS))
+        for i in range(1, n + 1):
+            t_next = tangent(s * i / n)
+            x = square(_rotate_min(x, t, t_next), t_next)
+            t = t_next
+            if x is None:
+                t = tangent(s)
+                break
+    else:
+        t = tangent(s)
+        if x is not None:
+            x = square(x, t)
+    return e.position_at(s if forward else 1.0 - s), t, x
+
+
 def _normal_plane(f, ctx):
     """Plane Normal to Edge: the plane square to a curve (`normalTo`) at fraction
     `along` of its length from its start (0, the start, when absent), the plane
@@ -10403,18 +10487,11 @@ def _normal_plane(f, ctx):
     Its normal is the curve's direction there. Its in-plane frame is fixed so
     a sketch on it does not spin: for a sketch curve, the sketch's normal is
     the plane's Y (up in the profile is up off the path's sketch); for a body
-    edge, X is the cache's X made square to the curve (Gram-Schmidt, as
-    _face_anchored_plane keeps a face's x). The world-axis rule (Y is world
-    Z, or world Y within 26 degrees of vertical) only made the cache: re-applied
+    edge, the cache's frame carried onto the edge (_edge_normal_frame, which
+    also says which end is the start). The world-axis rule (Y is world Z, or
+    world Y within 26 degrees of vertical) only made the cache: re-applied
     here, an edge steepening past 64 degrees spun the plane 90 degrees in its
-    own plane, and everything sketched on it with it.
-
-    A body edge's start is the kernel end nearer the cache's origin, which is
-    where the plane was made (always at the start). Not the fingerprint's own
-    end 0: its direction is sign-normalised and reverses when the edge leans
-    across an axis, and the plane jumped to the far end. A closed edge (a full
-    circle) has no ends: it starts at its seam, running the way the cache's
-    normal points."""
+    own plane, and everything sketched on it with it."""
     label = _LABEL_NORMAL
     path = f.get("normalTo")
     s = _finite_number(ctx.val(f.get("along", 0)), label, "the position along it")
@@ -10426,21 +10503,10 @@ def _normal_plane(f, ctx):
         p, t, up = _sketch_curve_frame(path, f, ctx, s)
     elif kind == "edge":
         e = _plane_edge(path.get("edge"), f, ctx, label, "it stands on")
-        cached = _plane_of(f["plane"], ctx.datums)
-        a0, a1 = e.position_at(0), e.position_at(1)
-        d0, d1 = (a0 - cached.origin).length, (a1 - cached.origin).length
-        if (a1 - a0).length < 1e-9 or abs(d0 - d1) < 1e-9:
-            # no nearer end: the kernel's own sense, unless it runs against the cache
-            forward = _unit(e.tangent_at(0)).dot(cached.z_dir) >= 0
-        else:
-            forward = d0 <= d1
-        u = s if forward else 1.0 - s
-        p = e.position_at(u)
-        t = _unit(e.tangent_at(u)) * (1.0 if forward else -1.0)
-        x = cached.x_dir - t * cached.x_dir.dot(t)
-        if x.length > 1e-6:
-            return Plane(origin=p, x_dir=_unit(x), z_dir=t)
-        # the curve now runs along the cache's X: no X left to keep
+        p, t, x = _edge_normal_frame(e, _plane_of(f["plane"], ctx.datums), s)
+        if x is not None:
+            return Plane(origin=p, x_dir=x, z_dir=t)
+        # no X survived the carry (a cusp in the edge): the world rule instead
         up = Vector(0, 1, 0) if abs(t.Z) > 0.9 else Vector(0, 0, 1)
     else:
         raise GeomError(f"{label}: the curve it stands on isn't an edge or a sketch curve "

@@ -37,3 +37,25 @@ describe("the cache agrees with the sidecar", () => {
     expect(close(p.xdir, [0, 1, 0])).toBe(true);
   });
 });
+
+describe("planeNormalTo at the start of a curve", () => {
+  it("an arc's start faces along its tangent, not its first chord", () => {
+    // a quarter of a radius-10 circle from (10, 0, 0), in 24 chords: the first
+    // chord alone is 3.75 degrees round, so 1.875 degrees off the tangent (+Y)
+    const pts: V3[] = [];
+    for (let i = 0; i <= 24; i++) {
+      const a = (i / 24) * (Math.PI / 2);
+      pts.push([10 * Math.cos(a), 10 * Math.sin(a), 0]);
+    }
+    const plane = planeNormalTo(pts, 0, [0, 0, 1])!;
+    expect(plane.origin).toEqual([10, 0, 0]);
+    expect(Math.acos(Math.min(1, plane.normal[1]))).toBeLessThan(1e-4);
+    expect(Math.abs(plane.normal[2])).toBeLessThan(1e-12);
+  });
+
+  it("a corner at the second point keeps the first chord", () => {
+    const plane = planeNormalTo([[0, 0, 0], [5, 0, 0], [5, 5, 0]], 0, null)!;
+    expect(plane.normal).toEqual([1, 0, 0]);
+  });
+});
+

@@ -66,6 +66,24 @@ export function orientLikeFingerprint(points: readonly V3[], mid: V3, dir: V3): 
   return dot(sub(first, mid), dir) <= dot(sub(last, mid), dir) ? out : out.reverse();
 }
 
+/** The direction a polyline leaves its start in, from the parabola through its
+ *  first three points (chord-length spaced): an arc's first chord alone is
+ *  half a segment's turn off (0.94 degrees on a 96-gon), this is ~1e-5 rad.
+ *  Only across a smooth bend: a corner at the second point is a corner, and
+ *  the first chord is the honest direction there. */
+function startTangent(segs: readonly { a: V3; b: V3; l: number }[]): V3 {
+  const first = unit3(sub(segs[0]!.b, segs[0]!.a));
+  if (segs.length < 2) return first;
+  const { a: p0, b: p1, l: h1 } = segs[0]!;
+  const { b: p2, l: h2 } = segs[1]!;
+  if (dot(first, unit3(sub(p2, p1))) < Math.cos(Math.PI / 6)) return first;
+  const d = add(
+    add(scale(p0, -(2 * h1 + h2) / (h1 * (h1 + h2))), scale(p1, (h1 + h2) / (h1 * h2))),
+    scale(p2, -h1 / (h2 * (h1 + h2))),
+  );
+  return len(d) > 1e-12 ? unit3(d) : first;
+}
+
 /** Plane Normal to Edge: the plane square to the polyline `points` at
  *  fraction `s` (0..1) of its length. Its Y is `up` made square to the curve:
  *  the path sketch's normal for a sketch curve, and for a body edge (`up`
@@ -101,7 +119,7 @@ export function planeNormalTo(points: readonly V3[], s: number, up: V3 | null): 
     }
     run += g.l;
   }
-  const t = unit3(sub(seg.b, seg.a));
+  const t = want === 0 ? startTangent(segs) : unit3(sub(seg.b, seg.a));
   const origin = add(seg.a, scale(sub(seg.b, seg.a), k));
   const pref: V3 = up ?? (Math.abs(t[2]) > 0.9 ? [0, 1, 0] : [0, 0, 1]);
   const y = unit3(sub(pref, scale(t, dot(pref, t))));

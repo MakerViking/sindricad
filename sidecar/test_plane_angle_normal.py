@@ -476,6 +476,164 @@ def test_a_normal_plane_does_not_spin_when_its_edge_steepens():
     print(PASS, "a body edge steepening past 64 degrees: the normal plane's X stays put")
 
 
+# --- a body edge's frame along a curve, and its start (review of ee039d8) -----
+
+def _angle_between(a, b):
+    return math.degrees(math.acos(max(-1.0, min(1.0, _dot(_unit(a), _unit(b))))))
+
+
+def _y_of(pl):
+    return _cross(pl["normal"], pl["xdir"])
+
+
+def _d_shape():
+    """A D: a semicircle r 10 about the origin from (10, 0) over (0, 10) to
+    (-10, 0), closed by its diameter, on XY, extruded 5."""
+    return [
+        {"id": "s0", "type": "sketch", "plane": "XY", "entities": [
+            {"id": "a", "type": "arc", "x1": 10, "y1": 0, "x2": -10, "y2": 0, "mx": 0, "my": 10},
+            {"id": "l", "type": "line", "x1": -10, "y1": 0, "x2": 10, "y2": 0},
+        ]},
+        {"id": "e0", "type": "extrude", "sketch": "s0", "distance": 5, "operation": "new"},
+    ]
+
+
+def _rim():
+    return [
+        {"id": "s0", "type": "sketch", "plane": "XY",
+         "entities": [{"id": "c", "type": "circle", "x": 0, "y": 0, "radius": 10}]},
+        {"id": "e0", "type": "extrude", "sketch": "s0", "distance": 5, "operation": "new"},
+    ]
+
+
+def _walk(feats, path, cache, steps=100):
+    """The plane at along 0, 0.01, ... 1, each built from the same cache."""
+    out = []
+    for i in range(steps + 1):
+        f = _normal("n1", path, along=i / steps)
+        f["plane"] = cache
+        _p, errors, _b, planes = _build(feats + [f])
+        assert errors == [], (i, errors)
+        out.append(planes["n1"])
+    return out
+
+
+def _assert_smooth_and_up(planes, what):
+    for i, pl in enumerate(planes):
+        y = _y_of(pl)
+        assert y[2] > 0.999, (what, "Y is not up", i / (len(planes) - 1), pl)
+        if i:
+            prev = planes[i - 1]
+            assert _angle_between(pl["normal"], prev["normal"]) < 30, (what, "the normal jumped", i, pl, prev)
+            assert _angle_between(y, _y_of(prev)) < 30, (what, "Y jumped", i, pl, prev)
+
+
+def test_a_normal_plane_carried_round_a_curved_edge_stays_upright():
+    """Along a semicircle and round a full cylinder rim, every 0.01: the plane
+    turns with the curve, smoothly, and its Y stays up (+Z) the whole way. The
+    start's X projected straight onto the direction further along reversed
+    past a quarter turn and turned the plane over."""
+    d_top = lambda e: e.geom_type.name == "CIRCLE" and abs(e.center().Z - 5) < 1e-6
+    sel = _fp_edge(_d_shape(), d_top)
+    # what the app caches: the start is the fingerprint's end 0, the left end
+    # here; the semicircle leaves it heading +Y; world-Z up
+    cache = {"origin": [-10.0, 0.0, 5.0], "normal": [0.0, 1.0, 0.0], "xdir": [-1.0, 0.0, 0.0]}
+    planes = _walk(_d_shape(), {"kind": "edge", "edge": sel}, cache)
+    _assert_smooth_and_up(planes, "semicircle")
+    assert _close(planes[0]["origin"], [-10, 0, 5]) and _close(planes[-1]["origin"], [10, 0, 5]), (planes[0], planes[-1])
+    assert _close(planes[50]["origin"], [0, 10, 5]) and _close(planes[50]["normal"], [1, 0, 0]), planes[50]
+    assert _close(planes[-1]["normal"], [0, -1, 0]), planes[-1]
+
+    rim = _fp_edge(_rim(), lambda e: e.geom_type.name == "CIRCLE" and abs(e.center().Z - 5) < 1e-6)
+    _p, _e, bodies, _pl = _build(_rim())
+    edge = next(e for e in _body(bodies, "body1")["shape"].edges()
+                if e.geom_type.name == "CIRCLE" and abs(e.center().Z - 5) < 1e-6)
+    seam, t0 = edge.position_at(0), _unit(list(edge.tangent_at(0)))
+    cache = {"origin": list(seam), "normal": t0, "xdir": _unit(_cross([0, 0, 1], t0))}
+    planes = _walk(_rim(), {"kind": "edge", "edge": rim}, cache)
+    _assert_smooth_and_up(planes, "rim")
+    for pl in (planes[0], planes[-1]):
+        assert _close(pl["origin"], list(seam)), pl
+    print(PASS, "round a semicircle and a cylinder rim every 0.01: smooth, Y up all the way")
+
+
+def _box(y0, y1):
+    """A box 30 wide in x, from y0 to y1, 10 tall; its left top edge runs
+    (0, y0, 10) -> (0, y1, 10)."""
+    return [
+        {"id": "s0", "type": "sketch", "plane": "XY", "entities": [
+            {"id": "b1", "type": "line", "x1": 0, "y1": y0, "x2": 30, "y2": y0},
+            {"id": "b2", "type": "line", "x1": 30, "y1": y0, "x2": 30, "y2": y1},
+            {"id": "b3", "type": "line", "x1": 30, "y1": y1, "x2": 0, "y2": y1},
+            {"id": "b4", "type": "line", "x1": 0, "y1": y1, "x2": 0, "y2": y0},
+        ]},
+        {"id": "e0", "type": "extrude", "sketch": "s0", "distance": 10, "operation": "new"},
+    ]
+
+
+def test_a_normal_plane_keeps_its_start_when_the_edge_moves_or_grows_far():
+    """The left top edge of a 30 x 20 box, the plane at its start (0, 0, 10)
+    facing +Y. The body moves back 12 (more than half the edge), and then the
+    edge's start is extended to y = -30: the plane stays at the start, facing
+    +Y. The nearer-end rule picked the far end in both. The kernel runs this
+    edge from (0, y1) to (0, y0), so the start here is the kernel's end 1."""
+    def left(y0, y1):
+        def pred(e):
+            c = e.center()
+            return e.geom_type.name == "LINE" and abs(c.X) < 1e-6 and abs(c.Z - 10) < 1e-6 \
+                and abs(c.Y - (y0 + y1) / 2) < 1e-6
+        return pred
+    sel = _fp_edge(_box(0, 20), left(0, 20))
+    f = _normal("n1", {"kind": "edge", "edge": sel}, along=0)
+    f["plane"] = _ts_normal_cache([0.0, 0.0, 10.0], [0.0, 20.0, 10.0])
+    for y0, y1 in ((0, 20), (-12, 8), (-30, 20)):
+        _p, errors, _b, planes = _build(_box(y0, y1) + [f])
+        assert errors == [], (y0, y1, errors)
+        n1 = planes["n1"]
+        assert _close(n1["origin"], [0, y0, 10]), ("not at the start", y0, y1, n1)
+        assert _close(n1["normal"], [0, 1, 0]), ("turned round", y0, y1, n1)
+    print(PASS, "an edge moved back 12 or grown to -30 (its kernel start is the far end): same start, same way")
+
+
+def test_a_plane_made_before_these_rules_rebuilds_as_it_was_made():
+    """Documents made by 457ea51: a plane at an angle on a straight edge, and
+    planes normal to a straight edge, a semicircle and a circle at along 0,
+    each with the cache the app wrote. Nothing upstream moved, so each builds
+    exactly where it was made: the cache, to 1e-9."""
+    lower = _fp_edge(_wedge(), _is_line_at(40, 10))
+    cache = _ts_angle_cache(lower["fp"]["mid"], lower["fp"]["dir"], _slope_normal(), 90)
+    f = _angle("a1", {"kind": "edge", "edge": lower}, {"plane": _slope_plane(), "face": _slope_face()})
+    f["plane"] = cache
+    _p, errors, _b, planes = _build(_wedge() + [f])
+    assert errors == [], errors
+    for k in ("origin", "normal", "xdir"):
+        assert _close(planes["a1"][k], cache[k], 1e-9), (k, planes["a1"], cache)
+
+    def left(e):
+        c = e.center()
+        return e.geom_type.name == "LINE" and abs(c.X) < 1e-6 and abs(c.Z - 10) < 1e-6 and abs(c.Y - 10) < 1e-6
+    d_top = lambda e: e.geom_type.name == "CIRCLE" and abs(e.center().Z - 5) < 1e-6
+    cases = [
+        (_box(0, 20), _fp_edge(_box(0, 20), left), _ts_normal_cache([0.0, 0.0, 10.0], [0.0, 20.0, 10.0])),
+        (_d_shape(), _fp_edge(_d_shape(), d_top),
+         {"origin": [-10.0, 0.0, 5.0], "normal": [0.0, 1.0, 0.0], "xdir": [-1.0, 0.0, 0.0]}),
+        (_rim(), _fp_edge(_rim(), d_top), None),
+    ]
+    for feats, sel, cache in cases:
+        if cache is None:
+            _p, _e, bodies, _pl = _build(feats)
+            edge = next(e for e in _body(bodies, "body1")["shape"].edges() if d_top(e))
+            t0 = _unit(list(edge.tangent_at(0)))
+            cache = {"origin": list(edge.position_at(0)), "normal": t0, "xdir": _unit(_cross([0, 0, 1], t0))}
+        f = _normal("n1", {"kind": "edge", "edge": sel}, along=0)
+        f["plane"] = cache
+        _p, errors, _b, planes = _build(feats + [f])
+        assert errors == [], errors
+        for k in ("origin", "normal", "xdir"):
+            assert _close(planes["n1"][k], cache[k], 1e-9), (k, planes["n1"], cache)
+    print(PASS, "planes made by the first version rebuild exactly where they were made")
+
+
 # --- Plane Normal to Edge -----------------------------------------------------
 
 def _path_sketch(entities, plane="XY"):
@@ -670,6 +828,9 @@ def main():
     test_a_drifted_edge_says_so_on_the_plane()
     test_a_body_edge_that_leans_the_other_way_keeps_the_planes_side()
     test_a_normal_plane_does_not_spin_when_its_edge_steepens()
+    test_a_normal_plane_carried_round_a_curved_edge_stays_upright()
+    test_a_normal_plane_keeps_its_start_when_the_edge_moves_or_grows_far()
+    test_a_plane_made_before_these_rules_rebuilds_as_it_was_made()
     test_normal_to_a_sketch_line_arc_and_spline()
     test_normal_to_a_curve_follows_it_and_a_profile_on_it_builds()
     test_normal_to_a_body_edge_start_middle_end_and_it_follows()
