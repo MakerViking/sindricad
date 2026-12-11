@@ -29,6 +29,10 @@ export interface EdgeFingerprint {
   // the reference with no error anywhere.
   radius_rank?: number;
   radius_group?: number;
+  // Set on every fingerprint authored since radii were counted once each (two
+  // arcs of one split circle are one rim, not two concentric ones). Absent on
+  // older ones, which the sidecar keeps ranking edge by edge, as they were made.
+  radius_distinct?: boolean;
   // The faces the edge bounds: a plane's outward normal, or the surface kind of
   // anything curved. It is what tells a plate's top edge from its bottom edge
   // once the plate gets thicker (geom_select._edge_adj).
@@ -582,6 +586,22 @@ export type MidplaneRef =
   | { planeId: string }
   | { sketch: string };
 
+/** The straight line a Plane at Angle turns about, as it was clicked, so it is
+ *  followed: a sketch line by its sketch and entity id (a side of a rectangle,
+ *  polygon or slot as `<shapeId>~<k>`, the ExtrudeRef form), a straight body
+ *  edge by its by:"match" fingerprint with its body, or an origin axis. */
+export type PlaneHinge =
+  | { kind: "sketchLine"; sketch: string; entity: string }
+  | { kind: "edge"; edge: Selector }
+  | { kind: "axis"; axis: Axis3 };
+
+/** The curve a Plane Normal to Edge stands square to: any sketch curve by its
+ *  sketch and entity id (a side as `<shapeId>~<k>`), or a body edge by its
+ *  by:"match" fingerprint with its body. */
+export type PlanePath =
+  | { kind: "sketchCurve"; sketch: string; entity: string }
+  | { kind: "edge"; edge: Selector };
+
 export type Feature =
   // `planeId` (optional) is a by-id reference to a datumPlane feature, and takes
   // precedence over `plane` on rebuild. It follows the `split` precedent rather
@@ -831,7 +851,32 @@ export type Feature =
   // both. `plane` is then the cache of where it last sat (what an older build,
   // which reads no `between`, places it at), `face` is unused, and `offset`
   // still shifts it, from the middle. Absent on every datum saved before it.
-  | { id: string; type: "datumPlane"; plane: PlaneSpec; face?: Selector; offset?: number; name?: string; between?: [MidplaneRef, MidplaneRef] }
+  //
+  // `hinge` makes it a PLANE AT ANGLE (Doug, GH #64): the plane through that
+  // line, turned `angle` degrees (a Num, default 90 when made) from the plane
+  // `angleFrom` about the line, the other way with `flip`. At 90 it stands
+  // square to the reference. A sketch line measures from its own sketch when
+  // `angleFrom` is absent. `normalTo` makes it a PLANE NORMAL TO EDGE: square
+  // to that curve at `along` (a Num, 0 the start to 1 the end, by length) of
+  // it. Both are re-derived by the sidecar every rebuild like `between`, so
+  // `plane` is again only the cache (an older build reads none of these), and
+  // `offset` still shifts the result along its own normal. All absent on every
+  // datum saved before them; at most one of between / hinge / normalTo is set.
+  | {
+      id: string;
+      type: "datumPlane";
+      plane: PlaneSpec;
+      face?: Selector;
+      offset?: number;
+      name?: string;
+      between?: [MidplaneRef, MidplaneRef];
+      hinge?: PlaneHinge;
+      angleFrom?: MidplaneRef;
+      angle?: Num;
+      flip?: boolean;
+      normalTo?: PlanePath;
+      along?: Num;
+    }
   // An imported body (STL/3MF/STEP/OBJ/GLB). The sewn/native solid is embedded as
   // a base64 BREP string so the document is self-contained and rebuilds
   // deterministically without the original file. `solid` is false for a
@@ -1539,7 +1584,20 @@ export interface RebuildResult {
    *  `point` is the pick the sidecar built from, so a selector the user has
    *  since re-picked is left alone. `body` is the body the fingerprint was taken
    *  from (up-to targets only). */
-  selectorUpgrades?: (SelectorUpgrade | RegionPointRefresh)[];
+  selectorUpgrades?: (SelectorUpgrade | RegionPointRefresh | PlaneCacheRefresh)[];
+}
+
+/** A datum plane's cached `plane`, re-derived by the build: a plane on a body
+ *  edge reads its cache as its side and its start, so the cache follows what
+ *  the plane bound, the way a fingerprint refresh does. Written over `old` (the
+ *  cache as built) only, no undo step. */
+export interface PlaneCacheRefresh {
+  feature: string;
+  field: "plane";
+  kind: "plane";
+  refresh: true;
+  old: PlaneDef;
+  to: PlaneDef;
 }
 
 /** An extrude's stored region point that the build replaced: the area was named
@@ -1560,7 +1618,10 @@ export interface RegionPointRefresh {
 
 export interface SelectorUpgrade {
   feature: string;
-  field: "face" | "faces" | "edges" | "upTo";
+  field: "face" | "faces" | "edges" | "upTo" | "pathEdges" | "hinge" | "normalTo";
+  /** a selector nested inside `field` (a plane's `hinge.edge`, `normalTo.edge`):
+   *  the keys from the feature down to it, `field` first */
+  path?: string[];
   index?: number;
   /** the pick the sidecar built from (a nearest upgrade only) */
   point?: [number, number, number];

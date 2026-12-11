@@ -15,7 +15,7 @@ import { resolveRealEntities } from "../sketch/resolve";
 import { selOwners } from "../sketch/selection";
 import { dimRowLabel, rowSign, sketchDimRows, type SketchDimRow } from "../sketch/dimRows";
 import { isNumericLiteral } from "../params/parse";
-import { FEATURE_NUM_FIELDS as NUM_FIELDS, hasUpToTarget, isHelixSweep } from "../document/numFields";
+import { FEATURE_NUM_FIELDS as NUM_FIELDS, fieldRangeError, hasUpToTarget, isAnglePlane, isHelixSweep } from "../document/numFields";
 import type { FieldKind } from "../document/numFields";
 import { icon } from "./icons";
 import { t, setText, setTitle } from "../i18n";
@@ -27,9 +27,12 @@ import { featureErrorMessages } from "../geometry/featureErrorText";
  *  type without an editor gets "Select" instead.
  *
  *  Pass the feature itself when there is one: a sweep has values to edit only
- *  when its path is a helix, so for a sweep the TYPE cannot answer. */
+ *  when its path is a helix, and a path to re-pick only when it follows body
+ *  edges, so for a sweep the TYPE cannot answer. */
 export function isInspectorEditable(type: Feature["type"], f?: Feature): boolean {
   if (type === "sketch") return true;
+  // a sweep along body edges re-opens its path in the edge picker (main.ts)
+  if (f?.type === "sweep" && !f.helixCircle && f.pathEdges?.length) return true;
   const fields = NUM_FIELDS[type];
   if (!fields) return false;
   return !f || fields.some(([, , , applies]) => !applies || applies(f));
@@ -192,10 +195,128 @@ export class Inspector {
     const box = this.featureBox;
     if (!box) return;
     box.scrollIntoView({ block: "nearest" });
-    box.querySelector<HTMLInputElement>("input")?.focus();
+    const input = box.querySelector<HTMLInputElement>("input");
+    input?.focus();
+    input?.select(); // typing replaces the default, as in every tool panel
   }
 
+  /** The caret into the selected feature's first field, text selected: for a
+   *  feature just made with defaults that the user edits here (a body
+   *  pattern's count). */
+  focusEditor() {
+    this.focusFeatureEditor();
+  }
+
+  /** The panel's text fields in tab order, as last drawn (wireFields). */
+  private fields: HTMLInputElement[] = [];
+  /** Where the caret goes while a Tab is committing a field (onFieldTab): every
+   *  draw in that time puts it there, however many the commit causes. */
+  private tabTarget: string | null = null;
+  /** Draws so far, so a Tab can tell whether its commit drew the panel. */
+  private draws = 0;
+
+  /** Draw the panel. Never one draw inside another: a commit draws the panel,
+   *  and the store's change notice asks for a draw too while the first is
+   *  still going, and the inner draw cleared the panel under the outer one. A
+   *  draw asked for during a draw runs once, right after it. */
   private render() {
+    if (this.drawing) {
+      this.drawAgain = true;
+      return;
+    }
+    // A field Tab moved into keeps the caret through a redraw that lands later
+    // (a sketch dimension or a parameter commits asynchronously), until the
+    // user presses a key in it: Enter then leaves the panel as it always has.
+    let key = this.tabTarget;
+    const active = (document as { activeElement?: unknown }).activeElement;
+    if (key === null && this.tabbedInto && active === this.tabbedInto) {
+      const i = this.fields.indexOf(this.tabbedInto);
+      if (i >= 0) key = fieldKey(this.fields, i);
+    }
+    this.drawing = true;
+    try {
+      for (let pass = 0; pass < 3; pass++) {
+        this.drawAgain = false;
+        this.renderPanel();
+        this.wireFields();
+        if (!this.drawAgain) break;
+      }
+    } finally {
+      this.drawing = false;
+    }
+    this.draws++;
+    this.tabbedInto = null;
+    if (key === null) return;
+    const hit = this.fields.find((_f, i) => fieldKey(this.fields, i) === key);
+    if (hit && !hit.disabled) {
+      hit.focus();
+      hit.select();
+      this.tabbedInto = hit;
+    }
+  }
+  /** The field the last Tab put the caret in, until a key is pressed in it. */
+  private tabbedInto: HTMLInputElement | null = null;
+  private drawing = false;
+  private drawAgain = false;
+
+  /** Make every text field in the panel behave like a tool panel's: focus
+   *  selects its text so typing replaces it, and Tab commits it and moves on
+   *  to the next field, even though the commit draws the panel again. */
+  private wireFields() {
+    this.fields = textInputs(this.el as unknown as DomLike);
+    for (const input of this.fields) {
+      input.addEventListener("focus", () => input.select());
+      // A click that focuses the field must not drop the selection again on
+      // its mouseup; a click inside a field that already has the caret places
+      // the caret as usual.
+      let focusing = false;
+      input.addEventListener("mousedown", () => {
+        focusing = (document as { activeElement?: unknown }).activeElement !== input;
+      });
+      input.addEventListener("mouseup", (e) => {
+        if (focusing) e.preventDefault();
+        focusing = false;
+      });
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) this.onFieldTab(e, input);
+        else if (input === this.tabbedInto) this.tabbedInto = null;
+      });
+    }
+  }
+
+  /** Tab in a field: commit it if it was edited, then put the caret in the
+   *  next field (Shift+Tab: the previous one) with its text selected (Doug:
+   *  Tab out of a pattern's count went nowhere). The browser's own Tab cannot
+   *  do this, because the commit draws the panel again and the field it was
+   *  moving to is gone. The field is committed by blurring it, so the browser
+   *  fires its own single change event: a change sent from code left the
+   *  browser owing one more, and the value was written twice. A refused value
+   *  keeps the caret where it is, red, as Enter does. Past the last field, Tab
+   *  leaves the panel the normal way. */
+  private onFieldTab(e: KeyboardEvent, input: HTMLInputElement) {
+    const order = this.fields.filter((f) => !f.disabled);
+    const i = order.indexOf(input);
+    const next = i < 0 ? undefined : order[i + (e.shiftKey ? -1 : 1)];
+    if (!next) return;
+    e.preventDefault();
+    const drawsBefore = this.draws;
+    this.tabTarget = fieldKey(this.fields, this.fields.indexOf(next));
+    try {
+      input.blur();
+    } finally {
+      this.tabTarget = null;
+    }
+    if (this.draws !== drawsBefore) return; // the commit drew the panel and placed the caret
+    if (input.classList.contains("input-error")) {
+      input.focus(); // refused: stay on it, red, and say why (its title)
+      return;
+    }
+    next.focus();
+    next.select();
+    this.tabbedInto = next;
+  }
+
+  private renderPanel() {
     const doc = this.store.document;
     const unit = getUnit();
     this.el.innerHTML = "";
@@ -346,6 +467,16 @@ export class Inspector {
           toggleRow(key, sweep[flag] === true, (on) => this.whenUnlocked(() => this.store.setFeatureFlag(f.id, flag, on)), locked),
         );
       }
+    }
+
+    // A plane at an angle turns the other way about its line with Flip: at 90
+    // that is the same plane facing the other way, so its offset and anything
+    // sketched on it go to the other side. Same flag write as the helix's.
+    if (isAnglePlane(f)) {
+      box.appendChild(
+        toggleRow("inspector.field.flipDirection", (f as { flip?: boolean }).flip === true,
+          (on) => this.whenUnlocked(() => this.store.setFeatureFlag(f.id, "flip", on)), locked),
+      );
     }
 
     // Symmetric is a yes/no, so it is not a FEATURE_NUM_FIELDS row either.
@@ -576,6 +707,8 @@ export class Inspector {
     if (isPlainNumber(raw)) {
       const value = parseField(raw, kind)!;
       if (value === 0 && this.isOldSplitOffset(target)) return null;
+      const range = fieldRangeError(this.store.document, target, value);
+      if (range) return range;
       this.store.setTargetValue(target, value, kind);
       return null;
     }
@@ -778,3 +911,45 @@ function targetRow(value: string, onClear: () => void, locked: boolean, keys: Ta
   row.append(lab, cell);
   return row;
 }
+
+/** The little of the DOM textInputs walks: the real thing and the test stub both have it. */
+interface DomLike {
+  tagName: string;
+  type?: string;
+  children: ArrayLike<DomLike>;
+}
+
+/** Every text <input> under `root`, in document order (= tab order here). */
+function textInputs(root: DomLike): HTMLInputElement[] {
+  const out: HTMLInputElement[] = [];
+  const walk = (el: DomLike) => {
+    for (const c of Array.from(el.children)) {
+      if (c.tagName.toLowerCase() === "input" && c.type === "text") out.push(c as unknown as HTMLInputElement);
+      else walk(c);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+/** A field's identity across a redraw: its row's label, and which of the rows
+ *  with that label it is. The label alone is not enough: two dimensions from
+ *  a hole to two sides of a plate both read "Between Circle 1 and Rectangle 1
+ *  · Distance", and matching the first sent the caret, and the next value
+ *  typed, to the wrong one. */
+function fieldKey(fields: HTMLInputElement[], i: number): string {
+  const label = fieldLabel(fields[i]!);
+  let n = 0;
+  for (let j = 0; j < i; j++) if (fieldLabel(fields[j]!) === label) n++;
+  return `${label}#${n}`;
+}
+
+/** The label of the row a field sits in: what finds "the same field" again
+ *  after the panel is drawn anew (an index alone shifts when a row appears). */
+function fieldLabel(input: HTMLInputElement): string {
+  const row = input.parentNode as unknown as DomLike | null;
+  if (!row) return "";
+  const label = Array.from(row.children).find((c) => c.tagName.toLowerCase() === "label") as { textContent?: string } | undefined;
+  return label?.textContent ?? "";
+}
+

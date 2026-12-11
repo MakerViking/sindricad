@@ -95,6 +95,7 @@ from build123d import (
 from geom_select import (
     REASON_TIE_CANONICAL,
     resolve_edges,
+    resolve_edges_per_pick,
     resolve_faces,
     nearest_face_across,
     resolve_face_on_plane,
@@ -10076,8 +10077,16 @@ def _handle_datum_plane(f, ctx):
     # plane halfway between two references, re-derived here on every rebuild so
     # it follows both. `plane` is then only the cache of where it last sat, for
     # the frontend and for an older build, which reads no `between`.
+    #
+    # `hinge` (Plane at Angle) and `normalTo` (Plane Normal to Edge) re-derive
+    # the source plane the same way, from a line or a curve (_angle_plane,
+    # _normal_plane). Absent on every datum saved before them.
     if f.get("between") is not None:
         base = _midplane(f, ctx)
+    elif f.get("hinge") is not None:
+        base = _angle_plane(f, ctx)
+    elif f.get("normalTo") is not None:
+        base = _normal_plane(f, ctx)
     else:
         base = _plane_of(_face_anchored_plane(f, ctx, "Plane") if f.get("face")
                          else f["plane"], ctx.datums)
@@ -10167,6 +10176,476 @@ def _midplane(f, ctx):
                          "them. Make them parallel again, or delete this plane.")
     gap = a.z_dir.dot(b.origin - a.origin)
     return Plane(origin=a.origin + a.z_dir * (gap / 2), x_dir=a.x_dir, z_dir=a.z_dir)
+
+
+# --- Plane at Angle and Plane Normal to Edge ---------------------------------
+# Doug: "I have a surface at an angle that I want to create a sketch
+# perpendicular to", and GH #64's "angle ... normal to a path". Both are a
+# datumPlane re-derived here on every rebuild from what was CLICKED, so they
+# follow upstream edits the way a midplane does; `plane` caches where it last
+# sat, for the frontend and for an older build that reads neither field.
+#
+# Every reference is by id or selector: a sketch line or curve by its sketch and
+# entity id (a side of a shape as `<shapeId>~<k>`, _ref_side), a body edge by a
+# by:"match" fingerprint with its body, an origin axis by name. A reference that
+# no longer resolves is REFUSED on this feature with REFERENCE_NOT_FOUND, never
+# built at the cache: a plane quietly standing where its edge used to be is the
+# silent wrong answer this file keeps refusing.
+
+_LABEL_ANGLE = "Plane at angle"
+_LABEL_NORMAL = "Plane normal to edge"
+_AXIS_DIRS = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
+
+
+def _plane_sketch(sid, f, ctx, label, what):
+    """The sketch feature `sid` and its built entry, for a plane made off one of
+    its curves. Refused, saying which way it is wrong, when the sketch is gone,
+    comes later in the timeline, or did not build. The id rides in `subject`."""
+    feats = list(ctx.features or ())
+    ids = [g.get("id") for g in feats]
+    here = ids.index(f.get("id")) if f.get("id") in ids else len(feats)
+    at = next((i for i, gid in enumerate(ids) if gid == sid), None)
+    if at is None or feats[at].get("type") != "sketch":
+        raise GeomError(f"{label}: the sketch {what} is gone (deleted, suppressed or "
+                        "rolled back). Delete this plane and make it again.",
+                        errors_mod.REFERENCE_NOT_FOUND, subject=sid)
+    if at > here:
+        raise GeomError(f"{label}: the sketch {what} comes after it in the timeline. "
+                        "Move this plane after that sketch.",
+                        errors_mod.REFERENCE_NOT_FOUND, subject=sid)
+    entry = ctx.sketches.get(sid)
+    if entry is None:
+        raise GeomError(f"{label}: the sketch {what} didn't build. Fix that sketch first.",
+                        errors_mod.REFERENCE_NOT_FOUND, subject=sid)
+    return feats[at], entry
+
+
+def _plane_edge(sel, f, ctx, label, what):
+    """The body edge a plane was made off, resolved on its own body the way an
+    extrude's edge reference is (_ref_edge), refused in this plane's words."""
+    if not isinstance(sel, dict):
+        raise GeomError(f"{label}: the edge {what} isn't a valid reference. Delete "
+                        "this plane and make it again.", errors_mod.REFERENCE_NOT_FOUND)
+    (body, sels), = _group_sels_by_body(sel, ctx, label)
+    found = resolve_edges(body["shape"], sels[0], diag=ctx.diagnostics, feature_id=f.get("id"))
+    if not found:
+        raise GeomError(f"{label}: the edge {what} wasn't found on its body any more. "
+                        "Delete this plane and make it again on the edge as it is now.",
+                        errors_mod.REFERENCE_NOT_FOUND, body_id=body["id"])
+    return found[0]
+
+
+def _hinge_line(hinge, f, ctx):
+    """The line a Plane at Angle turns about: a point on it (its middle) and its
+    unit direction, in the world.
+
+    The direction is the one the frontend wrote the cache with: a sketch line
+    runs from its first end to its second, an axis along +X, +Y or +Z, and a
+    body edge along whichever of its two senses agrees with the cache's X (the
+    hinge, as it was picked).
+
+    A body edge's sense cannot come from the edge alone. Its fingerprint `dir`
+    (_edge_dir) is sign-normalised, first component positive, so an edge
+    leaning a hair the other way across an axis reverses it: a 0.4 mm edit
+    turned a 90 degree plane round to face the other way, with no error.
+    Against the cache it holds for any edit that turns the edge less than 90
+    degrees, the way _face_anchored_plane keeps a face's normal on its cached
+    side."""
+    label, what = _LABEL_ANGLE, "it turns about"
+    kind = hinge.get("kind") if isinstance(hinge, dict) else None
+    if kind == "axis":
+        d = _AXIS_DIRS.get(hinge.get("axis"))
+        if d is None:
+            raise GeomError(f"{label}: the axis {what} isn't X, Y or Z. Delete this "
+                            "plane and make it again.", errors_mod.BAD_REQUEST)
+        return Vector(0, 0, 0), Vector(*d)
+    if kind == "sketchLine":
+        sk, entry = _plane_sketch(hinge.get("sketch"), f, ctx, label, "with the line " + what)
+        eid, side = _ref_side(hinge.get("entity"))
+        e = _ref_entity(sk, eid, ctx.val)
+        ends = _sketch_ref_line(e, ctx.val, side) if e is not None else None
+        if e is None or (side is not None and ends is None):
+            raise GeomError(f"{label}: the sketch line {what} was deleted from its "
+                            "sketch. Delete this plane and make it again.",
+                            errors_mod.REFERENCE_NOT_FOUND, subject=hinge.get("sketch"))
+        if ends is None:
+            raise ValueError(f"{label}: the sketch curve {what} isn't a straight line. "
+                             "Make it a line again, or delete this plane.")
+        a = entry["plane"].from_local_coords(ends[0])
+        b = entry["plane"].from_local_coords(ends[1])
+        if (b - a).length < 1e-9:
+            raise ValueError(f"{label}: the sketch line {what} has no length.")
+        return (a + b) * 0.5, _unit(b - a)
+    if kind == "edge":
+        e = _plane_edge(hinge.get("edge"), f, ctx, label, what)
+        if _edge_curve(e) != "line":
+            raise ValueError(f"{label}: the edge {what} isn't straight any more. Delete "
+                             "this plane and make it again on a straight edge.")
+        d = _edge_dir(e)
+        if d.dot(_plane_of(f["plane"], ctx.datums).x_dir) < 0:
+            d = d * -1.0
+        return _edge_mid(e), d
+    raise GeomError(f"{label}: the line {what} isn't a line, an edge or an axis this "
+                    "version can read.", errors_mod.BAD_REQUEST)
+
+
+def _angle_reference(ref, f, ctx):
+    """The plane a Plane at Angle measures its angle from, as a Plane, in the
+    MidplaneRef vocabulary: a base plane, a construction plane by id, a flat
+    body face (re-derived from the face, the cached plane when it no longer
+    resolves, like every face anchor), or whatever plane a sketch sits on."""
+    label = _LABEL_ANGLE
+    if not isinstance(ref, dict):
+        raise GeomError(f"{label}: the plane its angle is measured from is unreadable. "
+                        "Delete this plane and make it again.", errors_mod.BAD_REQUEST)
+    if ref.get("sketch") is not None:
+        sk, _entry = _plane_sketch(ref["sketch"], f, ctx, label, "its angle is measured from")
+        return _plane_of(_sketch_plane_ref(sk, ctx.datums), ctx.datums)
+    if ref.get("planeId") is not None:
+        pid = ref["planeId"]
+        if not isinstance(pid, str) or (pid not in PLANES and pid not in (ctx.datums or {})):
+            raise GeomError(f"{label}: the plane its angle is measured from is gone, comes "
+                            "after it in the timeline, or did not build. Fix that plane, or "
+                            "delete this one and make it again.",
+                            errors_mod.REFERENCE_NOT_FOUND, subject=pid if isinstance(pid, str) else None)
+        return _plane_of(pid, ctx.datums)
+    try:
+        if ref.get("face"):
+            return _plane_of(_face_anchored_plane({"id": f.get("id"), "plane": ref.get("plane"),
+                                                   "face": ref["face"]}, ctx, label), ctx.datums)
+        return _plane_of(ref["plane"], ctx.datums)
+    except (KeyError, TypeError, AttributeError) as e:
+        raise GeomError(f"{label}: the plane its angle is measured from is unreadable. "
+                        "Delete this plane and make it again.", errors_mod.BAD_REQUEST) from e
+
+
+def _finite_number(v, label, what):
+    """A typed number a plane reads (`angle`, `along`), refused in words when it
+    is not one: a NaN would build a plane nowhere and say nothing."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ValueError(f"{label}: {what} isn't a number.")
+    return float(v)
+
+
+def _angle_plane(f, ctx):
+    """Plane at Angle: the plane through the `hinge` line, turned `angle` degrees
+    from the reference plane `angleFrom` about that line (`flip` turns it the
+    other way). At 0 it lies level with the reference; at 90 it stands square
+    to it, which is Doug's perpendicular plane.
+
+    The reference has to be parallel to the line (containing it is the usual
+    case: an edge of a face, a line on a sketch); a line that pierces it has no
+    single angle to it, so that is REFUSED rather than read at one arbitrary
+    point. A line from a sketch measures from that sketch when no reference was
+    stored.
+
+    The frame: x along the line, so a sketch on the plane has the hinge as its
+    X axis; origin at the line's middle; normal the reference's normal turned
+    about the line (Rodrigues, with the reference normal made exactly square to
+    the line first, so 90 is square to the reference to the last bit)."""
+    label = _LABEL_ANGLE
+    hinge = f.get("hinge")
+    p, d = _hinge_line(hinge, f, ctx)
+    ref = f.get("angleFrom")
+    if ref is None and isinstance(hinge, dict) and hinge.get("kind") == "sketchLine":
+        ref = {"sketch": hinge.get("sketch")}
+    if ref is None:
+        raise ValueError(f"{label}: it has no plane to measure its angle from. Delete "
+                         "this plane and make it again.")
+    rp = _angle_reference(ref, f, ctx)
+    n = rp.z_dir
+    if abs(n.dot(d)) > _REF_PARALLEL_TOL:
+        raise ValueError(f"{label}: the line it turns about no longer lies along the "
+                         "plane its angle is measured from, so the angle has no single "
+                         "value. Pick a line on that plane, or delete this plane.")
+    n = _unit(n - d * n.dot(d))
+    deg = _finite_number(ctx.val(f.get("angle", 0)), label, "the angle")
+    rad = math.radians(-deg if f.get("flip") else deg)
+    z = _unit(n * math.cos(rad) + d.cross(n) * math.sin(rad))
+    if isinstance(hinge, dict) and hinge.get("kind") == "edge":
+        _plane_cache_refresh(f, _plane_spec(p, d, z))
+    return Plane(origin=p, x_dir=d, z_dir=z)
+
+
+def _sketch_curve_frame(path, f, ctx, s):
+    """Point, unit tangent and the sketch's normal at fraction `s` of a sketch
+    curve's length, in the world, running the way the curve was drawn: a line
+    from its first end, an arc from its first end to its second, a spline from
+    its first point, a circle from angle 0 counter-clockwise."""
+    label, what = _LABEL_NORMAL, "it stands on"
+    sk, entry = _plane_sketch(path.get("sketch"), f, ctx, label, "with the curve " + what)
+    eid, side = _ref_side(path.get("entity"))
+    e = _ref_entity(sk, eid, ctx.val)
+    ends = _sketch_ref_line(e, ctx.val, side) if e is not None and side is not None else None
+    if e is None or (side is not None and ends is None):
+        raise GeomError(f"{label}: the sketch curve {what} was deleted from its sketch. "
+                        "Delete this plane and make it again.",
+                        errors_mod.REFERENCE_NOT_FOUND, subject=path.get("sketch"))
+    if ends is not None:
+        curve = Edge.make_line((ends[0][0], ends[0][1], 0), (ends[1][0], ends[1][1], 0))
+    else:
+        edges = _entity_edges(e, ctx.val)
+        if not edges:
+            raise ValueError(f"{label}: the sketch item {what} isn't a curve. Delete this "
+                             "plane and make it again on a line, arc or spline.")
+        curve = edges[0] if len(edges) == 1 else Wire(edges)
+    if curve.length < 1e-9:
+        raise ValueError(f"{label}: the sketch curve {what} has no length.")
+    pl = entry["plane"]
+    lp, lt = curve.position_at(s), _unit(curve.tangent_at(s))
+    p = pl.from_local_coords((lp.X, lp.Y))
+    t = _unit(pl.x_dir * lt.X + pl.y_dir * lt.Y)
+    return p, t, pl.z_dir
+
+
+def _plane_cache_refresh(f, spec):
+    """Offer `spec` as datum `f`'s new cached `plane` (a {kind: "plane",
+    refresh} entry in the reply's selectorUpgrades, written over the cache it
+    was built from only), when it differs from the cache.
+
+    A plane on a body edge reads its cache as its side and its start: which way
+    a hinge runs, which end a normal plane starts at, the frame it carries.
+    Each holds for an edit that turns the edge less than about 90 degrees from
+    the CACHE, so a cache left where the plane was made would give way after a
+    few edits that each turned it a little, while the edge's fingerprint
+    (refreshed each build) kept following. Refreshed, the cache follows what the
+    plane bound the way the fingerprint does, and only one edit's turn counts.
+
+    For a normal plane `spec` is the plane at the start (along 0), what the app
+    wrote: the start is what the cache says. Only for picks on body edges, the
+    only ones that read the cache. A face the angle is measured from
+    (angleFrom.face) keeps its pick point and plane, like a sketch on a face:
+    it binds only faces facing the cached way, in-plane nearest the point, so a
+    face that slid along its normal is still the one found."""
+    import geom_select as _gs
+    sink, cache = _gs.UPGRADE_SINK, f.get("plane")
+    if sink is None or not isinstance(cache, dict):
+        return
+    try:
+        if all(len(cache[k]) == 3 and all(abs(a - b) <= 1e-9 for a, b in zip(cache[k], spec[k]))
+               for k in ("origin", "xdir", "normal")):
+            return
+    except (KeyError, TypeError):
+        return
+    sink[id(cache)] = (cache, "plane", spec)
+
+
+# Plane Normal to Edge on a body edge: how much better one end has to score as
+# the start (_edge_start) before the plane trusts it. Below this it still picks
+# the better one, and says on the plane that it may have taken the other end.
+# 0.5 is a quarter of what a curved edge's bend alone gives the right end (2),
+# and well under every case the tests resolve right (measured: arcs of 90 to
+# 170 degrees turned up to 80 degrees either way, and of 150 to 200 turned 4
+# and 10, 1.56 or more; a straight edge moved back or grown to 6 times its
+# length, 1.2 or more), so what lands under it is a straight edge turned about
+# 75 to 85 degrees about a point near its far end.
+_NORMAL_START_SURE = 0.5
+# Of a turn test: the point a curve bends toward has to sit at least this far
+# (as a sine, about 6 degrees) off the line it leaves along, or the edge is too
+# straight there for its bend to say anything.
+_NORMAL_TURN_MIN = 0.1
+# Parallel-transport steps over the whole edge, for an edge that is not flat:
+# 2.8 degrees a step round a full turn, each a minimal rotation, so the frame
+# cannot flip between two of them. A flat edge needs none: one turn about its
+# plane's normal is exact.
+_NORMAL_TRANSPORT_STEPS = 128
+
+
+def _rotate_min(v, a, b, keep=None):
+    """`v` turned by the smallest rotation that takes unit `a` onto unit `b`
+    (Rodrigues). When a and b are opposite every half turn about an axis square
+    to a is as small: turn about `keep` (when square to a), so it stays put."""
+    c = a.dot(b)
+    if c < -1.0 + 1e-9:
+        k = keep if keep is not None and abs(keep.dot(a)) < 1e-6 else None
+        if k is None:
+            k = a.cross(Vector(1, 0, 0) if abs(a.X) < 0.9 else Vector(0, 1, 0))
+        k = _unit(k)
+        return k * (2.0 * k.dot(v)) - v
+    w = a.cross(b)
+    return v * c + w.cross(v) + w * (w.dot(v) / (1.0 + c))
+
+
+def _edge_plane_normal(e):
+    """The normal of the plane a flat edge lies in, or None (a straight edge, a
+    curve that is not flat)."""
+    from OCP.BRepLib import BRepLib_FindSurface
+    try:
+        fs = BRepLib_FindSurface(e.wrapped, 1e-6, True, False)
+        if not fs.Found():
+            return None
+        d = fs.Surface().Axis().Direction()
+        return Vector(d.X(), d.Y(), d.Z())
+    except Exception:
+        return None
+
+
+def _edge_start(e, cached, mid0):
+    """Which end of body edge `e` a Plane Normal to Edge starts at: (forward,
+    margin), forward when it is the kernel's end 0, `margin` how much better
+    that end scored than the other.
+
+    The plane was made at the start, facing along the edge, so the cache holds
+    the start (origin), the way the edge left it (normal), and `mid0`, the
+    middle of the edge as it was then (its fingerprint's `mid`, refreshed with
+    the cache). Each end is scored on all three, lower is better:
+      how far it is from the cached start, over the edge's length,
+      + 1 - how well its leaving direction agrees with the cached one,
+      + 1 - how well the way it bends agrees with the way the edge bent then
+        (the side of its leaving line the middle is on), when both bend.
+    The bend is what an arc turned toward its far end keeps: its far end leaves
+    in nearly the direction its start did (an arc of sweep A, turned A - 90
+    degrees, has the far end leave exactly the old way), but bends the other
+    way, which costs the wrong end 2. Direction alone took the far end of a 90
+    degree arc turned 50 degrees; the nearer end alone took the far end of a
+    straight edge moved back more than half its length. A straight edge has no
+    bend, and turned 90 degrees or more about its far end it reads the same as
+    one reversed: that is the limit, and from about 75 degrees the margin is
+    under _NORMAL_START_SURE and the plane says so.
+
+    A closed edge has no ends: it starts at its seam, running the way the
+    cache's normal points (margin infinite)."""
+    cz, o = _unit(cached.z_dir), cached.origin
+    a0, a1 = e.position_at(0), e.position_at(1)
+    t_a = _unit(e.tangent_at(0))
+    if (a1 - a0).length < 1e-9:
+        return t_a.dot(cz) >= 0, math.inf
+    t_b = _unit(e.tangent_at(1)) * -1.0
+    length = max(e.length, 1e-9)
+
+    def bend(p, t, m):
+        v = m - p
+        b = t.cross(v)
+        return _unit(b) if v.length > 1e-9 and b.length > _NORMAL_TURN_MIN * v.length else None
+
+    b0 = bend(o, cz, Vector(*mid0)) if mid0 is not None else None
+    mid = _edge_mid(e)
+
+    def cost(p, t):
+        c = (p - o).length / length + (1.0 - t.dot(cz))
+        b = bend(p, t, mid) if b0 is not None else None
+        return c + (1.0 - b.dot(b0) if b is not None else 0.0)
+
+    c_a, c_b = cost(a0, t_a), cost(a1, t_b)
+    return c_a <= c_b, abs(c_a - c_b)
+
+
+def _edge_normal_frame(e, cached, s, forward):
+    """The point, direction and X of a Plane Normal to Edge on body edge `e`, at
+    fraction `s` of its length from its start (`forward`: the kernel's end 0,
+    _edge_start), carrying the cached plane's frame.
+
+    The frame: the cache's X turned by the smallest rotation from the cache's
+    normal onto the start direction, then carried along the curve with it:
+    for a flat edge one turn about its plane's normal, from the start direction
+    to the one at `s`, which is exact; otherwise in small minimal rotations
+    (parallel transport). Projecting the start's X straight onto the direction
+    further along reversed once the curve had turned past a quarter turn and
+    flipped the plane over."""
+    cz, cx = _unit(cached.z_dir), _unit(cached.x_dir)
+    sign = 1.0 if forward else -1.0
+
+    def tangent(k):  # the direction at fraction k from the chosen start
+        return _unit(e.tangent_at(k if forward else 1.0 - k)) * sign
+
+    def square(x, t):
+        x = x - t * x.dot(t)
+        return _unit(x) if x.length > 1e-9 else None
+
+    t0 = tangent(0.0)
+    x = square(_rotate_min(cx, cz, t0, keep=_unit(cz.cross(cx))), t0)
+    t = t0 if s == 0 else tangent(s)
+    nrm = None
+    if x is not None and s > 0 and e.geom_type != GeomType.LINE:
+        nrm = _edge_plane_normal(e)
+        if nrm is None:
+            n = max(1, math.ceil(s * _NORMAL_TRANSPORT_STEPS))
+            tp = t0
+            for i in range(1, n + 1):
+                t_next = tangent(s * i / n) if i < n else t
+                x = square(_rotate_min(x, tp, t_next), t_next)
+                tp = t_next
+                if x is None:
+                    break
+        else:
+            k = _unit(nrm)
+            ang = math.atan2(t0.cross(t).dot(k), t0.dot(t))
+            c, si = math.cos(ang), math.sin(ang)
+            x = square(x * c + k.cross(x) * si + k * (k.dot(x) * (1.0 - c)), t)
+    elif x is not None:
+        x = square(x, t)
+    return e.position_at(s if forward else 1.0 - s), t, x
+
+
+def _note_plane_start_unsure(f, ctx, at):
+    """Amber on a Plane Normal to Edge whose edge moved or turned so far that
+    either end could be its start (_edge_start's margin under
+    _NORMAL_START_SURE): it is built at the likelier one, and says so, rather
+    than leaving only the lossy-match note when it took the other end. Its
+    cache and edge reference are not refreshed while it says this
+    (_nested_upgrades: a diagnostic of its own holds both), so the note stays
+    until the plane is made again."""
+    if ctx.diagnostics is None:
+        return
+    ctx.diagnostics.append({
+        "feature_id": f.get("id"),
+        "kind": errors_mod.PLANE_START_UNSURE,
+        "code": errors_mod.PLANE_START_UNSURE,
+        "resolved": 1,
+        "confidence": 0.0,
+        "lossy": False,
+        "reason": ("Its edge moved or turned so far that I can't tell which end it "
+                   "starts at, so the plane may have moved to the other end. Check "
+                   "it, and if it is at the wrong end, delete it and make it again."),
+        "at": [round(float(at.X), 6), round(float(at.Y), 6), round(float(at.Z), 6)],
+    })
+
+
+def _normal_plane(f, ctx):
+    """Plane Normal to Edge: the plane square to a curve (`normalTo`) at fraction
+    `along` of its length from its start (0, the start, when absent), the plane
+    a sweep profile is drawn on.
+
+    Its normal is the curve's direction there. Its in-plane frame is fixed so
+    a sketch on it does not spin: for a sketch curve, the sketch's normal is
+    the plane's Y (up in the profile is up off the path's sketch); for a body
+    edge, the cache's frame carried onto the edge (_edge_normal_frame, which
+    also says which end is the start). The world-axis rule (Y is world Z, or
+    world Y within 26 degrees of vertical) only made the cache: re-applied
+    here, an edge steepening past 64 degrees spun the plane 90 degrees in its
+    own plane, and everything sketched on it with it."""
+    label = _LABEL_NORMAL
+    path = f.get("normalTo")
+    s = _finite_number(ctx.val(f.get("along", 0)), label, "the position along it")
+    if not 0.0 <= s <= 1.0:
+        raise ValueError(f"{label}: the position along it must be from 0 (the start) "
+                         "to 1 (the end).")
+    kind = path.get("kind") if isinstance(path, dict) else None
+    if kind == "sketchCurve":
+        p, t, up = _sketch_curve_frame(path, f, ctx, s)
+    elif kind == "edge":
+        sel = path.get("edge")
+        e = _plane_edge(sel, f, ctx, label, "it stands on")
+        cached = _plane_of(f["plane"], ctx.datums)
+        fp = sel.get("fp") if isinstance(sel, dict) else None
+        import geom_select as _gs
+        mid0 = _gs._finite3(fp.get("mid"), want=3) if isinstance(fp, dict) else None
+        forward, margin = _edge_start(e, cached, mid0)
+        p, t, x = _edge_normal_frame(e, cached, s, forward)
+        p0, t0, x0 = (p, t, x) if s == 0 else _edge_normal_frame(e, cached, 0.0, forward)
+        if margin < _NORMAL_START_SURE:
+            _note_plane_start_unsure(f, ctx, p0)
+        elif x0 is not None:
+            _plane_cache_refresh(f, _plane_spec(p0, x0, t0))
+        if x is not None:
+            return Plane(origin=p, x_dir=x, z_dir=t)
+        # no X survived the carry (a cusp in the edge): the world rule instead
+        up = Vector(0, 1, 0) if abs(t.Z) > 0.9 else Vector(0, 0, 1)
+    else:
+        raise GeomError(f"{label}: the curve it stands on isn't an edge or a sketch curve "
+                        "this version can read.", errors_mod.BAD_REQUEST)
+    y = _unit(up - t * up.dot(t))
+    return Plane(origin=p, x_dir=_unit(y.cross(t)), z_dir=t)
 
 
 def _handle_extrude(f, ctx):
@@ -13053,11 +13532,15 @@ def _plane_crossings(path, pln, samples=64):
     return out
 
 
-def _sweep_anchored(prof, path, transition, anchor):
+def _sweep_anchored(prof, path, transition, anchor, discrete=False):
     """`sweep()` for one face list, with the profile anchored at `anchor` (a
     vertex of `path`) rather than wherever its plane meets the path. build123d's
     `Solid.sweep` has no way to say where, so this is its loop with the vertex
-    added: every wire of every face swept on its own, holes cut from the outer."""
+    added: every wire of every face swept on its own, holes cut from the outer.
+
+    `anchor` None places the profile where OCCT puts it, as `sweep()` does.
+    `discrete` carries the profile on the kernel's discrete trihedron instead of
+    its corrected Frenet frame (`_sweep_solid` says when, and why)."""
     from build123d import Part
     from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipeShell
 
@@ -13066,9 +13549,15 @@ def _sweep_anchored(prof, path, transition, anchor):
         shells = []
         for wire in [fc.outer_wire()] + fc.inner_wires():
             mk = BRepOffsetAPI_MakePipeShell(path.wrapped)
-            mk.SetMode(False)
+            if discrete:
+                mk.SetDiscreteMode()
+            else:
+                mk.SetMode(False)
             mk.SetTransitionMode(Shape._transModeDict[transition])
-            mk.Add(wire.wrapped, anchor.wrapped, False, False)
+            if anchor is not None:
+                mk.Add(wire.wrapped, anchor.wrapped, False, False)
+            else:
+                mk.Add(wire.wrapped, False, False)
             mk.Build()
             mk.MakeSolid()
             shells.append(Solid(mk.Shape()))
@@ -13086,7 +13575,12 @@ def _sweep_solid(prof, path, anchor=None):
     ValueError naming what came back if none of the modes produce one: a sweep
     that yields a zero-volume or self-intersecting body used to be committed as a
     body anyway, with `errors` empty, so the only symptom was an invisible or
-    inside-out part."""
+    inside-out part.
+
+    When the corrected Frenet frame gives no valid solid in either transition,
+    the same sweep is tried once more on the kernel's DISCRETE trihedron
+    (`_sweep_discrete`). Only then: every sweep that built before builds exactly
+    as it did."""
     outcomes = []
     for transition in _SWEEP_TRANSITIONS:
         try:
@@ -13101,11 +13595,115 @@ def _sweep_solid(prof, path, anchor=None):
             return solid
         vol = "nothing" if solid is None else f"volume {solid.volume:.3f}"
         outcomes.append(f"{transition} produced {vol}")
+    solid = _sweep_discrete(prof, path, anchor, outcomes)
+    if solid is not None:
+        return solid
     raise ValueError(
-        "Sweep could not build a solid along this path — the profile may be too "
+        "Sweep could not build a solid along this path. The profile may be too "
         "large for the path's corners, or it may cross itself as it travels. "
         f"({'; '.join(outcomes)})"
     )
+
+
+def _sweep_discrete(prof, path, anchor, outcomes):
+    """The sweep on the discrete trihedron, or None (with why in `outcomes`).
+
+    The corrected Frenet frame turns the profile as little as it can, which on
+    an open path is exactly right. On a CLOSED path that does not lie in a
+    plane it cannot come back to where it started: the frame arrives at the
+    seam turned against the profile it set off with, and the two ends of the
+    pipe do not meet. MEASURED on a part like Doug's (his sanding disc dust
+    extractor's stiffening rib), a 3x4 mm rib round the rim of a
+    120x80 r15 shroud whose top is dished by a sphere (9 edges, 377 mm, the rim
+    rising and falling 7 mm): corrected Frenet came back INVALID in both
+    transitions at 4808 mm3 with the rib out of place at 3 of 81 points along
+    the rim, so the whole sweep was refused as "too large for the path's
+    corners". The discrete trihedron gave a valid 4621 mm3 rib in place at all
+    81 (Pappus puts it near 4636). A shallower R1000 dish failed the same way, and R5000 built either way within 0.005 mm3. A fixed
+    binormal was measured too and is no use as a fallback: it refuses any path
+    with a stretch parallel to it.
+
+    A valid solid is not yet a sane one: its volume has to sit within what a
+    profile of this area and reach can sweep along this path
+    (`_sweep_volume_band`), or it is refused rather than returned. This app
+    makes printed parts, and the kernel says nothing when a pipe goes wrong."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Check
+
+    for transition in _SWEEP_TRANSITIONS:
+        try:
+            solid = _sweep_anchored(prof, path, transition, anchor, discrete=True)
+        except Exception as ex:
+            outcomes.append(f"discrete {transition} was refused ({type(ex).__name__})")
+            continue
+        if solid is None or not solid.volume > 0 or not solid.is_valid:
+            vol = "nothing" if solid is None else f"volume {solid.volume:.3f}"
+            outcomes.append(f"discrete {transition} produced {vol}")
+            continue
+        band = _sweep_volume_band(prof, path, anchor)
+        if band is not None and not band[0] <= solid.volume <= band[1]:
+            outcomes.append(f"discrete {transition} produced volume {solid.volume:.3f}, "
+                            f"outside {band[0]:.3f} to {band[1]:.3f}")
+            continue
+        # A profile reaching past the centre of a bend folds the pipe back
+        # through itself, and OCCT calls that solid valid, with a volume the
+        # fold nets out to about the right figure. `_sweep_fold` only sees a
+        # planar path. MEASURED on the same rim: a 50x6 section (25 mm in round
+        # r15 corners) came back valid at 113084 mm3 against 113100 nominal,
+        # and only this check refused it (1.1 s); 28x6, 20x6 and 4x5 pass it in
+        # 0.5 to 0.7 s.
+        if not BRepAlgoAPI_Check(solid.wrapped, False, True).IsValid():
+            outcomes.append(f"discrete {transition} crosses itself")
+            continue
+        return solid
+    return None
+
+
+def _sweep_volume_band(prof, path, anchor=None, samples=16):
+    """`(low, high)`: the volumes a sweep of `prof` along `path` can sensibly
+    have, or None when the profile cannot be measured.
+
+    A profile of area A carried along a spine of length L sweeps A*L, give or
+    take what the turns of the spine add on their outside and take away on
+    their inside: at most A times the profile's reach from the spine times the
+    angle turned (Pappus), and at a sharp corner a mitre of up to A times the
+    reach times 2*tan(half the corner). The band is that, widened by 10%. It
+    catches a pipe that is valid but folded or torn; it does not have to be
+    tight to do that, and it must never refuse a correct one."""
+    try:
+        faces = prof.faces()
+        area = sum(fc.area for fc in faces)
+        if area <= 0:
+            return None
+        pts = [v for fc in faces for e in fc.outer_wire().edges()
+               for v in (e.position_at(k / 8) for k in range(9))]
+        # The reach is measured from where the profile rides the spine (the
+        # spine point nearest its centre, or the anchor vertex), not from the
+        # spine's nearest point to each profile point: that can be closer than
+        # the lever the profile actually swings on, and would narrow the band.
+        if anchor is not None:
+            base = Vector(anchor)
+        else:
+            centre = Compound(faces).center()
+            m = 64 * max(1, len(path.edges()))
+            base = min((path.position_at(k / m) for k in range(m + 1)),
+                       key=lambda q: (q - centre).length)
+        reach = max((p - base).length for p in pts)
+        # The wire's own tangents, read in traversal order. Each step's angle
+        # counts as 2*tan(half of it), never less than the angle itself, so a
+        # sharp corner falling between two samples is charged as a mitre.
+        n = samples * max(1, len(path.edges()))
+        ts = [path.tangent_at(k / n) for k in range(n + 1)]
+        if path.is_closed:
+            ts.append(ts[0])
+        turn = 0.0
+        for t0, t1 in zip(ts, ts[1:]):
+            a = math.acos(max(-1.0, min(1.0, t0.normalized().dot(t1.normalized()))))
+            turn += 2 * math.tan(min(a, math.radians(170)) / 2)
+        nominal = area * path.length
+        slack = area * reach * turn
+        return 0.9 * (nominal - slack), 1.1 * (nominal + slack)
+    except Exception:
+        return None
 
 
 def _sweep_edge_path(f, ctx):
@@ -13127,11 +13725,27 @@ def _sweep_edge_path(f, ctx):
     """
     edges = []
     for body, sels in _group_sels_by_body(f["pathEdges"], ctx, "Sweep"):
-        found = resolve_edges(body["shape"], sels, diag=ctx.diagnostics,
-                              feature_id=f.get("id"))
+        found, per_pick = resolve_edges_per_pick(body["shape"], sels, diag=ctx.diagnostics,
+                                                 feature_id=f.get("id"))
         if not found:
             raise GeomError(f"no edge found to sweep along on {BODY_SLOT}",
                             body_id=body["id"], subject=body.get("name"))
+        # The list keeps an edge once, so two picks that each stand for ONE
+        # edge and bound the same one leave the path short with nothing on
+        # screen to explain it. Counted among single-edge picks only, so the
+        # order of the picks does not matter, and a pick that a face's or a
+        # chain's several edges already cover loses nothing. A pick that
+        # found nothing or was merged away has its own note already.
+        singles = [_edge_dedup_key(es[0]) for es in per_pick if len(es) == 1]
+        dup = len(singles) - len(set(singles))
+        if dup:
+            _skip_feature(
+                ctx.diagnostics, f, "sweep",
+                f"{dup} of the {len(sels)} path edges picked on "
+                f"{body.get('name') or 'this body'} now find the same edge as another "
+                f"pick, so the sweep follows {len(found)}. Edit the sweep and pick "
+                f"the path again.",
+            )
         edges.extend(found)
     wire, dropped, gap = _path_wire(edges)
     if wire is None:
@@ -16212,12 +16826,14 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
         # name on purpose — it is what makes the shipped Re-pick repair cover
         # both), and a text feature registers no plane. A face-anchored split
         # registers its face's plane BEFORE its offset (_split_plane), which is
-        # what the Split Body panel re-opens on. A midplane (`between`) moves
-        # with its references, so its final placement goes out too.
+        # what the Split Body panel re-opens on. A midplane (`between`), a plane
+        # at an angle (`hinge`) and a plane normal to an edge (`normalTo`) move
+        # with their references, so their final placements go out too.
         planes.update({g["id"]: dict(datums[g["id"]]) for g in features
                        if g.get("type") in ("sketch", "datumPlane", "split")
                        and (g.get("face") or (g.get("type") == "datumPlane"
-                                              and g.get("between") is not None))
+                                              and any(g.get(k) is not None for k in
+                                                      ("between", "hinge", "normalTo"))))
                        and g.get("id") in datums})
 
     # A disjoint join (e.g. two bodies that don't touch) yields a ShapeList, which
@@ -16819,10 +17435,34 @@ _RAM_SNAP_WINDOW = int(os.environ.get("SINDRI_RAM_SNAP_WINDOW", "300"))
 # only the plane): deliberately absent.
 _UPGRADE_FIELDS = {
     "fillet": ("edges",), "chamfer": ("edges",),
+    # a sweep's path picked off a body (absent on a sketch-path sweep)
+    "sweep": ("pathEdges",),
     "press-pull": ("face", "upTo"), "extrude": ("upTo",),
     "deleteFace": ("face",), "shell": ("faces",), "offsetFace": ("faces",),
     "thicken": ("faces",), "draft": ("faces",),
 }
+
+
+# Selectors NESTED inside a feature's field, by path: a plane's line or curve
+# picked off a body edge. Apart from _UPGRADE_FIELDS (top-level fields) so that
+# table and the offers it makes stay exactly as they were; an offer for one of
+# these carries `path` beside `field` (path[0]), and an app that predates it
+# finds no selector at `field` and leaves the offer alone. A Plane at Angle's
+# reference face (angleFrom.face) is a plane anchor like a sketch's `face`:
+# deliberately absent (_plane_cache_refresh says how it is kept).
+_NESTED_UPGRADE_PATHS = {
+    "datumPlane": (("hinge", "edge"), ("normalTo", "edge")),
+}
+
+
+def _nested_picks(f):
+    """(path, selector) for every selector at one of `f`'s nested paths."""
+    for path in _NESTED_UPGRADE_PATHS.get(f.get("type"), ()):
+        v = f
+        for k in path:
+            v = v.get(k) if isinstance(v, dict) else None
+        if isinstance(v, dict):
+            yield path, v
 
 
 # Prefix hashes of features whose `by:"nearest"` picks were resolved by a completed
@@ -16844,7 +17484,7 @@ def _has_pick(f, by):
         for s in (v if isinstance(v, list) else [v]):
             if isinstance(s, dict) and s.get("by") == by:
                 return True
-    return False
+    return any(s.get("by") == by for _path, s in _nested_picks(f))
 
 
 def _has_nearest_pick(f):
@@ -16915,6 +17555,13 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
         fid = d.get("feature_id") if isinstance(d, dict) else None
         if fid is not None and d.get("reason") != _gs.REASON_MARGINAL:
             blocked.add(fid)
+    # A sweep that says its path lost edges (two picks on one edge, a path in
+    # pieces) has its path picks bound to something other than what was meant:
+    # none of them is rewritten to it, refresh or upgrade. A passing upstream
+    # change (a fillet suppressed under the rim) would otherwise outlive itself
+    # in the saved path. The notes stay, unrefreshed, and say why.
+    path_lost = {d.get("feature_id") for d in diagnostics or ()
+                 if isinstance(d, dict) and d.get("kind") == "sweep"}
     out = []
     for f in document.get("features", []):
         fid = f.get("id")
@@ -16928,6 +17575,8 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
         # fillet after a widen).
         held = fid in blocked
         for field in _UPGRADE_FIELDS.get(f.get("type"), ()):
+            if field == "pathEdges" and fid in path_lost:
+                continue
             v = f.get(field)
             many = isinstance(v, list)
             for i, s in enumerate(v if many else [v]):
@@ -16940,6 +17589,12 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
                     u = {"feature": fid, "field": field, "point": list(s["point"]),
                          "kind": rec[1], "fp": rec[2]}
                 elif s.get("by") == "match":
+                    old_curve = (s.get("fp") or {}).get("curve")
+                    if rec[1] == "edge" and old_curve and rec[2].get("curve") not in (None, old_curve):
+                        # bound to another KIND of edge (an arc's pick on the line
+                        # beside it, the arc suppressed away): not the same edge
+                        # moved, so the saved reference is kept, and its note shows
+                        continue
                     u = {"feature": fid, "field": field, "kind": rec[1], "fp": rec[2],
                          "refresh": True, "old": s.get("fp")}
                     for note in (rec[4] if len(rec) > 4 else ()):
@@ -16954,6 +17609,61 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
                 out.append(u)
         if f.get("type") == "extrude":
             out.extend(_region_point_refreshes(f, sink))
+        if f.get("type") in _NESTED_UPGRADE_PATHS:
+            out.extend(_nested_upgrades(f, sink, held))
+    return out
+
+
+def _nested_upgrades(f, sink, held):
+    """_collect_selector_upgrades' offers for feature `f`'s nested picks
+    (_NESTED_UPGRADE_PATHS), the same offers a top-level pick gets plus `path`,
+    and the refresh of its cached plane (_plane_cache_refresh).
+
+    `held`: the feature has a diagnostic of its own, which keeps ALL of them as
+    they are, a match pick's refresh included (a top-level pick's is offered
+    regardless). A plane reads its edge's old middle (the fingerprint's `mid`)
+    together with its cache to tell the edge's start (_edge_start), so the two
+    are refreshed together or not at all; and a plane that is unsure of its
+    start must not cement the guess.
+
+    A match pick that bound a different KIND of curve than it was saved on (an
+    arc's fingerprint now on a line) holds them all too, and keeps its lossy
+    note showing. That is a guess on a model that may be passing: suppress the
+    fillet that made the arc and the arc's fingerprint lands on a straight edge;
+    refreshed, it stayed there after the fillet came back, the plane moved to
+    the line for good, and nothing said so. Holding only the cache (refreshing
+    the edge alone) would not do: the two are read as a pair."""
+    fid, out = f.get("id"), []
+    for _path, s in _nested_picks(f):
+        rec = sink.get(id(s))
+        old = s.get("fp") if s.get("by") == "match" else None
+        if (rec is not None and rec[0] is s and isinstance(old, dict) and isinstance(rec[2], dict)
+                and old.get("curve") and rec[2].get("curve") and old["curve"] != rec[2]["curve"]):
+            held = True
+    for path, s in _nested_picks(f):
+        rec = sink.get(id(s))
+        if rec is None or rec[0] is not s or held:
+            continue
+        if s.get("by") == "nearest":
+            u = {"feature": fid, "field": path[0], "path": list(path),
+                 "point": list(s["point"]), "kind": rec[1], "fp": rec[2]}
+        elif s.get("by") == "match":
+            u = {"feature": fid, "field": path[0], "path": list(path), "kind": rec[1],
+                 "fp": rec[2], "refresh": True, "old": s.get("fp")}
+            for note in (rec[4] if len(rec) > 4 else ()):
+                if isinstance(note, dict):
+                    note["refreshed"] = True
+        else:
+            continue
+        if len(rec) > 3 and rec[3] is not None:
+            u["body"] = rec[3]
+        out.append(u)
+    cache = f.get("plane")
+    rec = sink.get(id(cache)) if isinstance(cache, dict) else None
+    if rec is not None and rec[0] is cache and rec[1] == "plane" and not held:
+        out.append({"feature": fid, "field": "plane", "kind": "plane", "refresh": True,
+                    "old": {k: list(v) if isinstance(v, list) else v for k, v in cache.items()},
+                    "to": rec[2]})
     return out
 
 

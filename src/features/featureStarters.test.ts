@@ -116,6 +116,8 @@ const ARGS: Record<string, unknown[]> = {
   offsetPlane: [],
   createDatumPlane: [],
   createMidplane: [],
+  createPlaneAtAngle: [],
+  createPlaneNormal: [],
   offsetPlaneFromFace: [PLANE],
   startSplit: [],
   startCombine: [],
@@ -202,6 +204,9 @@ function harness(world: World) {
       selectedFaceSketchPlane: () => null,
       clearSelection: () => act("clearSelection"),
       selectedEdgeSelectors: () => [],
+      // no body edges on screen: Sweep keeps to its sketch path (the edge
+      // picker it offers otherwise is sweepPathPick.test.ts)
+      visibleEdgeLines: () => [],
       selectOnlyEdge: () => {},
       getSelectedBodies: () => [] as string[],
       setSelectedBodies: () => {},

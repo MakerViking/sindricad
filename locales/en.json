@@ -497,6 +497,7 @@
     },
     "reportHere": "click the bug button in the bottom-right corner so I get the log",
     "warning": {
+      "planeStartUnsure": "Its edge moved or turned so far that I can't tell which end it starts at, so the plane may have moved to the other end. Check it, and if it is at the wrong end, delete it and make it again.",
       "regionRebound": "The sketch area this extrude was made from has changed shape, so it may now cover a different area than the one you picked. Check the result, or edit the extrude and pick the area again.",
       "splitMissed": "The plane does not pass through {body}, so I left it as it was."
     },
@@ -525,7 +526,8 @@
       },
       "editPrompt": {
         "chamfer": "Editing chamfer: click an edge to add or remove it (Shift-click to skip its tangent chain) · drag the arrow (Ctrl = fine) or type a value · Enter/click empty space to apply · Esc to cancel (later features are hidden while editing)",
-        "fillet": "Editing fillet: click an edge to add or remove it (Shift-click to skip its tangent chain) · drag the arrow (Ctrl = fine) or type a value · Enter/click empty space to apply · Esc to cancel (later features are hidden while editing)"
+        "fillet": "Editing fillet: click an edge to add or remove it (Shift-click to skip its tangent chain) · drag the arrow (Ctrl = fine) or type a value · Enter/click empty space to apply · Esc to cancel (later features are hidden while editing)",
+        "sweep": "Editing sweep path: click an edge to add or remove it (Shift-click for just that edge) · Enter/click empty space to apply · Esc to cancel (later features are hidden while editing)"
       },
       "members": {
         "creating": {
@@ -536,6 +538,10 @@
           "fillet": {
             "one": "Creating fillet: {count} edge · click edges to add/remove (Shift-click to skip the tangent chain) · Enter/click empty space to commit · Esc to cancel",
             "other": "Creating fillet: {count} edges · click edges to add/remove (Shift-click to skip the tangent chain) · Enter/click empty space to commit · Esc to cancel"
+          },
+          "sweep": {
+            "one": "Sweep path: {count} edge · click edges to add/remove (Shift-click for just one edge) · Enter/click empty space to sweep · Esc to cancel",
+            "other": "Sweep path: {count} edges · click edges to add/remove (Shift-click for just one edge) · Enter/click empty space to sweep · Esc to cancel"
           }
         },
         "editing": {
@@ -546,18 +552,25 @@
           "fillet": {
             "one": "Editing fillet: {count} edge · click edges to add/remove (Shift-click to skip the tangent chain) · Enter/click empty space to apply · Esc to cancel",
             "other": "Editing fillet: {count} edges · click edges to add/remove (Shift-click to skip the tangent chain) · Enter/click empty space to apply · Esc to cancel"
+          },
+          "sweep": {
+            "one": "Editing sweep path: {count} edge · click edges to add/remove (Shift-click for just one edge) · Enter/click empty space to apply · Esc to cancel",
+            "other": "Editing sweep path: {count} edges · click edges to add/remove (Shift-click for just one edge) · Enter/click empty space to apply · Esc to cancel"
           }
         }
       },
       "noEdges": "No edges selected — click an edge to add one · Esc to cancel",
       "pick": {
         "chamfer": "Select an edge to chamfer (Ctrl-click first to pre-select several · Shift-click to skip its tangent chain)",
-        "fillet": "Select an edge to fillet (Ctrl-click first to pre-select several · Shift-click to skip its tangent chain)"
+        "fillet": "Select an edge to fillet (Ctrl-click first to pre-select several · Shift-click to skip its tangent chain)",
+        "sweep": "Sweep path: click a body edge to follow it and every edge it runs smoothly into (Shift-click for just that edge) · Esc to cancel"
       },
       "previewFailed": {
         "chamfer": "⚠ chamfer failed: {text}",
-        "fillet": "⚠ fillet failed: {text}"
+        "fillet": "⚠ fillet failed: {text}",
+        "sweep": "⚠ sweep failed: {text}"
       },
+      "sweepOpTitle": "Sweep operation",
       "waitForBuild": "Rebuilding the model · select an edge once it has finished · Esc to cancel"
     },
     "extrude": {
@@ -736,6 +749,7 @@
       "axisTitle": "Section — cut along which axis?",
       "chip": "Section {axis} {at}",
       "edgeFeatureBusy": "I can't open a section while Fillet or Chamfer is open. Finish or cancel it first (Esc).",
+      "edgeFeatureBusySweep": "I can't open a section while a sweep path is being picked. Finish or cancel it first (Esc).",
       "horizontalHint": "horizontal cut",
       "keptHint": "The section stays on so you can work inside it. To remove it, click the cross on the Section chip at the top left of the view, or press Esc when nothing is selected or open.",
       "prompt": "Section: drag the arrow, or type where the cut goes along {axis}, measured from the origin · F flips the kept side · Enter or the check keeps the cut · Esc removes it",
@@ -833,6 +847,24 @@
         "pickSecond": "Midplane: select the second plane, flat face or sketch, parallel to the first",
         "samePlane": "That is the same plane as the first one. Pick one at a distance from it."
       },
+      "planeAngle": {
+        "cannotRead": "I couldn't read that edge from the model. Try again once the model has finished building.",
+        "curved": "Plane at Angle needs a flat face to measure from. A curved face has no single plane.",
+        "edgeNotStraight": "That edge isn't straight. Plane at Angle turns about a straight line: pick a straight edge, a sketch line, or press X, Y or Z for an axis.",
+        "made": "Plane made at 90°. Change its Angle, Flip direction or Offset in the inspector.",
+        "noBody": "I can't tell which body that edge belongs to. Pick another edge.",
+        "notStraight": "That curve isn't straight. Plane at Angle turns about a straight line: pick a line, a straight edge, or press X, Y or Z for an axis.",
+        "pickLine": "Plane at Angle: select a straight edge or sketch line to turn the plane about, or press X, Y or Z for an origin axis",
+        "pickReference": "Plane at Angle: select the flat face, plane or sketch to measure the angle from (the line has to lie along it)",
+        "pierces": "That line doesn't lie along this face or plane, so there is no single angle to it. Pick one the line lies on or runs parallel to.",
+        "reading": "Reading the edge…"
+      },
+      "planeNormal": {
+        "made": "Plane made at the start of the curve. Change Position along (0 the start, 1 the end) or Offset in the inspector.",
+        "notACurve": "That has no length to stand a plane across. Pick a line, arc, spline or edge.",
+        "pickASide": "Pick one straight side of that shape, or a line, arc or spline.",
+        "pickPath": "Plane Normal to Edge: select an edge or a sketch curve to stand the plane across"
+      },
       "mirror": {
         "needsBody": "Mirror: create a body first",
         "title": "Mirror across plane"
@@ -887,6 +919,8 @@
         "newHint": "separate"
       },
       "sweep": {
+        "bodyEdges": "Edges of a body",
+        "bodyEdgesHint": "click them in the view; one click follows a smooth run round a rim",
         "circleLabel": "Circle {n}, Ø{d} {unit}",
         "followPath": "Follow the curves",
         "followPathHint": "along its lines and arcs",
@@ -900,6 +934,7 @@
         "pathOrHelix": "How should the profile follow this sketch?",
         "pickCircle": "Which circle should the helix wind around?",
         "pickPath": "Pick the path sketch",
+        "pickPathOrEdges": "What should the profile sweep along?",
         "sketchLabel": "Sketch {n}"
       },
       "toolBusy": "Finish or cancel the current tool first (Esc)"
@@ -1284,6 +1319,8 @@
     "featureTitle": "{label} · {id}",
     "field": {
       "across": "Across",
+      "along": "Position along (0 to 1)",
+      "alongRange": "Position along goes from 0 (the start) to 1 (the end).",
       "angle": "Angle",
       "angleTol": "Angle tol",
       "bevel": "Bevel",
@@ -1699,6 +1736,8 @@
       "insertPart": "Copies the visible bodies of another SindriCAD document into this one. Later changes to that file do not follow.",
       "join": "Makes two lines that meet end to end in a straight line one line again, for example after Break.",
       "midplane": "Creates a plane halfway between two parallel planes, faces or sketches. It moves when they do.",
+      "planeAngle": "Creates a plane through a line, at an angle to a face or plane (90° to start with). It moves when they do.",
+      "planeNormal": "Creates a plane square to an edge or sketch curve, at its start or anywhere along it. Draw a sweep profile on it.",
       "offsetPlane": "Creates the plane AND starts a sketch on it.",
       "project": "Brings edges of bodies and other sketches into this sketch, linked so they follow their source."
     },
@@ -2592,6 +2631,8 @@
     "measure": "Measure",
     "mergeSolids": "Merge into one solid",
     "midplane": "Midplane",
+    "planeAngle": "Plane at Angle",
+    "planeNormal": "Plane Normal to Edge",
     "midpoint": "Midpoint",
     "mirror": "Mirror",
     "move": "Move",

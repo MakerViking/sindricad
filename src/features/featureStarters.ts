@@ -24,11 +24,14 @@ import { choose } from "../ui/choice";
 import { setPrompt } from "../ui/prompt";
 import { toast } from "../ui/toast";
 import { DimInput } from "../sketch/dimInput";
-import type { Feature, MidplaneRef, PlaneDef, PlaneSpec, Selector } from "../types";
+import type { Axis3, EdgeFingerprint, Feature, MidplaneRef, PlaneDef, PlaneHinge, PlanePath, PlaneSpec, Selector } from "../types";
 import { findSelectorAt, picksByPosition, replaceSelectorAt } from "./repickReference";
 import { authorMatches } from "./authorMatch";
 import { datumPlaneDef, planeDefOf, planeOf } from "../document/planeOf";
 import { midplaneBetween } from "../document/midplane";
+import { AXIS_DIR, orientLikeFingerprint, planeAtAngle, planeNormalTo, unit3, type V3 } from "../document/planeAngle";
+import { lineUnderCursor } from "./extrudeTool";
+import type { EdgeRef } from "../viewport/edgeLines";
 import { regionUnderCursor } from "../sketch/regionUnderCursor";
 import { EDGE_HOVER } from "../viewport/colors3d";
 import { moveSketchPlaneBlocker } from "../document/sketchPlaneEdits";
@@ -97,6 +100,11 @@ export interface FeatureStartersDeps {
   /** Draw the inspector again without changing what it shows: a tool stopped,
    *  so it is no longer read-only (Inspector.lockReason). */
   refreshInspector: () => void;
+  /** Put the caret in the selected feature's first Inspector field, its text
+   *  selected so typing replaces it. For a feature that is made with defaults
+   *  and then edited in the Inspector (a body pattern): Doug had to highlight
+   *  the 4 before he could type his own count. */
+  focusInspector?: () => void;
   noteCommitted: (id: string | null) => void;
   isSketchConsumed: (id: string) => boolean;
   getSelectedFeature: () => string | null;
@@ -132,6 +140,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     setStatus,
     selectFeature,
     refreshInspector,
+    focusInspector,
     noteCommitted,
     getSelectedFeature,
     setPlanePick,
@@ -464,6 +473,20 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     }, CURVED_FACE_NOTE_PLANE);
   }
 
+  /** A plane pick (pickPlaneInteractive with datums and sketches) as the
+   *  reference a re-derived plane stores, so it is followed: a sketch by id, a
+   *  construction plane by id, a flat face by its anchor with its plane as the
+   *  fallback, a base plane as itself. Null for a curved face, which has no
+   *  single plane to follow; the caller says so in its own words. */
+  type PlaneRefPick = { ref: MidplaneRef; at: PlaneDef };
+  const planeRefOf = (spec: PlaneSpec, face?: Selector, planeId?: string, more?: PickedPlaneMore): PlaneRefPick | null => {
+    if (more?.unanchoredFace) return null;
+    const at = planeDefOf(spec);
+    if (more?.sketchId) return { ref: { sketch: more.sketchId }, at };
+    if (planeId) return { ref: { planeId }, at };
+    return { ref: face ? { plane: spec, face } : { plane: spec }, at };
+  };
+
   // Midplane (Doug 81d6a239: "a datum plane between sketch 17 and sketch 18"):
   // pick two parallel references, and a datum plane lands halfway between them.
   // Each pick may be an origin plane, a construction plane, a flat body face or
@@ -475,16 +498,11 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   // curved face) says why and asks again, rather than ending the tool: the
   // first pick was fine, and making the user redo it is the wrong punishment.
   function createMidplane() {
-    type Pick = { ref: MidplaneRef; at: PlaneDef };
+    type Pick = PlaneRefPick;
     const asPick = (spec: PlaneSpec, face?: Selector, planeId?: string, more?: PickedPlaneMore): Pick | null => {
-      if (more?.unanchoredFace) {
-        toast(t("feature.starters.midplane.curved"), { kind: "warning" });
-        return null;
-      }
-      const at = planeDefOf(spec);
-      if (more?.sketchId) return { ref: { sketch: more.sketchId }, at };
-      if (planeId) return { ref: { planeId }, at };
-      return { ref: face ? { plane: spec, face } : { plane: spec }, at };
+      const p = planeRefOf(spec, face, planeId, more);
+      if (!p) toast(t("feature.starters.midplane.curved"), { kind: "warning" });
+      return p;
     };
     const pick = (prompt: string, onRef: (p: Pick) => void) =>
       pickPlaneInteractive(prompt, (spec, face, planeId, more) => {
@@ -512,6 +530,218 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
         selectFeature(id);
       });
     pick(t("feature.starters.midplane.pickFirst"), second);
+    clearSelectionForCreate();
+  }
+
+  // --- Plane at Angle and Plane Normal to Edge -------------------------------
+  // Doug: "I have a surface at an angle that I want to create a sketch
+  // perpendicular to", and GH #64's angle and normal-to-path planes. Both
+  // store what was CLICKED (a line or curve by its sketch and entity id, a body
+  // edge by its by:"match" fingerprint, an origin axis by name) and the
+  // sidecar re-derives the plane every rebuild, so it follows upstream edits;
+  // `plane` is the cache of where it was made (document/planeAngle.ts).
+
+  /** What a curve pick found: a sketch curve (its world polyline and its
+   *  sketch's normal), a body edge, or an origin axis. */
+  type PickedCurve =
+    | { kind: "sketch"; sketch: string; entity: string; points: V3[]; up: V3 }
+    | { kind: "edge"; edge: EdgeRef; selector: Selector }
+    | { kind: "axis"; axis: Axis3 };
+
+  const v3 = (w: { x: number; y: number; z: number }): V3 => [w.x, w.y, w.z];
+  const SIDED = new Set(["rectangle", "polygon", "slot"]);
+
+  /** Pick a sketch curve or a body edge on the canvas (`straight`: only a
+   *  straight one), or, with `axes`, an origin axis by pressing X, Y or Z. A
+   *  click on something that cannot be the pick says why and keeps waiting.
+   *  A sketch curve wins over the body edge behind it, as in every pick that
+   *  reads both (the model view's order); a side of a rectangle, polygon or
+   *  slot is a line on its own (`<shapeId>~<k>`, lineUnderCursor). */
+  function pickCurveInteractive(promptText: string, opts: { straight: boolean; axes: boolean }, onPick: (c: PickedCurve) => void) {
+    if (busy()) return;
+    setPlanePick(true);
+    viewport.suspendPicking = true;
+    setPrompt(promptText);
+    const project = (w: THREE.Vector3) => viewport.projectToScreen(w);
+    const curveAt = (x: number, y: number): PickedCurve | string | null => {
+      const hidden = viewport.behindSurfaceAt(x, y);
+      const c = overlay.committedCurveAt(x, y, project, SKETCH_CURVE_PX, undefined, hidden);
+      const found = c ? overlay.sketchEntity(store.document, c.sketchId, c.entityId) : null;
+      if (c && found) {
+        const up = v3(found.plane.n);
+        const line = lineUnderCursor(found.entity, found.plane, x, y, project, SKETCH_CURVE_PX, hidden);
+        if (line) return { kind: "sketch", sketch: c.sketchId, entity: line.entity, points: [v3(line.a), v3(line.b)], up };
+        if (opts.straight) return t("feature.starters.planeAngle.notStraight");
+        if (SIDED.has(found.entity.type)) return t("feature.starters.planeNormal.pickASide");
+        const points = entityPolyline(found.entity).map((q) => v3(found.plane.to3D(q.x, q.y)));
+        if (points.length < 2) return t("feature.starters.planeNormal.notACurve");
+        return { kind: "sketch", sketch: c.sketchId, entity: c.entityId, points, up };
+      }
+      const hit = viewport.pickEntity(x, y);
+      if (hit?.kind !== "edge") return null;
+      if (!hit.edge.body) return t("feature.starters.planeAngle.noBody");
+      if (opts.straight && hit.edge.points.length !== 2) return t("feature.starters.planeAngle.edgeNotStraight");
+      return { kind: "edge", edge: hit.edge, selector: hit.selector };
+    };
+    const onMove = (e: PointerEvent) => {
+      const c = curveAt(e.clientX, e.clientY);
+      if (c && typeof c !== "string" && c.kind === "sketch") {
+        overlay.linkSketchEntities(store.document, c.sketch, [c.entity.split("~")[0]!], EDGE_HOVER);
+        viewport.hoverEdge(null);
+      } else {
+        overlay.setLinkHighlight([]);
+        viewport.hoverEdge(c && typeof c !== "string" && c.kind === "edge" ? c.edge : null);
+      }
+    };
+    const finish = (e: Event, c: PickedCurve) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      cleanup();
+      // the next frame, so this click cannot bleed into what the pick starts
+      requestAnimationFrame(() => onPick(c));
+    };
+    const onDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      const c = curveAt(e.clientX, e.clientY);
+      if (c === null) return; // empty space: the camera keeps the click
+      if (typeof c === "string") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        toast(c, { kind: "warning" });
+        return;
+      }
+      finish(e, c);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        cleanup();
+        return;
+      }
+      const axis = e.key.toUpperCase();
+      if (opts.axes && !e.ctrlKey && !e.metaKey && !e.altKey && (axis === "X" || axis === "Y" || axis === "Z")) {
+        finish(e, { kind: "axis", axis });
+      }
+    };
+    const cleanup = () => {
+      pendingPickCleanup = null;
+      setPlanePick(false);
+      viewport.suspendPicking = false;
+      viewport.hoverEdge(null);
+      overlay.setLinkHighlight([]);
+      canvas.removeEventListener("pointermove", onMove);
+      canvas.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+      setPrompt(null);
+    };
+    pendingPickCleanup = cleanup;
+    canvas.addEventListener("pointermove", onMove);
+    canvas.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+  }
+
+  /** A picked body edge as the by:"match" fingerprint the sidecar authors off
+   *  the real kernel edge (store.queryReferences), or why it could not be
+   *  read. A point pick is never what is stored: it re-binds to the wrong edge
+   *  in silence once an upstream size moves it. Tools stay locked while the
+   *  sidecar answers, so nothing else starts on a half-made pick. */
+  async function storedEdge(edge: EdgeRef, selector: Selector): Promise<(Selector & { fp?: EdgeFingerprint }) | string> {
+    const ask = store.queryReferences([{ kind: "edge", body: edge.body!, sel: selector }], null);
+    if (!ask) return t("feature.starters.planeAngle.cannotRead");
+    setPlanePick(true);
+    setPrompt(t("feature.starters.planeAngle.reading"));
+    try {
+      const r = (await ask)[0];
+      const ent = r?.ok ? r.entities[0] : undefined;
+      return ent ? ({ ...ent.sel, body: ent.body } as Selector & { fp?: EdgeFingerprint }) : t("feature.starters.planeAngle.cannotRead");
+    } catch {
+      return t("feature.starters.planeAngle.cannotRead");
+    } finally {
+      setPlanePick(false);
+      setPrompt(null);
+    }
+  }
+
+  /** Plane at Angle: pick a straight line to turn about (a sketch line, a
+   *  straight body edge, or X/Y/Z for an origin axis). A sketch line measures
+   *  from its own sketch, so that is one click; an edge or an axis then asks
+   *  for the face or plane to measure from, which has to lie along the line.
+   *  The plane is made at 90 degrees, square to the reference, and selected so
+   *  the inspector offers its Angle, Flip and Offset. */
+  function createPlaneAtAngle() {
+    const make = (hinge: PlaneHinge, p: V3, d: V3, ref: MidplaneRef, n: V3): boolean => {
+      const plane = planeAtAngle(p, d, n, 90);
+      if (!plane) return false;
+      const id = store.nextId();
+      store.addFeature({ id, type: "datumPlane", plane, hinge, angleFrom: ref, angle: 90 });
+      selectFeature(id);
+      setStatus(t("feature.starters.planeAngle.made"), "");
+      return true;
+    };
+    const pickReference = (hinge: PlaneHinge, p: V3, d: V3) =>
+      pickPlaneInteractive(t("feature.starters.planeAngle.pickReference"), (spec, face, planeId, more) => {
+        const r = planeRefOf(spec, face, planeId, more);
+        if (!r) toast(t("feature.starters.planeAngle.curved"), { kind: "warning" });
+        else if (!make(hinge, p, d, r.ref, r.at.normal)) toast(t("feature.starters.planeAngle.pierces"), { kind: "warning" });
+        else return;
+        pickReference(hinge, p, d);
+      }, null, { datums: true, sketches: true });
+    pickCurveInteractive(t("feature.starters.planeAngle.pickLine"), { straight: true, axes: true }, (c) => {
+      if (c.kind === "sketch") {
+        const [a, b] = c.points as [V3, V3];
+        const mid: V3 = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+        make({ kind: "sketchLine", sketch: c.sketch, entity: c.entity }, mid, unit3([b[0] - a[0], b[1] - a[1], b[2] - a[2]]), { sketch: c.sketch }, c.up);
+        return;
+      }
+      if (c.kind === "axis") {
+        pickReference({ kind: "axis", axis: c.axis }, [0, 0, 0], AXIS_DIR[c.axis]);
+        return;
+      }
+      void storedEdge(c.edge, c.selector).then((sel) => {
+        if (typeof sel === "string") {
+          toast(sel, { kind: "warning" });
+          return;
+        }
+        if (sel.fp?.curve !== "line") {
+          toast(t("feature.starters.planeAngle.edgeNotStraight"), { kind: "warning" });
+          return;
+        }
+        pickReference({ kind: "edge", edge: sel }, [...sel.fp.mid], [...sel.fp.dir]);
+      });
+    });
+    clearSelectionForCreate();
+  }
+
+  /** Plane Normal to Edge: pick a sketch curve or a body edge, and a plane
+   *  lands square to it at its start, the plane a sweep profile is drawn on.
+   *  Selected, so the inspector offers its Position along (0 the start, 1 the
+   *  end) and its Offset. */
+  function createPlaneNormal() {
+    const make = (path: PlanePath, points: V3[], up: V3 | null) => {
+      const plane = planeNormalTo(points, 0, up);
+      if (!plane) {
+        toast(t("feature.starters.planeNormal.notACurve"), { kind: "warning" });
+        return;
+      }
+      const id = store.nextId();
+      store.addFeature({ id, type: "datumPlane", plane, normalTo: path, along: 0 });
+      selectFeature(id);
+      setStatus(t("feature.starters.planeNormal.made"), "");
+    };
+    pickCurveInteractive(t("feature.starters.planeNormal.pickPath"), { straight: false, axes: false }, (c) => {
+      if (c.kind === "sketch") {
+        make({ kind: "sketchCurve", sketch: c.sketch, entity: c.entity }, c.points, c.up);
+        return;
+      }
+      if (c.kind !== "edge") return;
+      const points = c.edge.points.map((q) => [...q] as V3);
+      void storedEdge(c.edge, c.selector).then((sel) => {
+        if (typeof sel === "string") {
+          toast(sel, { kind: "warning" });
+          return;
+        }
+        make({ kind: "edge", edge: sel }, sel.fp ? orientLikeFingerprint(points, [...sel.fp.mid], [...sel.fp.dir]) : points, null);
+      });
+    });
     clearSelectionForCreate();
   }
 
@@ -1016,6 +1246,13 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   // instead (#16). The profile should sit at the start of the path, roughly
   // perpendicular. A path sketch with a circle in it can be a HELIX instead:
   // the profile winds around the circle's axis (Doug 30).
+  //
+  // With no edges pre-selected and body edges on screen, the path question
+  // also offers picking them in the tool, after the sketches (Doug: "select existing non-planar
+  // geometry edges for a sweep the same way you can for a bevel or fillet"),
+  // because nothing ever told anyone the pre-selection existed. The Fillet
+  // edge picker does the picking: one click takes the edge's whole smooth run
+  // round a rim, Shift-click one edge, click a picked edge to drop it.
   async function startSweep() {
     if (busy()) return;
     const regions = overlay.selectedRegions();
@@ -1029,6 +1266,8 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     // the document. Same pre-selection the Fillet/Chamfer hint advertises, so
     // there is nothing new to learn — and it is the only route to a path that
     // does not lie in a plane, which is what was asked for.
+    // This route asks nothing, so it keeps the New Body it always made; the
+    // picker route below asks the operation and offers Join first.
     const pathEdges = viewport.selectedEdgeSelectors();
     if (pathEdges.length) {
       store.addFeature({
@@ -1039,15 +1278,32 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     }
     const all = store.document.features.filter((f) => f.type === "sketch");
     const candidates = all.filter((f) => f.id !== wr.sketchId);
+    const label = (id: string) => t("feature.starters.sweep.sketchLabel", { n: all.findIndex((f) => f.id === id) + 1 });
+    const edgesOnScreen = viewport.visibleEdgeLines().length > 0;
+    const pickEdges = () => {
+      edgeFeature.start("sweep", created, { type: "sweep", profile: wr.sketchId, operation: "join", joinTouchingOnly: true });
+      clearSelectionForCreate();
+    };
     if (candidates.length === 0) {
+      if (edgesOnScreen) return pickEdges();
       setStatus(t("feature.starters.sweep.needsPath"), "");
       return;
     }
-    const label = (id: string) => t("feature.starters.sweep.sketchLabel", { n: all.findIndex((f) => f.id === id) + 1 });
     const c0 = candidates[0];
     if (!c0) return;
     let pathId = c0.id;
-    if (candidates.length > 1) {
+    if (edgesOnScreen) {
+      const EDGES = "\u0000edges"; // not a feature id: ids never hold a NUL
+      // The sketches first: Enter takes the first option, and it has to keep
+      // doing what it did before body edges were offered.
+      const picked = await choose<string>(t("feature.starters.sweep.pickPathOrEdges"), [
+        ...candidates.map((f) => ({ value: f.id, label: label(f.id) })),
+        { value: EDGES, label: t("feature.starters.sweep.bodyEdges"), hint: t("feature.starters.sweep.bodyEdgesHint") },
+      ]);
+      if (!picked) return;
+      if (picked === EDGES) return pickEdges();
+      pathId = picked;
+    } else if (candidates.length > 1) {
       const picked = await choose<string>(t("feature.starters.sweep.pickPath"), candidates.map((f) => ({ value: f.id, label: label(f.id) })));
       if (!picked) return;
       pathId = picked;
@@ -1393,6 +1649,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       store.addFeature({ id, type: "patternCircular", count: 4, angle: 360, axis: "Z" } as Feature);
     }
     selectFeature(id); // land in the inspector, where the counts and spacing are
+    focusInspector?.(); // ...with the first count selected, so typing replaces it
   }
 
   function startExtrude() {
@@ -1471,6 +1728,8 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     createDatumPlane,
     offsetPlaneFromFace,
     createMidplane,
+    createPlaneAtAngle,
+    createPlaneNormal,
     copySketchToPlane,
     moveSketchPlane,
     startSplit,

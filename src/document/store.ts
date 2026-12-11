@@ -4,7 +4,7 @@
 // listeners (viewport, timeline, tree).
 
 import { isDriven, TRIMMED_AWAY } from "../types";
-import type { AgentProvenance, CadDocument, CanvasRef, DimField, Feature, ParamDef, ParamTarget, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, RegionPointRefresh, Selector, SelectorUpgrade, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
+import type { AgentProvenance, CadDocument, CanvasRef, DimField, Feature, ParamDef, ParamTarget, PlaneCacheRefresh, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, RegionPointRefresh, Selector, SelectorUpgrade, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
 import { highestFeatureNumber, nextFeatureId } from "./featureIds";
 import type { BuildStall, GeometryBackend, ImportPreview, ImportStall, ProjectionRequest, ProjectionResult, QueryResult } from "../geometry/client";
 import { featureErrorText } from "../geometry/featureErrorText";
@@ -23,7 +23,7 @@ import type { FieldKind } from "./numFields";
 import { sketchHealthMessage } from "../sketch/sketchHealth";
 
 const SKETCH_HEALTH_MIN_GAP_MS = 150;
-import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, hasUpToTarget, paramValueOfDim, releaseFromGrid, restOnGrid, writeTarget } from "./numFields";
+import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, fieldRangeError, hasUpToTarget, paramValueOfDim, releaseFromGrid, restOnGrid, writeTarget } from "./numFields";
 import { p2lSideFlipped, paramStep, paramSteps, refreshStep, refreshSteps } from "./projectionWalk";
 import { applyPointCarry, type PointCarry } from "./pointCarry";
 import { sketchLabel } from "./sketchLabel";
@@ -1381,15 +1381,19 @@ export class DocumentStore {
    *  up-to stamp, the write leaves a clean document clean: opening an old
    *  document must not mark it unsaved. An extrude region point the ids alone
    *  decided comes as a RegionPointRefresh and is written the same way, over
-   *  the point it was built from only. */
-  private maybeApplySelectorUpgrades(all: (SelectorUpgrade | RegionPointRefresh)[] | undefined) {
+   *  the point it was built from only; so does a datum plane's re-derived
+   *  cache (PlaneCacheRefresh), over the cache it was built from only. A
+   *  selector nested in a field (a plane's `hinge.edge`) comes with its `path`. */
+  private maybeApplySelectorUpgrades(all: (SelectorUpgrade | RegionPointRefresh | PlaneCacheRefresh)[] | undefined) {
     // the caller skips a reply built before a queued edit (its fingerprints would
     // describe the OLD geometry)
     if (this.hasPreview || !all?.length) return;
     const regions = all.filter((u): u is RegionPointRefresh => u.kind === "region");
-    const ups = all.filter((u): u is SelectorUpgrade => u.kind !== "region");
-    // one derived write (one rebuild) for both halves
+    const caches = all.filter((u): u is PlaneCacheRefresh => u.kind === "plane");
+    const ups = all.filter((u): u is SelectorUpgrade => u.kind !== "region" && u.kind !== "plane");
+    // one derived write (one rebuild) for all three
     const regionEdit = regions.length ? this.regionPointRefreshEdit(regions) : null;
+    const cacheEdit = caches.length ? this.planeCacheRefreshEdit(caches) : null;
     const same = (a: number[], b: number[]) => a.length === b.length && a.every((v, i) => v === b[i]);
     // a nearest upgrade needs the selector still at the built point; a refresh
     // needs it still a match on the fingerprint it was built from
@@ -1397,15 +1401,19 @@ export class DocumentStore {
       !!sel && (u.refresh
         ? sel.by === "match" && !!u.old && sameValue(sel.fp, u.old)
         : sel.by === "nearest" && !!sel.point && !!u.point && same(sel.point, u.point));
-    const live = (u: SelectorUpgrade) => {
-      const f = this.doc.features.find((x) => x.id === u.feature) as unknown as Record<string, unknown> | undefined;
+    // the selector an offer names: at `path` when nested, else field[index]
+    const selAt = (f: Record<string, unknown> | undefined, u: SelectorUpgrade) => {
+      if (u.path) return u.path.reduce<unknown>((o, k) => (o as Record<string, unknown> | undefined)?.[k], f);
       const v = f?.[u.field];
-      return stillThere((u.index != null ? (v as unknown[] | undefined)?.[u.index] : v) as never, u);
+      return u.index != null ? (v as unknown[] | undefined)?.[u.index] : v;
     };
+    const live = (u: SelectorUpgrade) =>
+      stillThere(selAt(this.doc.features.find((x) => x.id === u.feature) as unknown as Record<string, unknown> | undefined, u) as never, u);
     const upsLive = ups.some(live);
-    if (!upsLive && !regionEdit) return;
+    if (!upsLive && !regionEdit && !cacheEdit) return;
     this.applyDerived((d) => {
       regionEdit?.(d);
+      cacheEdit?.(d);
       if (!upsLive) return;
       const byFeature = new Map<string, SelectorUpgrade[]>();
       for (const u of ups) byFeature.set(u.feature, [...(byFeature.get(u.feature) ?? []), u]);
@@ -1417,14 +1425,18 @@ export class DocumentStore {
         let changed = false;
         for (const u of list) {
           const v = nf[u.field];
-          const sel = (u.index != null ? (v as unknown[] | undefined)?.[u.index] : v) as
-            { by?: string; point?: number[]; body?: string; fp?: unknown } | undefined;
+          const sel = selAt(nf, u) as { by?: string; point?: number[]; body?: string; fp?: unknown } | undefined;
           if (!stillThere(sel, u)) continue;
           const body = u.body ?? sel!.body;
           const next = u.refresh
             ? { ...sel, fp: u.fp } // keeps nth and body: only the fingerprint follows the geometry
             : { kind: u.kind, by: "match", fp: u.fp, ...(body ? { body } : {}) };
-          if (u.index != null) {
+          if (u.path) {
+            // copy every object on the way down: the delta wire protocol diffs by reference
+            const put = (o: unknown, keys: string[]): unknown =>
+              keys.length ? { ...(o as Record<string, unknown>), [keys[0]!]: put((o as Record<string, unknown>)[keys[0]!], keys.slice(1)) } : next;
+            nf[u.field] = put(v, u.path.slice(1));
+          } else if (u.index != null) {
             const arr = [...(v as unknown[])];
             arr[u.index] = next;
             nf[u.field] = arr;
@@ -1436,6 +1448,25 @@ export class DocumentStore {
         if (changed) d.features[i] = nf as unknown as Feature;
       }
     }, true, true, undefined, true);
+  }
+
+  /** maybeApplySelectorUpgrades' part for datum plane caches: `to` replaces
+   *  the cached `plane` only while it is still exactly `old` (a plane re-made
+   *  since is left alone). Returns the edit for the caller's derived write, or
+   *  null when no cache is still the one built. */
+  private planeCacheRefreshEdit(ups: PlaneCacheRefresh[]): ((d: CadDocument) => void) | null {
+    const live = (d: CadDocument, u: PlaneCacheRefresh) => {
+      const i = d.features.findIndex((x) => x.id === u.feature && x.type === "datumPlane");
+      return i >= 0 && sameValue((d.features[i] as { plane?: unknown }).plane, u.old) ? i : -1;
+    };
+    if (!ups.some((u) => live(this.doc, u) >= 0)) return null;
+    return (d) => {
+      for (const u of ups) {
+        const i = live(d, u);
+        // replace the object: the delta wire protocol diffs features by reference
+        if (i >= 0) d.features[i] = { ...d.features[i], plane: { origin: [...u.to.origin], normal: [...u.to.normal], xdir: [...u.to.xdir] } } as Feature;
+      }
+    };
   }
 
   /** maybeApplySelectorUpgrades' half for region points: `to` replaces the
@@ -2300,6 +2331,8 @@ export class DocumentStore {
     const bound = params.boundParam(this.doc, target);
     const c = params.classifyExprInput(this.doc, raw, kind, bound);
     if (!c.ok) return c.error;
+    const range = fieldRangeError(this.doc, target, c.value);
+    if (range) return range;
     this.queueParamCommit((d) => {
       releaseFromGrid(d, target);
       if (c.name) params.commitNamedFieldExpr(d, target, c.name, c.expr, kind);

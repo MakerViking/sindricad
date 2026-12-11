@@ -173,12 +173,14 @@ export function copySketch(d: CadDocument, srcId: string, newId: string, target:
 
 /** Ids of every feature that names datum `id` as its plane: a sketch or a
  *  split sitting on it, an extrude or press/pull going up to it, a mirror
- *  across it, a midplane halfway between it and something else. */
+ *  across it, a midplane halfway between it and something else, a plane at an
+ *  angle measured from it. */
 function datumUsers(features: readonly Feature[], id: string): string[] {
   return features
     .filter((f) => (f as { planeId?: string }).planeId === id || (f as { upToPlane?: string }).upToPlane === id
       || (f.type === "mirror" && f.plane === id)
-      || (f.type === "datumPlane" && !!f.between?.some((r) => "planeId" in r && r.planeId === id)))
+      || (f.type === "datumPlane" && !!f.between?.some((r) => "planeId" in r && r.planeId === id))
+      || (f.type === "datumPlane" && !!f.angleFrom && "planeId" in f.angleFrom && f.angleFrom.planeId === id))
     .map((f) => f.id);
 }
 

@@ -66,6 +66,9 @@ function harness(opts: {
     },
     viewport: {
       selectedEdgeSelectors: () => [],
+      // no body edges on screen, so the path question is the sketch one it
+      // always was (with edges, Sweep offers them first: sweepPathPick.test.ts)
+      visibleEdgeLines: () => [],
       pointInSolid: opts.solid ?? inBlock,
       projectToScreen: () => ({ x: 50, y: 60 }),
     },

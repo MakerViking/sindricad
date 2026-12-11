@@ -212,14 +212,18 @@ describe("editing a feature always reaches an editor or an explanation", () => {
     }
   });
 
-  it("a sweep promises an editor only when its path is a helix", () => {
+  it("a sweep promises an editor only when its path is a helix or body edges", () => {
     // Pitch and Turns are the only values a sweep has, and only a helix sweep
-    // has them. The type alone would promise double-click on every sweep.
+    // has them; a sweep along body edges re-opens its path in the edge picker.
+    // The type alone would promise double-click on every sweep.
     const plain = { id: "s1", type: "sweep", profile: "p", path: "q", operation: "new" };
     const helix = { ...plain, id: "s2", helixCircle: "c", pitch: 1, turns: 10 };
-    const [plainChip, helixChip] = renderChips([plain, helix]);
+    const edges = { id: "s3", type: "sweep", profile: "p", operation: "new",
+      pathEdges: [{ kind: "edge", by: "nearest", point: [0, 0, 5] }] };
+    const [plainChip, helixChip, edgesChip] = renderChips([plain, helix, edges]);
     expect(plainChip!.title, "a plain sweep promises an editor it does not have").not.toContain("double-click to edit");
     expect(helixChip!.title, "a helix sweep hides its Pitch and Turns").toContain("double-click to edit");
+    expect(edgesChip!.title, "a sweep along edges hides its path picker").toContain("double-click to edit");
     // the double-click's status message forks the same way (same test as above)
     expect(editHint("sweep", plain as Feature).includes("Edit "), "a plain sweep's hint promises an editor").toBe(false);
     expect(editHint("sweep", helix as Feature).includes("Edit "), "a helix sweep's hint says there is nothing to edit").toBe(true);

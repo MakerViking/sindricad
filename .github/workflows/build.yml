@@ -109,6 +109,9 @@ jobs:
           PYTHONFAULTHANDLER: "1"
         run: |
           uv run python test_smoke.py
+          # A rib swept round a dished rim's tangent chain of body edges (Doug):
+          # valid, on the rim all the way round, and older sweeps unchanged.
+          uv run python test_sweep_rim.py
           uv run python test_geomstore.py
           uv run python test_selector_v2.py
           uv run python test_selector_upgrades.py
