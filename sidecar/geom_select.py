@@ -505,8 +505,23 @@ def _rank_in_center_group(e, part, tol):
             cc, rr = _edge_center(x), _edge_radius(x)
             if cc is not None and rr is not None and _dist(cc, c) < tol:
                 sibs.append(rr)
-    rank = sum(1 for rr in sibs if rr < r - 1e-9)
-    return rank, len(sibs)
+    return _rank_among_radii(r, sibs)
+
+
+def _rank_among_radii(r, radii):
+    """(rank, group_size) of radius `r` among the `radii` of its shared-centre
+    group, counting each RADIUS once, not each edge. Two arcs of the same circle
+    (a rim split at its seam, the pieces a boolean leaves) are one rim, not two
+    concentric ones: counted as two, a reference to either piece took the
+    concentric scoring, which ignores where an edge is, and the two pieces tied.
+    The match then bound the same piece for both and dropped the other (a
+    sweep round a dished rim followed 8 of its 9 edges). A group of one keeps
+    the plain scoring, where the midpoint tells the pieces apart."""
+    distinct = []
+    for rr in sorted(radii):
+        if not distinct or rr - distinct[-1] > 1e-9 + 1e-9 * abs(rr):
+            distinct.append(rr)
+    return sum(1 for rr in distinct if rr < r - 1e-9), len(distinct)
 
 
 def _circle_center_groups(edges, tol):
@@ -523,7 +538,7 @@ def _circle_center_groups(edges, tol):
     out = {}
     for e, c, r in circles:
         sibs = [rr for (_x, cc, rr) in circles if _dist(cc, c) < tol]
-        out[id(e)] = (sum(1 for rr in sibs if rr < r - 1e-9), len(sibs))
+        out[id(e)] = _rank_among_radii(r, sibs)
     return out
 
 

@@ -27,9 +27,12 @@ import { featureErrorMessages } from "../geometry/featureErrorText";
  *  type without an editor gets "Select" instead.
  *
  *  Pass the feature itself when there is one: a sweep has values to edit only
- *  when its path is a helix, so for a sweep the TYPE cannot answer. */
+ *  when its path is a helix, and a path to re-pick only when it follows body
+ *  edges, so for a sweep the TYPE cannot answer. */
 export function isInspectorEditable(type: Feature["type"], f?: Feature): boolean {
   if (type === "sketch") return true;
+  // a sweep along body edges re-opens its path in the edge picker (main.ts)
+  if (f?.type === "sweep" && !f.helixCircle && f.pathEdges?.length) return true;
   const fields = NUM_FIELDS[type];
   if (!fields) return false;
   return !f || fields.some(([, , , applies]) => !applies || applies(f));

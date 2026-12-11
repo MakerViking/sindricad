@@ -247,6 +247,7 @@ describe("the starters: Combine, Revolve and Sweep", () => {
         getSelectedBodies: () => [] as string[],
         setSelectedBodies() {},
         selectedEdgeSelectors: () => opts.selectedEdges ?? [],
+        visibleEdgeLines: () => [],
         clearSelection() {},
       },
       overlay: { selectedRegions: () => [{ sketchId: "s1" }], regions: [{ sketchId: "s1" }] },

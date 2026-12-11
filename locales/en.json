@@ -525,7 +525,8 @@
       },
       "editPrompt": {
         "chamfer": "Editing chamfer: click an edge to add or remove it (Shift-click to skip its tangent chain) · drag the arrow (Ctrl = fine) or type a value · Enter/click empty space to apply · Esc to cancel (later features are hidden while editing)",
-        "fillet": "Editing fillet: click an edge to add or remove it (Shift-click to skip its tangent chain) · drag the arrow (Ctrl = fine) or type a value · Enter/click empty space to apply · Esc to cancel (later features are hidden while editing)"
+        "fillet": "Editing fillet: click an edge to add or remove it (Shift-click to skip its tangent chain) · drag the arrow (Ctrl = fine) or type a value · Enter/click empty space to apply · Esc to cancel (later features are hidden while editing)",
+        "sweep": "Editing sweep path: click an edge to add or remove it (Shift-click for just that edge) · Enter/click empty space to apply · Esc to cancel (later features are hidden while editing)"
       },
       "members": {
         "creating": {
@@ -536,6 +537,10 @@
           "fillet": {
             "one": "Creating fillet: {count} edge · click edges to add/remove (Shift-click to skip the tangent chain) · Enter/click empty space to commit · Esc to cancel",
             "other": "Creating fillet: {count} edges · click edges to add/remove (Shift-click to skip the tangent chain) · Enter/click empty space to commit · Esc to cancel"
+          },
+          "sweep": {
+            "one": "Sweep path: {count} edge · click edges to add/remove (Shift-click for just one edge) · Enter/click empty space to sweep · Esc to cancel",
+            "other": "Sweep path: {count} edges · click edges to add/remove (Shift-click for just one edge) · Enter/click empty space to sweep · Esc to cancel"
           }
         },
         "editing": {
@@ -546,17 +551,23 @@
           "fillet": {
             "one": "Editing fillet: {count} edge · click edges to add/remove (Shift-click to skip the tangent chain) · Enter/click empty space to apply · Esc to cancel",
             "other": "Editing fillet: {count} edges · click edges to add/remove (Shift-click to skip the tangent chain) · Enter/click empty space to apply · Esc to cancel"
+          },
+          "sweep": {
+            "one": "Editing sweep path: {count} edge · click edges to add/remove (Shift-click for just one edge) · Enter/click empty space to apply · Esc to cancel",
+            "other": "Editing sweep path: {count} edges · click edges to add/remove (Shift-click for just one edge) · Enter/click empty space to apply · Esc to cancel"
           }
         }
       },
       "noEdges": "No edges selected — click an edge to add one · Esc to cancel",
       "pick": {
         "chamfer": "Select an edge to chamfer (Ctrl-click first to pre-select several · Shift-click to skip its tangent chain)",
-        "fillet": "Select an edge to fillet (Ctrl-click first to pre-select several · Shift-click to skip its tangent chain)"
+        "fillet": "Select an edge to fillet (Ctrl-click first to pre-select several · Shift-click to skip its tangent chain)",
+        "sweep": "Sweep path: click a body edge to follow it and every edge it runs smoothly into (Shift-click for just that edge) · Esc to cancel"
       },
       "previewFailed": {
         "chamfer": "⚠ chamfer failed: {text}",
-        "fillet": "⚠ fillet failed: {text}"
+        "fillet": "⚠ fillet failed: {text}",
+        "sweep": "⚠ sweep failed: {text}"
       },
       "waitForBuild": "Rebuilding the model · select an edge once it has finished · Esc to cancel"
     },
@@ -736,6 +747,7 @@
       "axisTitle": "Section — cut along which axis?",
       "chip": "Section {axis} {at}",
       "edgeFeatureBusy": "I can't open a section while Fillet or Chamfer is open. Finish or cancel it first (Esc).",
+      "edgeFeatureBusySweep": "I can't open a section while a sweep path is being picked. Finish or cancel it first (Esc).",
       "horizontalHint": "horizontal cut",
       "keptHint": "The section stays on so you can work inside it. To remove it, click the cross on the Section chip at the top left of the view, or press Esc when nothing is selected or open.",
       "prompt": "Section: drag the arrow, or type where the cut goes along {axis}, measured from the origin · F flips the kept side · Enter or the check keeps the cut · Esc removes it",
@@ -887,6 +899,8 @@
         "newHint": "separate"
       },
       "sweep": {
+        "bodyEdges": "Edges of a body",
+        "bodyEdgesHint": "click them in the view; one click follows a smooth run round a rim",
         "circleLabel": "Circle {n}, Ø{d} {unit}",
         "followPath": "Follow the curves",
         "followPathHint": "along its lines and arcs",
@@ -900,6 +914,7 @@
         "pathOrHelix": "How should the profile follow this sketch?",
         "pickCircle": "Which circle should the helix wind around?",
         "pickPath": "Pick the path sketch",
+        "pickPathOrEdges": "What should the profile sweep along?",
         "sketchLabel": "Sketch {n}"
       },
       "toolBusy": "Finish or cancel the current tool first (Esc)"

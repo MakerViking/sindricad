@@ -974,7 +974,7 @@ function toolBusy(): boolean {
 function busyTool(): string | null {
   // i18n-ignore-start these words are read by an agent over MCP, never shown
   const open: [boolean, string][] = [
-    [sketch.active, "sketch"], [extrude.active, "extrude"], [edgeFeature.active, "fillet or chamfer"],
+    [sketch.active, "sketch"], [extrude.active, "extrude"], [edgeFeature.active, edgeFeature.toolKind === "sweep" ? "sweep path" : "fillet or chamfer"],
     [pressPull.active, "press/pull"], [faceOffset.active, "offset face"], [loftTool.active, "loft"],
     [planeOffset.active, "offset plane"], [moveTool.active, "move"], [textureTool.active, "texture"],
     [textOnFaceTool.active, "text"], [threadTool.active, "thread"], [splitTool.active, "split"],
@@ -1870,6 +1870,9 @@ function editFeature(id: string) {
       break;
     case "fillet":
     case "chamfer":
+    // a sweep along body edges re-opens its path in the same edge picker; a
+    // sketch-path or helix sweep returns false and goes to the inspector
+    case "sweep":
       // false = not tool-editable (parameter value / structural selectors)
       if (!edgeFeature.startEdit(id, done)) toInspector();
       break;
@@ -2245,7 +2248,7 @@ function handleAction(action: string) {
       // arrow on top of them would be two tools at once. Fillet started over a
       // section is fine, because that takes the arrow down first.
       if (edgeFeature.active) {
-        setStatus(t("feature.section.edgeFeatureBusy"), "");
+        setStatus(edgeFeature.toolKind === "sweep" ? t("feature.section.edgeFeatureBusySweep") : t("feature.section.edgeFeatureBusy"), "");
         break;
       }
       if (!hasBody()) {
