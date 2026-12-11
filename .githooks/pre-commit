@@ -9,6 +9,24 @@
 # by hand:  git config core.hooksPath .githooks
 #
 # Rules live in .gitleaks.toml, which extends the gitleaks default set.
+#
+# Also refuses a staged uv.lock that carries `exclude-newer`. That line is what a
+# per-machine uv cooldown (exclude-newer in ~/.config/uv/uv.toml) writes into the
+# lock on any `uv lock`/`uv sync`; committed, it would freeze CI and every other
+# machine to that one machine's cutoff. It runs first so a missing gitleaks
+# cannot skip it.
+
+for lock in $(git diff --cached --name-only --diff-filter=ACMR | grep -E '(^|/)uv\.lock$'); do
+  if git show ":$lock" | grep -q 'exclude-newer'; then
+    echo ""
+    echo "Commit blocked: the staged $lock contains exclude-newer."
+    echo ""
+    echo "   That comes from a local uv cooldown setting, not from this project."
+    echo "   Either drop the change:   git restore --staged --worktree $lock"
+    echo "   or re-lock without it:    (cd $(dirname "$lock") && uv lock --no-config)"
+    exit 1
+  fi
+done
 
 if ! command -v gitleaks >/dev/null 2>&1; then
   echo "⚠️  gitleaks NOT INSTALLED — staged-diff secret scan SKIPPED."
