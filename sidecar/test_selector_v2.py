@@ -9,7 +9,7 @@ de-dup keeps concentric edges, and that a poor match still resolves best-effort 
 recording a diagnostic.
 """
 
-from build123d import Axis, Box, Compound, Cylinder, Keep, Plane, Rot, Solid, Sphere, offset
+from build123d import Axis, Box, Compound, Cylinder, Keep, Location, Plane, Rot, Solid, Sphere, offset
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
 
 from geom_select import (
@@ -222,6 +222,29 @@ def test_split_rim_with_a_concentric_sibling():
     print(PASS, "split rim with a concentric sibling: old fingerprints unchanged, arcs told apart")
 
 
+def test_split_rims_survive_a_move():
+    # Both rims of a pipe split into arcs, then the part moves. Counting radii
+    # once puts the two rims one rank step apart, and the centre cost every arc
+    # pays after an 8 mm move swamped that step: the neighbouring rim's arc on
+    # the same side fell into the tie band and the canonical order bound it in
+    # half the cases. Inside a tie the shape (rank, radius, side) decides now.
+    pipe = _split_pipe(5, 10)
+    arcs = [e for e in pipe.edges() if _edge_curve(e) == "circle"]
+    assert len(arcs) == 8, f"expected 8 arcs (2 rims x 2 halves x top/bottom), got {len(arcs)}"
+    for dx, dy in ((8, 0), (13, 0), (0, 13), (-13, 0), (20, 0)):
+        moved = pipe.moved(Location((dx, dy, 0)))
+        wrong = []
+        for arc in arcs:
+            fp = edge_fp(arc, pipe)
+            got = resolve_edges(moved, {"kind": "edge", "by": "match", "fp": fp})
+            m, g = _edge_mid(arc), _edge_mid(got[0]) if got else None
+            if (g is None or not _approx(_edge_radius(got[0]), _edge_radius(arc), 1e-6)
+                    or abs(g.X - dx - m.X) > 1e-3 or abs(g.Y - dy - m.Y) > 1e-3 or abs(g.Z - m.Z) > 1e-3):
+                wrong.append((round(_edge_radius(arc), 2), round(m.Y, 1), round(m.Z, 1)))
+        assert not wrong, f"moved ({dx},{dy}): {len(wrong)}/8 arcs bound elsewhere: {wrong}"
+    print(PASS, "split rims keep their arc after a move of up to 20 mm")
+
+
 def test_normal_is_planar_only():
     """by:"normal" must not return CURVED faces. A single normal only means
     something on a plane: normal_at() samples one point of a cylinder's barrel,
@@ -354,6 +377,7 @@ def main():
     test_concentric_survives_scale_mutation()
     test_single_hole_group1_uses_abs_radius()
     test_split_rim_with_a_concentric_sibling()
+    test_split_rims_survive_a_move()
     test_face_match_picks_top()
     test_tangentchain_on_box_is_single_edge()
     test_bad_match_is_best_effort_with_diagnostic()

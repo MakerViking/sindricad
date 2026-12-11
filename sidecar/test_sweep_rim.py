@@ -337,6 +337,21 @@ def test_two_picks_on_one_edge_are_reported():
     diag = []
     rebuild(clean, diagnostics=diag)
     assert not any("find the same edge" in d["reason"] for d in diag), diag
+    # A pick on a corner of the rim is dropped as merged into its neighbours:
+    # the path is short a pick there too, but no two picks share an edge, so
+    # that is not claimed (the pick's own note says what happened).
+    v = rim[0].vertices()[0]
+    corner = {"kind": "edge", "by": "nearest", "point": [v.X, v.Y, v.Z], "body": "body1"}
+    dropped = {"parameters": {}, "features": feats + [
+        _profile(z0),
+        {"id": "sw", "type": "sweep", "profile": "prof", "operation": "new",
+         "pathEdges": sels + [corner]},
+    ]}
+    diag = []
+    rebuild(dropped, diagnostics=diag)
+    reasons = [d["reason"] for d in diag if d.get("feature_id") == "sw"]
+    assert any(r.startswith("An edge picked here is no longer there") for r in reasons), reasons
+    assert not any("find the same edge" in r for r in reasons), reasons
     print(f"  duplicate pick reported: {said[0][:90]}...")
 
 

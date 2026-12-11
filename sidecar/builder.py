@@ -13227,6 +13227,36 @@ def _sweep_volume_band(prof, path, anchor=None, samples=16):
         return None
 
 
+def _path_picks_on_one_edge(shape, sels):
+    """How many `by:"match"` path picks resolve to an edge an earlier pick
+    already took. Resolved one by one with no diagnostics (the list resolve
+    has already reported each pick's own trouble); other selector kinds are
+    left out, as a pick on a corner is refused rather than rebound.
+
+    The reference-refresh sink is set aside meanwhile: it is keyed by the
+    selector, and a second resolution must not replace or drop the record the
+    real one left."""
+    import geom_select as _gsel
+    hit, dup = set(), 0
+    sink, _gsel.UPGRADE_SINK = _gsel.UPGRADE_SINK, None
+    try:
+        for s in sels:
+            if not isinstance(s, dict) or s.get("by") != "match":
+                continue
+            try:
+                got = resolve_edges(shape, s)
+            except GeomError:
+                continue
+            for e in got[:1]:
+                k = _edge_dedup_key(e)
+                if k in hit:
+                    dup += 1
+                hit.add(k)
+    finally:
+        _gsel.UPGRADE_SINK = sink
+    return dup
+
+
 def _sweep_edge_path(f, ctx):
     """The sweep path as a wire built from picked BODY EDGES, not a sketch (#16).
 
@@ -13251,19 +13281,20 @@ def _sweep_edge_path(f, ctx):
         if not found:
             raise GeomError(f"no edge found to sweep along on {BODY_SLOT}",
                             body_id=body["id"], subject=body.get("name"))
-        # One picked edge per selector, unless one stands for several. Fewer
-        # edges than picks means two picks bound the SAME edge and the list
-        # kept it once: the path is short an edge, so say so rather than sweep
-        # part of the rim with nothing on screen to explain it.
-        single = [s for s in sels if s.get("by") in ("match", "nearest")]
-        if len(single) == len(sels) and len(found) < len(sels):
-            _skip_feature(
-                ctx.diagnostics, f, "sweep",
-                f"{len(sels) - len(found)} of the {len(sels)} path edges picked on "
-                f"{body.get('name') or 'this body'} now find the same edge as another "
-                f"pick, so the sweep follows {len(found)}. Edit the sweep and pick "
-                f"the path again.",
-            )
+        # Fewer edges than picks: the list keeps an edge once, so two picks
+        # that bound the SAME edge leave the path short with nothing on screen
+        # to explain it. Only then is it said, counted pick by pick; a pick
+        # that found nothing or was merged away already has its own note.
+        if len(found) < len(sels):
+            dup = _path_picks_on_one_edge(body["shape"], sels)
+            if dup:
+                _skip_feature(
+                    ctx.diagnostics, f, "sweep",
+                    f"{dup} of the {len(sels)} path edges picked on "
+                    f"{body.get('name') or 'this body'} now find the same edge as another "
+                    f"pick, so the sweep follows {len(found)}. Edit the sweep and pick "
+                    f"the path again.",
+                )
         edges.extend(found)
     wire, dropped, gap = _path_wire(edges)
     if wire is None:

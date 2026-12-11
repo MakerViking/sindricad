@@ -770,7 +770,7 @@ def _canonical_key_face(f):
 RESCUE_SHAPE_MIN = 10.0
 
 
-def _resolve_one(cands, cost_fn, key_fn, nth, shape_cost_fn=None):
+def _resolve_one(cands, cost_fn, key_fn, nth, shape_cost_fn=None, tie_by_shape=False):
     """Score `cands`, return (best_entity_or_None, confidence, lossy, reason).
 
     Best-effort: returns the lowest-cost candidate. A near-tie is broken by `nth`
@@ -786,6 +786,15 @@ def _resolve_one(cands, cost_fn, key_fn, nth, shape_cost_fn=None):
     those was measured on a real 24-feature document: every +3 mm distance edit
     then lit 3 to 11 amber chips, or refused 5 features, on builds whose result
     was identical to the old one.
+
+    `tie_by_shape`: inside a near-tie, keep the candidates whose SHAPE matches
+    best before falling back to the canonical order. Only for fingerprints that
+    carry `radius_distinct` (the caller decides), so every older reference ties
+    exactly as it always did. Those count a split rim's radii once, which puts
+    two rims one rank step apart instead of two; after a part moved 8 mm the
+    centre cost every candidate pays swamped that step, the neighbouring rim
+    fell inside the tie band, and the canonical order (by X) bound it in half
+    the cases. Rank, radius and side still told the right rim apart.
     """
     if not cands:
         return None, 0.0, True, "no candidates on this body"
@@ -802,6 +811,15 @@ def _resolve_one(cands, cost_fn, key_fn, nth, shape_cost_fn=None):
 
     if margin < TIE_BAND:
         tied = [x for c, x in scored if (c - best_cost) / (runner + 1e-9) < TIE_BAND]
+        if tie_by_shape and shape_cost_fn is not None and nth is None and len(tied) > 1:
+            by_shape = sorted(((shape_cost_fn(x), x) for x in tied), key=lambda t: t[0])
+            s_best = by_shape[0][0]
+            s_runner = by_shape[1][0]
+            s_margin = (s_runner - s_best) / (s_runner + 1e-9)
+            if s_margin >= TIE_BAND:
+                lossy = best_cost > ACCEPT_MAX
+                return by_shape[0][1], s_margin, lossy, (REASON_MARGINAL if lossy else None)
+            tied = [x for c, x in by_shape if (c - s_best) / (s_runner + 1e-9) < TIE_BAND]
         tied.sort(key=key_fn)
         idx = nth if (isinstance(nth, int) and 0 <= nth < len(tied)) else 0
         reason = REASON_TIE_NTH if nth is not None else REASON_TIE_CANONICAL
@@ -1405,6 +1423,7 @@ def resolve_edges(part, sel, diag=None, feature_id=None):
         best, conf, lossy, reason = _resolve_one(
             edges, lambda e: _edge_cost(e, fp, tol_pos, rank_of.get(id(e))), _canonical_key_edge, sel.get("nth"),
             shape_cost_fn=lambda e: _edge_cost(e, fp, tol_pos, rank_of.get(id(e)), pos=False),
+            tie_by_shape=bool(fp.get("radius_distinct")),
         )
         note = _push_diag(diag, feature_id, "edge", 1 if best else 0, conf, lossy, reason)
         _note_refresh(sel, "edge", best, reason, lambda e: edge_fingerprint(e, part), note,
