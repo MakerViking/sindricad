@@ -10429,14 +10429,24 @@ def _plane_cache_refresh(f, spec):
     sink[id(cache)] = (cache, "plane", spec)
 
 
-# Plane Normal to Edge on a body edge: how much better one sense's START
-# direction has to agree with the cached normal before it decides which end is
-# the start. 1 - cos(26 deg) ~ 0.1: below that the two ends leave in nearly the
-# same direction (an arc of about 154 to 206 degrees, an S-bend), the cache
-# cannot tell them apart, and the nearer end decides instead.
-_NORMAL_SENSE_MARGIN = 0.1
-# Parallel-transport steps over the whole edge: 2.8 degrees a step round a full
-# circle, each a minimal rotation, so the frame cannot flip between two of them.
+# Plane Normal to Edge on a body edge: how much better one end has to score as
+# the start (_edge_start) before the plane trusts it. Below this it still picks
+# the better one, and says on the plane that it may have taken the other end.
+# 0.5 is a quarter of what a curved edge's bend alone gives the right end (2),
+# and well under every case the tests resolve right (measured: arcs of 90 to
+# 170 degrees turned up to 80 degrees either way, and of 150 to 200 turned 4
+# and 10, 1.56 or more; a straight edge moved back or grown to 6 times its
+# length, 1.2 or more), so what lands under it is a straight edge turned about
+# 75 to 85 degrees about a point near its far end.
+_NORMAL_START_SURE = 0.5
+# Of a turn test: the point a curve bends toward has to sit at least this far
+# (as a sine, about 6 degrees) off the line it leaves along, or the edge is too
+# straight there for its bend to say anything.
+_NORMAL_TURN_MIN = 0.1
+# Parallel-transport steps over the whole edge, for an edge that is not flat:
+# 2.8 degrees a step round a full turn, each a minimal rotation, so the frame
+# cannot flip between two of them. A flat edge needs none: one turn about its
+# plane's normal is exact.
 _NORMAL_TRANSPORT_STEPS = 128
 
 
@@ -10455,37 +10465,83 @@ def _rotate_min(v, a, b, keep=None):
     return v * c + w.cross(v) + w * (w.dot(v) / (1.0 + c))
 
 
-def _edge_normal_frame(e, cached, s):
-    """The point, direction and X of a Plane Normal to Edge on body edge `e`, at
-    fraction `s` of its length from its start, carrying the cached plane's frame.
+def _edge_plane_normal(e):
+    """The normal of the plane a flat edge lies in, or None (a straight edge, a
+    curve that is not flat)."""
+    from OCP.BRepLib import BRepLib_FindSurface
+    try:
+        fs = BRepLib_FindSurface(e.wrapped, 1e-6, True, False)
+        if not fs.Found():
+            return None
+        d = fs.Surface().Axis().Direction()
+        return Vector(d.X(), d.Y(), d.Z())
+    except Exception:
+        return None
 
-    The start: the end whose leaving direction agrees best with the cache's
-    normal (the plane was made at the start, facing along the edge). Not the
-    fingerprint's end 0 (its direction is sign-normalised and reverses when the
-    edge leans across an axis) and not the end nearer the cache's origin (a body
-    moved back more than half the edge, or an edge grown at its start, put the
-    far end nearer). Only when the two ends leave in about the same direction
-    (_NORMAL_SENSE_MARGIN) does the nearer end decide. A closed edge has no
-    ends: it starts at its seam, running the way the cache's normal points.
 
-    The frame: the cache's X turned by the smallest rotation from the cache's
-    normal onto the start direction, then carried along the curve in small
-    minimal rotations (parallel transport). Projecting the start's X straight
-    onto the direction further along reversed once the curve had turned past a
-    quarter turn and flipped the plane over."""
-    cz, cx = _unit(cached.z_dir), _unit(cached.x_dir)
+def _edge_start(e, cached, mid0):
+    """Which end of body edge `e` a Plane Normal to Edge starts at: (forward,
+    margin), forward when it is the kernel's end 0, `margin` how much better
+    that end scored than the other.
+
+    The plane was made at the start, facing along the edge, so the cache holds
+    the start (origin), the way the edge left it (normal), and `mid0`, the
+    middle of the edge as it was then (its fingerprint's `mid`, refreshed with
+    the cache). Each end is scored on all three, lower is better:
+      how far it is from the cached start, over the edge's length,
+      + 1 - how well its leaving direction agrees with the cached one,
+      + 1 - how well the way it bends agrees with the way the edge bent then
+        (the side of its leaving line the middle is on), when both bend.
+    The bend is what an arc turned toward its far end keeps: its far end leaves
+    in nearly the direction its start did (an arc of sweep A, turned A - 90
+    degrees, has the far end leave exactly the old way), but bends the other
+    way, which costs the wrong end 2. Direction alone took the far end of a 90
+    degree arc turned 50 degrees; the nearer end alone took the far end of a
+    straight edge moved back more than half its length. A straight edge has no
+    bend, and turned 90 degrees or more about its far end it reads the same as
+    one reversed: that is the limit, and from about 75 degrees the margin is
+    under _NORMAL_START_SURE and the plane says so.
+
+    A closed edge has no ends: it starts at its seam, running the way the
+    cache's normal points (margin infinite)."""
+    cz, o = _unit(cached.z_dir), cached.origin
     a0, a1 = e.position_at(0), e.position_at(1)
     t_a = _unit(e.tangent_at(0))
     if (a1 - a0).length < 1e-9:
-        forward = t_a.dot(cz) >= 0
-    else:
-        t_b = _unit(e.tangent_at(1)) * -1.0
-        d_a, d_b = t_a.dot(cz), t_b.dot(cz)
-        if abs(d_a - d_b) > _NORMAL_SENSE_MARGIN:
-            forward = d_a > d_b
-        else:
-            n0, n1 = (a0 - cached.origin).length, (a1 - cached.origin).length
-            forward = n0 <= n1 if abs(n0 - n1) > 1e-9 else d_a >= d_b
+        return t_a.dot(cz) >= 0, math.inf
+    t_b = _unit(e.tangent_at(1)) * -1.0
+    length = max(e.length, 1e-9)
+
+    def bend(p, t, m):
+        v = m - p
+        b = t.cross(v)
+        return _unit(b) if v.length > 1e-9 and b.length > _NORMAL_TURN_MIN * v.length else None
+
+    b0 = bend(o, cz, Vector(*mid0)) if mid0 is not None else None
+    mid = _edge_mid(e)
+
+    def cost(p, t):
+        c = (p - o).length / length + (1.0 - t.dot(cz))
+        b = bend(p, t, mid) if b0 is not None else None
+        return c + (1.0 - b.dot(b0) if b is not None else 0.0)
+
+    c_a, c_b = cost(a0, t_a), cost(a1, t_b)
+    return c_a <= c_b, abs(c_a - c_b)
+
+
+def _edge_normal_frame(e, cached, s, forward):
+    """The point, direction and X of a Plane Normal to Edge on body edge `e`, at
+    fraction `s` of its length from its start (`forward`: the kernel's end 0,
+    _edge_start), carrying the cached plane's frame.
+
+    The frame: the cache's X turned by the smallest rotation from the cache's
+    normal onto the start direction, then carried along the curve with it:
+    for a flat edge one turn about its plane's normal, from the start direction
+    to the one at `s`, which is exact; otherwise in small minimal rotations
+    (parallel transport). Projecting the start's X straight onto the direction
+    further along reversed once the curve had turned past a quarter turn and
+    flipped the plane over."""
+    cz, cx = _unit(cached.z_dir), _unit(cached.x_dir)
     sign = 1.0 if forward else -1.0
 
     def tangent(k):  # the direction at fraction k from the chosen start
@@ -10495,22 +10551,53 @@ def _edge_normal_frame(e, cached, s):
         x = x - t * x.dot(t)
         return _unit(x) if x.length > 1e-9 else None
 
-    t = tangent(0.0)
-    x = square(_rotate_min(cx, cz, t, keep=_unit(cz.cross(cx))), t)
+    t0 = tangent(0.0)
+    x = square(_rotate_min(cx, cz, t0, keep=_unit(cz.cross(cx))), t0)
+    t = t0 if s == 0 else tangent(s)
+    nrm = None
     if x is not None and s > 0 and e.geom_type != GeomType.LINE:
-        n = max(1, math.ceil(s * _NORMAL_TRANSPORT_STEPS))
-        for i in range(1, n + 1):
-            t_next = tangent(s * i / n)
-            x = square(_rotate_min(x, t, t_next), t_next)
-            t = t_next
-            if x is None:
-                t = tangent(s)
-                break
-    else:
-        t = tangent(s)
-        if x is not None:
-            x = square(x, t)
+        nrm = _edge_plane_normal(e)
+        if nrm is None:
+            n = max(1, math.ceil(s * _NORMAL_TRANSPORT_STEPS))
+            tp = t0
+            for i in range(1, n + 1):
+                t_next = tangent(s * i / n) if i < n else t
+                x = square(_rotate_min(x, tp, t_next), t_next)
+                tp = t_next
+                if x is None:
+                    break
+        else:
+            k = _unit(nrm)
+            ang = math.atan2(t0.cross(t).dot(k), t0.dot(t))
+            c, si = math.cos(ang), math.sin(ang)
+            x = square(x * c + k.cross(x) * si + k * (k.dot(x) * (1.0 - c)), t)
+    elif x is not None:
+        x = square(x, t)
     return e.position_at(s if forward else 1.0 - s), t, x
+
+
+def _note_plane_start_unsure(f, ctx, at):
+    """Amber on a Plane Normal to Edge whose edge moved or turned so far that
+    either end could be its start (_edge_start's margin under
+    _NORMAL_START_SURE): it is built at the likelier one, and says so, rather
+    than leaving only the lossy-match note when it took the other end. Its
+    cache and edge reference are not refreshed while it says this
+    (_nested_upgrades: a diagnostic of its own holds both), so the note stays
+    until the plane is made again."""
+    if ctx.diagnostics is None:
+        return
+    ctx.diagnostics.append({
+        "feature_id": f.get("id"),
+        "kind": errors_mod.PLANE_START_UNSURE,
+        "code": errors_mod.PLANE_START_UNSURE,
+        "resolved": 1,
+        "confidence": 0.0,
+        "lossy": False,
+        "reason": ("Its edge moved or turned so far that I can't tell which end it "
+                   "starts at, so the plane may have moved to the other end. Check "
+                   "it, and if it is at the wrong end, delete it and make it again."),
+        "at": [round(float(at.X), 6), round(float(at.Y), 6), round(float(at.Z), 6)],
+    })
 
 
 def _normal_plane(f, ctx):
@@ -10536,11 +10623,18 @@ def _normal_plane(f, ctx):
     if kind == "sketchCurve":
         p, t, up = _sketch_curve_frame(path, f, ctx, s)
     elif kind == "edge":
-        e = _plane_edge(path.get("edge"), f, ctx, label, "it stands on")
+        sel = path.get("edge")
+        e = _plane_edge(sel, f, ctx, label, "it stands on")
         cached = _plane_of(f["plane"], ctx.datums)
-        p, t, x = _edge_normal_frame(e, cached, s)
-        p0, t0, x0 = (p, t, x) if s == 0 else _edge_normal_frame(e, cached, 0.0)
-        if x0 is not None:
+        fp = sel.get("fp") if isinstance(sel, dict) else None
+        import geom_select as _gs
+        mid0 = _gs._finite3(fp.get("mid"), want=3) if isinstance(fp, dict) else None
+        forward, margin = _edge_start(e, cached, mid0)
+        p, t, x = _edge_normal_frame(e, cached, s, forward)
+        p0, t0, x0 = (p, t, x) if s == 0 else _edge_normal_frame(e, cached, 0.0, forward)
+        if margin < _NORMAL_START_SURE:
+            _note_plane_start_unsure(f, ctx, p0)
+        elif x0 is not None:
             _plane_cache_refresh(f, _plane_spec(p0, x0, t0))
         if x is not None:
             return Plane(origin=p, x_dir=x, z_dir=t)
@@ -17370,17 +17464,20 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
 def _nested_upgrades(f, sink, held):
     """_collect_selector_upgrades' offers for feature `f`'s nested picks
     (_NESTED_UPGRADE_PATHS), the same offers a top-level pick gets plus `path`,
-    and the refresh of its cached plane (_plane_cache_refresh). `held`: the
-    feature has a diagnostic of its own, which keeps its nearest picks and its
-    cache as they are; a refresh of a match pick is offered regardless."""
+    and the refresh of its cached plane (_plane_cache_refresh).
+
+    `held`: the feature has a diagnostic of its own, which keeps ALL of them as
+    they are, a match pick's refresh included (a top-level pick's is offered
+    regardless). A plane reads its edge's old middle (the fingerprint's `mid`)
+    together with its cache to tell the edge's start (_edge_start), so the two
+    are refreshed together or not at all; and a plane that is unsure of its
+    start must not cement the guess."""
     fid, out = f.get("id"), []
     for path, s in _nested_picks(f):
         rec = sink.get(id(s))
-        if rec is None or rec[0] is not s:
+        if rec is None or rec[0] is not s or held:
             continue
         if s.get("by") == "nearest":
-            if held:
-                continue
             u = {"feature": fid, "field": path[0], "path": list(path),
                  "point": list(s["point"]), "kind": rec[1], "fp": rec[2]}
         elif s.get("by") == "match":

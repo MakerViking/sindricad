@@ -270,6 +270,10 @@ Reply `result` is one of:
   comes as an upgrade or a refresh with `path` as well, the keys from the feature
   down to the selector (`["hinge", "edge"]`), and `field` is `path[0]`. A client
   that reads no `path` finds no selector at `field` and leaves the offer alone.
+  Unlike a top-level refresh, a nested one is NOT offered while the plane has a
+  diagnostic of its own (such as `planeStartUnsure`, a normal plane unsure which end
+  of its edge it starts at): the plane reads its edge's fingerprint `mid` together
+  with its cache, so both are refreshed together or not at all.
 
   `field` is one of `edges` (fillet, chamfer), `face` and `upTo` (press-pull), `upTo`
   (extrude), `face` (deleteFace), `faces` (shell, offsetFace, thicken, draft); `index`
