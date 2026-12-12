@@ -564,14 +564,15 @@ export class MoveTool {
       setPrompt(t("feature.badNumber"));
       return;
     }
-    if (this.grabAxis < 0 && this.dim.isUserDriven("move")) {
-      const v = this.dim.getValue("move");
-      if (v == null) {
-        // unparseable text: committing the last good value instead would be a
-        // silent wrong-number surprise
-        setPrompt(t("feature.badNumber"));
-        return;
-      }
+    const typed = this.grabAxis < 0 ? this.dim.readTyped("move") : null;
+    if (typed?.kind === "unreadable") {
+      // unparseable text: committing the last good value instead would be a
+      // silent wrong-number surprise
+      setPrompt(t("feature.badNumber"));
+      return;
+    }
+    if (typed?.kind === "value") {
+      const v = typed.value;
       if (this.lastAxis < 0) {
         // A distance typed before any arrow was touched has no direction. It
         // used to be dropped and the tool closed with nothing said, although

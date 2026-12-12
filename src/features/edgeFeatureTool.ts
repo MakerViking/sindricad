@@ -879,9 +879,21 @@ export class EdgeFeatureTool {
     // box: the feature is the inputs the user confirmed the first time
     if (this.committing || this.choosingOp) return;
     if (this.kind !== "sweep") {
-      const v = this.dim.getValue(this.field.name);
-      if (v != null) this.value = v;
-      if (this.value < 1e-3) return this.cancel(); // ignore zero
+      // A typo is refused, never replaced by the last dragged radius: that
+      // committed a different fillet than the one on screen, typo and all.
+      const typed = this.dim.readTyped(this.field.name);
+      if (typed.kind === "unreadable") {
+        setPrompt(t("feature.badNumber"));
+        return;
+      }
+      const v = typed.kind === "value" ? typed.value : this.value;
+      // Zero (or less) is nothing to make. Say so and stay: closing the tool
+      // on it read as "nothing happened" (Press/Pull's rule).
+      if (v < 1e-3) {
+        setPrompt(t("feature.nothingToCommit"));
+        return;
+      }
+      this.value = v;
     }
     if (this.currentSelectors().length === 0) {
       this.prompt(t("feature.edge.noEdges"));

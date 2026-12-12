@@ -1366,6 +1366,40 @@ def test_modify_tools():
     print(f"  modify-tools OK: shell {shell_vol:.0f}, rect×3, circular×4, draft {p.volume:.0f}")
 
 
+def test_draft_beside_a_fillet_is_refused_not_broken():
+    """Draft had no result check: a 30 deg draft on a face beside a fillet came
+    back as an INVALID solid with no error (audit 2026-12-11), so the feature
+    went green on a body that prints wrong. It is refused now, with its code,
+    and the body is left as the fillet made it."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+
+    box = {"id": "b", "type": "box", "length": 20, "width": 20, "height": 20}
+    fillet = {"id": "fl", "type": "fillet", "radius": 2,
+              "edges": {"kind": "edge", "by": "nearest", "point": [10, 10, 0]}}
+    _p, e, before = rebuild({"parameters": {}, "features": [box, fillet]})
+    assert not e, e
+    vol_before = before[0]["shape"].volume
+    for ang in (10, 30):
+        draft = {"id": "dr", "type": "draft", "angle": ang, "axis": "Z",
+                 "faces": {"kind": "face", "by": "normal", "dir": [1, 0, 0]}}
+        _p, e, bodies = rebuild({"parameters": {}, "features": [box, fillet, draft]})
+        assert [x.get("code") for x in e] == ["draftBroken"], (ang, e)
+        assert e[0]["feature_id"] == "dr" and e[0].get("body_id") == "body1", e
+        # the app's sentence names the angle the prose names
+        assert e[0].get("angle") == ang and f"Draft at {ang}°" in e[0]["message"], e
+        out = bodies[0]["shape"]
+        assert BRepCheck_Analyzer(out.wrapped).IsValid(), f"{ang} deg: the broken draft was kept"
+        assert abs(out.volume - vol_before) < 1e-6, (ang, out.volume, vol_before)
+    # a plain box still drafts green at 10 deg (test_modify_tools) and at 30
+    _s, base = _box(1, 20, 20, 20)
+    draft = {"id": "dr", "type": "draft", "angle": 30, "axis": "Z",
+             "faces": {"kind": "face", "by": "normal", "dir": [1, 0, 0]}}
+    p, e, _ = rebuild({"parameters": {}, "features": base + [draft]})
+    assert not e, e
+    assert BRepCheck_Analyzer(p.wrapped).IsValid() and p.volume < 8000 - 1
+    print("  draft beside a fillet: refused (draftBroken), body untouched; plain box still drafts")
+
+
 def test_offset_face_and_thicken():
     """Offset Face moves selected faces along their normals (single and multi-face,
     the latter exercising resolve_faces' list branch); Thicken gives faces a wall.
@@ -3697,6 +3731,32 @@ def test_peek_counts_every_model_part_of_a_3mf():
           f"part placed twice, {got3:,} for a mixed plate, split zip bomb refused")
 
 
+def test_peek_counts_a_binary_stl_whose_header_says_solid():
+    """A binary STL's 80-byte header is free text, and SolidWorks starts it
+    with "solid". The peek took that for ASCII, found no "facet normal" lines
+    and counted 0, so a 200k-triangle file skipped the 150k guard and went into
+    sew/unify, the path the import code itself calls the crash and hang path.
+    The size identity (84 + 50 n) tells the two apart (_is_ascii_stl)."""
+    d = tempfile.mkdtemp()
+    n = 7
+    tri = struct.pack("<12fH", 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0)
+    binary = os.path.join(d, "solidworks.stl")
+    with open(binary, "wb") as fh:
+        fh.write(b"solid SolidWorks binary export".ljust(80, b" ") + struct.pack("<I", n) + tri * n)
+    assert os.path.getsize(binary) == 84 + 50 * n
+    got = builder._peek_triangle_count(binary, "stl")
+    assert got == n, f"a binary STL with a 'solid' header counted {got} triangles, not {n}"
+    # an ASCII STL is still counted by its facets
+    ascii_ = os.path.join(d, "ascii.stl")
+    facet = ("facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\n"
+             "vertex 0 1 0\nendloop\nendfacet\n")
+    with open(ascii_, "w") as fh:
+        fh.write("solid part\n" + facet * 3 + "endsolid part\n")
+    got_a = builder._peek_triangle_count(ascii_, "stl")
+    assert got_a == 3, f"ASCII STL counted {got_a}"
+    print(f"  STL peek OK: binary with a 'solid' header {got}, ASCII {got_a}")
+
+
 def test_a_loose_shell_is_judged_as_a_body_of_its_own():
     """A mesh file mixing a watertight and a non-watertight object.
 
@@ -5808,6 +5868,7 @@ if __name__ == "__main__":
     test_replane_survives_a_region_it_cannot_rebuild()
     test_the_face_limit_is_judged_per_body()
     test_peek_counts_every_model_part_of_a_3mf()
+    test_peek_counts_a_binary_stl_whose_header_says_solid()
     test_a_loose_shell_is_judged_as_a_body_of_its_own()
     test_unify_body()
     test_error_continues()
@@ -5818,6 +5879,7 @@ if __name__ == "__main__":
     test_primitives()
     test_primitive_centre()
     test_modify_tools()
+    test_draft_beside_a_fillet_is_refused_not_broken()
     test_offset_face_and_thicken()
     test_offset_ladder()
     test_retune_radially()

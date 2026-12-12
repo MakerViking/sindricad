@@ -107,6 +107,7 @@ and on `ResolveDiag` entries.
 | `joinPiecesLeftOut` | warning (`ResolveDiag` with a `reason`): a join (Combine join, or a Join-mode extrude, revolve, sweep, loft or thicken) left `count` of the pieces going into it out of `{body}`: they do not touch it, and the debris rule drops a floating solid under 0.1% of the biggest. Counts the solids of the target, the tools, the prism and every body a Join-mode feature fused in (a whole body can go), as the user saw them: a chip an earlier cut left floating in a body, which its own final pass already hid, is not counted; every solid of a body imported whole (`_intact`) is. Not reported: when the join's clean-up (`_unify_body`) refuses its result, the glued original keeps its floating pieces and the final pass drops them later with no warning. The geometry is unchanged; only the word is new. The `reason` says "the joined body" and never names it: the result goes by the target's (or a Join's first hit's) name, which can be the piece that went |
 | `blendCornerTaken` | a fillet or chamfer failed, and an edge it could not blend runs into a corner the earlier fillet or chamfer `feature_ref` already shaped: at one end of the edge, two or more faces other than the edge's own two belong to that feature (two fillets meeting in a mitre over a tip). Takes the place of OCCT's "try a smaller value", which is little help there: on the measured case only about a tenth of the size builds, while both edges in one feature, or this one first, build at the size asked for. The app's sentence names that feature as its timeline does, through a `{feature}` slot it fills from the document (featureErrorText); the reply carries only the id |
 | `blendEdgeNotTwoFaces` | a fillet or chamfer was refused before the kernel was asked: a picked edge is shared by more than two faces of its body (two parts touching along one edge, a non-manifold body) or by one face only (a free edge). OCCT's fillet kills the process on the first kind. The English sentence names the edge by its midpoint; the app's translation carries no slot. The edge is also reported in an `edgeOpFailed` diagnostic (`reason` "non-manifold") so it paints red |
+| `draftBroken` | a draft was refused because the kernel handed back a broken result for `{body}` (BRepCheck-invalid, no solid, or no volume) while the body going in was sound; seen on a face beside a fillet. Nothing was changed. An already-broken body is not refused by this check. The entry carries `angle`, the draft angle in degrees, which the app's sentence names as `{angle}` |
 | `joinPiecesApart` | warning (`ResolveDiag` with a `reason`): a join stamped `joinTouchingOnly` (a Combine join, or a Join-mode extrude, revolve, sweep, loft or thicken made by a build that stamps it) kept `count` pieces in `{body}` that do not touch the rest of it, as pieces of their own. Counts the connected pieces of the result (solids sharing a vertex) that hold none of the material of the bodies joined into: the Combine's target, or the bodies a Join feature took in. A piece one of those bodies already had is not counted. Such a join never drops a piece as debris, so it never raises `joinPiecesLeftOut`; the body is exempt from the final debris pass once it holds more than one solid |
 
 **Treat an unrecognised code as unclassified, never as an error.** The set only grows, and
@@ -222,8 +223,9 @@ Reply `result` is one of:
   for a single-line banner; `featureErrors` carries all of them. Each entry may also
   carry `code`, `body_id` and `subject` (see **Untrusted text** below), and `count` and
   `parts`: integers a coded sentence counts, which its translation takes as `{count}`
-  (it also picks the plural form) and `{parts}`, and `feature_ref`: the id of another
-  feature the sentence is about (`blendCornerTaken`), which the app names in a `{feature}` slot.
+  (it also picks the plural form) and `{parts}`, `feature_ref`: the id of another
+  feature the sentence is about (`blendCornerTaken`), which the app names in a `{feature}` slot,
+  and `angle`: degrees the sentence names (`draftBroken`), its translation's `{angle}`.
 
   `diagnostics` is omitted when empty, but when present it is **complete for the whole
   document** — an incrementally-resumed rebuild replays the diagnostics of its cached
@@ -374,7 +376,7 @@ Export is "export what built": a feature failure never blocks exporting the bodi
 did build; only zero live bodies is a hard `{ "error": {...} }`.
 
 `warnings` carries two kinds of entry. One WITH a `feature_id` key (built by `_err_entry`,
-so it may also carry `code`, `body_id`, `subject`, `count`, `parts`, `feature_ref`, and the id may be
+so it may also carry `code`, `body_id`, `subject`, `count`, `parts`, `feature_ref`, `angle`, and the id may be
 `null`) is a feature that failed: its geometry is missing from the file. One WITHOUT is a
 note about a file that was written in full: `{ "message": "..." }` only (unmatched edges,
 a very dense mesh, texture a STEP file cannot carry). The frontend tells them apart by that
@@ -662,7 +664,10 @@ Reply:
 - **One bad item never fails the call.** Indices stay aligned with the request.
 - **`expect` takes an integer or an object.** `expect: 6` asserts the count.
   `expect: {count: 1, area: {min: 390, max: 410}}` asserts the count AND requires every
-  returned entity to satisfy the remaining keys, which are ordinary `where` predicates.
+  matched entity to satisfy the remaining keys, which are ordinary `where` predicates.
+  Both are judged on everything the item matched (`count`), never on the `limit`-cut
+  `entities` list, so the answer does not change with `limit` or with how much of the
+  request's entity total earlier items used.
   Prefer the object form for an identity claim: `expect: 1` against a `by:"match"` is a
   **tautology**, because that selector always resolves exactly one — it asserts cardinality
   and is silent about which entity you got. A miss returns `ok:false` with

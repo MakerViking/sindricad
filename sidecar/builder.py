@@ -47,7 +47,10 @@ import zipfile
 from collections import ChainMap
 from dataclasses import dataclass
 
-import font_guard  # noqa: F401  MUST precede build123d — see font_guard.py
+# Importing font_guard guards NOTHING by itself: font_guard.ensure() must run
+# before this module imports build123d. The worker's initializer does that, and
+# so must every `python -c` probe child that imports builder (test_font_guard).
+import font_guard  # noqa: F401
 
 from build123d import (
     Rectangle,
@@ -7089,7 +7092,10 @@ def _peek_triangle_count(path, fmt):
         if fmt == "stl":
             with open(path, "rb") as fh:
                 head = fh.read(84)
-            if head[:5].lower() == b"solid":
+            # Not the leading "solid" alone: SolidWorks writes BINARY files whose
+            # free-text header starts with it, and those counted 0 triangles and
+            # walked past the cap. _is_ascii_stl judges by the size identity.
+            if _is_ascii_stl(path):
                 with open(path, "rb") as fh:
                     return _count_stream(fh, b"facet normal", cap, MAX_IMPORT_SCAN_BYTES)
             import struct  # binary STL: uint32 triangle count at byte 80
@@ -13004,7 +13010,8 @@ def _handle_press_pull(f, ctx):
                     note["acknowledged"] = True
                 else:
                     note["reason"] = "the up to target is already level with the face"
-                ctx.diagnostics.append(note)
+                if ctx.diagnostics is not None:  # export / mass / interference build without one
+                    ctx.diagnostics.append(note)
                 continue
             if max(abs(lo), abs(hi)) < _PP_NO_MOVE:
                 raise ValueError(
@@ -14879,9 +14886,35 @@ def _handle_draft(f, ctx):
         if not faces:
             raise GeomError(f"no face found to draft on {BODY_SLOT}",
                             body_id=body["id"], subject=body.get("name"))
-        staged.append((body, _draft(body["shape"], faces, angle, axis)))
+        out = _draft(body["shape"], faces, angle, axis)
+        _refuse_broken_draft(body, out, angle)
+        staged.append((body, out))
     for body, shape in staged:
         body["shape"] = shape
+
+
+def _refuse_broken_draft(body, out, angle):
+    """The draft kernel can hand back a broken solid with no error: a face
+    beside a fillet drafted at 10 or 30 degrees came back BRepCheck-invalid,
+    and the feature went green on a body that prints wrong (audit 2026-12-11).
+    Refused like `_shell`'s broken walls, and only when the body going in was
+    sound: an already-broken body is a different problem. No volume bound: a
+    draft can legitimately add or remove a lot."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+
+    try:
+        broken = (not out.solids() or out.volume <= 0
+                  or not BRepCheck_Analyzer(out.wrapped).IsValid())
+    except Exception:
+        broken = True
+    if broken and BRepCheck_Analyzer(body["shape"].wrapped).IsValid():
+        raise GeomError(
+            f"Draft at {angle:g}° came back broken on {BODY_SLOT}: the geometry kernel "
+            "could not slope the face cleanly where it meets the faces around it, "
+            "often a fillet. Nothing was changed. Try a smaller angle, or draft "
+            "before rounding the edges.",
+            errors_mod.DRAFT_BROKEN, body_id=body["id"], subject=body.get("name"),
+            angle=float(angle))
 
 
 def _thicken_patches(patches, depth, op, part):
@@ -15484,7 +15517,9 @@ def _handle_move(f, ctx):
             # edit, because snapshots share body sub-objects by reference.
             import meshblob
 
-            loc = Pos(dx, dy, dz) * Rot(rx, ry, rz)
+            # `rot`, not a bare Rot: it turns about the move's pivot, as the
+            # solid below does. A bare Rot turned a scan about the world origin.
+            loc = Pos(dx, dy, dz) * rot
             t = loc.wrapped.Transformation()
             m = [[t.Value(r, c) for c in range(1, 5)] for r in range(1, 4)] + [[0, 0, 0, 1]]
             tgt["mesh"] = {**tgt["mesh"], "xf": meshblob.compose(tgt["mesh"]["xf"], m)}
@@ -16777,6 +16812,12 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
             _ref = getattr(ex, "feature_ref", None)
             if isinstance(_ref, str):
                 entry["feature_ref"] = _ref
+            # A value in degrees the sentence names (draftBroken). Ours; a
+            # non-finite float would not survive JSON, so it is left out.
+            _angle = getattr(ex, "angle", None)
+            if (isinstance(_angle, (int, float)) and not isinstance(_angle, bool)
+                    and math.isfinite(_angle)):
+                entry["angle"] = float(_angle)
             errors.append(entry)
         except Exception as ex:
             # Anything NOT a hand-authored ValueError is an unexpected internal
@@ -16954,8 +16995,7 @@ def _env_sig(_dir=None):
     up until the process is killed mid-test — and a half-restored builder.py
     silently shifts the checkpoint key for every user of that install."""
     global _ENV_SIG
-    if _dir is not None:
-        pass  # uncached: the caller wants THIS directory's answer, not the cached one
+    # `_dir` given: uncached, the caller wants THIS directory's answer
     if _ENV_SIG is None or _dir is not None:
         forced = os.environ.get("SINDRI_ENV_SIG")
         if forced and _dir is None:
@@ -16992,9 +17032,23 @@ def _env_sig(_dir=None):
             # offset_wedge.py builds Offset Face's wedge and shell_sandbox.py
             # runs the kernel's offsets: both decide what geometry an edit
             # leaves (a cached refusal outlived a fixed wedge, round 3).
+            #
+            # thread_standards.py and its table make every Thread's profile: a
+            # data-only fix to a thread record kept serving the old thread from
+            # warm checkpoints. The table is read through the path the module
+            # itself reads (next to it when packaged, the project root in a
+            # checkout). test_checkpoint holds that every local module builder
+            # imports is in here or exempt with a reason.
+            if _dir is None:
+                thread_table = thread_standards._PATH
+            else:
+                thread_table = os.path.join(here, "thread_standards.json")
+                if not os.path.exists(thread_table):
+                    thread_table = os.path.join(here, "..", "thread_standards.json")
             for name in ("builder.py", "geom_select.py", "tessellate.py",
                          "untrusted.py", "font_coverage.py", "import_gate.py",
-                         "selector_tuning.json", "offset_wedge.py", "shell_sandbox.py"):
+                         "selector_tuning.json", "offset_wedge.py", "shell_sandbox.py",
+                         "thread_standards.py", thread_table):
                 try:
                     with open(os.path.join(here, name), "rb") as fh:
                         h.update(fh.read())
@@ -27552,7 +27606,11 @@ def _probe_tapers(faces, depth, angle_deg):
     verdicts = {}
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-c", "import builder; builder._taper_probe_main()"],
+            # font_guard first, as the blend probe and the worker do: a bare
+            # `import builder` dies on one unreadable system font, and every
+            # face would then read as a taper that does not work.
+            [sys.executable, "-c",
+             "import font_guard; font_guard.ensure(); import builder; builder._taper_probe_main()"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, cwd=os.path.dirname(os.path.abspath(__file__)),
         )
@@ -27612,9 +27670,11 @@ def _probe_tapers(faces, depth, angle_deg):
 
 def _taper_probe_main():
     """Entry point of the taper probe subprocess:
-    `python -c "import builder; builder._taper_probe_main()"` with the recipe as
-    JSON on stdin. One JSON line per face; a face that takes the process down
-    simply never reports, and the parent reads that as unusable."""
+    `python -c "import font_guard; font_guard.ensure(); import builder;
+    builder._taper_probe_main()"` with the recipe as JSON on stdin. One JSON
+    line per face; a face that takes the process down simply never reports,
+    and the parent reads that as unusable."""
+    _die_with_worker()
     recipe = json.loads(sys.stdin.read())
     depth, angle = recipe["depth"], recipe["angle"]
     for i, b64 in enumerate(recipe["faces"]):
@@ -27654,8 +27714,9 @@ def _probe_glyphs(recipe):
 
 
 def _bevel_probe_main():
-    """Entry point of the probe subprocess: `python -c "import builder;
-    builder._bevel_probe_main()"` with the recipe as JSON on stdin.
+    """Entry point of the probe subprocess: `python -c "import font_guard;
+    font_guard.ensure(); import builder; builder._bevel_probe_main()"` with the
+    recipe as JSON on stdin.
 
     Prints a `try` line BEFORE each attempt and a `done` line after. That
     ordering is the whole mechanism: when the kernel takes the process down
@@ -27669,6 +27730,7 @@ def _bevel_probe_main():
     a wrapped line breaks any positional guess. Index needs no mapping and is
     exactly what the caller has in hand.
     """
+    _die_with_worker()
     recipe = json.load(sys.stdin)
     glyphs = _probe_glyphs(recipe)
     angle = _taper_angle(recipe["radius"], recipe["depth"])
@@ -27714,7 +27776,9 @@ def _probe_bevels(recipe):
     verdicts = {}
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", "import builder; builder._bevel_probe_main()"],
+            # font_guard first: see _probe_tapers
+            [sys.executable, "-c",
+             "import font_guard; font_guard.ensure(); import builder; builder._bevel_probe_main()"],
             input=json.dumps(recipe), capture_output=True, text=True,
             cwd=os.path.dirname(os.path.abspath(__file__)),
             timeout=_BEVEL_PROBE_TIMEOUT,
@@ -30927,13 +30991,16 @@ def query_geometry(document, items, prefix=False, strict=True):
                     results.append(rec)
                     continue
                 if cond:
-                    kept = query_entities(shape, kind, cond, hits[:take],
+                    # On EVERY hit, like `count`: judged on the `limit`-cut list,
+                    # the answer changed with `limit` and passed with nothing
+                    # judged once the reply budget was used up.
+                    kept = query_entities(shape, kind, cond, hits,
                                           owners=body.get("owners"),
                                           tick=progress_tick)
-                    if len(kept) != len(hits[:take]):
-                        bad = len(hits[:take]) - len(kept)
+                    if len(kept) != len(hits):
+                        bad = len(hits) - len(kept)
                         rec["error"] = (
-                            f"{bad} of {len(hits[:take])} {kind}s failed "
+                            f"{bad} of {len(hits)} {kind}s failed "
                             f"{json.dumps(cond, sort_keys=True)}")
                         rec["code"] = ERR.EXPECT_FAILED
                         results.append(rec)

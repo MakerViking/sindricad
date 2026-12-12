@@ -23,7 +23,7 @@ import type { FieldKind } from "./numFields";
 import { sketchHealthMessage } from "../sketch/sketchHealth";
 
 const SKETCH_HEALTH_MIN_GAP_MS = 150;
-import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, fieldRangeError, hasUpToTarget, paramValueOfDim, releaseFromGrid, restOnGrid, writeTarget } from "./numFields";
+import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, fieldRangeError, hasUpToTarget, paramValueOfDim, releaseFromGrid, restOnGrid, unitKind, writeTarget } from "./numFields";
 import { p2lSideFlipped, paramStep, paramSteps, refreshStep, refreshSteps } from "./projectionWalk";
 import { applyPointCarry, type PointCarry } from "./pointCarry";
 import { sketchLabel } from "./sketchLabel";
@@ -2275,7 +2275,10 @@ export class DocumentStore {
    *  to surface at the input, or null — the commit itself lands async via the
    *  cascade queue (validation is synchronous against the current document). */
   setParamExpr(name: string, expr: string, unit?: "mm" | "deg" | "count"): string | null {
-    const v = params.validateExpr(this.doc, name, expr);
+    // validated as the kind the parameter IS, so a count refuses "5 mm" here
+    // as it does over the agent's param.set
+    const kind = unitKind(unit ?? params.defsOf(this.doc)[name]?.unit);
+    const v = params.validateExpr(this.doc, name, expr, kind);
     if (!v.ok) return v.error;
     this.queueParamCommit((d) => params.commitParamExpr(d, name, expr, unit));
     return null;

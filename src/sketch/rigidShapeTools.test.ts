@@ -22,7 +22,7 @@
 // rendered against the fake DOM), the right-click menu. A real SketchMode needs
 // WebGL, so it is built off the prototype; what is stubbed is the viewport's
 // screen<->plane mapping and rendering, never the logic under test.
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as THREE from "three";
 import { FakeEl, installFakeDocument } from "../ui/fakeDom.testkit";
 
@@ -43,7 +43,7 @@ import { ConstraintTools } from "./constraintTools";
 import { DimInput } from "./dimInput";
 import { SketchPlane } from "./plane";
 import { candidatesFromEntities, type ResolvedEntity } from "./snap";
-import { fieldText } from "../ui/units";
+import { fieldText, setUnit } from "../ui/units";
 import { t } from "../i18n";
 
 // The box's inputs, and SketchMode's key handler, narrow with instanceof.
@@ -477,6 +477,43 @@ describe("a polygon's radius, sides and rotation stay editable after it is made"
     enter("angle");
     expect(s.entities[0]).toEqual({ ...POLY, angle: 30 });
     expect(s.pendingBindings.has("e:p:sides"), "an untouched formula is not rewritten").toBe(false);
+  });
+
+  describe("and a unit switch with the box open", () => {
+    afterEach(() => setUnit("mm"));
+    const caption = (dim: DimInput, name: string) =>
+      (dim as unknown as { fields: { def: { name: string }; wrap: FakeEl }[] }).fields.find((f) => f.def.name === name)!.wrap.textContent;
+
+    it("writes the radius as the same length in the new unit, under the new unit's label", () => {
+      const { s, dim, type, enter, input } = makeMode([clone(POLY)], "select");
+      doubleClick(s, SIDE.x, SIDE.y);
+      setUnit("in");
+      expect(caption(dim, "radius")).toBe(`${t("sketch.dimension.label.radius")} in`);
+      expect(input("radius").value, "the label says in beside the millimetre number").toBe(fieldText(10, "length"));
+      type("angle", "30");
+      enter("angle");
+      expect(s.entities[0], "an untouched radius must not move").toEqual({ ...POLY, angle: 30 });
+      expect(s.pendingBindings.size).toBe(0);
+    });
+
+    it("a radius typed before the switch commits exactly that radius", () => {
+      const { s, type, enter, input } = makeMode([clone(POLY)], "select");
+      doubleClick(s, SIDE.x, SIDE.y);
+      type("radius", "12");
+      setUnit("in");
+      expect(input("radius").value).toBe("0.4724");
+      enter("radius");
+      expect((s.entities[0] as { radius: number }).radius, "the parse of the rounded rewrite").toBe(12);
+    });
+
+    it("digits typed after the switch read in the new unit, even the ones the box first showed", () => {
+      const { s, type, enter } = makeMode([clone(POLY)], "select");
+      doubleClick(s, SIDE.x, SIDE.y);
+      setUnit("in");
+      type("radius", "10");
+      enter("radius");
+      expect((s.entities[0] as { radius: number }).radius).toBeCloseTo(254, 9);
+    });
   });
 
   it("Esc in the box puts everything back", () => {
