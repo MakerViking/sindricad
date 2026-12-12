@@ -873,3 +873,31 @@ describe("the review round's smaller findings", () => {
     expect(h.faces()).toEqual([]);
   });
 });
+
+// Audit 2026-12-11 (P4): the unit selector is live while the panel is open,
+// and the Offset kept its "mm" while its text was read in the new unit: a "10"
+// typed under mm cut 254 mm away after a switch to inches.
+describe("a unit switch with the Split panel open", () => {
+  it("relabels the offset and cuts where the panel said", async () => {
+    const { setUnit } = await import("../ui/units");
+    try {
+      const h = harness({ selectedBodies: ["body1"] });
+      h.start(undefined, "d1");
+      const panel = (h.tool as unknown as { panel: { root: FakeEl } }).panel.root;
+      const offRow = byClass(panel, "split-row").find((r) => r.children.some((c) => c.className === "tool-panel-hint"))!;
+      const offset = offRow.children.find((c) => c.tagName === "input")!;
+      const unit = offRow.children.find((c) => c.className === "tool-panel-hint")!;
+      offset.value = "10";
+      offset.dispatch("input");
+      setUnit("in");
+      expect(unit.textContent, "the Offset still says mm").toBe("in");
+      expect(offset.value).toBe("0.3937");
+      h.key("Enter", offset);
+      expect(h.added).toHaveLength(1);
+      expect(h.added[0], "10 typed under mm cut 10 inches away").toMatchObject({ offset: 10 });
+    } finally {
+      const { setUnit } = await import("../ui/units");
+      setUnit("mm");
+    }
+  });
+});

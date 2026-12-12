@@ -298,12 +298,12 @@ export class FaceOffsetTool {
 
   private commit() {
     if (this.phase !== "drag") return this.cancel();
-    const v = this.dim.getValue("distance");
-    if (v == null && this.dim.isUserDriven("distance")) {
+    const typed = this.dim.readTyped("distance");
+    if (typed.kind === "unreadable") {
       setPrompt(t("feature.badNumber"));
       return;
     }
-    if (v != null && this.dim.isUserDriven("distance")) this.value = v;
+    if (typed.kind === "value") this.value = typed.value;
     if (Math.abs(this.value) < 1e-3) {
       // keep the tool alive: silently cancelling reads as "nothing happened"
       setPrompt(t("feature.nothingToCommit"));

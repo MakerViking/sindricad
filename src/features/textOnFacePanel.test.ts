@@ -244,3 +244,41 @@ describe("TextOnFacePanel — an untouched length field keeps its exact value in
     }
   });
 });
+
+// Audit 2026-12-11 (P4): the panel said "this panel is not kept open across a
+// unit change", but the unit selector is live while it is open. The labels
+// kept the unit they opened with while the fields were read in the new one,
+// so a "10" typed under mm went in as 10 inches.
+describe("TextOnFacePanel: a unit switch with the panel open", () => {
+  /** the label element carrying `key` */
+  function labelOf(root: FakeEl, key: string): FakeEl {
+    let hit: FakeEl | null = null;
+    const walk = (el: FakeEl) => {
+      for (const c of el.children) {
+        if (!hit && c.dataset.i18n === key) hit = c;
+        walk(c);
+      }
+    };
+    walk(root);
+    if (!hit) throw new Error(`no label ${key}`);
+    return hit;
+  }
+
+  it("relabels the lengths and commits the lengths that were on screen", () => {
+    try {
+      const p = openPanel();
+      const root = (globalThis.document as unknown as { body: FakeEl }).body.children.at(-1)!;
+      typeIn(p.across, "10");
+      setUnit("in");
+      expect(labelOf(root, "feature.text.size").textContent, "the size label still says mm").toBe(`${t("feature.text.size")} in`);
+      expect(labelOf(root, "feature.text.across").textContent).toBe(`${t("feature.text.across")} in`);
+      expect(p.height.value).toBe("0.2362");
+      expect(p.across.value).toBe("0.3937");
+      p.add();
+      expect(p.committed()?.height, "the seeded 6 mm drifted through the rewrite").toBe(6);
+      expect(p.committed()?.u, "10 typed under mm went in as 10 inches").toBe(10);
+    } finally {
+      setUnit("mm");
+    }
+  });
+});

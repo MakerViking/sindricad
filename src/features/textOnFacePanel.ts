@@ -11,7 +11,7 @@ import { t, setText, setTitle } from "../i18n";
 import { isImeComposing } from "../ui/focus";
 import { setPrompt } from "../ui/prompt";
 import {
-  badNumberField, dimValueOk, fieldParams, fieldText, fmtNumber, getUnit, numericInput, parseFieldExpr,
+  badNumberField, dimValueOk, fieldParams, fieldText, fmtNumber, getUnit, numericInput, onUnitChange, parseFieldExpr,
   typedNumber, type FieldKind,
 } from "../ui/units";
 
@@ -93,6 +93,8 @@ export class TextOnFacePanel {
   private onCancel: (() => void) | null = null;
   private onRepick: (() => void) | null = null;
   private setUV: ((u: number, v: number) => void) | null = null;
+  /** Undoes the unit-change subscription taken while the panel is shown. */
+  private unitOff: (() => void) | null = null;
 
   /** Push a placement in from the viewport (a drag), so the numeric fields and
    *  the model never disagree about where the text is. Deliberately does NOT
@@ -173,9 +175,9 @@ export class TextOnFacePanel {
       root.appendChild(d);
       return d;
     };
-    // Live document unit, baked into a length label's text once at open — this
-    // panel is not kept open across a unit change, same as the rest of its DOM.
-    const unit = getUnit();
+    // The length labels, so a unit change with the panel open can say the new
+    // unit (see the onUnitChange below).
+    const lengthLabels: { el: HTMLElement; key: string }[] = [];
     const label = (key: string, kind?: FieldKind) => {
       const l = document.createElement("label");
       setText(l, key);
@@ -183,7 +185,10 @@ export class TextOnFacePanel {
       // used to say "mm" baked into the English string, regardless of the
       // document unit). Angle stays whatever its own key already says
       // ("Angle °") — angles never convert.
-      if (kind === "length") l.textContent = `${l.textContent} ${unit}`;
+      if (kind === "length") {
+        l.textContent = `${l.textContent} ${getUnit()}`;
+        lengthLabels.push({ el: l, key });
+      }
       // nowrap: a two-word label ("Across mm") otherwise wraps to two lines and
       // shoves the rest of its row sideways.
       Object.assign(l.style, {
@@ -402,7 +407,8 @@ export class TextOnFacePanel {
         colorSlot: slot,
       };
       if (font.value) v.font = font.value;
-      const box = parseFieldExpr(boxWidth.value, "length", fieldParams());
+      const shownBox = shownLen.get(boxWidth);
+      const box = shownBox && boxWidth.value === shownBox.text ? shownBox.value : parseFieldExpr(boxWidth.value, "length", fieldParams());
       if (box !== null && box > 0) v.boxWidth = box;
       return v;
     };
@@ -423,6 +429,34 @@ export class TextOnFacePanel {
     };
 
     const emit = () => this.onChange?.(this.read!());
+
+    // The unit changed with the panel up. The labels kept the unit they opened
+    // with while the fields were read in the new one, so a "10" typed under mm
+    // went in as 10 inches. A unit switch changes how a length is WRITTEN,
+    // never which length it is: every length label says the new unit, and a
+    // field whose text would read differently in it (a number, bare
+    // arithmetic; not a parameter name) is rewritten as the same length in the
+    // new unit, typed or not, reading back exactly (shownLen). Unreadable text
+    // stays as it is.
+    const lengthFields = [height, depth, boxWidth, bevel, offU, offV];
+    const typedLenRead = new Map<HTMLInputElement, { value: number; text: string }>();
+    for (const el of lengthFields) {
+      el.addEventListener("input", () => {
+        const v = parseFieldExpr(el.value, "length", fieldParams());
+        if (v === null) typedLenRead.delete(el);
+        else typedLenRead.set(el, { value: v, text: el.value });
+      });
+    }
+    this.unitOff = onUnitChange(() => {
+      for (const { el, key } of lengthLabels) el.textContent = `${t(key)} ${getUnit()}`;
+      for (const el of lengthFields) {
+        const was = [shownLen.get(el), typedLenRead.get(el)].find((x) => x && x.text === el.value);
+        if (!was || parseFieldExpr(el.value, "length", fieldParams()) === was.value) continue;
+        el.value = fieldText(was.value, "length");
+        shownLen.set(el, { value: was.value, text: el.value });
+        typedLenRead.delete(el);
+      }
+    });
     // The chips fire before `read` exists during construction, so defer through
     // the same emit the inputs use rather than calling onChange directly.
     emitLater = () => emit();
@@ -490,6 +524,8 @@ export class TextOnFacePanel {
   }
 
   hide() {
+    this.unitOff?.();
+    this.unitOff = null;
     this.root?.remove();
     this.root = null;
     this.read = null;

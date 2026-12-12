@@ -268,6 +268,32 @@ describe("accepting a measured dimension in inches", () => {
     m.enter();
     expect(m.constraints()[0]).toEqual(expect.objectContaining({ type: "distance", line: "L1", value: 50 }));
   });
+
+  it("a length typed before a unit switch commits exactly that length, not the parse of its rewrite", () => {
+    // The switch rewrites the typed 25 as "0.9843" in inches, keeping 25 mm
+    // behind it. Read back as text, that came out 25.00122 mm.
+    const m = makeMode(true);
+    m.down(v(-30, -17.5));
+    const f = boxField();
+    f.value = "25";
+    f.dispatch("input");
+    setUnit("in");
+    const box = m.state.dim as InstanceType<typeof DimInput>;
+    expect(box.getRaw("length")).toBe("0.9843");
+    m.enter();
+    expect(m.constraints()[0]).toEqual(expect.objectContaining({ type: "distance", line: "L1", value: 25 }));
+  });
+
+  it("a length typed after the switch reads in the new unit", () => {
+    const m = makeMode(true);
+    m.down(v(-30, -17.5));
+    setUnit("in");
+    const f = boxField();
+    f.value = "1";
+    f.dispatch("input");
+    m.enter();
+    expect(m.constraints()[0]).toEqual(expect.objectContaining({ type: "distance", line: "L1", value: 25.4 }));
+  });
 });
 
 describe("click a line, then press D (the selection seeds the tool)", () => {

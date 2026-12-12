@@ -1365,7 +1365,7 @@
     },
     "lockedDuringTool": "Finish or cancel the current tool (Esc) to change these values.",
     "noFields": "No editable values on this feature.",
-    "parametersTitle": "Parameters ({unit})",
+    "parametersTitle": "Parameters",
     "ref": {
       "edge": "Edge",
       "sketchLine": "Sketch line",

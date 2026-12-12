@@ -27,7 +27,7 @@
 
 import { icon, type IconName } from "./icons";
 import { t } from "../i18n";
-import { fieldParams, fieldText, getUnit, numericInput, parseFieldExpr, type FieldKind } from "./units";
+import { fieldParams, fieldText, getUnit, numericInput, onUnitChange, parseFieldExpr, type FieldKind } from "./units";
 
 export type PanelRow =
   | { kind: "number"; id: string; label: string; field?: FieldKind; title?: string }
@@ -67,6 +67,12 @@ interface NumberEls {
   row: HTMLElement;
   input: HTMLInputElement;
   field: FieldKind;
+  /** the unit beside the field ("mm", "°", or nothing for a count) */
+  unit: HTMLSpanElement;
+  /** The exact value (mm for a length) behind the field's text: what the
+   *  user's text read as when typed, or what setNumber was given. Null while
+   *  the text cannot be read, or for a formula written verbatim. */
+  shown: { text: string; value: number } | null;
 }
 interface ChoiceEls {
   kind: "choice";
@@ -114,6 +120,8 @@ export class ToolPanel {
   private unreadable = new Set<string>();
   private warnEl: HTMLDivElement | null = null;
   private cancelBtn: HTMLButtonElement | null = null;
+  /** Undoes the unit-change subscription taken while the panel is shown. */
+  private unitOff: (() => void) | null = null;
 
   /** `className` is added beside `tool-panel`, for a tool's own styling hook.
    *  `panelId`, when given, is written as data-panel: a stable handle for
@@ -188,6 +196,27 @@ export class ToolPanel {
     this.root.appendChild(btns);
     this.focusable.add(ok).add(no);
     this.cancelBtn = no;
+    this.unitOff = onUnitChange(() => this.unitChanged());
+  }
+
+  /** The display unit changed while the panel is up. Its length rows kept
+   *  saying the old unit while their text was read in the new one, so "10"
+   *  typed under "mm" committed 254 mm after a switch to inches. A unit switch
+   *  changes how a length is WRITTEN, never which length it is: each length
+   *  row now says the new unit, and text that would read differently in it (a
+   *  number, bare arithmetic; not a parameter name) is rewritten as the same
+   *  length in the new unit, typed or not. The tool is not told: its value has
+   *  not changed. Text that cannot be read stays as it is, red. */
+  private unitChanged() {
+    for (const r of this.rows.values()) {
+      if (r.kind !== "number" || r.field !== "length") continue;
+      r.unit.textContent = getUnit();
+      const s = r.shown;
+      if (!s || r.input.value !== s.text) continue;
+      if (parseFieldExpr(s.text, "length", fieldParams()) === s.value) continue; // reads the same in any unit
+      r.input.value = fieldText(s.value, "length");
+      r.shown = { text: r.input.value, value: s.value };
+    }
   }
 
   private numberRow(def: Extract<PanelRow, { kind: "number" }>, h: ToolPanelHandlers): NumberEls {
@@ -204,9 +233,11 @@ export class ToolPanel {
     unit.className = "tool-panel-hint";
     // unit abbreviations are not translated (docs/I18N.md)
     unit.textContent = field === "length" ? getUnit() : field === "angle" ? "°" : "";
+    const els: NumberEls = { kind: "number", row, input, field, unit, shown: null };
     const emit = () => {
       const raw = input.value.trim();
       const v = raw === "" ? null : parseFieldExpr(raw, field, fieldParams());
+      els.shown = v === null ? null : { text: input.value, value: v };
       const bad = raw !== "" && v === null;
       input.classList.toggle("invalid", bad);
       if (bad) this.unreadable.add(def.id);
@@ -219,7 +250,7 @@ export class ToolPanel {
     row.appendChild(unit);
     this.root.appendChild(row);
     this.focusable.add(input);
-    return { kind: "number", row, input, field };
+    return els;
   }
 
   private choiceRow(def: Extract<PanelRow, { kind: "choice" }>, h: ToolPanelHandlers): ChoiceEls {
@@ -394,10 +425,15 @@ export class ToolPanel {
     if (r?.kind !== "number") return;
     if (typeof value === "string") {
       r.input.value = value;
+      r.shown = null;
     } else {
       const raw = r.input.value.trim();
-      if (raw !== "" && parseFieldExpr(raw, r.field, fieldParams()) === value) return;
+      if (raw !== "" && parseFieldExpr(raw, r.field, fieldParams()) === value) {
+        r.shown = { text: r.input.value, value };
+        return;
+      }
       r.input.value = fieldText(value, r.field);
+      r.shown = { text: r.input.value, value };
     }
     r.input.classList.remove("invalid");
     this.unreadable.delete(id);
@@ -504,6 +540,8 @@ export class ToolPanel {
 
   hide() {
     if (!this.active) return;
+    this.unitOff?.();
+    this.unitOff = null;
     this.active = false;
     this.root.style.display = "none";
     this.root.innerHTML = "";

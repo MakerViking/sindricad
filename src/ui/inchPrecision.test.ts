@@ -196,7 +196,7 @@ describe("the inspector", () => {
       onDocChange: () => () => {},
       boundExpr: () => null,
       isParamBound: () => false,
-      setParam: (name: string, v: number) => writes.push(`param ${name}=${v}`),
+      setParamExpr: (name: string, expr: string) => (writes.push(`param ${name}=${expr}`), null),
       setTargetValue: (t: { field: string }, v: number) => writes.push(`value ${t.field}=${v}`),
       setTargetExpr: () => null,
     };
