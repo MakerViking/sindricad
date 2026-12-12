@@ -168,12 +168,71 @@ def test_build123d_actually_imported():
     check("glob.glob was restored afterwards", glob_module.glob.__name__ == "glob")
 
 
+def _child_commands():
+    """Every `python -c` program the sidecar spawns, as (file, code) pairs:
+    the string right after a `"-c",` in each module."""
+    import re
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = []
+    for name in sorted(os.listdir(here)):
+        if not name.endswith(".py") or name.startswith("test_"):
+            continue
+        src = open(os.path.join(here, name), encoding="utf-8").read()
+        for m in re.finditer(r'"-c",\s*\n?\s*"([^"]+)"', src):
+            out.append((name, m.group(1)))
+    return out
+
+
+def test_every_probe_child_guards_its_fonts():
+    """A probe child is a fresh interpreter: it does not inherit the worker's
+    guard, so one that imports builder (and with it build123d) before
+    font_guard.ensure() dies on the same unreadable Windows font the guard
+    exists for. The taper and text-bevel probes did, and their failure read as
+    "sloped walls don't work on 13 of 13 letters" (audit 2026-12-11)."""
+    print("test_every_probe_child_guards_its_fonts")
+    cmds = _child_commands()
+    check(f"found the probe children ({len(cmds)})", len(cmds) >= 5)
+    for name, code in cmds:
+        imports_b123d = "import builder" in code or "build123d" in code
+        if not imports_b123d:
+            continue  # shell_sandbox: deliberately never imports build123d
+        g = code.find("font_guard.ensure()")
+        b = min(i for i in (code.find("import builder"), code.find("build123d")) if i >= 0)
+        check(f"{name}: {code!r} runs font_guard.ensure() before build123d", 0 <= g < b)
+
+
+def test_every_probe_child_dies_with_its_worker():
+    """A child of a worker that was killed (Cancel, the stall watchdog) while
+    the child sits in a hung kernel call was left running. Every builder probe
+    entry point asks to die with its worker first thing."""
+    print("test_every_probe_child_dies_with_its_worker")
+    import ast
+    import re
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    src = open(os.path.join(here, "builder.py"), encoding="utf-8").read()
+    entries = set(re.findall(r'"-c",\s*\n?\s*"[^"]*builder\.(\w+)\(\)"', src))
+    check(f"found the builder probe entry points ({sorted(entries)})", len(entries) >= 3)
+    tree = ast.parse(src)
+    fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    for name in sorted(entries):
+        body = [st for st in fns[name].body
+                if not (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant))]
+        first = body[0] if body else None
+        ok = (isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)
+              and getattr(first.value.func, "id", None) == "_die_with_worker")
+        check(f"{name} calls _die_with_worker() first", ok)
+
+
 def main():
     test_is_loadable()
     test_only_font_globs_are_touched()
     test_the_field_crash_and_its_fix()
     test_a_real_font_survives_the_guard()
     test_build123d_actually_imported()
+    test_every_probe_child_guards_its_fonts()
+    test_every_probe_child_dies_with_its_worker()
 
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:

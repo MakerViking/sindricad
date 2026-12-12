@@ -189,6 +189,27 @@ def test_extrude_level_up_to_stays_red_even_when_flagged():
     print(PASS, "extrude up-to level with its sketch stays red and makes no body")
 
 
+def test_level_up_to_without_diagnostics_still_builds():
+    # Export, mass properties and interference rebuild WITHOUT a diagnostics
+    # list. The level note used to append to None: AttributeError, the whole
+    # Press/Pull missing from the exported file while the viewport showed it
+    # green, and the cached error then lit red on the next interactive build.
+    import builder
+    fp = _fp_of_bottom_of_body2(10)
+    up = {"kind": "face", "by": "match", "fp": fp, "body": "body2"}
+    doc = {"parameters": {}, "features": [BOX1, BOX2, _mv(10), _pp(up, upToLevelOk=True)]}
+    _p, err, bodies = rebuild(doc)  # diagnostics=None
+    assert not err, err
+    assert abs(_body(bodies, "body1").volume - 4000) < 1e-3
+    builder._CACHE = {"feature_sigs": [], "snaps": [], "global_sig": None}
+    _p, err, _b = builder.rebuild_cached(doc)  # an export: no diagnostics
+    assert not err, err
+    _p, err, after = builder.rebuild_cached(doc, diagnostics=[])  # the next interactive build
+    assert not err, err  # the export's failure is not replayed as a red feature
+    assert abs(_body(after, "body1").volume - 4000) < 1e-3
+    print(PASS, "a level up-to builds without a diagnostics list, and the next build is not red")
+
+
 def main():
     test_match_up_to_without_body_still_binds_on_another_body()
     test_match_up_to_resolves_on_the_body_it_names()
@@ -197,6 +218,7 @@ def main():
     test_level_up_to_is_red_at_creation_and_amber_on_rebuild()
     test_level_up_to_says_so_once_then_the_stamped_rebuilds_are_silent()
     test_extrude_level_up_to_stays_red_even_when_flagged()
+    test_level_up_to_without_diagnostics_still_builds()
     print("ALL PASS")
 
 

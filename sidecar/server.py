@@ -2139,8 +2139,10 @@ def _ok(req_id, result):
 # `subject` is untrusted document text; `body_id` is ours. See untrusted.py for
 # why they are separate fields instead of words in `message`.
 # `count`/`parts`: the numbers a coded sentence counts (errors.GeomError), which
-# the app's translation needs as much as it needs `code`.
-_ERR_FIELDS = ("message", "feature_id", "code", "body_id", "subject", "count", "parts", "feature_ref")
+# the app's translation needs as much as it needs `code`. `angle`: degrees a
+# coded sentence names (draftBroken), its translation's `{angle}`.
+_ERR_FIELDS = ("message", "feature_id", "code", "body_id", "subject", "count", "parts", "feature_ref",
+               "angle")
 
 
 def _err_entry(e):
