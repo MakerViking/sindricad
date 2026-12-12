@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -83,50 +83,126 @@ fn registry_path(app: &AppHandle) -> PResult<PathBuf> {
     Ok(dir.join("printers.json"))
 }
 
-/// The user's two machines, seeded on first run (the file is then user-owned and
-/// editable through the commands). The Qidi's Moonraker sits on :10088.
-fn seed_registry() -> Vec<PrinterConfig> {
-    vec![
-        PrinterConfig {
-            id: "u1".into(),
-            name: "Snapmaker U1".into(),
-            host: "192.168.0.46".into(),
-            port: 7125,
-            kind: PrinterKind::MoonrakerU1,
-            webcam_port: 80,
-        },
-        PrinterConfig {
-            id: "qidi-xplus4".into(),
-            name: "Qidi X-Plus 4".into(),
-            host: "192.168.0.76".into(),
-            port: 10088,
-            kind: PrinterKind::Moonraker,
-            webcam_port: 80,
-        },
+/// A fresh install has NO printers. The registry used to be seeded with the
+/// developer's own two machines (LAN addresses included), so every install
+/// showed a red "printer offline" dot, polled that address in the background,
+/// and aimed Send to Printer at it. A missing printers.json now becomes an
+/// empty list; an existing file is read as it is and never rewritten here,
+/// except that an untouched copy of that old seed is retired once (see
+/// `retire_dev_seed_at`).
+fn read_registry(app: &AppHandle) -> PResult<Vec<PrinterConfig>> {
+    let path = registry_path(app)?;
+    // Once per run, before the first read: nothing may poll the seed's
+    // addresses even for a moment, and a failed retire must not log on every poll.
+    static RETIRE_DEV_SEED: std::sync::Once = std::sync::Once::new();
+    RETIRE_DEV_SEED.call_once(|| {
+        retire_dev_seed_at(&path, |from, to| std::fs::rename(from, to));
+    });
+    read_registry_at(&path)
+}
+
+// --- retiring the old developer seed ------------------------------------------
+
+/// The exact files earlier versions wrote on first run: the developer's two
+/// machines, before and after `webcam_port` existed. Compared as parsed JSON,
+/// so whitespace and key order do not matter, but any changed value, extra
+/// key, or extra/missing printer does.
+fn dev_seed_variants() -> [serde_json::Value; 2] {
+    use serde_json::json;
+    [
+        json!([
+            {"id": "u1", "name": "Snapmaker U1", "host": "192.168.0.46", "port": 7125, "kind": "MoonrakerU1"},
+            {"id": "qidi-xplus4", "name": "Qidi X-Plus 4", "host": "192.168.0.76", "port": 10088, "kind": "Moonraker"},
+        ]),
+        json!([
+            {"id": "u1", "name": "Snapmaker U1", "host": "192.168.0.46", "port": 7125, "kind": "MoonrakerU1", "webcam_port": 80},
+            {"id": "qidi-xplus4", "name": "Qidi X-Plus 4", "host": "192.168.0.76", "port": 10088, "kind": "Moonraker", "webcam_port": 80},
+        ]),
     ]
 }
 
-fn read_registry(app: &AppHandle) -> PResult<Vec<PrinterConfig>> {
-    let path = registry_path(app)?;
-    match std::fs::read_to_string(&path) {
+fn is_dev_seed(text: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(v) => dev_seed_variants().contains(&v),
+        Err(_) => false,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum SeedRetire {
+    /// no printers.json, or it is not the untouched seed: left alone
+    NotSeed,
+    /// the marker or a printers.json.bak exists: retired before, or restored
+    AlreadyDone,
+    /// printers.json moved to printers.json.bak
+    Retired,
+    /// the move failed; printers.json is untouched and still read as it is
+    Failed(String),
+}
+
+/// One-time cleanup for installs that got the developer's printers seeded.
+/// If printers.json is exactly that seed, it is renamed to printers.json.bak
+/// (the next read then starts with no printers) and a marker file is written.
+/// Skipped for good once the marker OR printers.json.bak exists, so copying
+/// the backup back over printers.json is never undone, even if the .bak is
+/// deleted later. Never fails the caller: problems are logged.
+fn retire_dev_seed_at(
+    path: &Path,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> SeedRetire {
+    let bak = path.with_extension("json.bak");
+    let marker = path.with_extension("json.seed-retired");
+    if marker.exists() || bak.exists() {
+        return SeedRetire::AlreadyDone;
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return SeedRetire::NotSeed,
+    };
+    if !is_dev_seed(&text) {
+        return SeedRetire::NotSeed;
+    }
+    if let Err(e) = rename(path, &bak) {
+        eprintln!(
+            "[printer] could not move the old example printers.json to {}: {e}; keeping it",
+            bak.display()
+        );
+        return SeedRetire::Failed(e.to_string());
+    }
+    eprintln!(
+        "[printer] moved the old example printers to {}; starting with no printers",
+        bak.display()
+    );
+    // The .bak already blocks a second run; the marker also covers a .bak
+    // that is deleted after a restore. A failed marker write is only logged.
+    if let Err(e) = std::fs::write(&marker, "printers.json held the old developer seed and was moved to printers.json.bak\n") {
+        eprintln!("[printer] could not write {}: {e}", marker.display());
+    }
+    SeedRetire::Retired
+}
+
+fn read_registry_at(path: &Path) -> PResult<Vec<PrinterConfig>> {
+    match std::fs::read_to_string(path) {
         Ok(s) => serde_json::from_str(&s)
             .map_err(|e| PrinterError::new(ErrCode::Config, format!("printers.json: {e}"))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let seed = seed_registry();
-            write_registry(app, &seed)?;
-            Ok(seed)
+            write_registry_at(path, &[])?;
+            Ok(Vec::new())
         }
         Err(e) => Err(PrinterError::new(ErrCode::Config, e.to_string())),
     }
 }
 
 fn write_registry(app: &AppHandle, list: &[PrinterConfig]) -> PResult<()> {
-    let path = registry_path(app)?;
+    write_registry_at(&registry_path(app)?, list)
+}
+
+fn write_registry_at(path: &Path, list: &[PrinterConfig]) -> PResult<()> {
     let tmp = path.with_extension("json.tmp");
     let json = serde_json::to_string_pretty(list)
         .map_err(|e| PrinterError::new(ErrCode::Config, e.to_string()))?;
     std::fs::write(&tmp, json).map_err(|e| PrinterError::new(ErrCode::Config, e.to_string()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| PrinterError::new(ErrCode::Config, e.to_string()))
+    std::fs::rename(&tmp, path).map_err(|e| PrinterError::new(ErrCode::Config, e.to_string()))
 }
 
 /// A host must be a bare IP/hostname — never a URL. Rejecting scheme/slash/@/space
@@ -709,5 +785,229 @@ mod tests {
         let old = r#"{"id":"u1","name":"U1","host":"192.168.0.46","port":7125,"kind":"MoonrakerU1"}"#;
         let cfg: PrinterConfig = serde_json::from_str(old).unwrap();
         assert_eq!(cfg.webcam_port, 80);
+    }
+
+    /// A scratch directory under the OS temp dir, never the real app-data dir.
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sindri-printers-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_registry_reads_empty_and_writes_an_empty_list() {
+        // A fresh install must not inherit anybody's printers: no entries,
+        // no LAN address, and the file it leaves behind holds an empty list.
+        let dir = scratch_dir("missing");
+        let path = dir.join("printers.json");
+        assert!(!path.exists());
+        let list = read_registry_at(&path).unwrap();
+        assert!(list.is_empty(), "fresh registry should be empty, got {list:?}");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<PrinterConfig>>(&on_disk).unwrap().len(), 0);
+        assert!(!on_disk.contains("192.168."), "no LAN address may be written: {on_disk}");
+        // a second read sees the same empty list, not a late seed
+        assert!(read_registry_at(&path).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn existing_registry_is_read_and_left_byte_for_byte() {
+        // A machine that already has printers.json keeps it exactly as it is.
+        let dir = scratch_dir("existing");
+        let path = dir.join("printers.json");
+        let original = r#"[{"id":"u1","name":"Snapmaker U1","host":"192.168.0.46","port":7125,"kind":"MoonrakerU1"}]"#;
+        std::fs::write(&path, original).unwrap();
+        let list = read_registry_at(&path).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "u1");
+        assert_eq!(list[0].host, "192.168.0.46");
+        assert_eq!(list[0].kind, PrinterKind::MoonrakerU1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    // --- retiring the old developer seed ---
+
+    /// The seed exactly as the last seeding version wrote it (to_string_pretty).
+    const SEED_PRETTY: &str = r#"[
+  {
+    "id": "u1",
+    "name": "Snapmaker U1",
+    "host": "192.168.0.46",
+    "port": 7125,
+    "kind": "MoonrakerU1",
+    "webcam_port": 80
+  },
+  {
+    "id": "qidi-xplus4",
+    "name": "Qidi X-Plus 4",
+    "host": "192.168.0.76",
+    "port": 10088,
+    "kind": "Moonraker",
+    "webcam_port": 80
+  }
+]"#;
+
+    /// What one app start does: the one-time retire, then the read.
+    fn start_at(path: &Path) -> (SeedRetire, Vec<PrinterConfig>) {
+        let outcome = retire_dev_seed_at(path, |from, to| std::fs::rename(from, to));
+        (outcome, read_registry_at(path).unwrap())
+    }
+
+    #[test]
+    fn first_start_retires_the_seed_and_starts_empty() {
+        let dir = scratch_dir("seed-first");
+        let path = dir.join("printers.json");
+        std::fs::write(&path, SEED_PRETTY).unwrap();
+        let (outcome, list) = start_at(&path);
+        assert_eq!(outcome, SeedRetire::Retired);
+        assert!(list.is_empty(), "the seed must be gone, got {list:?}");
+        // the backup is the original file, byte for byte
+        assert_eq!(std::fs::read_to_string(dir.join("printers.json.bak")).unwrap(), SEED_PRETTY);
+        assert!(dir.join("printers.json.seed-retired").exists());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("192.168."));
+        // a later start changes nothing
+        let (outcome, list) = start_at(&path);
+        assert_eq!(outcome, SeedRetire::AlreadyDone);
+        assert!(list.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn seed_match_ignores_whitespace_key_order_and_the_pre_webcam_shape() {
+        // compact, keys shuffled, and the older seed that had no webcam_port
+        let compact = r#"[{"kind":"MoonrakerU1","webcam_port":80,"port":7125,"host":"192.168.0.46","name":"Snapmaker U1","id":"u1"},{"webcam_port":80,"id":"qidi-xplus4","kind":"Moonraker","host":"192.168.0.76","port":10088,"name":"Qidi X-Plus 4"}]"#;
+        let pre_webcam = r#"[ {"id":"u1","name":"Snapmaker U1","host":"192.168.0.46","port":7125,"kind":"MoonrakerU1"},
+            {"id":"qidi-xplus4","name":"Qidi X-Plus 4","host":"192.168.0.76","port":10088,"kind":"Moonraker"} ]"#;
+        assert!(is_dev_seed(SEED_PRETTY));
+        assert!(is_dev_seed(compact));
+        assert!(is_dev_seed(pre_webcam));
+        for (tag, text) in [("compact", compact), ("prewebcam", pre_webcam)] {
+            let dir = scratch_dir(tag);
+            let path = dir.join("printers.json");
+            std::fs::write(&path, text).unwrap();
+            let (outcome, list) = start_at(&path);
+            assert_eq!(outcome, SeedRetire::Retired, "{tag}");
+            assert!(list.is_empty(), "{tag}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn restored_seed_survives_every_later_start() {
+        // Retire, then the user copies the backup back and keeps the .bak.
+        let dir = scratch_dir("seed-restore");
+        let path = dir.join("printers.json");
+        let bak = dir.join("printers.json.bak");
+        std::fs::write(&path, SEED_PRETTY).unwrap();
+        assert_eq!(start_at(&path).0, SeedRetire::Retired);
+        std::fs::copy(&bak, &path).unwrap();
+        for _ in 0..3 {
+            let (outcome, list) = start_at(&path);
+            assert_eq!(outcome, SeedRetire::AlreadyDone);
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0].host, "192.168.0.46");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SEED_PRETTY);
+        // still kept after the .bak is deleted: the marker remembers
+        std::fs::remove_file(&bak).unwrap();
+        let (outcome, list) = start_at(&path);
+        assert_eq!(outcome, SeedRetire::AlreadyDone);
+        assert_eq!(list.len(), 2);
+        // and with only the .bak (marker lost), it is kept too
+        std::fs::copy(&path, &bak).unwrap();
+        std::fs::remove_file(dir.join("printers.json.seed-retired")).unwrap();
+        let (outcome, list) = start_at(&path);
+        assert_eq!(outcome, SeedRetire::AlreadyDone);
+        assert_eq!(list.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_user_changed_registry_is_never_touched() {
+        let other_host = SEED_PRETTY.replace("192.168.0.46", "192.168.0.47");
+        let renamed = SEED_PRETTY.replace("\"Snapmaker U1\"", "\"My U1\"");
+        let other_port = SEED_PRETTY.replace("10088", "7125");
+        let mut v: serde_json::Value = serde_json::from_str(SEED_PRETTY).unwrap();
+        v.as_array_mut().unwrap().push(serde_json::json!({
+            "id": "voron", "name": "Voron", "host": "10.0.0.5", "port": 7125, "kind": "Moonraker", "webcam_port": 80
+        }));
+        let extra = serde_json::to_string_pretty(&v).unwrap();
+        let only_u1 = r#"[{"id":"u1","name":"Snapmaker U1","host":"192.168.0.46","port":7125,"kind":"MoonrakerU1","webcam_port":80}]"#;
+        let cases = [
+            ("host", other_host.as_str()),
+            ("name", renamed.as_str()),
+            ("port", other_port.as_str()),
+            ("extra", extra.as_str()),
+            ("removed", only_u1),
+            ("empty", "[]"),
+            ("garbage", "{not json"),
+        ];
+        for (tag, text) in cases {
+            assert!(!is_dev_seed(text), "{tag} must not count as the seed");
+            let dir = scratch_dir(&format!("user-{tag}"));
+            let path = dir.join("printers.json");
+            std::fs::write(&path, text).unwrap();
+            let outcome = retire_dev_seed_at(&path, |_, _| panic!("{tag}: must not rename"));
+            assert_eq!(outcome, SeedRetire::NotSeed, "{tag}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{tag}");
+            assert!(!dir.join("printers.json.bak").exists(), "{tag}");
+            assert!(!dir.join("printers.json.seed-retired").exists(), "{tag}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_registry_still_starts_empty_with_the_retire_step() {
+        let dir = scratch_dir("seed-missing");
+        let path = dir.join("printers.json");
+        let (outcome, list) = start_at(&path);
+        assert_eq!(outcome, SeedRetire::NotSeed);
+        assert!(list.is_empty());
+        assert!(!dir.join("printers.json.bak").exists());
+        assert!(!dir.join("printers.json.seed-retired").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_rename_keeps_the_original_readable_and_retries_next_start() {
+        let dir = scratch_dir("seed-fail");
+        let path = dir.join("printers.json");
+        std::fs::write(&path, SEED_PRETTY).unwrap();
+        let outcome = retire_dev_seed_at(&path, |_, _| {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only"))
+        });
+        assert!(matches!(outcome, SeedRetire::Failed(ref m) if m.contains("read-only")), "{outcome:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SEED_PRETTY);
+        assert_eq!(read_registry_at(&path).unwrap().len(), 2);
+        assert!(!dir.join("printers.json.bak").exists());
+        assert!(!dir.join("printers.json.seed-retired").exists());
+        // nothing was recorded as done, so the next start tries again
+        assert_eq!(start_at(&path).0, SeedRetire::Retired);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_data_dir_fails_the_real_rename_without_panicking() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("seed-ro");
+        let path = dir.join("printers.json");
+        std::fs::write(&path, SEED_PRETTY).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // root ignores directory permissions; then there is nothing to test here
+        let writable = std::fs::write(dir.join("probe"), "").is_ok();
+        if !writable {
+            let outcome = retire_dev_seed_at(&path, |from, to| std::fs::rename(from, to));
+            assert!(matches!(outcome, SeedRetire::Failed(_)), "{outcome:?}");
+            assert_eq!(read_registry_at(&path).unwrap().len(), 2);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), SEED_PRETTY);
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

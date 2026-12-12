@@ -1666,6 +1666,7 @@
       "connectionLost": "Lost connection to the printer.",
       "generic": "Printer error: {reason}",
       "launch": "Couldn't launch OrcaSlicer: {reason}",
+      "noPrinter": "No printer is set up yet.",
       "nozzleMismatch": "Nozzle mismatch — {reason}",
       "prepareExport": "Couldn't prepare export: {reason}",
       "presetRead": "Couldn't read your OrcaSlicer printer preset ({reason}) — Orca will not preselect the U1.",
