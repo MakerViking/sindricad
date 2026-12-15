@@ -70,7 +70,21 @@ function fromGroups(groups: Group[], context: "model" | "sketch"): Command[] {
   return out;
 }
 
+/** Sketch commands with no ribbon button, only a key: searchable here, and
+ *  named in "Repeat <command>". The key hint is read live, so a rebound key is
+ *  the one shown. */
+function keyOnlySketch(): Command[] {
+  const one = (id: string, label: string): Command => {
+    const hint = keyHint(id);
+    return { id, label, group: t("ribbon.context.sketch"), context: "sketch", ...(hint !== undefined ? { key: hint } : {}) };
+  };
+  return [
+    one("origin-dim-h", t("shortcut.s.originDimH")),
+    one("origin-dim-v", t("shortcut.s.originDimV")),
+  ];
+}
+
 /** Every command (model + sketch + global), for the palette to search. */
 export function allCommands(): Command[] {
-  return [...fromGroups(MODEL, "model"), ...fromGroups(SKETCH, "sketch"), ...GLOBAL];
+  return [...fromGroups(MODEL, "model"), ...fromGroups(SKETCH, "sketch"), ...GLOBAL, ...keyOnlySketch()];
 }

@@ -66,7 +66,8 @@ import { t } from "../i18n";
 import { toast } from "../ui/toast";
 import { contextMenu, dismissContextMenu, type CtxItem } from "../ui/menu";
 import { niceStep } from "../ui/units";
-import { ORIGIN_ID, isOriginGeometry, originGeometry } from "./origin";
+import { ORIGIN_ID, ORIGIN_X_ID, ORIGIN_Y_ID, isOriginGeometry, originGeometry } from "./origin";
+import { originDimPlan, sameOriginDim, type OriginAxis } from "./originDims";
 import { boxFromDrag, entitiesInBox } from "./boxSelect";
 import { applicableConstraints, constraintLabel, menuOperands, operandUnder, symmetricOperands, type MenuOperand } from "./constraintMenu";
 import { addKey, additiveClick, clickKey, dropOwner, pointKey, selOwner, selOwners, selPart } from "./selection";
@@ -1768,6 +1769,92 @@ export class SketchMode {
       this.trial = null;
       this.applyDrivingDimsDirectly();
       this.toastLocked(cons.length);
+    }
+    this.refreshActive();
+    this.onState?.();
+  }
+
+  /** H / V: a dimension from the origin for each selected point, line or
+   *  circle (a tester's FreeCAD habit). H is the horizontal distance, from the
+   *  vertical origin axis; V the vertical one, from the horizontal axis.
+   *  With the Dimension tool holding one pick that waits for its second, the
+   *  key is that second pick instead.
+   *
+   *  Each dimension is the one the Dimension tool makes of the same pick and
+   *  that axis (originDims.originDimPlan), placed through the same rules: the
+   *  Reference toggle, a forced reference dim on fixed operands, the parallel a
+   *  line-to-axis distance implies. Its value is what the geometry measures
+   *  now, so nothing should move, which is also why no mover bias is armed.
+   *
+   *  One undo step for the whole selection. On trial as a set, the way Lock
+   *  Dimension's are: a conflict withdraws them with a reason, and one the rest
+   *  of the sketch already implies (a point already held in that direction) is
+   *  dropped by the solve and said so, rather than left amber. One that is
+   *  already in the sketch is not added twice. */
+  originDimension(axis: OriginAxis) {
+    if (!this.active) return;
+    const pending = this.tool === "dimension" && this.dimPicks.length === 1 ? this.dimPicks[0]! : null;
+    const byId = new Map(this.entities.map((e) => [e.id, e]));
+    const srcs = pending ? [pending] : [...this.selected].map((k) => this.selectionKeyPick(k, byId));
+    if (!srcs.length) {
+      toast(t("sketch.originDim.nothingSelected"));
+      return;
+    }
+    const made: SketchConstraint[] = [];
+    const pairs: { l1: string; l2: string }[] = [];
+    let exists = 0;
+    let refusal: string | null = null;
+    for (const src of srcs) {
+      const r = src ? originDimPlan(src, axis, this.entities) : null;
+      if (!r || isDimError(r)) {
+        refusal ??= r?.message || t("sketch.originDim.unsupported");
+        continue;
+      }
+      const c = r.make(r.measure());
+      if ([...this.constraints, ...made].some((k) => sameOriginDim(c, k))) {
+        exists++;
+        continue;
+      }
+      const driven = isPlacedDim(c) && (this.referenceMode || r.forceDriven === true);
+      made.push(driven ? ({ ...c, driven: true } as SketchConstraint) : c);
+      if (r.parallelPair && !driven) pairs.push(r.parallelPair);
+    }
+    // the pending pick has been answered (or was already answered): the tool
+    // re-arms, as after any dimension it commits. A refused one stays armed.
+    if (pending && (made.length || exists)) this.cancelDim();
+    if (exists) toast(t("sketch.originDim.exists", { count: exists }));
+    else if (refusal) toast(refusal);
+    if (!made.length) return;
+    for (const c of made) if (isDimConstraint(c) && !c.id) c.id = newConstraintId();
+    const before = this.constraints;
+    this.constraints = [...before];
+    for (const p of pairs) this.addParallelPair(p.l1, p.l2);
+    const implied = this.constraints.slice(before.length);
+    this.constraints.push(...made);
+    // An H/V press still waiting for its solve is folded into this one, so
+    // both are judged (Lock Dimension does the same).
+    const waiting = this.trial?.dropRedundant ? this.trial : null;
+    const cons = [...(waiting?.cons ?? []), ...implied, ...made];
+    this.trial = {
+      cons,
+      restore: waiting?.restore ?? before,
+      msg: (blamed, solved) => dimConflictMsg(made[0]!, blamed, solved),
+      ...(this.conflict ? { alreadyConflicting: true } : {}),
+      dropRedundant: (kept) => {
+        if (waiting?.dropRedundant) waiting.dropRedundant(kept.filter((c) => waiting.cons.includes(c)));
+        const dropped = made.filter((c) => !kept.includes(c)).length;
+        if (dropped) {
+          toast(dropped === made.length
+            ? t("sketch.originDim.allHeld", { count: dropped })
+            : t("sketch.originDim.someHeld", { count: dropped }));
+        }
+      },
+    };
+    this.requestSolve();
+    if (this.solverDead) {
+      // see setDrivingDimension: with no solve, write the values in directly
+      this.trial = null;
+      this.applyDrivingDimsDirectly();
     }
     this.refreshActive();
     this.onState?.();
@@ -4394,27 +4481,34 @@ export class SketchMode {
     const byId = new Map(this.entities.map((e) => [e.id, e]));
     const picks: DimTarget[] = [];
     for (const key of keys) {
-      const part = selPart(key);
-      const e = byId.get(part.owner);
-      if (!e) return null;
-      if (part.kind === "point") {
-        const pos = dimRefPoints(e).find((r) => r.p === part.p)?.pos;
-        if (!pos) return null;
-        picks.push({ kind: "point", e, p: part.p, pos: pos.clone() });
-      } else if (part.kind === "side") {
-        const seg = lineOperand(byId, key);
-        if (!seg) return null;
-        const k = Number(key.slice(key.indexOf("~") + 1));
-        picks.push({ kind: "edge", e, k, a: new THREE.Vector2(seg.x1, seg.y1), b: new THREE.Vector2(seg.x2, seg.y2) });
-      } else {
-        // A whole rectangle, polygon or slot names no side or corner, which
-        // is what the tool dimensions on one: start clean, the prompt saying
-        // what to click, rather than refuse "there" before any click was made.
-        if (isCompoundShape(e)) return null;
-        picks.push({ kind: "entity", e });
-      }
+      const pick = this.selectionKeyPick(key, byId);
+      if (!pick) return null;
+      picks.push(pick);
     }
     return picks;
+  }
+
+  /** One selection key as the pick the Dimension tool's own click makes there,
+   *  or null when it names none: a point key is a point pick, a side key an
+   *  edge pick, a whole line or circle an entity pick. */
+  private selectionKeyPick(key: string, byId: Map<string, ResolvedEntity>): DimTarget | null {
+    const part = selPart(key);
+    const e = byId.get(part.owner);
+    if (!e) return null;
+    if (part.kind === "point") {
+      const pos = dimRefPoints(e).find((r) => r.p === part.p)?.pos;
+      return pos ? { kind: "point", e, p: part.p, pos: pos.clone() } : null;
+    }
+    if (part.kind === "side") {
+      const seg = lineOperand(byId, key);
+      if (!seg) return null;
+      const k = Number(key.slice(key.indexOf("~") + 1));
+      return { kind: "edge", e, k, a: new THREE.Vector2(seg.x1, seg.y1), b: new THREE.Vector2(seg.x2, seg.y2) };
+    }
+    // A whole rectangle, polygon or slot names no side or corner, which
+    // is what the tool dimensions on one: start clean, the prompt saying
+    // what to click, rather than refuse "there" before any click was made.
+    return isCompoundShape(e) ? null : { kind: "entity", e };
   }
 
   /** The dimension the Dimension tool would make of selection `keys` straight
@@ -4718,6 +4812,11 @@ export class SketchMode {
         const k = Number(id.slice(t + 1));
         return k === 0 || k === 2 ? "h" : k === 1 || k === 3 ? "v" : null;
       }
+      // the origin axes are pinned flat and upright: a line held vertical
+      // already IS parallel to the Y axis, and a parallel on top of that is
+      // redundant (an amber chip on a dimension the user just made)
+      if (id === ORIGIN_X_ID) return "h";
+      if (id === ORIGIN_Y_ID) return "v";
       for (const c of this.constraints) {
         if (c.type === "horizontal" && c.line === id) return "h";
         if (c.type === "vertical" && c.line === id) return "v";

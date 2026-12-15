@@ -1152,6 +1152,15 @@ jobs:
           SC_TOKEN: citoken
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/sketch_zero_dim_e2e.cjs
+      # H / V in a sketch: a dimension from the origin for the selection. What
+      # it adds is unit tested against the real solver; the seam in front of
+      # it (a real click selecting a point, the keystroke through the keymap
+      # and main.ts, the label on the canvas, Ctrl+Z) only exists in a page.
+      - name: Origin dimensions on H / V end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/origin_dims_e2e.cjs
       # GH #17: the draw-time W/H box stopped re-selecting its text on every
       # move and selects it on the next keystroke instead. Only a real engine
       # says the typed digit lands over that selection rather than at the caret

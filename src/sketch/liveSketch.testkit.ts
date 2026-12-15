@@ -59,6 +59,9 @@ export interface SketchInternals {
   setSelectedConstruction(on?: boolean): boolean;
   constructionShown(): { on: boolean; mixed: boolean };
   lockDimensionCommand(): void;
+  originDimension(axis: "h" | "v"): void;
+  /** the Dimension tool's held picks (dimensionTool.DimTarget) */
+  dimPicks: unknown[];
 }
 
 const pointer = (x: number, y: number, shift: boolean): PointerEvent =>
@@ -105,6 +108,8 @@ export function liveSketch(ents: ResolvedEntity[], cons: SketchConstraint[] = []
     pendingBias: null,
     fixHold: null,
     trial: null,
+    dimPicks: [],
+    referenceMode: false,
     solveBusy: false,
     solveDirty: false,
     solverDead: false,

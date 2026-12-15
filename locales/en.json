@@ -1875,7 +1875,9 @@
       "construction": "Toggle Construction",
       "extrude": "Finish & Extrude",
       "fillet": "Sketch Fillet",
-      "presspull": "Finish & Press/Pull"
+      "presspull": "Finish & Press/Pull",
+      "originDimH": "Horizontal distance from origin",
+      "originDimV": "Vertical distance from origin"
     },
     "settings": {
       "allRestored": "All shortcuts restored to defaults.",
@@ -2219,6 +2221,22 @@
         "other": "Locked {count} dimensions at their current values"
       },
       "nothing": "Nothing to lock: every dimension on that geometry is already held, or it has none"
+    },
+    "originDim": {
+      "allHeld": {
+        "one": "Not added: that point is already held in that direction",
+        "other": "Not added: those {count} points are already held in that direction"
+      },
+      "exists": {
+        "one": "That dimension from the origin is already there",
+        "other": "{count} of those dimensions from the origin are already there"
+      },
+      "nothingSelected": "Select a point, line or circle to dimension it from the origin",
+      "someHeld": {
+        "one": "1 dimension not added: its point is already held in that direction",
+        "other": "{count} dimensions not added: their points are already held in that direction"
+      },
+      "unsupported": "Only a point, a line, a circle or an arc can be dimensioned from the origin"
     },
     "menu": {
       "addSplinePoint": "Add point",
