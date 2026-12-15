@@ -8,12 +8,19 @@ import type { Viewport } from "../viewport/viewport";
 import type { GeometryBackend } from "../geometry/client";
 import { esc } from "./escape";
 import { isImeComposing } from "./focus";
+import { toast } from "./toast";
 import { t } from "../i18n";
 // fmtNumber: the numbers below are shown to a person, so they follow the
 // locale (Intl) — ungrouped, because a measurement is a value the user may
 // type back into a field. The unit abbreviations are never translated.
 import { getUnit, toDisplay, fmtNumber, fieldText } from "./units";
-import { printerCameraStart, printerCameraStop, onPrinterCameraFrame, onPrinterCameraOffline } from "../print/printerClient";
+import {
+  printerCameraStart,
+  printerCameraStop,
+  onPrinterCameraFrame,
+  onPrinterCameraOffline,
+  resolveActivePrinterId,
+} from "../print/printerClient";
 
 /** One floating "measure-panel" element with optional Esc-to-dismiss. Only one
  *  instance's content is ever shown at a time per panel — open() replaces it.
@@ -311,7 +318,14 @@ export function createPanels(deps: PanelsDeps) {
   // data: URLs (CSP img-src already allows data:). Polling stops on ANY panel
   // dismissal via the onClose hook (Esc included).
   const cameraPanel = new FloatingPanel();
-  async function showCameraPanel(printerId: string) {
+  async function showCameraPanel(requested: string | null) {
+    // null = no printer known yet: read the registry, and with none set up
+    // say so instead of opening a panel that can only ever say "unavailable".
+    const printerId = requested ?? (await resolveActivePrinterId());
+    if (!printerId) {
+      toast(t("print.error.noPrinter"), { kind: "error" });
+      return;
+    }
     const html =
       `<div class="measure-title" data-i18n="measure.camera.title">${esc(t("measure.camera.title", { printer: printerId }))}</div>` +
       `<img class="camera-frame" alt="${esc(t("measure.camera.alt"))}" style="display:block;max-width:480px;min-width:320px;min-height:180px;background:#111">` +

@@ -114,10 +114,61 @@ if [ -f "$sums" ]; then
   done < "$sums"
 fi
 
+# --- every test file is run by CI, or says why not ---------------------------
+# The CI test lists in .github/workflows/build.yml are kept by hand, and a file
+# missing from them is invisible: it reads as coverage while protecting
+# nothing. That happened three times (texture/checkpoint/projected/val_guard/
+# body_binding, then six more, then thread/export_visible/separate_bodies and
+# five e2e specs), each found weeks later by reading the list.
+#
+# So: every tracked sidecar test_*.py must appear in build.yml as a
+# `uv run python <path>` line (path relative to sidecar/), and every top-level
+# e2e/*.cjs as a `run: node e2e/<file>` line. Comment lines do not count.
+#
+# MANUAL_ONLY is for files that are deliberately NOT run in CI. Each entry needs
+# its reason here; an entry for a file that no longer exists also fails, so the
+# list cannot rot.
+#   e2e/browser_tree_perf.cjs   benchmark: compares two medians, a shared
+#                               runner's noise can invert the verdict
+#   e2e/cache_history_perf.cjs  benchmark: edit/undo/redo timings, not a gate
+#   e2e/chunked_reference.cjs   needs the large reference assembly STEP, a real
+#                               part that is not (and must not be) in the repo
+#   e2e/viewport_rss.cjs        measurement oracle: browser RSS on a shared
+#                               runner is not reproducible enough to ratchet
+MANUAL_ONLY='
+e2e/browser_tree_perf.cjs
+e2e/cache_history_perf.cjs
+e2e/chunked_reference.cjs
+e2e/viewport_rss.cjs
+'
+echo "checking every test file is run by CI…"
+ci='.github/workflows/build.yml'
+# Escape a path for an extended regex (only . is special in our file names,
+# but escape the usual set so a future name cannot slip through).
+re_escape() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
+for entry in $MANUAL_ONLY; do
+  git ls-files --error-unmatch -- "$entry" >/dev/null 2>&1 \
+    || note "MANUAL_ONLY names $entry, which is not a tracked file: drop it from the list"
+done
+for f in $(git ls-files -- ':(glob)sidecar/**/test_*.py'); do
+  rel=${f#sidecar/}
+  case " $(echo $MANUAL_ONLY) " in *" $f "*) continue ;; esac
+  if ! grep -Eq "^[[:space:]]*uv run python $(re_escape "$rel")([[:space:]]|\$)" "$ci"; then
+    note "$f is not run by CI: add 'uv run python $rel' to the sidecar tests in $ci, or to MANUAL_ONLY here with a reason"
+  fi
+done
+for f in $(git ls-files -- ':(glob)e2e/*.cjs'); do
+  case " $(echo $MANUAL_ONLY) " in *" $f "*) continue ;; esac
+  if ! grep -Eq "^[[:space:]]*run: node $(re_escape "$f")([[:space:]]|\$)" "$ci"; then
+    note "$f is not run by CI: add a 'run: node $f' step to the e2e job in $ci, or to MANUAL_ONLY here with a reason"
+  fi
+done
+
 if [ "$fail" -ne 0 ]; then
   echo
-  echo "Repo hygiene FAILED. Untrack with:  git rm --cached <path>"
-  echo "and add it to .gitignore. If a path is legitimate, allow it in this script."
+  echo "Repo hygiene FAILED. For a tracked path that should not be, untrack it with"
+  echo "git rm --cached <path> and add it to .gitignore. If a path is legitimate,"
+  echo "allow it in this script. For a test file CI does not run, see the message above."
   exit 1
 fi
 echo "repo hygiene OK"

@@ -1484,6 +1484,9 @@ export interface FeatureError {
   /** Another feature the sentence is about, by id (blendCornerTaken: the
    *  earlier fillet in the way). featureErrorText names it as the timeline does. */
   feature_ref?: string;
+  /** Degrees the coded sentence names (draftBroken: the draft angle asked
+   *  for), passed to the translation as `{angle}`. Ours, never document text. */
+  angle?: number;
 }
 
 /** One body's exact kernel mass properties, or a record of why it has none.

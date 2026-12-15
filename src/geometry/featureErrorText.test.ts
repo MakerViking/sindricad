@@ -192,3 +192,27 @@ describe("featureErrorText on a blend into an earlier blend's corner", () => {
     expect(featureErrorText(blocked("f4"), BODIES)).toContain("a corner that an earlier fillet or chamfer already shaped");
   });
 });
+
+// Audit 2026-12-11: a draft that comes back broken is refused. The sidecar's
+// prose says "Draft at 30° came back broken..."; the translated sentence that
+// replaces it must name the angle too, which rides beside the code as `angle`.
+describe("featureErrorText on a refused draft", () => {
+  const broken = (angle?: number) => ({ message: "x", code: "draftBroken", body_id: "body1", ...(angle === undefined ? {} : { angle }) });
+
+  it("names the angle the draft was asked for, and the body", () => {
+    const missing: string[] = [];
+    setMissingKeyReporter((key) => missing.push(key));
+    try {
+      const text = featureErrorText(broken(30), BODIES);
+      expect(text).toContain("Draft at 30° came back broken on Bracket Left:");
+      expect(featureErrorText(broken(-7.5), BODIES)).toContain("Draft at -7.5° came back broken");
+    } finally {
+      setMissingKeyReporter(() => {});
+    }
+    expect(missing).toEqual([]);
+  });
+
+  it("rounds a computed angle the way the sidecar's prose does", () => {
+    expect(featureErrorText(broken(0.1 + 0.2), BODIES)).toContain("Draft at 0.3° came back broken");
+  });
+});

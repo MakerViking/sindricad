@@ -299,6 +299,68 @@ def test_height_field_image_bilinear():
     print(PASS, "image texture bilinear-samples across the face's UV bbox")
 
 
+def _write_gradient(path, fmt):
+    from PIL import Image
+
+    im = Image.new("L", (2, 2), 0)
+    im.putpixel((1, 0), 255)
+    im.putpixel((1, 1), 255)
+    im.save(path, format=fmt)
+    im.close()
+
+
+def test_image_texture_reads_every_format_the_picker_offers():
+    # The texture picker (texturePanel.ts) offers png, jpg, jpeg and bmp. Each must
+    # validate and sample, so restricting the decoders cannot lock out a file the
+    # user was allowed to choose.
+    d = tempfile.mkdtemp()
+    u = np.array([0.0, 10.0])
+    v = np.array([0.0, 0.0])
+    for name, fmt in (("a.png", "PNG"), ("a.jpg", "JPEG"), ("a.jpeg", "JPEG"), ("a.bmp", "BMP")):
+        p = os.path.join(d, name)
+        _write_gradient(p, fmt)
+        spec = texture.validate_texture_spec({"kind": "image", "imagePath": p, "depth": 0.3, "scale": 2.0})
+        assert spec["imagePath"] == p
+        h = texture.height_field("image", {"imagePath": p}, u, v, u_range=(0.0, 10.0), v_range=(-1.0, 1.0))
+        assert h[0] < 0.2 and h[-1] > 0.8, f"{name}: expected a black-to-white ramp, got {h}"
+    print(PASS, "image texture reads PNG, JPEG and BMP (the picker's formats)")
+
+
+def test_image_texture_refuses_formats_the_picker_does_not_offer():
+    # A texture image path is user- or agent-supplied. Only the decoders for the
+    # formats the picker offers may run on it; any other Pillow plugin must be
+    # unreachable, even when the file is renamed to a picker extension.
+    d = tempfile.mkdtemp()
+    u = np.array([0.0, 10.0])
+    v = np.array([0.0, 0.0])
+    cases = (("a.gif", "GIF"), ("a.tif", "TIFF"), ("disguised.png", "GIF"), ("disguised.bmp", "TIFF"))
+    for name, fmt in cases:
+        p = os.path.join(d, name)
+        _write_gradient(p, fmt)
+        try:
+            texture.validate_texture_spec({"kind": "image", "imagePath": p, "depth": 0.3, "scale": 2.0})
+            validated = True
+        except ValueError:
+            validated = False
+        assert not validated, f"{name} ({fmt}) should be refused at validation"
+        try:
+            texture.height_field("image", {"imagePath": p}, u, v, u_range=(0.0, 10.0), v_range=(-1.0, 1.0))
+            sampled = True
+        except Exception:
+            sampled = False
+        assert not sampled, f"{name} ({fmt}) should be refused when sampled"
+    # Through a real rebuild the refusal is a contained feature error.
+    p = os.path.join(d, "disguised.png")
+    feats = _box(1, 10, 10, 5)[1] + [
+        {"id": "tex", "type": "texture", "kind": "image", "faces": {"by": "all"},
+         "imagePath": p, "depth": 0.3, "scale": 2.0},
+    ]
+    part, errors, _bodies = rebuild({"parameters": {}, "features": feats})
+    assert errors and errors[0]["feature_id"] == "tex", errors
+    assert part is not None and part.volume > 0
+    print(PASS, "image texture refuses GIF and TIFF, even renamed to .png/.bmp")
+
+
 def test_texture_selector_survives_downstream_fillet():
     _s, feats = _box(1, 20, 20, 10)
     feats = feats + [
@@ -917,6 +979,8 @@ def main():
     test_cache_key_changes_with_texture_params()
     test_height_field_kinds_in_zero_one_and_angle_rotates()
     test_height_field_image_bilinear()
+    test_image_texture_reads_every_format_the_picker_offers()
+    test_image_texture_refuses_formats_the_picker_does_not_offer()
     test_texture_selector_survives_downstream_fillet()
     test_texture_targets_bound_body_not_active_in_multibody()
     test_missing_image_is_feature_error_not_crash()

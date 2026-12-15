@@ -31,8 +31,15 @@ has authorized it).
 See the **Dev quickstart** in [`README.md`](README.md). Before opening a PR:
 
 - `npm run build` (TypeScript + Vite) must pass.
-- From `sidecar/`, `uv run python test_smoke.py` (geometry) and `uv run python
-  test_ws.py` (transport) must pass.
+- `npx vitest run` (frontend unit tests) must pass.
+- CI runs every sidecar suite listed in `.github/workflows/build.yml`, not just
+  two. Each is a plain script, not a pytest file (pytest finds none), so from
+  `sidecar/` run `uv run python <file>`: at least `test_smoke.py` (geometry) and
+  `test_ws.py` (transport), plus the suites for whatever you touched.
+- A new `sidecar/**/test_*.py` or `e2e/*.cjs` must be added to that workflow (or
+  to the `MANUAL_ONLY` list in `scripts/check-repo-hygiene.sh`, with a reason).
+  `sh scripts/check-repo-hygiene.sh` fails until it is, so a suite cannot sit
+  unrun.
 - Keep geometry in the Python sidecar; the frontend owns the document and viewport.
 - Reference geometry by **queryable selectors** (axis / normal / nearest-point),
   never by topology index, so references survive edits that renumber topology.

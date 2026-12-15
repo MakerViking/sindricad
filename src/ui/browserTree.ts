@@ -12,6 +12,7 @@ import { icon, type IconName } from "./icons";
 import { esc } from "./escape";
 import { t, localeTag } from "../i18n";
 import { isImeComposing } from "./focus";
+import { toolheadName } from "../print/printerClient";
 
 /** Palette → menu items for assigning a body's color slot. Shared by the
  *  browser-tree row menu and the viewport's right-click body menu so the two
@@ -219,11 +220,13 @@ export class BrowserTree {
   // whole chain before looking for the row.
   private bodyAncestors = new Map<string, string[]>();
   private printerOnline: boolean | null = null; // last printer-sync outcome (null = unknown → grey dot)
-  // passive printer checks (F1): one-shot probe + a single 30s staleness poll.
-  // BOTH are guarded by these fields — render() fires on every doc edit, so an
-  // unguarded re-arm here would probe the LAN per keystroke.
-  private probedOnce = false;
-  private pollTimer: number | null = null;
+  // The configured printer the palette watches, or null: with none set up the
+  // palette shows no connection dot and no sync button, and nothing is probed.
+  private printerId: string | null = null;
+  // passive printer checks (F1): one-shot probe + a single 30s staleness poll,
+  // armed once. render() fires on every doc edit, so an unguarded re-arm here
+  // would probe the LAN per keystroke.
+  private printerChecksArmed = false;
   private staleSlots = new Set<number>(); // palette slots that differ from the printer (render-only)
   private lastSig = ""; // skip redundant rebuilds (doc + build both fire)
   // per-render map of row id → start-inline-rename, for programmatic rename
@@ -433,7 +436,7 @@ export class BrowserTree {
     const cLabels = canvases
       .map((c) => `${c.id}=${c.name}${c.hidden ? ":h" : ""}${c.locked ? ":l" : ""}${this.canvasProblem?.(c.id) ? ":x" : ""}${this.canvasWarning?.(c.id) ? ":w" : ""}`)
       .join(",");
-    const sig = `${cLabels}|${editingCanvas}|${sLabels}|${pLabels}|${bLabels}|${palSig}|${treeSig}|${errId}|${this.selectedId}|${[...this.collapsed].join(",")}|${this.printerOnline}|${[...this.staleSlots].join(",")}`;
+    const sig = `${cLabels}|${editingCanvas}|${sLabels}|${pLabels}|${bLabels}|${palSig}|${treeSig}|${errId}|${this.selectedId}|${[...this.collapsed].join(",")}|${this.printerId}|${this.printerOnline}|${[...this.staleSlots].join(",")}`;
     if (sig === this.lastSig) return;
     this.lastSig = sig;
     this.renameHooks.clear(); // rebuilt below with the fresh rows
@@ -645,18 +648,22 @@ export class BrowserTree {
     const dotTitle = stale
       ? t("browser.palette.stale", { count: this.staleSlots.size, slots: staleList })
       : t("browser.palette.printerConnection");
+    // the connection dot and sync button only exist for a configured printer
+    const printerUi = this.printerId
+      ? `<span class="pal-dot" title="${esc(dotTitle)}" style="width:8px;height:8px;border-radius:50%;background:${dotColor};display:inline-block;margin-right:6px"></span>` +
+        `<button class="pal-sync" title="${esc(t("browser.palette.sync"))}" data-i18n-title="browser.palette.sync">${icon("printerSync")}</button>`
+      : "";
     head.innerHTML =
       `<span class="tree-caret">${icon(collapsed ? "caretRight" : "caretDown")}</span><span class="feature-icon">${icon("palette")}</span><span data-i18n="browser.folder.palette">${esc(t("browser.folder.palette"))}</span>` +
       `<span style="flex:1"></span>` +
-      `<span class="pal-dot" title="${esc(dotTitle)}" style="width:8px;height:8px;border-radius:50%;background:${dotColor};display:inline-block;margin-right:6px"></span>` +
-      `<button class="pal-sync" title="${esc(t("browser.palette.sync"))}" data-i18n-title="browser.palette.sync">${icon("printerSync")}</button>` +
+      printerUi +
       `<span class="tree-count">${pal.length}</span>`;
     head.addEventListener("click", (e) => {
       // the sync button lives in the header but must not also toggle the folder
       if ((e.target as HTMLElement).closest(".pal-sync")) return;
       this.toggle("Palette");
     });
-    head.querySelector(".pal-sync")!.addEventListener("click", (e) => {
+    head.querySelector(".pal-sync")?.addEventListener("click", (e) => {
       e.stopPropagation();
       void this.syncFilamentsFromPrinter();
     });
@@ -682,36 +689,32 @@ export class BrowserTree {
     });
   }
 
-  /** Passive printer checks, armed ONCE from the first renderPalette reach:
-   *  a one-shot probe (lights the dot without a sync click) and a single 30s
-   *  staleness poll (re-diffs printer filaments vs the palette WITHOUT applying;
-   *  skipped while the tab is hidden or the folder is collapsed). The tree
-   *  lives for the app's lifetime, so the interval is never torn down. */
+  /** Passive printer checks, armed ONCE from the first renderPalette reach,
+   *  and only for a configured printer (a fresh install has none, so nothing
+   *  is probed or polled): a one-shot probe (lights the dot without a sync
+   *  click) and a single 30s staleness poll (re-diffs printer filaments vs the
+   *  palette WITHOUT applying; skipped while the tab is hidden or the folder
+   *  is collapsed). */
   private armPrinterChecks() {
     if (!("__TAURI_INTERNALS__" in window)) return;
-    if (!this.probedOnce) {
-      this.probedOnce = true;
-      void (async () => {
-        try {
-          const { activePrinterId, printerProbe } = await import("../print/printerClient");
-          const info = await printerProbe(activePrinterId());
-          this.printerOnline = info.online;
-        } catch {
-          this.printerOnline = false; // passive — no toast
-        }
-        this.render();
-      })();
-    }
-    if (this.pollTimer == null) {
-      this.pollTimer = window.setInterval(() => void this.pollStaleness(), 30_000);
-    }
+    if (this.printerChecksArmed) return;
+    this.printerChecksArmed = true;
+    void (async () => {
+      const { armPassivePrinterChecks } = await import("../print/printerClient");
+      this.printerId = await armPassivePrinterChecks({
+        onProbe: (online) => (this.printerOnline = online),
+        poll: (id) => void this.pollStaleness(id),
+        everyMs: 30_000,
+      });
+      if (this.printerId) this.render();
+    })();
   }
 
-  private async pollStaleness() {
+  private async pollStaleness(id: string) {
     if (document.visibilityState !== "visible" || this.collapsed.has("Palette")) return;
     try {
-      const { activePrinterId, printerFilaments } = await import("../print/printerClient");
-      const filaments = await printerFilaments(activePrinterId());
+      const { printerFilaments } = await import("../print/printerClient");
+      const filaments = await printerFilaments(id);
       this.printerOnline = true;
       this.staleSlots = this.filamentDiffSlots(filaments);
     } catch {
@@ -728,7 +731,7 @@ export class BrowserTree {
     const out = new Set<number>();
     filaments.forEach((f, i) => {
       if (!f.present || i >= cur.length) return;
-      const name = `${f.vendor} ${f.material}`.trim() || `Toolhead ${f.index + 1}`;
+      const name = toolheadName(f);
       if (cur[i]?.name !== name || cur[i]?.color !== f.color) out.add(i);
     });
     return out;
@@ -739,11 +742,16 @@ export class BrowserTree {
    *  what's physically loaded. Confirms before overwriting a customized palette. */
   private async syncFilamentsFromPrinter() {
     if (!("__TAURI_INTERNALS__" in window)) return;
-    const { activePrinterId, printerFilaments, asPrinterError } = await import("../print/printerClient");
+    const { printerFilaments, asPrinterError } = await import("../print/printerClient");
     const { toast } = await import("./toast");
+    // the button only exists for a configured printer; refuse plainly if not
+    if (!this.printerId) {
+      toast(t("print.error.noPrinter"), { kind: "error" });
+      return;
+    }
     let filaments;
     try {
-      filaments = await printerFilaments(activePrinterId());
+      filaments = await printerFilaments(this.printerId);
     } catch (e) {
       this.printerOnline = false;
       this.render();
@@ -756,7 +764,7 @@ export class BrowserTree {
     // one proposed slot per loaded toolhead; empty toolheads leave the slot alone.
     const proposed = filaments.map((f) =>
       f.present
-        ? { name: `${f.vendor} ${f.material}`.trim() || `Toolhead ${f.index + 1}`, color: f.color, material: f.material }
+        ? { name: toolheadName(f), color: f.color, material: f.material }
         : undefined,
     );
     if (!proposed.some(Boolean)) {

@@ -13,7 +13,7 @@
 
 import { icon, type IconName } from "../ui/icons";
 import { t, setText, setTitle } from "../i18n";
-import { badNumberField, fieldText, numericInput, parseNumber, fromDisplay, getUnit } from "../ui/units";
+import { badNumberField, fieldText, numericInput, onUnitChange, parseNumber, fromDisplay, getUnit } from "../ui/units";
 import type { SplitField, SplitKeep } from "./splitState";
 
 export interface SplitPanelView {
@@ -58,6 +58,11 @@ export class SplitPanel {
   private keepBtns: Record<SplitKeep, HTMLButtonElement> | null = null;
   private warnEl: HTMLDivElement | null = null;
   private cancelBtn: HTMLButtonElement | null = null;
+  /** The exact offset in mm behind the field's text: what was written into it
+   *  (opening, a drag) or what the user's text read as. Null while unreadable. */
+  private offsetShown: { text: string; mm: number } | null = null;
+  /** Undoes the unit-change subscription taken while the panel is shown. */
+  private unitOff: (() => void) | null = null;
 
   constructor() {
     this.root = document.createElement("div");
@@ -132,18 +137,33 @@ export class SplitPanel {
     const off = numericInput(document.createElement("input"), 1);
     off.style.width = "80px";
     off.value = fieldText(offsetMm);
+    this.offsetShown = { text: off.value, mm: offsetMm };
     const unit = document.createElement("span");
     unit.className = "tool-panel-hint";
     unit.textContent = getUnit(); // unit abbreviations are not translated (docs/I18N.md)
     const emitOffset = () => {
       off.classList.toggle("invalid", badNumberField(off));
       const v = off.value.trim() === "" ? 0 : parseNumber(off.value);
+      this.offsetShown = v === null ? null : { text: off.value, mm: fromDisplay(v) };
       if (v !== null) h.onOffset(fromDisplay(v));
     };
     off.addEventListener("input", emitOffset);
     off.addEventListener("change", emitOffset);
     offRow.append(offLabel, off, unit);
     this.offset = off;
+    // The unit changed with the panel up: the label kept the old unit while
+    // the text was read in the new one ("10" under mm cut at 254 mm after a
+    // switch to inches). A unit switch changes how the offset is written,
+    // never where the cut is: the label says the new unit and the text, typed
+    // or not, is rewritten as the same length in it. The tool's offset has not
+    // moved, so it is not told. Unreadable text stays as it is, red.
+    this.unitOff = onUnitChange(() => {
+      unit.textContent = getUnit();
+      const shown = this.offsetShown;
+      if (!shown || off.value !== shown.text || shown.mm === 0) return;
+      off.value = fieldText(shown.mm);
+      this.offsetShown = { text: off.value, mm: shown.mm };
+    });
 
     // Label above the chips, not beside them: three chips and a label on one
     // line overflowed the panel once the words grew (measured in the headless
@@ -247,6 +267,7 @@ export class SplitPanel {
     const off = this.offset;
     if (!off) return;
     off.value = fieldText(mm);
+    this.offsetShown = { text: off.value, mm };
     off.classList.remove("invalid");
   }
 
@@ -258,6 +279,9 @@ export class SplitPanel {
 
   hide() {
     if (!this.active) return;
+    this.unitOff?.();
+    this.unitOff = null;
+    this.offsetShown = null;
     this.active = false;
     this.root.style.display = "none";
     this.root.innerHTML = "";

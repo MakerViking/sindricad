@@ -1022,7 +1022,7 @@ describe("inspector: a text's position, size and angle are parameters", () => {
   it("lists them after the rectangle's, and puts no badge on the canvas", () => {
     const { root } = mountText();
     expect(labels(root)).toEqual([
-      "w", "Rectangle 1 · Width mm", "Rectangle 1 · Height mm",
+      "w mm", "Rectangle 1 · Width mm", "Rectangle 1 · Height mm",
       "Text 1 · X position mm", "Text 1 · Y position mm", "Text 1 · Size mm", "Text 1 · Angle°",
     ]);
     expect(entityDims({ id: "t1", type: "text", text: "M3", x: 10, y: 5, height: 4, angle: 0 } as ResolvedEntity)).toEqual([]);

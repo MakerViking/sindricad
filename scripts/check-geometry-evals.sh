@@ -72,6 +72,23 @@ else
   echo "ok: $failed failures"
 fi
 
+# The fillet "ship gate": the everyday ALL-EDGES cases (every edge of a box,
+# both rims of a cylinder, fillet and chamfer) that the main corpus leaves out
+# on purpose. Its reference is the single-call op's own removed volume, so an
+# 11-of-12 partial fillet fails here even though it is valid with the right
+# face count. 0/60 when wired, about 5 s.
+note "fillet/chamfer all-edges regression corpus"
+out=$($PY tools/eval_fillet_corpus.py --corpus tools/corpus_fillet_regression.json 2>/dev/null | tail -40)
+echo "$out" | tail -3
+failed=$(echo "$out" | sed -n 's/.*failed=\([0-9]*\)\/[0-9]*.*/\1/p' | tail -1)
+if [ -z "$failed" ]; then
+  echo "FAIL: could not parse a failure count from eval_fillet_corpus (regression corpus)"; fail=1
+elif [ "$failed" -gt "$FILLET_MAX_FAILURES" ]; then
+  echo "FAIL: $failed fillet regression failures (max $FILLET_MAX_FAILURES)"; fail=1
+else
+  echo "ok: $failed failures"
+fi
+
 note "selector survival"
 out=$($PY tools/eval_selector_survival.py --config selector_tuning.json \
         --corpus tools/corpus/corpus_selectors.json 2>/dev/null | tail -1)

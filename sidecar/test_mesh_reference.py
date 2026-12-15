@@ -161,6 +161,25 @@ def main():
         check("move composed a transform onto the scan",
               by["body2"]["mesh"]["xf"][0][3] == 10, by["body2"]["mesh"]["xf"])
 
+        # 4b. A rotating move turns the scan about its pivot, as it turns a
+        #     solid. The default pivot is the body's centre, and the scan used
+        #     to turn about the world origin instead: previewed in place, then
+        #     landed somewhere else. The sheet is x,y 0..100; a quarter turn
+        #     about its centre (50, 50) then 5 mm in x covers x 5..105, y 0..100.
+        turned = {"parameters": {}, "features": [
+            _scan_feature(res),
+            {"id": "mv", "type": "move", "dx": 5, "dy": 0, "dz": 0, "rx": 0, "ry": 0,
+             "rz": 90, "pivot": [50, 50, 0], "bodies": ["body1"]},
+        ]}
+        _p, errors, tb = builder.rebuild(turned)
+        xf = np.array(tb[0]["mesh"]["xf"], dtype=float)
+        corners = np.array([[0, 0, 0, 1], [100, 0, 0, 1], [0, 100, 0, 1], [100, 100, 0, 1]], dtype=float)
+        moved = (xf @ corners.T).T[:, :3]
+        lo, hi = moved.min(axis=0), moved.max(axis=0)
+        check("a rotating move turns the scan about its pivot",
+              not errors and np.allclose(lo[:2], [5, 0], atol=1e-6) and np.allclose(hi[:2], [105, 100], atol=1e-6),
+              (errors, lo.tolist(), hi.tolist()))
+
         # 5. With ONLY a scan, a body-modifying tool refuses in words.
         only = {"parameters": {}, "features": [
             _scan_feature(res),

@@ -463,6 +463,41 @@ def test_expect_can_assert_identity_not_just_cardinality():
     print(PASS, "expect takes an object and asserts what was found, not just how many")
 
 
+def test_object_expect_judges_every_hit_not_the_limited_list():
+    """The object form's predicates were judged on the `limit`-truncated list,
+    so an identity assertion passed or failed with `limit`, and passed with
+    nothing judged at all once the reply budget was used up (audit 2026-12-11).
+    A 6-face box, limit 1, asserting every face points one way: one face does
+    and five do not, so each of the six directions must fail."""
+    dirs = ([1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1])
+    for d in dirs:
+        r = _q(BOX, {"id": "q", "kind": "face", "where": {"surface": "plane"}, "limit": 1,
+                     "expect": {"count": 6, "normal": {"dir": d}}})[0]
+        assert not r["ok"] and r["code"] == "expectFailed", (d, r)
+        assert "5 of 6" in r["error"], (d, r["error"])
+        assert len(r["entities"]) == 1, "the limit still bounds what is handed back"
+    # one that holds for every face still passes under limit 1
+    ok = _q(BOX, {"id": "q", "kind": "face", "where": {"surface": "plane"}, "limit": 1,
+                  "expect": {"count": 6, "area": {"min": 399, "max": 401}}})[0]
+    assert ok["ok"], ok
+    # with the reply budget used up, nothing is handed back, and the assertion
+    # is still judged, not passed vacuously
+    import builder
+
+    old = builder._QUERY_MAX_TOTAL
+    builder._QUERY_MAX_TOTAL = 1
+    try:
+        first, second = _q(BOX,
+                           {"id": "a", "kind": "face", "where": {"surface": "plane"}, "limit": 1},
+                           {"id": "b", "kind": "face", "where": {"surface": "plane"},
+                            "expect": {"normal": {"dir": [0, 0, 1]}}})
+    finally:
+        builder._QUERY_MAX_TOTAL = old
+    assert first["ok"] and second["entities"] == [], (first, second)
+    assert not second["ok"] and second["code"] == "expectFailed", second
+    print(PASS, "an object expect judges every hit, whatever the limit or the budget")
+
+
 def test_totals_cap_bounds_the_whole_reply():
     """Per-item limits MULTIPLY. The total cap is what keeps a 64-item request
     from building a reply past the frame cap, which would close the socket."""
@@ -674,6 +709,7 @@ def main():
     test_a_good_match_is_untouched_and_says_it_was_judged()
     test_strict_false_restores_the_old_confident_wrong_answer()
     test_expect_can_assert_identity_not_just_cardinality()
+    test_object_expect_judges_every_hit_not_the_limited_list()
     test_totals_cap_bounds_the_whole_reply()
     test_offace_and_tangentchain_take_the_reference_query_returns()
     test_stray_selector_keys_are_refused_like_stray_predicates()

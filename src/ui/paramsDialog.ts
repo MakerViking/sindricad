@@ -9,7 +9,8 @@ import { icon } from "./icons";
 import type { CadDocument, ParamDef, ParamTarget, ParamUnit } from "../types";
 import { FloatingPanel } from "./panels";
 import { FEATURE_META } from "./featureMeta";
-import { getUnit, toDisplay, round, lengthDecimals } from "./units";
+import { fmtFieldValue, onUnitChange } from "./units";
+import { unitKind } from "../document/numFields";
 import { validatedInput, keystrokeGuard } from "./liveInputs";
 import { t, setText, setTitle } from "../i18n";
 import { esc } from "./escape";
@@ -28,9 +29,15 @@ export function openParamsDialog(store: DocumentStore): void {
   });
   el.classList.add("params-dialog");
   render(store, el);
-  // live refresh (async commits landing, undo, load) — but never clobber an
-  // edit in progress (keystrokeGuard).
-  unsubscribe = store.onDocChange(keystrokeGuard(el, () => render(store, el)));
+  // live refresh (async commits landing, undo, load, a new display unit for
+  // the Value column), but never clobber an edit in progress (keystrokeGuard).
+  const refresh = keystrokeGuard(el, () => render(store, el));
+  const offDoc = store.onDocChange(refresh);
+  const offUnit = onUnitChange(refresh);
+  unsubscribe = () => {
+    offDoc();
+    offUnit();
+  };
 }
 
 function render(store: DocumentStore, el: HTMLDivElement): void {
@@ -91,7 +98,7 @@ function paramRow(store: DocumentStore, doc: CadDocument, name: string, def: Par
 
   const value = document.createElement("span");
   value.className = "params-value";
-  value.textContent = formatValue(def);
+  value.textContent = fmtFieldValue(def.value, unitKind(def.unit));
   row.appendChild(value);
 
   if (def.target) {
@@ -165,12 +172,6 @@ export function addRow(store: DocumentStore): HTMLElement {
   });
   row.append(name, expr, unit, add);
   return row;
-}
-
-function formatValue(def: ParamDef): string {
-  if (def.unit === "mm") return `${round(toDisplay(def.value), lengthDecimals())} ${getUnit()}`;
-  if (def.unit === "deg") return `${round(def.value)}°`;
-  return String(round(def.value));
 }
 
 /** Human label for what a model parameter drives. */

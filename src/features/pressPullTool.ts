@@ -433,8 +433,8 @@ export class PressPullTool {
 
   private commit() {
     if (this.phase !== "drag") return this.cancel();
-    const v = this.dim.getValue("distance");
-    if (v == null && this.dim.isUserDriven("distance")) {
+    const typed = this.dim.readTyped("distance");
+    if (typed.kind === "unreadable") {
       // the field holds unparseable text — committing the stale drag value
       // instead would be a silent wrong-number surprise
       setPrompt(t("feature.badNumber"));
@@ -442,9 +442,10 @@ export class PressPullTool {
     }
     // Typed sign wins (out = +, cut = −) — but ONLY when the user actually
     // typed. While dragging, the field displays |value| (line ~106), so reading
-    // it back unguarded strips a dragged cut's sign and commits a JOIN — the
-    // mirror image of the typed-"-2"-after-outward-drag bug this line fixed.
-    if (v != null && this.dim.isUserDriven("distance")) this.value = v;
+    // it back (a tracking read carries no number) would strip a dragged cut's
+    // sign and commit a JOIN — the mirror image of the typed-"-2"-after-outward-
+    // drag bug this line fixed.
+    if (typed.kind === "value") this.value = typed.value;
     if (Math.abs(this.value) < 1e-3) {
       // keep the tool alive: silently cancelling here read as "nothing happened"
       setPrompt(t("feature.nothingToCommit"));

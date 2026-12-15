@@ -31,7 +31,7 @@ import { newEntityId, newConstraintId, isDimConstraint, notePatternId, copiedCon
 import { cornerRenumber, mirroredConstraints, reflection, SLOT_RENUMBER, type Reflection, type Renumber } from "./mirror";
 import { angleQuadrant, reflectAcrossLine } from "./geom2d";
 import { SketchHistory, cloneSnapshot, type PendingBinding, type SketchSnapshot } from "./history";
-import { isPlainNumber, parseField, dimValueOk, fmtLength, fieldText, canonicalDecimal, storedDimExpr, type DimSign } from "../ui/units";
+import { isPlainNumber, parseField, dimValueOk, fmtLength, canonicalDecimal, storedDimExpr, type DimSign } from "../ui/units";
 import { isAutoName, splitNameValue, validateName } from "../params/engine";
 import { parseExpr, refsOfNode } from "../params/parse";
 import { RIGID_ENTITY_NUM_FIELDS, coerceForField, dimValueFromParam, paramValueOfDim, type FieldKind } from "../document/numFields";
@@ -3965,9 +3965,10 @@ export class SketchMode {
     this.onState?.();
   }
 
-  /** The polygon whose edit box is open, and the text each field was seeded
-   *  with: a field still showing that text was not touched, so its value and
-   *  any parameter binding it carries are left alone. */
+  /** The polygon whose edit box is open, and the formula each bound field was
+   *  seeded with: a field still showing its formula was not touched, so its
+   *  value and binding are left alone. A field seeded with its number is
+   *  untouched while the box says it has not been typed into (isEdited). */
   private polygonEdit: { id: string; seeded: Record<string, string> } | null = null;
 
   /** Edit a polygon after it is made: its radius, side count and rotation, in
@@ -3995,11 +3996,18 @@ export class SketchMode {
     // A parameter-bound field reopens its FORMULA, the rule the radius badge
     // follows (see pendingBindings): seeded as its number, the formula was
     // invisible, and any number typed over it replaced the binding unseen.
+    // A number goes in AS a number: the box writes it in the display unit and
+    // rewrites it on a unit switch. Seeded as its text, the radius kept its
+    // millimetre figure under a caption that now said "in".
     const seeded: Record<string, string> = {};
-    for (const [name, kind] of POLYGON_EDIT_FIELDS) {
+    for (const [name] of POLYGON_EDIT_FIELDS) {
       const expr = this.exprFor(`e:${id}:${name}`);
-      seeded[name] = expr && !isPlainNumber(expr) ? expr : fieldText(e[name], kind);
-      this.dim.seed(name, seeded[name]);
+      if (expr && !isPlainNumber(expr)) {
+        seeded[name] = expr;
+        this.dim.seed(name, expr);
+      } else {
+        this.dim.seed(name, e[name]);
+      }
     }
     this.polygonEdit = { id, seeded };
     this.clearSelectHover(); // the box's preview takes the layer a lit side is drawn on
@@ -4036,9 +4044,13 @@ export class SketchMode {
     const writes: { field: PolygonEditField; key: string; kind: FieldKind; r: { value: number; expr: string | null; name?: string } }[] = [];
     for (const [field, kind] of POLYGON_EDIT_FIELDS) {
       const raw = this.dim.getRaw(field).trim();
-      if (raw === edit.seeded[field]) continue;
+      if (!this.dim.isEdited(field) || raw === edit.seeded[field]) continue;
       const key = `e:${e.id}:${field}`;
-      const r = this.evalDimInput(canonicalDecimal(raw), kind, key);
+      const read = this.evalDimInput(canonicalDecimal(raw), kind, key);
+      // typed digits a unit switch has rewritten are the number they were
+      // typed as, not the parse of the rounded rewrite
+      const exact = this.dim.writtenValue(field);
+      const r = "error" in read || exact == null ? read : { ...read, value: exact };
       if ("error" in r || (field === "sides" && !sideCountOk(r.value))) {
         const error = "error" in r ? r.error : t("sketch.polygonEdit.sidesRange");
         setPrompt(t("sketch.polygonEdit.badValue", { error }));
@@ -4645,7 +4657,9 @@ export class SketchMode {
       // Committing the parse of it moved the geometry by the rounding (a 1/32"
       // line dimensioned in inches came out 0.0313"), so accept the measurement.
       // Typed digits are the user's number, even when they match the readout.
-      value = this.dim.isEdited(plan.field) ? r.value : plan.measure();
+      // Typed digits a unit switch has since rewritten in the new unit are
+      // the number they were typed as, not the parse of the rounded rewrite.
+      value = this.dim.isEdited(plan.field) ? (this.dim.writtenValue(plan.field) ?? r.value) : plan.measure();
       typed = { ...r, value };
     }
     const c = this.dimPlace ? plan.make(value, this.dimPlace) : plan.make(value);

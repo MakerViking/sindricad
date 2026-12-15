@@ -14,13 +14,13 @@ import { toast } from "../ui/toast";
 import { t } from "../i18n";
 import { filamentMappingDialog, type LogicalSlot } from "./printDialog";
 import {
-  activePrinterId,
   asPrinterError,
   onPrinterOffline,
   onPrinterStatus,
   printerFilaments,
   printerMonitorStart,
   printerUploadAndPrint,
+  resolveActivePrinterId,
   type ToolheadFilament,
 } from "./printerClient";
 
@@ -91,7 +91,13 @@ let statusUnlisten: (() => void) | null = null;
 /** Stage D direct send: pick a sliced .gcode, map filaments, upload + start. */
 export async function sendToPrinter(store: DocumentStore, _geometry: GeometryBackend) {
   if (!isTauri()) return;
-  const id = activePrinterId();
+  // Refuse before the file picker: with no printer set up there is nowhere
+  // to send, and the picker would only waste the user's time.
+  const id = await resolveActivePrinterId();
+  if (!id) {
+    toast(t("print.error.noPrinter"), { kind: "error" });
+    return;
+  }
 
   // pick the sliced gcode (from Orca) — the native dialog is the trust boundary.
   const { open } = await import("@tauri-apps/plugin-dialog");

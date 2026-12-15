@@ -29,6 +29,13 @@ _PROFILES = {"facet", "round"}
 # memory. server.py's EXPORT_DENSITY_CAP_PER_FACE is normally what applies.
 _DEFAULT_DENSITY_CAP = 2_000_000
 
+# The only Pillow decoders an image texture may reach. The path is user- or
+# agent-supplied, so every other plugin (TIFF, PSD, EPS, the long tail) stays
+# unreachable even for a file renamed to .png. Keep in step with the extensions
+# the texture picker offers (texturePanel.ts: png, jpg, jpeg, bmp). Pillow picks
+# the decoder from the file's content, so a .jpg that is really a PNG still opens.
+_IMAGE_FORMATS = ("PNG", "JPEG", "BMP")
+
 # Bump on ANY change to the displacement algorithm/output (subdivision, height
 # fields, normals, taper): it participates in the persistent mesh-cache key, so
 # a code update invalidates cached textured meshes instead of serving stale
@@ -105,7 +112,7 @@ def validate_texture_spec(f):
         try:
             from PIL import Image
 
-            with Image.open(image_path) as im:
+            with Image.open(image_path, formats=_IMAGE_FORMATS) as im:
                 im.verify()
         except Exception as ex:
             raise ValueError(f"can't read texture image {image_path!r}: {ex}") from ex
@@ -528,7 +535,7 @@ def _height_noise(u, v, scale, seed, octaves):
 def _height_image(u, v, image_path, u_range, v_range):
     from PIL import Image
 
-    with Image.open(image_path) as im:
+    with Image.open(image_path, formats=_IMAGE_FORMATS) as im:
         arr = np.asarray(im.convert("L"), dtype=np.float64) / 255.0
     h_img, w_img = arr.shape
     umin, umax = u_range

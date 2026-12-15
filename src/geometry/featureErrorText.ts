@@ -60,6 +60,10 @@ export interface FeatureErrorLike {
   parts?: number;
   /** Another feature the sentence names through `{feature}`, by id. */
   feature_ref?: string;
+  /** Degrees the coded sentence names, e.g. the angle a draft was asked for
+   *  (`draftBroken`). Passed as `{angle}`, to at most six significant digits
+   *  like the sidecar's own `:g` prose. Ours, never document text. */
+  angle?: number;
 }
 
 /** Just enough of a body to name it. */
@@ -148,6 +152,7 @@ export function featureErrorText(
   const params: Params = { body: BODY_SLOT, sketch: SKETCH_SLOT, feature: FEATURE_SLOT };
   if (typeof e.count === "number") params.count = e.count;
   if (typeof e.parts === "number") params.parts = e.parts;
+  if (typeof e.angle === "number" && Number.isFinite(e.angle)) params.angle = Number(e.angle.toPrecision(6));
   const coded = e.code && hasKey(codeText) ? t(codeText, params) : undefined;
   const msg = coded ?? e.message ?? "";
   if (!msg.includes(BODY_SLOT) && !msg.includes(SKETCH_SLOT) && !msg.includes(FEATURE_SLOT)) return msg;

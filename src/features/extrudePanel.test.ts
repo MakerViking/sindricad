@@ -16,6 +16,7 @@ import * as THREE from "three";
 import { FakeEl, installFakeDocument } from "../ui/fakeDom.testkit";
 import { SketchOverlay } from "../sketch/overlay";
 import { setFieldParams, setUnit } from "../ui/units";
+import { t } from "../i18n";
 import type { CadDocument, Feature } from "../types";
 // TEXT, not an import: importing main.ts boots the whole app (ribbonActions.test.ts).
 import mainSrc from "../main.ts?raw";
@@ -269,6 +270,17 @@ describe("creating an extrude from the panel", () => {
     expect(h.added[0]).toMatchObject({ distance: 4 });
   });
 
+  it("a depth it cannot read does not stop an extrude up to a target, which does not use the depth", () => {
+    const h = harness();
+    h.create();
+    expect(h.typeDepth("wal*2").classList.contains("invalid")).toBe(true);
+    h.internals.onKey(h.keyAt("t"));
+    h.click(); // the plane under the cursor is the target
+    h.ok();
+    expect(h.added).toHaveLength(1);
+    expect(h.added[0]).toMatchObject({ upToPlane: "d1" });
+  });
+
   it("OK with a distance of 0 says why nothing happens", () => {
     const h = harness();
     h.create();
@@ -500,5 +512,63 @@ describe("a document replacement closes the open tool", () => {
     ).toBe(true);
     const at = mainSrc.indexOf("\nfunction cancelModelingTool(");
     expect(mainSrc.slice(at, mainSrc.indexOf("\n}\n", at))).toContain("if (extrude.active) extrude.cancel();");
+  });
+});
+
+// Audit 2026-12-11 (P4): the unit switch is live while a tool is open, and the
+// panel row and the depth box kept saying the old unit while their text was
+// read in the new one: "10" typed under mm committed 254 mm after a switch to
+// inches. A unit switch changes how a length is written, never which length
+// it is.
+describe("a unit switch with the Extrude panel open", () => {
+  /** the unit shown beside a number row */
+  const unitOf = (h: ReturnType<typeof harness>, label: string) => h.rowOf(label).children[2]!.textContent;
+  const depthLabel = () =>
+    (globalThis.document as unknown as { body: FakeEl }).body.children.find((c) => c.className === "dim-input")!.children[0]!.textContent;
+
+  it("a distance typed in the panel is relabelled and still commits 10 mm, not 254", () => {
+    const h = harness();
+    h.create();
+    h.type("Distance", "10");
+    setUnit("in");
+    expect(unitOf(h, "Distance"), "the panel row still says mm").toBe("in");
+    expect(h.field("Distance").value).toBe("0.3937");
+    expect(depthLabel(), "the depth box still says mm").toBe(`${t("feature.dim.distance")} in`);
+    expect(h.depthBox()!.value).toBe("0.3937");
+    h.ok();
+    expect(h.added).toHaveLength(1);
+    expect(h.added[0]).toMatchObject({ distance: 10 });
+  });
+
+  it("a depth typed in the box beside the cursor does the same", () => {
+    const h = harness();
+    h.create();
+    h.typeDepth("4");
+    setUnit("in");
+    expect(h.depthBox()!.value).toBe("0.1575");
+    expect(h.field("Distance").value).toBe("0.1575");
+    h.depthBox()!.dispatch("keydown", { key: "Enter", preventDefault() {}, stopPropagation() {} });
+    expect(h.added).toHaveLength(1);
+    expect(h.added[0]).toMatchObject({ distance: 4 });
+  });
+
+  it("text typed after the switch reads in the new unit", () => {
+    const h = harness();
+    h.create();
+    setUnit("in");
+    h.type("Distance", "0.5");
+    h.ok();
+    expect(h.added[0]).toMatchObject({ distance: 12.7 });
+  });
+
+  it("a name in the field is left alone: it means the same in every unit", () => {
+    setFieldParams(() => ({ wall: 2 }));
+    const h = harness();
+    h.create();
+    h.type("Distance", "wall*3");
+    setUnit("cm");
+    expect(h.field("Distance").value).toBe("wall*3");
+    h.ok();
+    expect(h.added[0]).toMatchObject({ distance: 6 });
   });
 });

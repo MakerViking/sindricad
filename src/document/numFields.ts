@@ -182,6 +182,12 @@ export function kindUnit(kind: FieldKind): ParamUnit {
   return kind === "length" ? "mm" : kind === "angle" ? "deg" : "count";
 }
 
+/** The field kind a parameter of `unit` is typed and shown as: the inverse of
+ *  kindUnit. A parameter with no unit is a length (the engine's default). */
+export function unitKind(unit: ParamUnit | undefined): FieldKind {
+  return unit === "deg" ? "angle" : unit === "count" ? "count" : "length";
+}
+
 /** Numeric fields on sketch patterns. */
 export const PATTERN_NUM_FIELDS: Record<SketchPattern["type"], [string, FieldKind][]> = {
   patternRect: [["countX", "count"], ["countY", "count"], ["spacingX", "length"], ["spacingY", "length"]],

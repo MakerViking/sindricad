@@ -12,7 +12,7 @@
 // a suite and nothing in the app imports it.
 //
 // What it does NOT do, stated rather than implied: it parses no markup (the
-// innerHTML getter is always ""), and querySelector matches a TAG NAME only —
+// innerHTML getter is always ""; `markup` keeps the raw string last assigned), and querySelector matches a TAG NAME only —
 // no class or attribute selectors. A component that reads its own markup back
 // needs jsdom, not this.
 
@@ -63,9 +63,13 @@ export class FakeEl {
   get innerHTML(): string {
     return "";
   }
-  set innerHTML(_v: string) {
+  set innerHTML(v: string) {
     this.children.length = 0;
+    this.markup = v;
   }
+  /** The last string assigned to innerHTML, unparsed. Lets a test ask whether
+   *  a piece of markup was emitted at all (the getter stays "", see above). */
+  markup = "";
 
   /** Set by appendChild/append, so remove() can take a mounted layer down. */
   parentNode: FakeEl | null = null;

@@ -20,6 +20,9 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### AI
 
+- **An agent's `expect` check on a query looks at every match.** It used to judge only the
+  matches inside the query's `limit`, so the same check could pass or fail depending on how
+  many results the agent asked to see.
 - **An AI agent can read and edit the document you have open.** SindriCAD now installs
   `sindri-mcp`, an MCP server: point Claude Code, Codex, OpenCode or any MCP client at it
   (`claude mcp add sindricad -- sindri-mcp`, with the full path on macOS and Windows). It
@@ -106,6 +109,19 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Modelling
 
+- **Draft says when it comes back broken, instead of going green.** A draft on a face next to
+  a fillet could come back from the geometry kernel as a broken solid with no error, so the
+  part looked fine and printed wrong. Now the draft is refused with the angle named, and the
+  body stays as it was. A file that had one of these drafts shows it red now: that draft was
+  wrong before too.
+- **Press/Pull up to a level face is in your exports.** A Press/Pull up to a face it was already
+  level with could be left out of an exported STL or 3MF, mass properties and interference
+  checks while the viewport showed it, and the next build then showed it red. Both are fixed.
+- **Sloped text walls and extrude tapers work on computers with an unreadable system font.**
+  The check that tries each letter skipped the font guard, so on some Windows machines every
+  letter failed and the slope was refused when it should have worked.
+- **Image textures open only PNG, JPEG and BMP**, the types the file picker offers. Any other
+  image, even one renamed to .png, gets an error on the Texture feature.
 - **Split no longer calls a sound body damaged.** On some curved bodies, like a revolved shroud with a chute through it, the kernel's quick volume measure is off by more than the check Split uses to make sure a cut lost no material, so a clean cut was thrown away and the body was called damaged. Split now measures again with a precise method before it refuses. When the kernel really can't cut a body that is sound, the message says that instead of telling you the body is damaged.
 - **A step the geometry kernel gives back empty now says so.** It used to show the kernel's raw "Null TopoDS_Shape object". Now it says the step could not be built, that I left the model as it was before it, and that on a very large step the computer may have run out of memory.
 - **A sweep whose profile is drawn round the end of its path now starts there, and a broken path says where it is broken.** A profile drawn on a slightly tipped face could have its plane miss the end of the path by a hair and cross the path far away instead, so the sweep started there and came out beside the part, or was refused as folding over a bend it never reached. Now I start it from the end the profile touches. A path in pieces now also tells you how far apart the closest ends are and where, and Check in the sketch marks them. Drawing over a projected curve also snaps to its real end now, not to a point just short of it, which is how that gap got there in the first place.
@@ -333,6 +349,15 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Interface
 
+- **A number you type is the number you get.** When Fillet, Chamfer or Offset Plane could not
+  read what you typed, they committed the last dragged value. Now the box turns red and the
+  tool stays open. Fillet and Chamfer at 0 say there is nothing to commit.
+- **Angle and count parameters keep their value in inches and cm.** Typing 30 into an angle
+  parameter in the Inspector stored 762, and a count of 6 stored 152.4. Now they store what
+  you typed. Parameter rows take expressions, say why a value is refused, and length rows
+  show their unit. The Parameters dialog and the fx tooltips show values in your unit too.
+- **Changing the unit with a tool open keeps your number.** The labels change and the value
+  is shown as the same length in the new unit: 10 mm becomes 0.3937 in and still makes 10 mm.
 - **Tab moves between Inspector fields, and a value you click into is selected.** Typing
   now replaces the number instead of adding to it, and Tab commits it and moves to the next
   field with that value selected. A new pattern opens with its count ready to type over.
@@ -346,6 +371,12 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Import
 
+- **Rotating a reference scan with Move turns it about the pivot.** It turned about the world
+  origin, so the scan landed away from where the preview showed it. A scan you already
+  rotated this way moves to where the preview put it.
+- **Binary STL files whose header starts with "solid" are counted right.** SolidWorks writes
+  these. They counted as 0 triangles, so a very dense one skipped the reference-scan path and
+  went into the slow path that can hang.
 - **Mesh imports check their bodies on every core.** The whole-body checks during an import
   now run in parallel and give exactly the same body, byte for byte. The reported phone case
   imports in about 46 seconds instead of 53 on a quiet machine.
@@ -513,6 +544,12 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### App
 
+- **SindriCAD no longer comes with my own test printers.** Every install was set up with my
+  two printers, so the palette showed a red "offline" dot and the app checked an address on
+  your home network every 30 seconds. If your printer list is still exactly those two, it is
+  moved aside once (to printers.json.bak) and you start with no printers. With none set up,
+  there is no dot or sync button, nothing is sent over the network, and Send to Printer and
+  Camera say no printer is set up yet. A list you changed yourself is left alone.
 - **SindriCAD starts from a network share on Windows.** Run from a folder on a NAS or
   another PC, the geometry engine could not start and showed "DLL load failed while
   importing _multiarray_umath" with "The parameter is incorrect". The engine is now started
