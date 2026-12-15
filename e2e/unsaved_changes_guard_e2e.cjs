@@ -164,9 +164,23 @@ function installFloor({ token, permissions }) {
     }, BOX));
   };
   const clickClose = () => page.click(".win-close");
+  // Wait for what a step should bring about, not for a fixed time. The prompt
+  // mounts a turn of the event loop after the close request (files.ts awaits an
+  // import first), so one slow software-GL frame in between is enough for a
+  // fixed sleep to run out first: CI read "0 prompts" after 400 ms and then
+  // pressed Cancel on the prompt 50 ms later. A wait that times out is not a
+  // pass: it falls through, and the check after it reports what is there. The
+  // sleeps that follow these waits stay: they give a wrong thing (a second
+  // prompt, a window closed after all) the time to happen before the check.
+  const until = (fn, arg) => page.waitForFunction(fn, arg, { timeout: 5000 }).catch(() => {});
+  const promptUp = () => until(() => document.querySelectorAll(".choice-backdrop").length > 0);
+  const promptGone = () => until(() => document.querySelectorAll(".choice-backdrop").length === 0);
+  const windowGone = () => until(() => window.__floor.destroyed !== null);
+  const called = (cmd) => until((c) => window.__floor.log.includes(c), cmd);
   const answer = async (label) => {
     await page.locator(".choice-backdrop .choice-btn", { hasText: label }).click({ timeout: 3000 })
       .catch(() => check(false, `there is a ${label} button to press`));
+    await promptGone();
     await page.waitForTimeout(300);
   };
   const quitTitle = EN.file.close.confirmQuit;
@@ -181,6 +195,7 @@ function installFloor({ token, permissions }) {
   console.log("\n=== a clean document closes at once ===");
   await settle(() => page.evaluate(() => { window.__sindri.store.newDocument(); window.__floor.destroyed = null; }));
   await clickClose();
+  await windowGone();
   await page.waitForTimeout(400);
   let s = await state();
   check(s.prompts === 0, "no prompt");
@@ -189,6 +204,7 @@ function installFloor({ token, permissions }) {
   console.log("\n=== dirty: the X asks, and Esc keeps the app working ===");
   await dirtyDocument();
   await clickClose();
+  await promptUp();
   await page.waitForTimeout(400);
   s = await state();
   check(s.destroyed === null, "the window is still there", String(s.destroyed));
@@ -202,6 +218,7 @@ function installFloor({ token, permissions }) {
   check(s.prompts === 1 && s.destroyed === null, "a second close request while it asks is swallowed",
     `${s.prompts} ${s.destroyed}`);
   await page.keyboard.press("Escape");
+  await promptGone();
   await page.waitForTimeout(400);
   s = await state();
   check(s.prompts === 0 && s.destroyed === null && s.dirty, "Esc: prompt gone, window kept, work still unsaved",
@@ -214,6 +231,7 @@ function installFloor({ token, permissions }) {
   console.log("\n=== the window manager's close (Alt+F4) reaches the same prompt; Cancel keeps it ===");
   await dirtyDocument();
   await page.evaluate(() => { window.__floor.requestClose(); }); // not awaited: it settles once answered
+  await promptUp();
   await page.waitForTimeout(400);
   s = await state();
   check(s.prompts === 1 && s.title === quitTitle, "the prompt is up", `${s.prompts} ${s.title}`);
@@ -227,6 +245,7 @@ function installFloor({ token, permissions }) {
   await clickClose();
   await page.waitForTimeout(300);
   await answer(L.save);
+  await called("plugin:dialog|save");
   s = await state();
   check(s.destroyed === null && s.dirty, "window kept, work still unsaved", `${s.destroyed} ${s.dirty}`);
   check(s.log.includes("plugin:dialog|save") && !s.log.includes("container_save"),
@@ -238,15 +257,18 @@ function installFloor({ token, permissions }) {
   await clickClose();
   await page.waitForTimeout(300);
   await answer(L.save);
+  await called("plugin:dialog|message");
   s = await state();
   check(s.destroyed === null && s.dirty, "window kept, work still unsaved", `${s.destroyed} ${s.dirty}`);
   check(s.log.includes("plugin:dialog|message"), "and the failure was reported");
   await page.evaluate(() => { window.__floor.failSave = false; });
   await clickClose();
+  await promptUp();
   await page.waitForTimeout(300);
   s = await state();
   check(s.prompts === 1, "the next close asks again", String(s.prompts));
   await page.keyboard.press("Escape");
+  await promptGone();
   await page.waitForTimeout(300);
 
   console.log("\n=== Save with a path: written, recovery cleared, THEN closed ===");
@@ -258,6 +280,7 @@ function installFloor({ token, permissions }) {
   await clickClose();
   await page.waitForTimeout(300);
   await answer(L.save);
+  await windowGone();
   await page.waitForTimeout(300);
   s = await state();
   const at = (c) => s.log.indexOf(c);
@@ -277,6 +300,7 @@ function installFloor({ token, permissions }) {
   await clickClose();
   await page.waitForTimeout(300);
   await answer(L.discard);
+  await windowGone();
   s = await state();
   check(s.destroyed === "destroy", "the window closed", String(s.destroyed));
   check(s.log.indexOf("recovery_clear:untitled") >= 0
@@ -311,6 +335,7 @@ function installFloor({ token, permissions }) {
   }, BOX));
   await openWelcome();
   await clickRecent();
+  await promptUp();
   s = await state();
   check(s.prompts === 1 && s.title === EN.file.close.confirmOpen, "the prompt asks to save before opening",
     `${s.prompts} ${s.title}`);
@@ -319,6 +344,7 @@ function installFloor({ token, permissions }) {
   check(!s.log.some((c) => c.startsWith("container_")), "nothing was read yet", JSON.stringify(s.log));
 
   await page.keyboard.press("Escape");
+  await promptGone();
   await page.waitForTimeout(400);
   s = await state();
   check(s.prompts === 0, "one Esc closes the prompt", String(s.prompts));
