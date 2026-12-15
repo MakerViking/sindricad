@@ -2234,7 +2234,8 @@
       "lockDimensions": "Lock dimensions",
       "makeConstruction": "Make construction",
       "makeNormal": "Make normal",
-      "removeSplinePoint": "Remove point"
+      "removeSplinePoint": "Remove point",
+      "resetSplineTangent": "Reset tangent"
     },
     "modify": {
       "breakDropped": {

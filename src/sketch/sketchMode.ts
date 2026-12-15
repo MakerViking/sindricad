@@ -11,7 +11,7 @@ import type { ProjectionRequest } from "../geometry/client";
 import type { EdgeRef } from "../viewport/edgeLines";
 import { applyProjectionUpdate, dimPlaceOf, isBadgeEntity, isDriven, isPlacedDim } from "../types";
 import { SketchPlane } from "./plane";
-import { SketchOverlay, curveObjects, dimensionLineObjects, pointHighlight, polyline, dashedPolyline, CURVE_COLOR, ENDPOINT_COLOR, PREVIEW_COLOR, SELECT_COLOR } from "./overlay";
+import { SketchOverlay, curveObjects, dimensionLineObjects, pointHighlight, polyline, dashedPolyline, splineHandleObjects, CURVE_COLOR, ENDPOINT_COLOR, PREVIEW_COLOR, SELECT_COLOR } from "./overlay";
 import { DimInput, type DimFieldDef } from "./dimInput";
 import { TextPanel } from "./textPanel";
 import type { TextValues } from "./textPanel";
@@ -55,7 +55,7 @@ import {
   type ArcPoints, type LineInference,
 } from "./autoConstrain";
 import { detectRegions, entityPolyline, EPS, pointInLoop, polygonPoints, rectCorners, resolveRegionRef, sameRegionIds, twinRegion, type Region } from "./region";
-import { splineFlags, splineInsertion, splinePointRemovable } from "./spline";
+import { spliceTangents, splineFlags, splineHandleOf, splineInsertion, splinePointRemovable, splineTangentAt, splineTangents } from "./spline";
 import { worldPointInRegion } from "./regionSelect";
 import { setSpaceMouseOrbitLocked } from "../input/spacemouse";
 import { stepDoublePress, type PressRecord } from "../input/doublePress";
@@ -474,6 +474,14 @@ export class SketchMode {
    *  Coincidents on the end that leaves (detachEndpoint's `release`) */
   private dragDetachRelease = false;
   private dragSnapshot: ResolvedEntity[] | null = null; // entities at drag start (Esc reverts)
+  /** A spline tangent handle being dragged (pressSplineHandle): which fit
+   *  point's, which tip (+1 the P + T/3 one), and whether a tangency holds
+   *  that end, when the drag changes only its length along `dir`. No solve
+   *  runs: a handle is a rigid vector the solver never sees. */
+  private handleDrag: {
+    id: string; k: number; sign: 1 | -1; held: boolean; dir: { x: number; y: number };
+    startClient: { x: number; y: number }; moved: boolean; pointerId: number;
+  } | null = null;
   /** the constraints before a Disconnect pull released some: Esc puts them
    *  back, and the drag's undo step holds them (bankDrag). Null for every
    *  other drag, which never touches constraints. */
@@ -1212,6 +1220,9 @@ export class SketchMode {
       objs.push(...drawn);
     }
     this.dragCurves = { color, dotR, byEntity };
+    // a selected spline's handles ride with its points (they are rigid
+    // vectors), and with a handle being dragged
+    objs.push(...this.handleObjects());
     if (this.dimsVisible) {
       this.cdims = constraintDims(this.entities, this.constraints);
       const placed = staggeredDefaults(this.entities); // once for the lines and the labels both
@@ -2899,10 +2910,18 @@ export class SketchMode {
     const sp = this.entities[i];
     if (sp?.type !== "spline") return;
     const points = [...sp.points];
-    if (edit.kind === "add") points.splice(edit.index, 0, { x: edit.point.x, y: edit.point.y });
-    else if (splinePointRemovable(sp, edit.index)) points.splice(edit.index, 1);
-    else return;
-    this.entities = this.entities.map((x, k) => (k === i ? { ...sp, points } : x));
+    // the tangent handles go in and out with their points, so each stays on
+    // its own (an inserted point's is automatic)
+    let tangents: ReturnType<typeof spliceTangents>;
+    if (edit.kind === "add") {
+      points.splice(edit.index, 0, { x: edit.point.x, y: edit.point.y });
+      tangents = spliceTangents(sp, edit.index, 0, 1);
+    } else if (splinePointRemovable(sp, edit.index)) {
+      points.splice(edit.index, 1);
+      tangents = spliceTangents(sp, edit.index, 1, 0);
+    } else return;
+    const { tangents: _old, ...rest } = sp;
+    this.entities = this.entities.map((x, k) => (k === i ? { ...rest, points, ...tangents } : x));
     dismissContextMenu();
     this.afterModify();
   }
@@ -3138,6 +3157,18 @@ export class SketchMode {
       e.preventDefault();
       this.chooseTarget(raw, e.shiftKey || e.ctrlKey || e.metaKey, this.onPivotPoint(e));
       return;
+    }
+    // A spline tangent handle on show takes the press before anything under
+    // it: its tip is drawn only where nothing else is meant to be grabbed.
+    if (this.tool === "select" && this.active) {
+      const raw = this.planePoint(e);
+      const grip = raw ? this.pickSplineHandle(raw) : null;
+      if (grip) {
+        e.preventDefault();
+        this.clearSelectHover();
+        this.pressSplineHandle(grip, e, doubleClick);
+        return;
+      }
     }
     // Ctrl means "do not snap" only while drawing. In Select it ADDS to the
     // selection, like Shift (and Cmd on a Mac), which is what a user reaches
@@ -4309,7 +4340,8 @@ export class SketchMode {
         return { type: "rectangle", id, width, height, x: ctr.x, y: ctr.y, ...c };
       }
       case "spline":
-        return { type: "spline", id, points: e.points.map((q) => rp(q.x, q.y)), ...splineFlags(e), ...c };
+        // the points keep their order, so each handle is its vector reflected
+        return { type: "spline", id, points: e.points.map((q) => rp(q.x, q.y)), ...splineFlags(e), ...splineTangents(e, (v) => r.vec(v)), ...c };
       case "slot": {
         // symmetric about its own axis, so the two end centres carry it
         const p1 = rp(e.x1, e.y1), p2 = rp(e.x2, e.y2);
@@ -4938,6 +4970,10 @@ export class SketchMode {
       return;
     }
     if (!this.active || this.tool === "select") {
+      if (this.handleDrag) {
+        this.moveSplineHandle(e);
+        return;
+      }
       if (this.dragFrom) {
         if (!this.dragMoved) {
           const dx = e.clientX - this.dragStartClient.x, dy = e.clientY - this.dragStartClient.y;
@@ -5203,8 +5239,12 @@ export class SketchMode {
       this.detachArmed = null;
       if (this.offsetPick) { this.cancelOffset(); return; }
       if (this.polygonEdit) { this.cancelPolygonEdit(); return; }
-      if (this.dragFrom || this.moveDrag) {
+      if (this.dragFrom || this.moveDrag || this.handleDrag) {
         // cancel an in-progress drag: revert geometry to its pre-drag positions
+        if (this.handleDrag) {
+          try { this.viewport.domElement.releasePointerCapture(this.handleDrag.pointerId); } catch { /* not captured */ }
+        }
+        this.handleDrag = null;
         if (this.dragSnapshot) this.entities = this.dragSnapshot;
         if (this.dragConsBefore) this.constraints = this.dragConsBefore; // a Disconnect's joins
         this.dragSnapshot = null;
@@ -5562,7 +5602,178 @@ export class SketchMode {
       this.cdims = [];
     }
     if (derived.length) objs.push(...curveObjects(derived, this.plane, this.activeColor()));
+    objs.push(...this.handleObjects());
     return objs;
+  }
+
+  // --- spline tangent handles (types.ts `tangents`) ------------------------
+
+  /** The splines whose tangent handles are on show: in the Select tool, each
+   *  one that builds as drawn (an older spline has none) and is selected,
+   *  whole or by one of its points. */
+  private handleSplines(): Extract<ResolvedEntity, { type: "spline" }>[] {
+    if (!this.active || this.tool !== "select" || !this.selected.size) return [];
+    const owners = new Set([...this.selected].map((k) => selOwner(k)));
+    return this.entities.filter((e): e is Extract<ResolvedEntity, { type: "spline" }> =>
+      e.type === "spline" && (e.asDrawn === true || e.closed === true) && e.points.length >= 2 && owners.has(e.id));
+  }
+
+  private handleTipR(): number {
+    return this.endpointDotRadius() * 1.2;
+  }
+
+  private handleObjects(): THREE.Object3D[] {
+    const r = this.handleTipR();
+    return this.handleSplines().flatMap((e) => splineHandleObjects(this.plane, e, SELECT_COLOR, r));
+  }
+
+  /** The handle tip under `p`: the spline, the fit point and which tip (+1 is
+   *  P + T/3). A tip closer to its own point than the pick reach is left to
+   *  the point, which a press there has always grabbed. */
+  private pickSplineHandle(p: { x: number; y: number }): { id: string; k: number; sign: 1 | -1 } | null {
+    const tol = this.pickTol();
+    let best: { id: string; k: number; sign: 1 | -1 } | null = null, bestD = tol;
+    for (const e of this.handleSplines()) {
+      e.points.forEach((q, k) => {
+        const T = splineTangentAt(e, k);
+        if (Math.hypot(T.x, T.y) / 3 <= tol) return;
+        for (const sign of [1, -1] as const) {
+          const d = Math.hypot(q.x + (sign * T.x) / 3 - p.x, q.y + (sign * T.y) / 3 - p.y);
+          if (d <= bestD) { bestD = d; best = { id: e.id, k, sign }; }
+        }
+      });
+    }
+    return best;
+  }
+
+  /** Whether a spline tangency holds fit point `k` of spline `id`: the end a
+   *  splineTangent names, on either side of it (sketchSolve's handleLeave
+   *  turns that handle; everywhere else a handle is rigid). */
+  private handleHeld(id: string, k: number): boolean {
+    const sp = this.entities.find((e) => e.id === id);
+    if (sp?.type !== "spline" || sp.closed) return false;
+    const last = sp.points.length - 1;
+    const endOf = (k2: number): 0 | 1 | null => (k2 === 0 ? 0 : k2 === last ? 1 : null);
+    const end = endOf(k);
+    if (end === null) return false;
+    return this.constraints.some((c) => {
+      if (c.type !== "splineTangent") return false;
+      if (c.spline === id) return c.end === end;
+      if (c.other !== id) return false;
+      if (c.otherEnd !== undefined) return c.otherEnd === end;
+      // no end named: the solver takes the end nearer the joint
+      const s1 = this.entities.find((e) => e.id === c.spline);
+      if (s1?.type !== "spline" || s1.points.length < 2) return false;
+      const j = c.end === 0 ? s1.points[0]! : s1.points[s1.points.length - 1]!;
+      const a = sp.points[0]!, b = sp.points[last]!;
+      const nearer = Math.hypot(a.x - j.x, a.y - j.y) <= Math.hypot(b.x - j.x, b.y - j.y) ? 0 : 1;
+      return nearer === end;
+    });
+  }
+
+  /** A press on a handle tip: a double press resets that handle, a single one
+   *  arms the drag (moveSplineHandle), banked as one undo step on release. */
+  private pressSplineHandle(grip: { id: string; k: number; sign: 1 | -1 }, e: PointerEvent, doubleClick: boolean) {
+    if (doubleClick) {
+      this.resetSplineTangent(grip.id, grip.k);
+      return;
+    }
+    const sp = this.entities.find((x) => x.id === grip.id);
+    if (sp?.type !== "spline") return;
+    const T = splineTangentAt(sp, grip.k), len = Math.hypot(T.x, T.y) || 1;
+    this.handleDrag = {
+      ...grip, held: this.handleHeld(grip.id, grip.k), dir: { x: T.x / len, y: T.y / len },
+      startClient: { x: e.clientX, y: e.clientY }, moved: false, pointerId: e.pointerId,
+    };
+    this.dragSnapshot = JSON.parse(JSON.stringify(this.entities)); // for Esc-cancel revert
+    try { this.viewport.domElement.setPointerCapture(e.pointerId); } catch { /* capture optional */ }
+  }
+
+  /** The handle under the cursor follows it: T = 3 (tip - P) for the P + T/3
+   *  tip, the other way for the other one. At an end a tangency holds, only
+   *  the length changes (the cursor projected onto the handle's direction):
+   *  the direction is the tangency's. Capped at five times the longer chord
+   *  beside the point, and never shorter than a fiftieth of it, so a handle
+   *  can neither fling the curve across the sketch nor collapse to a cusp. */
+  private moveSplineHandle(e: PointerEvent) {
+    const hd = this.handleDrag;
+    if (!hd) return;
+    if (!hd.moved) {
+      const dx = e.clientX - hd.startClient.x, dy = e.clientY - hd.startClient.y;
+      if (dx * dx + dy * dy < 16) return; // <4px: still a click
+      hd.moved = true;
+    }
+    const w = this.planePoint(e);
+    if (!w) return;
+    const i = this.entities.findIndex((x) => x.id === hd.id);
+    const sp = this.entities[i];
+    if (sp?.type !== "spline") return;
+    const P = sp.points[hd.k];
+    if (!P) return;
+    let T = { x: hd.sign * 3 * (w.x - P.x), y: hd.sign * 3 * (w.y - P.y) };
+    if (hd.held) {
+      const l = T.x * hd.dir.x + T.y * hd.dir.y;
+      T = { x: hd.dir.x * l, y: hd.dir.y * l };
+    }
+    const n = sp.points.length;
+    const nb = (j: number) => (sp.closed ? sp.points[(j + n) % n] : sp.points[j]);
+    const chord = Math.max(...[nb(hd.k - 1), nb(hd.k + 1)].map((q) => (q ? Math.hypot(q.x - P.x, q.y - P.y) : 0)));
+    const cap = 5 * chord, floor = chord / 50;
+    let len = Math.hypot(T.x, T.y);
+    if (hd.held && T.x * hd.dir.x + T.y * hd.dir.y <= 0) { T = { ...hd.dir }; len = 1; } // never turned round
+    else if (len === 0) { T = { ...hd.dir }; len = 1; }
+    const want = Math.min(cap, Math.max(floor, len));
+    T = { x: (T.x / len) * want, y: (T.y / len) * want };
+    const tangents = sp.points.map((_, k) => (k === hd.k ? T : splineHandleOf(sp, k)));
+    this.entities = this.entities.map((x, j) => (j === i ? { ...sp, tangents } : x));
+    this.refreshDragGeometry();
+  }
+
+  /** Release: a drag is one undo step (bankDrag); a press that never moved
+   *  leaves everything as it was. */
+  private endHandleDrag(pointerId?: number) {
+    const hd = this.handleDrag;
+    this.handleDrag = null;
+    if (pointerId != null) {
+      try { this.viewport.domElement.releasePointerCapture(pointerId); } catch { /* not captured */ }
+    }
+    if (!hd?.moved) {
+      this.dragSnapshot = null;
+      this.refreshActive();
+      return;
+    }
+    this.bankDrag();
+    this.refreshActive();
+    this.onState?.();
+  }
+
+  /** Fit point `k`'s handle back to automatic: its `tangents` entry null, and
+   *  the field gone when none is left. One undo step (afterModify's solve
+   *  banks it). */
+  private resetSplineTangent(id: string, k: number) {
+    const i = this.entities.findIndex((x) => x.id === id);
+    const sp = this.entities[i];
+    dismissContextMenu();
+    if (sp?.type !== "spline" || !splineHandleOf(sp, k)) return;
+    const { tangents: _old, ...rest } = sp;
+    const next = sp.points.map((_, j) => (j === k ? null : splineHandleOf(sp, j)));
+    this.entities = this.entities.map((x, j) => (j === i ? { ...rest, ...(next.some((q) => q) ? { tangents: next } : {}) } : x));
+    this.afterModify();
+  }
+
+  /** The handle a right-click at `p` can reset: a handle tip on show, or a
+   *  fit point with a handle set, whether or not its spline is selected. */
+  private splineTangentResetAt(p: { x: number; y: number }): { id: string; k: number } | null {
+    const grip = this.pickSplineHandle(p);
+    if (grip) {
+      const sp = this.entities.find((x) => x.id === grip.id);
+      return sp?.type === "spline" && splineHandleOf(sp, grip.k) ? { id: grip.id, k: grip.k } : null;
+    }
+    const hit = pickDragPoint(this.entities, new THREE.Vector2(p.x, p.y), this.pickTol());
+    const sp = hit ? this.entities[hit.idx] : undefined;
+    if (!hit || sp?.type !== "spline") return null;
+    const k = sp.points.findIndex((q) => q.x === hit.x && q.y === hit.y);
+    return k >= 0 && splineHandleOf(sp, k) ? { id: sp.id, k } : null;
   }
 
   /** The points and sides among selection `keys`, drawn in `color` over the
@@ -5950,6 +6161,8 @@ export class SketchMode {
     const at = { x: e.clientX, y: e.clientY };
     // on a spline's curve, a fit point to add there; on an inner one, removing it
     const splineEdit = raw ? this.splinePointEditAt(raw) : null;
+    // on a tangent handle (or a fit point that has one), putting it back to automatic
+    const tangentReset = raw ? this.splineTangentResetAt(raw) : null;
     const items: CtxItem[] = [
       ...(lone?.type === "polygon"
         ? [
@@ -5957,12 +6170,17 @@ export class SketchMode {
           { separator: true, label: "" } as CtxItem,
         ]
         : []),
-      ...(splineEdit
+      ...(splineEdit || tangentReset
         ? [
-          {
-            label: t(splineEdit.kind === "add" ? "sketch.menu.addSplinePoint" : "sketch.menu.removeSplinePoint"),
-            onClick: () => this.editSplinePoints(splineEdit),
-          },
+          ...(splineEdit
+            ? [{
+              label: t(splineEdit.kind === "add" ? "sketch.menu.addSplinePoint" : "sketch.menu.removeSplinePoint"),
+              onClick: () => this.editSplinePoints(splineEdit),
+            }]
+            : []),
+          ...(tangentReset
+            ? [{ label: t("sketch.menu.resetSplineTangent"), onClick: () => this.resetSplineTangent(tangentReset.id, tangentReset.k) }]
+            : []),
           { separator: true, label: "" } as CtxItem,
         ]
         : []),
@@ -8421,6 +8639,10 @@ export class SketchMode {
   }
 
   private endDrag(pointerId?: number) {
+    if (this.handleDrag) {
+      this.endHandleDrag(pointerId);
+      return;
+    }
     if (this.boxSel) {
       if (pointerId != null) {
         try { this.viewport.domElement.releasePointerCapture(pointerId); } catch { /* not captured */ }

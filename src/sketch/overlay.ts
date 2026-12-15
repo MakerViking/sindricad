@@ -28,6 +28,7 @@ import { LineMaterial } from "three/examples/jsm/lines/LineMaterial.js";
 import { isOriginId, isOriginGeometry } from "./origin";
 import { distToSeg, paramOnSeg } from "./geom2d";
 import { getCachedText, textPlaceholder, warmText } from "./textCache";
+import { splineHandleOf, splineTangentAt } from "./spline";
 import type { TextFace } from "../geometry/client";
 import type { SnapKind } from "./snap";
 import type { ResolvedEntity } from "./snap";
@@ -1115,6 +1116,51 @@ function endpointDot(plane: SketchPlane, x: number, y: number, color: number, r:
   const seg = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), lineMat(color));
   seg.renderOrder = 14; // above the curves themselves
   return seg;
+}
+
+const handleDashMats = new Map<string, THREE.LineDashedMaterial>();
+function handleDashMat(color: number, dash: number): THREE.LineDashedMaterial {
+  const key = `${color}:${dash.toPrecision(2)}`;
+  let m = handleDashMats.get(key);
+  if (!m) {
+    // zoom moves the dash length, so the cache is bounded rather than keyed forever
+    if (handleDashMats.size > 32) {
+      for (const old of handleDashMats.values()) old.dispose();
+      handleDashMats.clear();
+    }
+    m = new THREE.LineDashedMaterial({ color, dashSize: dash, gapSize: dash, depthTest: true });
+    handleDashMats.set(key, m);
+  }
+  return m;
+}
+
+/** A spline's tangent handles (types.ts `tangents`), for a selected spline
+ *  that builds as drawn: at each fit point P a bar from P - T/3 to P + T/3 (T
+ *  the curve's derivative there, so each tip is the Bezier control point the
+ *  span on that side has) with a square at each tip, the grab targets
+ *  (sketchMode pickSplineHandle). A handle the user set is solid; one the
+ *  spline sets itself (Catmull-Rom) is dashed, and dragging it sets it. Thin
+ *  lines, not the fat curve lines, so no curve picker mistakes a handle for
+ *  geometry. */
+export function splineHandleObjects(
+  plane: SketchPlane,
+  e: Extract<ReturnType<typeof resolveEntities>[number], { type: "spline" }>,
+  color: number,
+  tipR: number,
+): THREE.Object3D[] {
+  const out: THREE.Object3D[] = [];
+  if (!(e.asDrawn || e.closed) || e.points.length < 2) return out;
+  e.points.forEach((p, k) => {
+    const T = splineTangentAt(e, k);
+    const a = { x: p.x - T.x / 3, y: p.y - T.y / 3 }, b = { x: p.x + T.x / 3, y: p.y + T.y / 3 };
+    const geo = new THREE.BufferGeometry().setFromPoints([plane.to3D(a.x, a.y), plane.to3D(b.x, b.y)]);
+    const set = splineHandleOf(e, k) !== null;
+    const bar = new THREE.Line(geo, set ? lineMat(color) : handleDashMat(color, tipR * 1.5));
+    if (!set) bar.computeLineDistances();
+    bar.renderOrder = 14;
+    out.push(bar, endpointDot(plane, a.x, a.y, color, tipR), endpointDot(plane, b.x, b.y, color, tipR));
+  });
+  return out;
 }
 
 /** A point highlight at plane coords, for the hover pass. Exported so the hover

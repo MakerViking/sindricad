@@ -7,7 +7,7 @@
 import * as THREE from "three";
 import type { ResolvedEntity } from "./snap";
 import { arcCenterRadius, arcPolyline } from "./arc";
-import { splinePolyline } from "./spline";
+import { splineHandles, splinePolyline } from "./spline";
 import { circleCircleIntersect, circleLineIntersect, paramOnSeg, touchTol } from "./geom2d";
 
 export interface Region {
@@ -65,7 +65,8 @@ export function entityPolyline(e: ResolvedEntity): THREE.Vector2[] {
       return arcPolyline(v(e.x1, e.y1), v(e.x2, e.y2), v(e.mx, e.my), ARC_SEGS);
     case "spline":
       // a closed one ends on its first point again, like the closed primitives
-      return splinePolyline(e.points, SPLINE_SEGS, e.closed === true);
+      // (its tangent handles bend the spans either side of their point)
+      return splinePolyline(e.points, SPLINE_SEGS, e.closed === true, splineHandles(e));
     case "point":
       return [v(e.x, e.y)]; // a point has no extent: a single vertex, no segments
     case "polygon":

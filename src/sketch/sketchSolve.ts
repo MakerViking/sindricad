@@ -21,6 +21,7 @@ import { t } from "../i18n";
 import type { ResolvedEntity } from "./snap";
 import { solveSketch, type SConstraint, type SPoint, type SLine, type SCircle, type SArc, type SolveInput, type SolveResult } from "./solver";
 import { circumcenter } from "./arc";
+import { splineHandleOf } from "./spline";
 import { polygonPoints, rectCorners } from "./region";
 import { POLYGON_CENTRE, RECT_CENTRE, SLOT_AXIS, asRound, constraintEntityIds, dimRefPoints, lineOperand, namedEntityIds, refPoint, rimNesting, type Round } from "./entityDims";
 import type { SketchConstraint } from "../types";
@@ -290,6 +291,11 @@ export async function compileAndSolve(
 /** How far a solve may move what it is meant to keep still: solver noise, not
  *  a move a user could see. */
 const STILL_TOL = 1e-7;
+
+/** How far a tangent handle's tip may come back from a solve, relative to the
+ *  handle's length (at least 1 mm), and still be the handle it was: solver
+ *  noise, written back as nothing. */
+const HANDLE_TOL = 1e-7;
 
 async function compileAndSolveOnce(
   entities: ResolvedEntity[],
@@ -837,6 +843,36 @@ async function compileAndSolveOnce(
     if (e?.type !== "spline" || e.closed || !sp || sp.length < 2) return null;
     return end === 0 ? { end: sp[0]!, next: sp[1]! } : { end: sp[sp.length - 1]!, next: sp[sp.length - 2]! };
   };
+  /** A tangent handle at a spline end a tangency holds: the handle stays a
+   *  rigid vector everywhere else (it moves with its fit point and is never a
+   *  solver unknown), but here the tangency has to be able to turn it, so its
+   *  tip enters the solve as a helper point H the curve leaves E towards,
+   *  E + T/3 at the first point and E - T/3 at the last (the curve leaves its
+   *  last point backwards), held |T|/3 from E. Written back as T when H has
+   *  turned (see the spline write-back). One per spline end, however many
+   *  tangencies name it. */
+  const handlePts = new Map<string, { sid: string; k: number; sign: 1 | -1; end: string; h: string; t: { x: number; y: number } }>();
+  /** splineLeave, but towards the end's tangent handle where it has one */
+  const handleLeave = (sid: string, end: number): { end: string; next: string } | null => {
+    const leave = splineLeave(sid, end);
+    const e = entById.get(sid);
+    if (!leave || e?.type !== "spline") return leave;
+    const k = end === 0 ? 0 : e.points.length - 1;
+    const T = splineHandleOf(e, k);
+    if (!T) return leave;
+    const key = `${sid}~t${k}`;
+    let hp = handlePts.get(key);
+    if (!hp) {
+      const sign: 1 | -1 = end === 0 ? 1 : -1;
+      const E = pointAt(leave.end);
+      const h = getPoint(E.x + (sign * T.x) / 3, E.y + (sign * T.y) / 3, false);
+      pointById.set(h, points[points.length - 1]!);
+      cons.push({ id: `${key}d`, type: "distance", a: leave.end, b: h, value: Math.hypot(T.x, T.y) / 3 });
+      hp = { sid, k, sign, end: leave.end, h, t: { x: T.x, y: T.y } };
+      handlePts.set(key, hp);
+    }
+    return { end: leave.end, next: hp.h };
+  };
   /** whether two solver points are one joint: merged, or within the merge
    *  bucket's reach of each other (a coincident not solved yet) */
   const atJoint = (a: string, b: string) => {
@@ -1047,7 +1083,7 @@ async function compileAndSolveOnce(
       // an operand) and sit in `ends` like a polygon's spokes, so the mover
       // bias walks through them; the angle itself is `id`, so a conflict is
       // blamed on this constraint.
-      const leave = splineLeave(c.spline, c.end);
+      const leave = c.other !== c.spline ? handleLeave(c.spline, c.end) : null;
       if (leave && c.other !== c.spline) {
         splineJoints.push({ spline: c.spline, other: c.other, joint: leave.end });
         const along = `${id}~s`;
@@ -1081,7 +1117,7 @@ async function compileAndSolveOnce(
         } else if (other?.type === "spline") {
           // two splines leave a shared joint in OPPOSITE directions
           const end2 = c.otherEnd ?? nearerEnd(c.other, leave.end);
-          const leave2 = end2 === undefined ? null : splineLeave(c.other, end2);
+          const leave2 = end2 === undefined ? null : handleLeave(c.other, end2);
           if (leave2) {
             const along2 = `${id}~o`;
             addHelperLine(along2, leave2.end, leave2.next);
@@ -1296,6 +1332,7 @@ async function compileAndSolveOnce(
     for (const [id, c] of centers) own(id, c);
     for (const [id, a] of arcMap) own(id, a.ourS, a.ourE, a.center);
     for (const [id, ps] of splineMap) own(id, ...ps);
+    for (const hp of handlePts.values()) own(hp.sid, hp.h);
     for (const [id, p] of pointMap) own(id, p);
 
     // WHICH points this solve could move at all. Everything else is anchored for
@@ -2025,10 +2062,24 @@ async function compileAndSolveOnce(
         // ids is 1:1 with e.points (built via e.points.map above), so iterate the
         // originals: `orig` is always defined and is the fallback when the solver
         // didn't return a position for that fit point.
-        return { ...e, points: e.points.map((orig, k) => {
+        const points = e.points.map((orig, k) => {
           const id = ids[k];
           return (id !== undefined ? r.points[id] : undefined) ?? orig;
-        }) };
+        });
+        // a handle a tangency turned (handleLeave): T from where its tip
+        // landed, and only when it moved, so an untouched handle keeps its
+        // exact numbers
+        let tangents = e.tangents;
+        for (const hp of handlePts.values()) {
+          if (hp.sid !== e.id || !tangents) continue;
+          const E = r.points[hp.end], H = r.points[hp.h];
+          if (!E || !H) continue;
+          const T = { x: hp.sign * 3 * (H.x - E.x), y: hp.sign * 3 * (H.y - E.y) };
+          if (Math.hypot(T.x - hp.t.x, T.y - hp.t.y) <= HANDLE_TOL * Math.max(1, Math.hypot(hp.t.x, hp.t.y))) continue;
+          if (tangents === e.tangents) tangents = [...tangents];
+          tangents[hp.k] = T;
+        }
+        return { ...e, points, ...(tangents !== e.tangents ? { tangents } : {}) };
       }
       if (e.type === "point") {
         const p = r.points[pointMap.get(e.id)!];

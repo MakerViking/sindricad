@@ -1269,6 +1269,14 @@ jobs:
           SC_TOKEN: citoken
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/sketch_body_drag_e2e.cjs
+      # Spline tangent handles: only a real browser shows a handle where the
+      # press lands and drags it through the canvas, and only the real sidecar
+      # says the model edge is the curve the handle bent.
+      - name: Sketch spline handles end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/sketch_spline_handles_e2e.cjs
       # GitHub #85: a circle drawn with its centre snapped onto a point must be
       # joined to it. The join is decided from what the cursor snapped to, so
       # only real clicks can show it, and the check is that the circle follows.
