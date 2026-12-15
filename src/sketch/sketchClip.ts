@@ -219,7 +219,15 @@ function entity(raw: unknown): ResolvedEntity {
       const pts = raw.points;
       if (!Array.isArray(pts) || pts.length < 2 || pts.length > CLIP_LIMITS.splinePoints) return bad();
       const points = pts.map((p) => (isObj(p) ? { x: num(p, "x"), y: num(p, "y") } : bad()));
-      return defined({ type: "spline", id, points, asDrawn: trueFlag(raw, "asDrawn"), closed: trueFlag(raw, "closed"), ...construction }) as ResolvedEntity;
+      // tangent handles: one per point, each null or a finite vector
+      const tans = raw.tangents;
+      if (tans !== undefined && (!Array.isArray(tans) || tans.length !== points.length)) return bad();
+      const tangents = tans === undefined ? undefined
+        : tans.map((q) => (q === null ? null : isObj(q) ? { x: num(q, "x"), y: num(q, "y") } : bad()));
+      return defined({
+        type: "spline", id, points, asDrawn: trueFlag(raw, "asDrawn"), closed: trueFlag(raw, "closed"),
+        ...(tangents?.some((q) => q) ? { tangents } : {}), ...construction,
+      }) as ResolvedEntity;
     }
     case "point":
       return { type: "point", id, x: num(raw, "x"), y: num(raw, "y"), ...construction };

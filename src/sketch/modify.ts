@@ -12,7 +12,7 @@ import { isOriginGeometry } from "./origin";
 import { newEntityId } from "./id";
 import { arcCenterRadius } from "./arc";
 import { translated } from "./pattern";
-import { splineEndIndices, splineFlags } from "./spline";
+import { splineEndIndices, splineFlags, splineHandleOf, splineTangents } from "./spline";
 import { coincKey, fixKey, tangentTouch } from "./sketchSolve";
 import {
   circleLineIntersect,
@@ -2212,15 +2212,18 @@ export function offsetEntity(
     // push each point along its local normal — the perpendicular to the chord
     // through its neighbours, so an interior corner offsets to the miter
     // direction and the ends use their own single segment. A closed spline has
-    // no ends: its neighbours wrap round.
+    // no ends: its neighbours wrap round. A point with a tangent handle goes
+    // square to its handle instead, which is the way the curve runs there, and
+    // the copy keeps the handles (the curve beside it runs the same way).
     const pts = e.points;
     const n = pts.length;
     if (n >= 2) {
       copy = {
-        type: "spline", id, ...constr(e), ...splineFlags(e),
+        type: "spline", id, ...constr(e), ...splineFlags(e), ...splineTangents(e),
         points: pts.map((p, i) => {
           const prev = pts[i - 1] ?? (e.closed ? pts[n - 1]! : p), next = pts[i + 1] ?? (e.closed ? pts[0]! : p);
-          const dx = next.x - prev.x, dy = next.y - prev.y;
+          const h = splineHandleOf(e, i);
+          const dx = h ? h.x : next.x - prev.x, dy = h ? h.y : next.y - prev.y;
           const len = Math.hypot(dx, dy) || 1;
           return { x: p.x + (-dy / len) * dist, y: p.y + (dx / len) * dist };
         }),

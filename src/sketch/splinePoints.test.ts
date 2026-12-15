@@ -224,3 +224,34 @@ describe("the right-click menu adds and removes spline fit points", () => {
     expect(item(items, "sketch.menu.addSplinePoint")).toBeUndefined();
   });
 });
+
+describe("tangent handles stay on their own fit points as points go in and out", () => {
+  const T0 = { x: 12, y: 4 }, T2 = { x: 5, y: -9 };
+  const handled = () => SP("s", WAVE, { asDrawn: true, ...({ tangents: [T0, null, T2, null] } as object) });
+
+  it("a point added between two handled points gets an automatic handle; theirs move with them", async () => {
+    const live = liveSketch([handled()]);
+    await live.settle();
+    const before = structuredClone(spline(live));
+    // a point mid-way along the second span (between points 1 and 2), on the curve as drawn
+    const pl = splinePolyline(before.points, 16, false, before.tangents);
+    const at = pl[16 + 8]!;
+    doubleClick(live, at.x, at.y);
+    await live.settle();
+    const after = spline(live);
+    expect(after.points).toHaveLength(5);
+    expect(after.tangents).toEqual([T0, null, null, T2, null]);
+    // the new point is on the curve as it was drawn, handles and all
+    expect(Math.hypot(after.points[2]!.x - at.x, after.points[2]!.y - at.y)).toBeLessThan(1e-3);
+  });
+
+  it("removing a point drops its handle with it and keeps the rest in line", async () => {
+    const live = liveSketch([SP("s", [[0, 0], [10, 8], [20, 0], [30, 8], [40, 0]], { asDrawn: true, ...({ tangents: [T0, { x: 1, y: 1 }, T2, null, null] } as object) })]);
+    await live.settle();
+    item(rightClick(live, 10, 8), "sketch.menu.removeSplinePoint")!.onClick!();
+    await live.settle();
+    const after = spline(live);
+    expect(after.points.map((q) => [q.x, q.y])).toEqual([[0, 0], [20, 0], [30, 8], [40, 0]]);
+    expect(after.tangents).toEqual([T0, T2, null, null]);
+  });
+});

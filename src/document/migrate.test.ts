@@ -108,8 +108,9 @@ describe("migrateDocument", () => {
     // alignments) rewrites only zero X/Y distances, and v9 (points on the
     // origin) only adds a join for a point lying on the origin, which this
     // document has none of. v10 (canvases) migrates nothing: it is stamped
-    // only on a document that holds a canvas.
-    expect(FORMAT_VERSION).toBe(10);
+    // only on a document that holds a canvas. Nor does v11 (spline tangent
+    // handles): stamped only on a document with a handle set.
+    expect(FORMAT_VERSION).toBe(11);
     const doc = v1({
       version: 3,
       features: [{ id: "f1", type: "sketch", plane: "XY", entities: [

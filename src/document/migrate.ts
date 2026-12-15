@@ -130,12 +130,20 @@ import { t } from "../i18n";
 // keeps only the keys it knows and would drop every canvas on its next save,
 // warns on open instead of losing them silently. One without is saved as before.
 
+// v10 → v11: spline tangent handles (2026-12). A spline may carry `tangents`
+// (types.ts), one per fit point. Nothing to migrate: an older file has none. A
+// document holding one is saved as v11 so that an older build, which would
+// build the spline without its handles and drop them on its next save, warns
+// on open instead of changing the shape silently. One without is saved as
+// before, byte for byte.
+
 /** .sindri file-format version: the newest this build reads (bump when the
  *  on-disk shape changes incompatibly). A document is SAVED as the oldest
  *  version that holds what it uses: savedVersion. */
-export const FORMAT_VERSION = 10;
+export const FORMAT_VERSION = 11;
 
-/** The version a document is saved as: v10 when it holds a canvas (v9 → v10
+/** The version a document is saved as: v11 when a spline has a tangent handle
+ *  (v10 → v11 above), v10 when it holds a canvas (v9 → v10
  *  above), v9 when a sketch has a point lying on
  *  the origin that nothing holds there (v8 → v9 above), v8 when a sketch holds
  *  a two-point alignment or a zero X/Y distance that is not one (v7 → v8
@@ -143,11 +151,19 @@ export const FORMAT_VERSION = 10;
  *  when a sketch names a shape's corner, centre or side or holds a projected
  *  point (v5 → v6 above), else v5. */
 export function savedVersion(features: readonly Feature[], canvases = 0): number {
+  if (features.some(usesSplineTangents)) return 11;
   if (canvases > 0) return 10;
   if (features.some((f) => looseOnOrigin(f) !== null)) return 9;
   if (features.some(usesPointAlignments)) return 8;
   if (features.some(usesPrimitiveCentre)) return 7;
   return features.some((f) => usesShapeOperands(f) || usesProjectedPoints(f)) ? 6 : 5;
+}
+
+/** True if a sketch has a spline with a tangent handle set (v10 → v11 above).
+ *  Any non-null entry counts, whatever the spline's flags: an older build
+ *  would drop it on save. */
+function usesSplineTangents(f: Feature): boolean {
+  return f.type === "sketch" && f.entities.some((e) => e.type === "spline" && Array.isArray(e.tangents) && e.tangents.some((q) => q));
 }
 
 /** True if a primitive's centre is off the origin (v6 → v7 above). */

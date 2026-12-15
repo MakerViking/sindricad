@@ -16,6 +16,7 @@ The oracle here is the frontend's own formula, re-stated below from
 spline.ts: if the two ever drift, the model stops being the drawing again.
 """
 
+import json
 import math
 import os
 
@@ -23,7 +24,10 @@ os.environ.setdefault("SINDRI_DISK_CACHE", "0")
 
 from build123d import Edge  # noqa: E402
 
-from builder import _catmull_rom_edge, _entity_edges, _sketch_ref_xy, rebuild  # noqa: E402
+from builder import (  # noqa: E402
+    _catmull_rom_edge, _entity_edges, _pick_polyline, _pick_source, _rotate_entity, _sketch_ref_xy,
+    _translate_entity, rebuild,
+)
 
 PASS = "  ok"
 
@@ -244,6 +248,173 @@ def test_a_closed_splines_only_point_is_its_first():
     print(PASS, "a closed spline exposes only its first point")
 
 
+# ---- tangent handles (types.ts `tangents`) ---------------------------------
+# The shared fixture holds each case's spline and the polyline it draws, as
+# the cubic Bezier P1, P1 + T1/3, P2 - T2/3, P2 per span, computed on its own
+# from the frontend (src/sketch/spline.test.ts reads the same file).
+_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "sketch", "fixtures",
+                        "splineHandles.json")
+with open(_FIXTURE) as _f:
+    HANDLES = json.load(_f)
+
+
+def _case(name):
+    return next(c for c in HANDLES["cases"] if c["name"] == name)
+
+
+def _gap_to_polyline(edge, poly, closed, n_pts, segs):
+    """the farthest a fixture sample sits from the built curve at the same
+    parameter (span i, t = s / segs is parameter i + t)"""
+    from OCP.BRep import BRep_Tool
+    c = BRep_Tool.Curve_s(edge.wrapped, 0.0, 1.0)
+    worst = 0.0
+    spans = n_pts if closed else n_pts - 1
+    for i in range(spans):
+        for s in range(segs + 1):
+            x, y = poly[i * segs + s]
+            p = c.Value(i + s / segs)
+            worst = max(worst, math.hypot(p.X() - x, p.Y() - y))
+    return worst
+
+
+def test_handles_build_the_fixture_curve():
+    segs = HANDLES["segsPerSpan"]
+    for case in HANDLES["cases"]:
+        sp = case["spline"]
+        built = _entity_edges(sp, lambda v: v)
+        assert len(built) == 1
+        gap = _gap_to_polyline(built[0], case["polyline"], bool(sp.get("closed")), len(sp["points"]), segs)
+        assert gap < 1e-9, f"{case['name']}: the built edge strays {gap:.3g} mm from the drawn curve"
+        assert built[0].is_closed == bool(sp.get("closed"))
+        # and the region tracer's port of splinePolyline draws the same polygon
+        pick = _pick_polyline(_pick_source(sp, lambda v: v))
+        worst = max(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(pick, case["polyline"]))
+        assert len(pick) == len(case["polyline"]) and worst < 1e-9, (case["name"], worst)
+    print(PASS, "open, closed and two-point splines with handles build and trace the fixture curve to 1e-9 mm")
+
+
+def _poles(edge):
+    from OCP.BRep import BRep_Tool
+    c = BRep_Tool.Curve_s(edge.wrapped, 0.0, 1.0)  # OCP hands back the Geom_BSplineCurve itself
+    return [(c.Pole(k).X(), c.Pole(k).Y()) for k in range(1, c.NbPoles() + 1)]
+
+
+def _old_poles(pts, closed):
+    """the pole list _catmull_rom_edge built before handles, restated verbatim"""
+    n = len(pts)
+    spans = n if closed else n - 1
+
+    def at(k):
+        return pts[k % n] if closed else pts[min(n - 1, max(0, k))]
+
+    inner = []
+    for i in range(spans):
+        p0, p1, p2, p3 = at(i - 1), at(i), at(i + 1), at(i + 2)
+        inner.append((p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6))
+        inner.append((p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6))
+    return [inner[-1]] + inner[:-1] if closed else [pts[0]] + inner + [pts[-1]]
+
+
+def test_no_handles_builds_the_same_poles_to_the_bit():
+    for closed in (False, True):
+        want = _old_poles(UNEVEN, closed)
+        assert _poles(_catmull_rom_edge(UNEVEN, closed)) == want
+        assert _poles(_catmull_rom_edge(UNEVEN, closed, [None] * len(UNEVEN))) == want
+        flags = {"asDrawn": True, **({"closed": True} if closed else {})}
+        nulls = _sp(UNEVEN, **flags, tangents=[None] * len(UNEVEN))
+        assert _poles(_entity_edges(nulls, lambda v: v)[0]) == want
+    # an older spline ignores the field entirely: still make_spline
+    legacy = _sp(UNEVEN, tangents=[{"x": 50, "y": 0}] + [None] * (len(UNEVEN) - 1))
+    a, b = _entity_edges(legacy, lambda v: v)[0], Edge.make_spline([(x, y, 0) for x, y in UNEVEN])
+    assert all((a.position_at(k / 50) - b.position_at(k / 50)).length < 1e-12 for k in range(51))
+    print(PASS, "a spline without handles (or with every one null) builds the same poles, bit for bit")
+
+
+def _dense(case, segs=400):
+    """the fixture's curve sampled densely, by the same Bezier spans"""
+    sp = case["spline"]
+    pts = [(p["x"], p["y"]) for p in sp["points"]]
+    tans = [None if q is None else (q["x"], q["y"]) for q in sp["tangents"]]
+    closed = bool(sp.get("closed"))
+    n = len(pts)
+
+    def at(k):
+        return pts[k % n] if closed else pts[min(n - 1, max(0, k))]
+
+    out = []
+    for i in range(n if closed else n - 1):
+        k1, k2 = i, (i + 1) % n if closed else i + 1
+        m1 = tans[k1] or ((at(k1 + 1)[0] - at(k1 - 1)[0]) / 2, (at(k1 + 1)[1] - at(k1 - 1)[1]) / 2)
+        m2 = tans[k2] or ((at(k2 + 1)[0] - at(k2 - 1)[0]) / 2, (at(k2 + 1)[1] - at(k2 - 1)[1]) / 2)
+        a, b = pts[k1], pts[k2]
+        P = [a, (a[0] + m1[0] / 3, a[1] + m1[1] / 3), (b[0] - m2[0] / 3, b[1] - m2[1] / 3), b]
+        for s in range(segs):
+            t = s / segs
+            u = 1 - t
+            w = (u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t)
+            out.append(tuple(sum(w[j] * P[j][d] for j in range(4)) for d in (0, 1)))
+    return out
+
+
+def test_a_profile_with_handles_extrudes_and_patterns():
+    case = _case("closed")
+    sp = case["spline"]
+    part, err, _ = rebuild(_profile_doc(sp))
+    assert not err, err
+    assert part.is_valid
+    area = _cap_area(part)
+    want = _shoelace(_dense(case))
+    assert abs(area - want) / want < 1e-5, (area, want)
+    assert len(part.faces()) == 3, f"expected caps + one smooth side, got {len(part.faces())} faces"
+    # the handles actually changed the shape (else this proves nothing)
+    plain = {k: v for k, v in sp.items() if k != "tangents"}
+    part0, err0, _ = rebuild(_profile_doc(plain))
+    assert not err0 and abs(_cap_area(part0) - area) > 1.0, (_cap_area(part0), area)
+    # a circular pattern's copy: its edge is the source curve TURNED, handles
+    # included (an unrotated handle would build a different shape)
+    turned = _rotate_entity(sp, -40, 0, math.radians(90), "c", lambda v: v)[0]
+    co, si = 0.0, 1.0
+    rot = [(-40 + (x + 40) * co - y * si, (x + 40) * si + y * co) for x, y in case["polyline"]]
+    gap = _gap_to_polyline(_entity_edges(turned, lambda v: v)[0], rot, True, len(sp["points"]), HANDLES["segsPerSpan"])
+    assert gap < 1e-9, f"the rotated copy strays {gap:.3g} mm from the turned source"
+    moved = _translate_entity(sp, 60, 5, "m", lambda v: v)
+    gap = _gap_to_polyline(_entity_edges(moved, lambda v: v)[0], [(x + 60, y + 5) for x, y in case["polyline"]],
+                           True, len(sp["points"]), HANDLES["segsPerSpan"])
+    assert gap < 1e-9, f"the translated copy strays {gap:.3g} mm"
+    # and through rebuild: two copies of the profile, twice the area
+    doc = {"parameters": {}, "features": [
+        {"id": "s", "type": "sketch", "plane": "XY", "entities": [sp],
+         "patterns": [{"id": "pc", "type": "patternCircular", "sources": [sp["id"]],
+                       "cx": -40, "cy": 0, "count": 2, "angle": 180}]},
+        {"id": "e", "type": "extrude", "sketch": "s", "distance": 5, "operation": "new"},
+    ]}
+    part2, err2, _ = rebuild(doc)
+    assert not err2, err2
+    assert abs(_cap_area(part2) - 2 * area) < 1e-5 * area, (_cap_area(part2), area)
+    print(PASS, f"a closed spline with handles extrudes to one smooth side (area {area:.4f} mm2), and patterns")
+
+
+def test_bad_handles_are_refused_by_name():
+    def err_of(spline):
+        _, err, _ = rebuild(_profile_doc(spline))
+        return str(err or "")
+    base = dict(_case("closed")["spline"])
+    n = len(base["points"])
+    short = err_of({**base, "tangents": [None] * (n - 1)})
+    assert "do not match its points" in short, short
+    zero = err_of({**base, "tangents": [{"x": 0, "y": 0}] + [None] * (n - 1)})
+    assert "no length or direction" in zero, zero
+    nan = err_of({**base, "tangents": [{"x": float("nan"), "y": 1}] + [None] * (n - 1)})
+    assert "no length or direction" in nan, nan
+    text = err_of({**base, "tangents": [{"x": "3", "y": 1}] + [None] * (n - 1)})
+    assert "no length or direction" in text, text
+    # an older spline never honours the field, so it is never refused for it
+    legacy = {k: v for k, v in base.items() if k not in ("asDrawn", "closed")}
+    legacy["points"] = legacy["points"] + [legacy["points"][0]]
+    assert "tangent" not in err_of({**legacy, "tangents": [{"x": 0, "y": 0}]})
+    print(PASS, "a malformed, zero or non-finite handle is refused with a message naming it")
+
+
 def main():
     print("As-drawn spline tests (TA 848b5ed1, decision A4)")
     test_an_as_drawn_spline_is_the_drawn_curve()
@@ -255,6 +426,10 @@ def main():
     test_a_patterned_copy_builds_like_its_source()
     test_a_closed_spline_is_guarded_like_an_open_one()
     test_a_closed_splines_only_point_is_its_first()
+    test_handles_build_the_fixture_curve()
+    test_no_handles_builds_the_same_poles_to_the_bit()
+    test_a_profile_with_handles_extrudes_and_patterns()
+    test_bad_handles_are_refused_by_name()
     print("ALL PASS")
 
 
