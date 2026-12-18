@@ -79,6 +79,12 @@ export const SHORTCUTS: Shortcut[] = [
   // X flips the selection between construction and normal geometry (report
   // 2fc27cf1), the key mainstream MCAD uses for it. Free in both contexts.
   { id: "s.construction", key: "x", action: "toggle-construction", context: "sketch", label: t("shortcut.s.construction") },
+  // H / V: a dimension from the origin for the selected points, lines or
+  // circles, as FreeCAD testers expect. H is the horizontal distance (from the
+  // vertical axis), V the vertical one. Model-context H (Hide) never fires in a
+  // sketch: the two contexts are exclusive (contextsCollide).
+  { id: "s.originDimH", key: "h", action: "origin-dim-h", context: "sketch", label: t("shortcut.s.originDimH") },
+  { id: "s.originDimV", key: "v", action: "origin-dim-v", context: "sketch", label: t("shortcut.s.originDimV") },
   // finish-and-go: E/Q inside a sketch commit it and start the 3D tool
   // (handleAction already finishes an active sketch before any 3D command)
   { id: "s.extrude", key: "e", action: "extrude", context: "sketch", label: t("shortcut.s.extrude") },

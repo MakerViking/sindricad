@@ -534,3 +534,86 @@ describe("splineTangentFor, the rule both entries share", () => {
     expect(splineTangentFor(pick, pick, [s])).toEqual({ why: t("sketch.constraint.splineTangentSelf") });
   });
 });
+
+describe("a tangent handle at a held end (the handle, not the neighbour, is turned)", () => {
+  const angle = (u: { x: number; y: number }, w: { x: number; y: number }) =>
+    Math.atan2(u.x * w.y - u.y * w.x, u.x * w.x + u.y * w.y);
+  const H = (s: Spline, k: number) => s.tangents?.[k] ?? null;
+
+  it("first end: the handle turns onto the line, keeps its length, and the fit points stay", async () => {
+    // the handle points up-right at 45 degrees; the line runs INTO the joint along +x
+    const T = { x: 9, y: 9 };
+    const ents: ResolvedEntity[] = [
+      L("l", 0, 0, 40, 0),
+      { ...SP("s", [[40, 0], [50, 12], [70, 10]]), tangents: [T, null, null] } as ResolvedEntity,
+    ];
+    const free = await compileAndSolve(ents, []);
+    const r = await compileAndSolve(ents, [tan({ spline: "s", end: 0, other: "l" })], undefined, { moves: ["s"] });
+    expect(r.ok).toBe(true);
+    expect(r.conflicts).toEqual([]);
+    // the helper tip adds two freedoms and the tangency and its length take
+    // both: the handle, not the fit points, is what the tangency holds, so
+    // the points keep every freedom they had
+    expect(r.dof).toBe(free.dof);
+    const s = spline(r.entities, "s");
+    const t0 = H(s, 0)!;
+    expect(t0, "the handle was written back").toBeTruthy();
+    expect(Math.abs(angle({ x: 1, y: 0 }, t0)), `handle ${JSON.stringify(t0)}`).toBeLessThan(1e-7);
+    expect(Math.hypot(t0.x, t0.y), "its length is held (planegcs distance on the helper tip)").toBeCloseTo(Math.hypot(9, 9), 6);
+    // the neighbouring fit point did not have to swing: the handle took the turn
+    expect(s.points[1]!.x).toBeCloseTo(50, 6);
+    expect(s.points[1]!.y).toBeCloseTo(12, 6);
+    expect(s.tangents![1]).toBeNull();
+  });
+
+  it("last end: the curve leaves backwards along the handle, so it ends running WITH the line", async () => {
+    // the spline ends at (40,0) where a line starts and runs on to +x: smooth
+    // means the spline's derivative at its last point is +x too
+    const ents: ResolvedEntity[] = [
+      L("l", 40, 0, 80, 0),
+      { ...SP("s", [[0, 10], [20, 18], [40, 0]]), tangents: [null, null, { x: 6, y: -12 }] } as ResolvedEntity,
+    ];
+    const r = await compileAndSolve(ents, [tan({ spline: "s", end: 1, other: "l" })], undefined, { moves: ["s"] });
+    expect(r.conflicts).toEqual([]);
+    const t2 = H(spline(r.entities, "s"), 2)!;
+    expect(Math.abs(angle({ x: 1, y: 0 }, t2)), `handle ${JSON.stringify(t2)}`).toBeLessThan(1e-7);
+    expect(Math.hypot(t2.x, t2.y)).toBeCloseTo(Math.hypot(6, 12), 6);
+  });
+
+  it("a handle already along the line comes back with its exact numbers", async () => {
+    const T = { x: 12.345678901234, y: 0 };
+    const ents: ResolvedEntity[] = [
+      L("l", 0, 0, 40, 0),
+      { ...SP("s", [[40, 0], [50, 12], [70, 10]]), tangents: [T, null, null] } as ResolvedEntity,
+    ];
+    const r = await compileAndSolve(ents, [tan({ spline: "s", end: 0, other: "l" })], undefined, { moves: ["s"] });
+    expect(r.conflicts).toEqual([]);
+    expect(H(spline(r.entities, "s"), 0)).toEqual(T);
+  });
+
+  it("two splines meeting with a handle on each: the handles end up opposite", async () => {
+    const ents: ResolvedEntity[] = [
+      { ...SP("a", [[0, 0], [10, 5], [20, 0]]), tangents: [null, null, { x: 8, y: 6 }] } as ResolvedEntity,
+      { ...SP("b", [[20, 0], [30, -6], [40, 3]]), tangents: [{ x: 5, y: -10 }, null, null] } as ResolvedEntity,
+    ];
+    const r = await compileAndSolve(ents, [tan({ spline: "a", end: 1, other: "b", otherEnd: 0 })], undefined, { moves: ["a"] });
+    expect(r.conflicts).toEqual([]);
+    const ta = spline(r.entities, "a").tangents?.[2] ?? null;
+    const tb = spline(r.entities, "b").tangents?.[0] ?? null;
+    expect(ta && tb).toBeTruthy();
+    // the curve arrives at the joint along ta and leaves along tb: smooth = parallel, same way
+    expect(Math.abs(angle(ta!, tb!)), `${JSON.stringify(ta)} vs ${JSON.stringify(tb)}`).toBeLessThan(1e-7);
+  });
+
+  it("an end with no handle still turns by its neighbour, exactly as before", async () => {
+    const ents: ResolvedEntity[] = [
+      L("l", 0, 0, 40, 0),
+      { ...SP("s", [[40, 0], [50, 12], [70, 10]]), tangents: [null, { x: 3, y: 1 }, null] } as ResolvedEntity,
+    ];
+    const r = await compileAndSolve(ents, [tan({ spline: "s", end: 0, other: "l" })], undefined, { moves: ["s"] });
+    expect(r.conflicts).toEqual([]);
+    const s = spline(r.entities, "s");
+    expect(Math.abs(angle({ x: 1, y: 0 }, leaving(s, 0)))).toBeLessThan(1e-7);
+    expect(s.tangents).toEqual([null, { x: 3, y: 1 }, null]);
+  });
+});

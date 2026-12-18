@@ -200,7 +200,18 @@ export type SketchEntity =
   // its first (dimRefPoints), like a closed projected curve. Both flags are
   // omitted when false (byte stability). An older build ignores both: it
   // builds the spline its own way, and a closed one as an open curve.
-  | { type: "spline"; id?: string; points: { x: Num; y: Num }[]; asDrawn?: true; closed?: true; construction?: boolean }
+  //
+  // `tangents` (file format 11) are the fit points' tangent handles, parallel
+  // to `points` and as long: null where the spline sets the tangent itself
+  // (Catmull-Rom), else the curve's derivative there, in sketch mm per span,
+  // so the span leaving the point has P + T/3 as its first inner Bezier
+  // control point and the span arriving has P - T/3. Plain numbers, like
+  // dimPlace (never a parameter expression), and omitted when every entry is
+  // null. Honoured only on a spline that builds as drawn (`asDrawn` or
+  // `closed`): an older spline never gets handles, and both the sketch and the
+  // build ignore the field on one.
+  | { type: "spline"; id?: string; points: { x: Num; y: Num }[]; asDrawn?: true; closed?: true;
+      tangents?: (null | { x: number; y: number })[]; construction?: boolean }
   // a sketch point: reference/snap geometry only — never forms a profile
   | { type: "point"; id?: string; x: Num; y: Num; construction?: boolean }
   // parametric shapes: regular polygon (center/radius/sides + first-vertex

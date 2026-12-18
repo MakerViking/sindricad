@@ -323,3 +323,36 @@ describe("keyHint", () => {
     expect(keyHint("shortcut-help")).toBe("?");
   });
 });
+
+describe("H / V: dimensions from the origin, in a sketch", () => {
+  it("resolve in the sketch context, and leave model H as Hide", async () => {
+    const { resolveShortcut } = await load();
+    expect(resolveShortcut("h", false, "sketch")).toBe("origin-dim-h");
+    expect(resolveShortcut("v", false, "sketch")).toBe("origin-dim-v");
+    expect(resolveShortcut("h", false, "model")).toBe("hide-selected");
+    expect(resolveShortcut("h", true, "model")).toBe("show-all-bodies");
+    expect(resolveShortcut("v", false, "model")).toBeNull();
+    // Shift+H in a sketch is not Show All, and not an origin dimension either
+    expect(resolveShortcut("h", true, "sketch")).toBeNull();
+  });
+
+  it("are the only bindings on H and V a sketch keystroke can reach", async () => {
+    const { SHORTCUTS, bindingOf } = await load();
+    const reach = (k: string) =>
+      SHORTCUTS.filter((s) => s.context !== "model" && bindingOf(s)?.key === k && !bindingOf(s)?.shift).map((s) => s.id);
+    expect(reach("h")).toEqual(["s.originDimH"]);
+    expect(reach("v")).toEqual(["s.originDimV"]);
+  });
+
+  it("have rows a user can rebind, and the rebound key is the one that fires", async () => {
+    const { SHORTCUTS, rebindShortcut, resolveShortcut, keyHint } = await load();
+    expect(SHORTCUTS.find((s) => s.id === "s.originDimH")?.context).toBe("sketch");
+    expect(rebindShortcut("s.originDimH", { key: "y", shift: false })).toEqual({ ok: true });
+    expect(resolveShortcut("y", false, "sketch")).toBe("origin-dim-h");
+    expect(resolveShortcut("h", false, "sketch")).toBeNull();
+    expect(keyHint("origin-dim-h")).toBe("Y");
+    // and a sketch key already taken is refused, as for every other row
+    const r = rebindShortcut("s.originDimV", { key: "l", shift: false });
+    expect(r.ok).toBe(false);
+  });
+});

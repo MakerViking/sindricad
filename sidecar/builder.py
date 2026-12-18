@@ -26782,7 +26782,7 @@ def _translate_entity(e, dx, dy, eid, val):
     if t == "arc":
         return {"type": "arc", "id": eid, "x1": val(e["x1"]) + dx, "y1": val(e["y1"]) + dy, "x2": val(e["x2"]) + dx, "y2": val(e["y2"]) + dy, "mx": val(e["mx"]) + dx, "my": val(e["my"]) + dy, **c}
     if t == "spline":
-        return {"type": "spline", "id": eid, "points": [{"x": val(p["x"]) + dx, "y": val(p["y"]) + dy} for p in e.get("points", [])], **_spline_flags(e), **c}
+        return {"type": "spline", "id": eid, "points": [{"x": val(p["x"]) + dx, "y": val(p["y"]) + dy} for p in e.get("points", [])], **_spline_flags(e), **_spline_tangents_copy(e), **c}
     return {"type": "point", "id": eid, "x": val(e["x"]) + dx, "y": val(e["y"]) + dy, **c}
 
 
@@ -26790,6 +26790,40 @@ def _spline_flags(e):
     """A spline's build flags, for a patterned copy of it to build the way its
     source does (mirrors src/sketch/spline.ts splineFlags)."""
     return {k: True for k in ("asDrawn", "closed") if e.get(k)}
+
+
+def _spline_tangents_copy(e, fn=None):
+    """A spline's tangent handles for a copy of it, each vector passed through
+    `fn` (a rotation), or nothing when it has none set (mirrors
+    src/sketch/spline.ts splineTangents). Copied as they are, malformed or
+    not: the copy's build judges them as the source's does."""
+    tans = e.get("tangents")
+    if not isinstance(tans, list) or not any(isinstance(q, dict) for q in tans):
+        return {}
+    out = []
+    for q in tans:
+        if isinstance(q, dict):
+            x, y = q.get("x"), q.get("y")
+            if fn is not None and isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                x, y = fn(x, y)
+            out.append({"x": x, "y": y})
+        else:
+            out.append(None)
+    return {"tangents": out}
+
+
+def _spline_tangents(e):
+    """The tangent handles a spline builds with: one (x, y) or None per fit
+    point, or None for none at all (no field, every entry null, or a spline
+    that does not build as drawn, which never honours them). Assumes the
+    sketch guard (_build_sketch) has refused a malformed list."""
+    if not _spline_as_drawn(e):
+        return None
+    tans = e.get("tangents")
+    if not isinstance(tans, list) or len(tans) != len(e.get("points") or []):
+        return None
+    out = [(float(q["x"]), float(q["y"])) if isinstance(q, dict) else None for q in tans]
+    return out if any(q is not None for q in out) else None
 
 
 def _rotate_entity(e, cx, cy, ang, eid, val):
@@ -26817,7 +26851,9 @@ def _rotate_entity(e, cx, cy, ang, eid, val):
         mx, my = R(val(e["mx"]), val(e["my"]))
         return [{"type": "arc", "id": eid, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "mx": mx, "my": my, **c}]
     if t == "spline":
-        return [{"type": "spline", "id": eid, "points": [dict(zip(("x", "y"), R(val(p["x"]), val(p["y"])))) for p in e.get("points", [])], **_spline_flags(e), **c}]
+        # a handle is a direction: it turns with the curve, about no centre
+        return [{"type": "spline", "id": eid, "points": [dict(zip(("x", "y"), R(val(p["x"]), val(p["y"])))) for p in e.get("points", [])],
+                 **_spline_flags(e), **_spline_tangents_copy(e, lambda x, y: (x * co - y * si, x * si + y * co)), **c}]
     # rectangle can't carry rotation (axis-aligned) -> a 4-line loop
     hw, hh = val(e["width"]) / 2, val(e["height"]) / 2
     ex, ey = val(e.get("x", 0)), val(e.get("y", 0))
@@ -26935,7 +26971,7 @@ def _entity_edges(e, val):
     if t == "spline":
         if _spline_as_drawn(e):
             pts = [(val(p["x"]), val(p["y"])) for p in e.get("points", [])]
-            return [_catmull_rom_edge(pts, bool(e.get("closed")))] if len(pts) >= 2 else []
+            return [_catmull_rom_edge(pts, bool(e.get("closed")), _spline_tangents(e))] if len(pts) >= 2 else []
         # A spline drawn before 2026-10: the kernel's own interpolation, a
         # DIFFERENT curve from the one the sketch draws, kept so that a document
         # made then rebuilds byte-identically (see _catmull_rom_edge).
@@ -27028,7 +27064,7 @@ def _spline_as_drawn(e):
     return bool(e.get("asDrawn") or e.get("closed"))
 
 
-def _catmull_rom_edge(pts, closed):
+def _catmull_rom_edge(pts, closed, tans=None):
     """The Catmull-Rom curve the sketch draws through `pts` (src/sketch/spline.ts
     splinePolyline), as ONE exact cubic B-spline edge in the sketch's XY frame.
 
@@ -27052,6 +27088,15 @@ def _catmull_rom_edge(pts, closed):
     2026-10: through the same fit points that is a different curve, measured
     24.75 mm off on a 577 mm field spline and 17 degrees off at an end, so the
     model was not the drawn shape and no tangency set on screen could hold.
+
+    `tans` (the spline's tangent handles, _spline_tangents: one (x, y) or None
+    per point) sets the curve's derivative T at a point: the span leaving it
+    gets P + T/3 as its first inner control point and the span arriving gets
+    P - T/3 as its second, which is the Catmull-Rom control point with T in
+    place of the automatic (P_next - P_prev) / 2. A point with no handle keeps
+    today's exact expression, so a spline without handles builds the same
+    poles to the bit. The handles are symmetric, so the joint pole is still
+    the midpoint of its two neighbours and the knots stay C1.
     """
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
     from OCP.Geom import Geom_BSplineCurve
@@ -27065,11 +27110,21 @@ def _catmull_rom_edge(pts, closed):
     def at(k):
         return pts[k % n] if closed else pts[min(n - 1, max(0, k))]
 
+    def tan(k):
+        return tans[k % n] if tans is not None else None
+
     inner = []  # each span's two inner Bezier control points, in span order
     for i in range(spans):
         p0, p1, p2, p3 = at(i - 1), at(i), at(i + 1), at(i + 2)
-        inner.append((p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6))
-        inner.append((p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6))
+        t1, t2 = tan(i), tan(i + 1)
+        if t1 is None:
+            inner.append((p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6))
+        else:
+            inner.append((p1[0] + t1[0] / 3, p1[1] + t1[1] / 3))
+        if t2 is None:
+            inner.append((p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6))
+        else:
+            inner.append((p2[0] - t2[0] / 3, p2[1] - t2[1] / 3))
     poles = [inner[-1]] + inner[:-1] if closed else [pts[0]] + inner + [pts[-1]]
 
     arr = TColgp_Array1OfPnt(1, len(poles))
@@ -28322,6 +28377,32 @@ def _build_sketch(f, val, datums=None):
                         f"(at {pts[i][0]:g}, {pts[i][1]:g}) — move one of them, or "
                         "delete the spline"
                     )
+            # Tangent handles (types.ts `tangents`), honoured only where the
+            # spline builds as drawn: one per point, each null or a finite
+            # vector with a length. A zero handle would give the curve a cusp
+            # at its point (and a degenerate Bezier leg), so it is refused
+            # rather than built.
+            tans = e.get("tangents")
+            if tans is not None and _spline_as_drawn(e):
+                x0, y0 = _entity_anchor(e, val)
+                if not isinstance(tans, list) or len(tans) != len(pts):
+                    raise ValueError(
+                        f"a spline in this sketch (near {x0:g}, {y0:g}) has tangent handles "
+                        "that do not match its points; reset its tangents, or draw it again"
+                    )
+                for k, q in enumerate(tans):
+                    if q is None:
+                        continue
+                    ok = isinstance(q, dict) and all(
+                        isinstance(q.get(a), (int, float)) and not isinstance(q.get(a), bool)
+                        and math.isfinite(q.get(a)) for a in ("x", "y"))
+                    if not ok or math.hypot(q["x"], q["y"]) <= _SPLINE_MIN_GAP:
+                        px, py = pts[k]
+                        raise ValueError(
+                            f"a spline in this sketch has a tangent handle with no length or "
+                            f"direction (at {px:g}, {py:g}); reset that tangent, or drag "
+                            "its handle out again"
+                        )
         if et == "rectangle":
             faces.append(
                 Pos(val(e.get("x", 0)), val(e.get("y", 0)))
@@ -28805,7 +28886,8 @@ def _pick_source(ent, val):
                     val(ent["width"]))
         if t == "spline":
             pts = tuple((val(p["x"]), val(p["y"])) for p in ent.get("points", []))
-            return ("spline", pts, ent.get("closed") is True)
+            tans = _spline_tangents(ent)
+            return ("spline", pts, ent.get("closed") is True, tuple(tans) if tans else None)
         if t == "projected":
             cv = ent.get("curve") or {}
             ck = cv.get("kind")
@@ -28865,19 +28947,36 @@ def _pick_polyline(src):
         out += [P(x1, y1, ap + math.pi - i / n * math.pi) for i in range(n)]
         return out + out[:1]
     if kind == "spline":
-        _k, pts, closed = src
+        _k, pts, closed, tans = src
         n = len(pts)
-        if n < 2 or (n == 2 and not closed):
+        if n < 2 or (n == 2 and not closed and not tans):
             return list(pts)
 
         def at(k):
             return pts[k % n] if closed else pts[min(n - 1, max(0, k))]
 
+        def auto(k):
+            # the derivative Catmull-Rom gives point k (spline.ts autoTangent)
+            a, b = at(k - 1), at(k + 1)
+            return ((b[0] - a[0]) / 2, (b[1] - a[1]) / 2)
+
         out = []
         for i in range(n if closed else n - 1):
             p0, p1, p2, p3 = at(i - 1), at(i), at(i + 1), at(i + 2)
+            k1, k2 = i, (i + 1) % n if closed else i + 1
+            m1, m2 = (tans[k1], tans[k2]) if tans else (None, None)
+            hermite = m1 is not None or m2 is not None
+            if hermite:
+                m1 = m1 if m1 is not None else auto(k1)
+                m2 = m2 if m2 is not None else auto(k2)
             for s in range(REGION_SPLINE_SEGS):
                 t = s / REGION_SPLINE_SEGS
+                if hermite:
+                    # spline.ts hermite(), for a span with a handle at either end
+                    t2, t3 = t * t, t * t * t
+                    h00, h10, h01, h11 = 2 * t3 - 3 * t2 + 1, t3 - 2 * t2 + t, -2 * t3 + 3 * t2, t3 - t2
+                    out.append(tuple(h00 * p1[j] + h10 * m1[j] + h01 * p2[j] + h11 * m2[j] for j in (0, 1)))
+                    continue
                 out.append(tuple(0.5 * (2 * p1[j] + (-p0[j] + p2[j]) * t
                                         + (2 * p0[j] - 5 * p1[j] + 4 * p2[j] - p3[j]) * t * t
                                         + (-p0[j] + 3 * p1[j] - 3 * p2[j] + p3[j]) * t ** 3)

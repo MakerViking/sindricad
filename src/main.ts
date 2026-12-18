@@ -2024,6 +2024,14 @@ function handleAction(action: string) {
     else if (!sketch.setSelectedConstruction()) setStatus(t("status.constructionNothingSelected"), "");
     return;
   }
+  // H / V: a dimension from the origin for the selection (a tester's FreeCAD
+  // habit). Its own line for the same reason as select-chain: it sets no tool,
+  // and the SKETCH_MODIFY route below would clear the selection it acts on.
+  if (action === "origin-dim-h" || action === "origin-dim-v") {
+    if (sketch.active) sketch.originDimension(action === "origin-dim-h" ? "h" : "v");
+    else setStatus(t("status.enterSketchToModify"), "");
+    return;
+  }
   // Lock Dimension (report d3338e3a) acts on the selection when there is one,
   // which the SKETCH_MODIFY route below would clear before it got there.
   if (action === "lockDimension") {
