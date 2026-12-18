@@ -86,7 +86,12 @@ async function boot(browser, width = 1280) {
 }
 
 (async () => {
-  const browser = await chromium.launch(CHROME ? { executablePath: CHROME } : {});
+  const browser = await chromium.launch({
+    ...(CHROME ? { executablePath: CHROME } : {}),
+    // newer Chrome no longer falls back to software WebGL on its own (runner
+    // image 20261213): ask for SwiftShader, as every other spec does
+    args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
+  });
 
   // --- A: every menubar popup, at three font metrics. -----------------------
   {

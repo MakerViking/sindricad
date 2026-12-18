@@ -61,7 +61,12 @@ async function boot(browser, kinds) {
 }
 
 (async () => {
-  const browser = await chromium.launch(CHROME ? { executablePath: CHROME } : {});
+  const browser = await chromium.launch({
+    ...(CHROME ? { executablePath: CHROME } : {}),
+    // newer Chrome no longer falls back to software WebGL on its own (runner
+    // image 20261213): ask for SwiftShader, as every other spec does
+    args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
+  });
 
   // --- A: WebGL2 missing, WebGL1 present. The reporter's most likely case. ---
   {

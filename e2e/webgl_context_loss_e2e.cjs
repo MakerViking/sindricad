@@ -39,7 +39,12 @@ const check = (name, ok, detail) => {
 const CLEAR = [26, 29, 33];
 
 (async () => {
-  const browser = await chromium.launch(CHROME ? { executablePath: CHROME } : {});
+  const browser = await chromium.launch({
+    ...(CHROME ? { executablePath: CHROME } : {}),
+    // newer Chrome no longer falls back to software WebGL on its own (runner
+    // image 20261213): ask for SwiftShader, as every other spec does
+    args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
+  });
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   // the welcome screen would sit over the viewport we want to photograph
   await page.addInitScript(`localStorage.setItem("sindri.welcomeOnStartup", "false");`);
