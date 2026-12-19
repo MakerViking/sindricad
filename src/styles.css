@@ -2971,6 +2971,9 @@ button.finish:hover {
   display: flex;
   gap: var(--s-3);
 }
+/* `display: flex` below would beat the [hidden] attribute: Settings showed
+   "Restart now" all the time, when it is meant only after a language switch. */
+.choice-btn[hidden] { display: none; }
 .choice-btn {
   flex: 1;
   display: flex;
@@ -4236,6 +4239,13 @@ button.finish:hover {
   border-radius: var(--r-sm);
   padding: 4px 6px;
   font: inherit;
+}
+.settings-folder-buttons {
+  display: flex;
+  gap: var(--s-2);
+}
+.settings-folder-note {
+  overflow-wrap: anywhere;
 }
 .settings-note {
   min-height: 1.4em;
