@@ -1103,6 +1103,16 @@ jobs:
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/sketch_on_face_e2e.cjs
 
+      # Two 2026-12-19 reports: a sketch on a turned body's face took world axes
+      # (both routes in: click the face, Sketch on a selected face, and after a
+      # rebuild), and a body's new colour stayed hidden under the selection
+      # until each face was hovered. Run against the old code it fails 6 checks.
+      - name: Turned-face sketch axes and body colour end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/turned_face_sketch_and_color_e2e.cjs
+
       # Field report 9ee3fb35. The unit test pins the selection function; this is
       # the only oracle for the seam — that the repaint actually re-runs when the
       # marker moves, and that its output reaches viewport.datumQuads, the array

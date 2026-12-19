@@ -53,7 +53,7 @@ import { MAX_SHOT_SIDE, renderShot, type ShotImage, type ShotOptions } from "./p
 import { setPrompt } from "../ui/prompt";
 import { t } from "../i18n";
 import { setSketchLineResolution } from "../sketch/overlay";
-import { planeFromFace } from "../sketch/plane";
+import { alignPlaneToFaceEdges, planeFromFace } from "../sketch/plane";
 import type { DocumentStore } from "../document/store";
 import type { ViewCubeSide } from "../types";
 
@@ -136,6 +136,19 @@ function faceLiesOnPlane(
     for (const v of [t.a, t.b, t.c]) if (Math.abs(n.dot(v) - d) > tol) return false;
   }
   return true;
+}
+
+/** A face plane with its U axis turned onto the face's own edges, so a sketch
+ *  on a turned body is square to the body, not to the world
+ *  (alignPlaneToFaceEdges). Only on a FLAT face: a curved face's tangent plane
+ *  keeps the world-based axes it always had. Both face-sketch routes (click a
+ *  face, or Sketch on a selected face) go through here so they keep giving the
+ *  same axes. */
+function alignToFlatFace(def: PlaneDef, tris: THREE.Triangle[], tol: number): PlaneDef {
+  const n = new THREE.Vector3(...def.normal);
+  const d = n.dot(new THREE.Vector3(...def.origin));
+  if (!faceLiesOnPlane(tris, n, d, tol)) return def;
+  return alignPlaneToFaceEdges(def, tris);
 }
 
 /** How far the camera swings when an extrude opens on a flat sketch view.
@@ -2087,7 +2100,8 @@ export class Viewport {
     const normal = b.sub(a).cross(c.sub(a)).normalize().transformDirection(mesh.matrixWorld).normalize();
     // `hit.point` is world-space and lies on the picked surface, so it fixes the
     // plane without walking every triangle of the face the way a centroid does.
-    return planeFromFace([normal.x, normal.y, normal.z], [hit.point.x, hit.point.y, hit.point.z]);
+    const def = planeFromFace([normal.x, normal.y, normal.z], [hit.point.x, hit.point.y, hit.point.z]);
+    return alignToFlatFace(def, this.faceTriangles(faceIdOfHit(hit)), planarityTol(this.model));
   }
 
   /** The face REFERENCE to store beside a plane that pickFacePlane just returned,
@@ -2149,8 +2163,9 @@ export class Viewport {
     const normal = sel.normal.clone().normalize();
     const d = normal.dot(sel.anchor);
     if (!faceLiesOnPlane(this.faceTriangles(faceId), normal, d, planarityTol(this.model))) return null;
+    const def = planeFromFace([normal.x, normal.y, normal.z], [sel.anchor.x, sel.anchor.y, sel.anchor.z]);
     return {
-      plane: planeFromFace([normal.x, normal.y, normal.z], [sel.anchor.x, sel.anchor.y, sel.anchor.z]),
+      plane: alignToFlatFace(def, this.faceTriangles(faceId), planarityTol(this.model)),
       face: { ...selector, body: sel.bodyId },
     };
   }

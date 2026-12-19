@@ -34,8 +34,9 @@ function clickedFace(): PlaneDef | null {
   const local = WORLD.map((w) => w.clone().applyMatrix4(toLocal));
   mesh.geometry.setAttribute("position", new THREE.Float32BufferAttribute(local.flatMap((v) => [v.x, v.y, v.z]), 3));
   const self = {
-    model: {},
+    model: { box: new THREE.Box3(new THREE.Vector3(-20, -20, -20), new THREE.Vector3(20, 20, 20)) },
     modelHitsAt: () => ({ hits: [{ face: { a: 0, b: 1, c: 2 }, object: mesh, point: inPlane(3, 2) }] }),
+    faceTriangles: () => [new THREE.Triangle(WORLD[0]!.clone(), WORLD[1]!.clone(), WORLD[2]!.clone())],
   };
   return Viewport.prototype.pickFacePlane.call(self as never, 100, 100);
 }
