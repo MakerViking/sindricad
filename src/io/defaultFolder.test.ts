@@ -27,17 +27,17 @@ describe("default folder preference", () => {
   });
 
   it("puts a suggested name inside the folder, with the folder's own separator", () => {
-    setDefaultFolder("/home/doug/CAD");
-    expect(inDefaultFolder("part.step")).toBe("/home/doug/CAD/part.step");
-    expect(openInDefaultFolder()).toEqual({ defaultPath: "/home/doug/CAD" });
-    setDefaultFolder("C:\\Users\\doug\\CAD\\");
-    expect(inDefaultFolder("Gauge.sindri")).toBe("C:\\Users\\doug\\CAD\\Gauge.sindri");
+    setDefaultFolder("/srv/models/CAD");
+    expect(inDefaultFolder("part.step")).toBe("/srv/models/CAD/part.step");
+    expect(openInDefaultFolder()).toEqual({ defaultPath: "/srv/models/CAD" });
+    setDefaultFolder("D:\\Models\\CAD\\");
+    expect(inDefaultFolder("Gauge.sindri")).toBe("D:\\Models\\CAD\\Gauge.sindri");
     setDefaultFolder("/");
     expect(inDefaultFolder("a.stl")).toBe("/a.stl");
   });
 
   it("clears back to unset", () => {
-    setDefaultFolder("/home/doug/CAD");
+    setDefaultFolder("/srv/models/CAD");
     setDefaultFolder(null);
     expect(getDefaultFolder()).toBeNull();
     setDefaultFolder("   ");
@@ -82,16 +82,16 @@ describe("file dialogs start in the default folder", () => {
   const newStore = () => new DocumentStore(geometry, { parameters: {}, features: [] });
 
   it("Save As of a new document suggests the default folder", async () => {
-    setDefaultFolder("/home/doug/CAD");
+    setDefaultFolder("/srv/models/CAD");
     const { saveDocumentAs } = await import("./files");
     const store = newStore();
     await saveDocumentAs(store);
     expect(calls[0]!.kind).toBe("save");
-    expect(calls[0]!.opts.defaultPath).toBe(`/home/doug/CAD/${store.fileName}.sindri`);
+    expect(calls[0]!.opts.defaultPath).toBe(`/srv/models/CAD/${store.fileName}.sindri`);
   });
 
   it("Save As of a document that has a file keeps that file's own folder", async () => {
-    setDefaultFolder("/home/doug/CAD");
+    setDefaultFolder("/srv/models/CAD");
     const { saveDocumentAs } = await import("./files");
     const store = newStore();
     store.markSaved("/elsewhere/Gauge.sindri");
@@ -100,16 +100,16 @@ describe("file dialogs start in the default folder", () => {
   });
 
   it("Open, Import and Insert start in the default folder", async () => {
-    setDefaultFolder("/home/doug/CAD");
+    setDefaultFolder("/srv/models/CAD");
     const { openDocument, importModel, insertPartFromFile } = await import("./files");
     const store = newStore();
     await openDocument(store, geometry);
     await importModel(store, geometry);
     await insertPartFromFile(store, geometry);
     expect(calls.map((c) => [c.kind, c.opts.defaultPath])).toEqual([
-      ["open", "/home/doug/CAD"],
-      ["open", "/home/doug/CAD"],
-      ["open", "/home/doug/CAD"],
+      ["open", "/srv/models/CAD"],
+      ["open", "/srv/models/CAD"],
+      ["open", "/srv/models/CAD"],
     ]);
   });
 

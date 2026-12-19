@@ -33,7 +33,7 @@ export function setDefaultFolder(folder: string | null): void {
 
 /** `name` inside the default folder, for a save dialog's suggested path; just
  *  `name` when no folder is set. The separator follows the folder's own: a
- *  Windows path ("C:\Users\doug\CAD") gets "\", everything else "/". */
+ *  Windows path ("D:\Models\CAD") gets "\", everything else "/". */
 export function inDefaultFolder(name: string): string {
   const folder = getDefaultFolder();
   if (!folder) return name;
