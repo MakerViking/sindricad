@@ -234,6 +234,12 @@ export function createContextMenus(deps: ContextMenusDeps) {
   /** The bodies a body's menu acts on: the selection it was opened over when
    *  the body is part of it, else the body alone, the way Move and Combine act
    *  on the selection. */
+  /** Drop one body from the selection, keeping the rest (see bodyColorMenuItems). */
+  function deselectBody(bodyId: string): void {
+    const sel = viewport.getSelectedBodies();
+    if (sel.includes(bodyId)) viewport.setSelectedBodies(sel.filter((id) => id !== bodyId));
+  }
+
   function actedOn(bodyId: string): string[] {
     const sel = viewport.getSelectedBodies();
     return sel.includes(bodyId) ? sel : [bodyId];
@@ -311,7 +317,7 @@ export function createContextMenus(deps: ContextMenusDeps) {
       { label: t("context.showAllBodies"), shortcut: keyHint("show-all-bodies"), onClick: () => handleAction("show-all-bodies") },
       { separator: true, label: "" },
       { label: t("context.renameEllipsis"), onClick: () => tree.beginRename(bodyId) },
-      { label: t("context.color"), children: bodyColorMenuItems(store, bodyId) },
+      { label: t("context.color"), children: bodyColorMenuItems(store, bodyId, deselectBody) },
       { separator: true, label: "" },
       { label: t("context.removeBody"), danger: true, onClick: unlessBusy(() => store.removeBody(bodyId)) },
     ]);

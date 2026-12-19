@@ -1293,6 +1293,11 @@ tree.onSelectBody = (id, additive) => {
   else { cur.clear(); cur.add(id); }
   viewport.setSelectedBodies([...cur]);
 };
+// picking a colour deselects the body, or the selection paint hides the colour
+tree.onBodyColored = (id) => {
+  const cur = viewport.getSelectedBodies();
+  if (cur.includes(id)) viewport.setSelectedBodies(cur.filter((b) => b !== id));
+};
 tree.onSplitWithPlane = (id) => {
   lastAction = "split"; // "Repeat Split Body", as from the canvas menus
   starters.startSplit({ planeId: id });

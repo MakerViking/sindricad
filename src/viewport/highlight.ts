@@ -102,7 +102,13 @@ export class Highlighter {
   hoverFace(faceId: number | null) {
     if (this.hoveredFace === faceId) return;
     if (this.hoveredFace != null && !this.selectedFaces.has(this.hoveredFace)) {
-      this.restoreFace(this.hoveredFace);
+      // A face of a SELECTED body goes back to the selection colour, not its
+      // base. Restoring the base wiped the body's highlight one face at a time
+      // as the pointer crossed it, which also showed a newly assigned body
+      // colour face by face instead of all at once.
+      const body = bodyOfFace(this.view, this.hoveredFace);
+      if (body && this.selectedBodies.has(body.id)) this.paintFace(this.hoveredFace, SELECT);
+      else this.restoreFace(this.hoveredFace);
     }
     this.hoveredFace = faceId;
     if (faceId != null && !this.selectedFaces.has(faceId)) {

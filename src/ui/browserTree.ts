@@ -17,16 +17,28 @@ import { toolheadName } from "../print/printerClient";
 /** Palette → menu items for assigning a body's color slot. Shared by the
  *  browser-tree row menu and the viewport's right-click body menu so the two
  *  surfaces can't drift (swatch chips, current slot disabled). */
-export function bodyColorMenuItems(store: DocumentStore, bodyId: string): CtxItem[] {
+export function bodyColorMenuItems(
+  store: DocumentStore,
+  bodyId: string,
+  /** Runs after the colour is set. Both menus pass a body DESELECT here: the
+   *  selection paint covers the whole body, so the colour just picked stayed
+   *  hidden under it (reported 2026-12-19: "it doesn't turn the color until we
+   *  point at each surface"). */
+  onAssigned?: (bodyId: string) => void,
+): CtxItem[] {
   const slot = store.bodyColorSlot(bodyId);
+  const assign = (next: number | null) => {
+    store.setBodyColorSlot(bodyId, next);
+    onAssigned?.(bodyId);
+  };
   return [
     ...store.colorPalette.map((s, i) => ({
       label: s.name,
       swatch: s.color,
       disabled: slot === i,
-      onClick: () => store.setBodyColorSlot(bodyId, i),
+      onClick: () => assign(i),
     })),
-    { label: t("common.none"), disabled: slot == null, onClick: () => store.setBodyColorSlot(bodyId, null) },
+    { label: t("common.none"), disabled: slot == null, onClick: () => assign(null) },
   ];
 }
 
@@ -261,6 +273,8 @@ export class BrowserTree {
   isPlaneVisible: ((id: string) => boolean) | null = null;
   // body multi-selection (for Move): click selects, Ctrl/Cmd-click adds.
   onSelectBody: ((id: string, additive: boolean) => void) | null = null;
+  /** After the row's Color menu assigns a colour (see bodyColorMenuItems). */
+  onBodyColored: ((id: string) => void) | null = null;
   isBodySelected: ((id: string) => boolean) | null = null;
   /** All selected body ids at once. Preferred over per-body `isBodySelected`,
    *  which the viewport backs with `getSelectedBodies().includes(id)` — a fresh
@@ -498,7 +512,7 @@ export class BrowserTree {
         },
         onToggleVis: this.onToggleBody ? () => this.onToggleBody!(b.id) : undefined,
         extraMenu: [
-          { label: t("context.color"), children: bodyColorMenuItems(this.store, b.id) },
+          { label: t("context.color"), children: bodyColorMenuItems(this.store, b.id, this.onBodyColored ?? undefined) },
           ...(this.bodyMenu?.(b.id) ?? []),
         ],
         rename: this.onRenameBody ? (name: string) => this.onRenameBody!(b.id, name) : undefined,
