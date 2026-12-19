@@ -352,6 +352,11 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Interface
 
+- **Pick a default folder for files.** Settings > "Default folder for files" sets where Open,
+  Save, Import, Export and Insert start. A document that already has a file still saves next
+  to it. Clear goes back to the folder your system picks.
+- **Settings no longer shows "Restart now" all the time.** It is meant only after a language
+  change, and clicking it restarted the app.
 - **A number you type is the number you get.** When Fillet, Chamfer or Offset Plane could not
   read what you typed, they committed the last dragged value. Now the box turns red and the
   tool stays open. Fillet and Chamfer at 0 say there is nothing to commit.

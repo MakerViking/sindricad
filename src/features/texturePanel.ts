@@ -12,6 +12,7 @@ import { icon, type IconName } from "../ui/icons";
 import { t, setText, setTitle } from "../i18n";
 import { setPrompt } from "../ui/prompt";
 import { badNumberField, fmtNumber, numericInput, typedNumber } from "../ui/units";
+import { openInDefaultFolder } from "../io/defaultFolder";
 
 /** What a typed field is worth to the model: the number if the app can read one,
  *  otherwise `dflt`.
@@ -238,6 +239,7 @@ export class TexturePanel {
       const { open } = await import("@tauri-apps/plugin-dialog");
       const path = await open({
         multiple: false,
+        ...openInDefaultFolder(),
         filters: [{ name: t("feature.texture.imageFilter"), extensions: ["png", "jpg", "jpeg", "bmp"] }],
       });
       if (typeof path !== "string") return;

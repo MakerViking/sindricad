@@ -1,5 +1,6 @@
 // Settings dialog: the language, keeping the sketch after Extrude, and (in the
-// desktop app) whether AI agents may edit documents. Units live in the title
+// desktop app) the default folder for files and whether AI agents may edit
+// documents. Units live in the title
 // bar, and shortcuts and the 3D mouse have screens of their own.
 // It exists as a screen rather than a menu of radio items because a language
 // switch needs words next to it: the UI is built once at boot, so the new
@@ -11,6 +12,7 @@ import { pushModal, popModal } from "./choice";
 import { LOCALES, clearStoredLocale, detectLocale, getLocale, hasStoredLocale, setLocale, setText, t, asLocale, type LocaleCode } from "../i18n";
 import { esc } from "./escape";
 import { getKeepSketchVisibleAfterExtrude, setKeepSketchVisibleAfterExtrude } from "../features/extrudeTool";
+import { getDefaultFolder, openInDefaultFolder, setDefaultFolder } from "../io/defaultFolder";
 
 const isTauri = () => "__TAURI_INTERNALS__" in window;
 
@@ -49,6 +51,13 @@ export function openLanguageSettings(deps: LanguageSettingsDeps): void {
     `<div class="settings-note settings-lang-note"></div>` +
     `<label class="settings-row"><span data-i18n="settings.extrude.keepSketchVisible">${esc(t("settings.extrude.keepSketchVisible"))}</span>` +
     `<input type="checkbox" class="settings-keep-sketch-visible"${getKeepSketchVisibleAfterExtrude() ? " checked" : ""}></label>` +
+    // A folder can only be picked with the native dialog, so desktop app only.
+    (isTauri()
+      ? `<div class="settings-row settings-folder-row"><span data-i18n="settings.folder.label">${esc(t("settings.folder.label"))}</span>` +
+        `<span class="settings-folder-buttons"><button class="tool-chip settings-folder-choose"></button>` +
+        `<button class="tool-chip settings-folder-clear"></button></span></div>` +
+        `<div class="settings-note settings-folder-note"></div>`
+      : "") +
     // Only the desktop app has an agent bridge. Disabled until Rust, which
     // owns the setting (agent_ipc.rs), has said what it is.
     (deps.agentWrites && isTauri()
@@ -69,6 +78,10 @@ export function openLanguageSettings(deps: LanguageSettingsDeps): void {
   setText(restart.firstElementChild!, "settings.language.restartNow");
   setText(closeBtn.firstElementChild!, "common.close");
   keepSketchVisible.addEventListener("change", () => setKeepSketchVisibleAfterExtrude(keepSketchVisible.checked));
+  const folderChoose = card.querySelector(".settings-folder-choose") as HTMLButtonElement | null;
+  if (folderChoose) {
+    wireDefaultFolder(folderChoose, card.querySelector(".settings-folder-clear") as HTMLButtonElement, card.querySelector(".settings-folder-note") as HTMLElement);
+  }
   const agentWrites = card.querySelector(".settings-agent-writes") as HTMLInputElement | null;
   if (agentWrites) wireAgentWrites(agentWrites, card.querySelector(".settings-agent-note") as HTMLElement, deps.onAgentWrites);
 
@@ -126,6 +139,31 @@ export function openLanguageSettings(deps: LanguageSettingsDeps): void {
     await invoke("restart_for_update");
   });
   refresh();
+}
+
+/** Default folder for files: Choose... opens the system folder picker, Clear
+ *  goes back to the system's own choice. The note under the row shows the
+ *  folder in full, because a long path does not fit beside the label. */
+function wireDefaultFolder(choose: HTMLButtonElement, clear: HTMLButtonElement, note: HTMLElement): void {
+  setText(choose, "settings.folder.choose");
+  setText(clear, "settings.folder.clear");
+  const show = () => {
+    const folder = getDefaultFolder();
+    clear.hidden = !folder;
+    note.textContent = folder ? t("settings.folder.current", { folder }) : t("settings.folder.none");
+  };
+  choose.addEventListener("click", async () => {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ directory: true, multiple: false, ...openInDefaultFolder() });
+    if (typeof picked !== "string") return;
+    setDefaultFolder(picked);
+    show();
+  });
+  clear.addEventListener("click", () => {
+    setDefaultFolder(null);
+    show();
+  });
+  show();
 }
 
 /** "Let AI agents edit documents" (off by default). The box shows what Rust

@@ -1778,6 +1778,13 @@
     "extrude": {
       "keepSketchVisible": "Keep the sketch visible after Extrude"
     },
+    "folder": {
+      "choose": "Choose…",
+      "clear": "Clear",
+      "current": "Open, Save, Import and Export start in {folder}",
+      "label": "Default folder for files",
+      "none": "Not set: Open, Save, Import and Export start in the folder your system picks."
+    },
     "language": {
       "label": "Language",
       "pseudoHint": "The pseudo-locale is a layout test: every string is bracketed and lengthened.",

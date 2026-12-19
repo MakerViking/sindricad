@@ -11,6 +11,7 @@ import { displayBodyName, savedBuildDocument, savedPalette } from "../document/s
 import { featureErrorText } from "../geometry/featureErrorText";
 import { clearRecovery } from "./recovery";
 import { noteRecent } from "./recentFiles";
+import { openInDefaultFolder, inDefaultFolder } from "./defaultFolder";
 import { localeTag, sourceOf, t } from "../i18n";
 import { crumb } from "../diagnostics/breadcrumbs";
 import { fmtCount } from "../ui/units";
@@ -167,7 +168,7 @@ export async function saveDocumentAs(store: DocumentStore) {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const path = await save({
       filters: [{ name: t("file.filter.document"), extensions: ["sindri"] }],
-      defaultPath: store.filePath ?? `${store.fileName}.sindri`,
+      defaultPath: store.filePath ?? inDefaultFolder(`${store.fileName}.sindri`),
     });
     if (path) {
       const err = await writeContainer(store, path);
@@ -245,6 +246,7 @@ export async function openDocument(
     const { open } = await import("@tauri-apps/plugin-dialog");
     const path = await open({
       multiple: false,
+      ...openInDefaultFolder(),
       // MCAD-style: Open takes our document AND mesh/CAD files (imported as a
       // body), routed by extension below — so users can just "open" an STL.
       filters: [
@@ -478,7 +480,7 @@ export async function exportModel(store: DocumentStore, geometry: GeometryBacken
       { name: "GLB (glTF)", extensions: ["glb"] },
     ],
     // "separate" derives one file per body as "<base>-<body>.<ext>", so name the base.
-    defaultPath: opts.separate ? "parts.step" : "part.step",
+    defaultPath: inDefaultFolder(opts.separate ? "parts.step" : "part.step"),
   });
   if (!path) return;
   await runExport(store, geometry, path, extToFormat(path), opts);
@@ -508,7 +510,7 @@ export async function exportBody(
   const { save } = await import("@tauri-apps/plugin-dialog");
   let path = await save({
     filters: [{ name: fmt.toUpperCase(), extensions: [fmt] }],
-    defaultPath: `${name}.${fmt}`,
+    defaultPath: inDefaultFolder(`${name}.${fmt}`),
   });
   if (!path) return;
   // Linux save dialogs do not always append the filter's extension, and the
@@ -647,7 +649,7 @@ export async function exportPrintProject(
     const base = store.fileName.replace(/\.sindri$/i, "") || "part";
     const picked = await save({
       filters: [{ name: t("file.filter.project3mf"), extensions: ["3mf"] }],
-      defaultPath: `${base}.3mf`,
+      defaultPath: inDefaultFolder(`${base}.3mf`),
     });
     if (!picked) return null;
     path = picked;
@@ -807,6 +809,7 @@ export async function importModel(store: DocumentStore, geometry: GeometryBacken
   const { open } = await import("@tauri-apps/plugin-dialog");
   const path = await open({
     multiple: false,
+    ...openInDefaultFolder(),
     filters: [
       { name: t("file.filter.allSupported"), extensions: ["stl", "3mf", "step", "stp", "obj", "glb"] },
       { name: "STL", extensions: ["stl"] },
@@ -1292,6 +1295,7 @@ export async function insertPartFromFile(store: DocumentStore, geometry: Geometr
   const { open } = await import("@tauri-apps/plugin-dialog");
   const path = await open({
     multiple: false,
+    ...openInDefaultFolder(),
     filters: [{ name: t("file.filter.document"), extensions: ["sindri", "json"] }],
   });
   if (typeof path !== "string") return;
@@ -1428,7 +1432,7 @@ export async function writeImageFile(bytes: Uint8Array, suggestedName: string): 
   const { save } = await import("@tauri-apps/plugin-dialog");
   const picked = await save({
     filters: [{ name: t("file.filter.png"), extensions: ["png"] }],
-    defaultPath: suggestedName,
+    defaultPath: inDefaultFolder(suggestedName),
   });
   if (!picked) return null;
   const { writeFile } = await import("@tauri-apps/plugin-fs");
