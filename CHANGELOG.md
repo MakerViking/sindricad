@@ -375,6 +375,14 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Viewport
 
+- **Materials for bodies: glass, plexi, metals, wood and more.** Right-click a body >
+  Appearance... and pick from 15 presets (plastics, rubber, aluminium, steel, chrome, brass,
+  copper, gold, glass, plexi, light and dark wood), then any colour and a roughness. Metals
+  reflect, glass and plexi are see-through, wood shows grain. It is how a body looks, not
+  what it prints in: printing and 3MF export keep each body's print colour (the menu entry
+  is now called Print color). View > Print colors shows the print colours instead. Each
+  change is one undo step, and GLB export carries the materials (glass as real glass in
+  Blender and other viewers).
 - **A body's new colour shows as soon as you pick it.** Choosing a colour from a body's Color menu left the body selected, and the selection colour hid the new one until you pointed at each face in turn. Picking a colour now deselects that body, and pointing across a selected body no longer takes its highlight off one face at a time.
 - **Middle-drag can pan now.** If you learned the other common CAD mouse layout, pick "Mouse: middle-drag pans, Shift+middle-drag orbits" in the View menu. The choice is remembered, Alt+left-drag follows it, and a sketch locked to its plane still only pans. The default is unchanged. (GitHub #76)
 

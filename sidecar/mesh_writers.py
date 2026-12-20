@@ -119,6 +119,46 @@ def _base_color_factor(hex_color):
     return [round(_srgb_to_linear(v), 6) for v in rgb] + [1.0]
 
 
+def _unit(v, default):
+    """A float in 0..1 from an untrusted value, else `default`."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    return min(1.0, max(0.0, f)) if f == f else default
+
+
+def _material(name, color, look, ext_used):
+    """One body's glTF material. Without a look: the matte plastic every GLB
+    had before appearances (metallic 0, roughness 0.7). With one: the body's
+    metalness and roughness, and glass as KHR_materials_transmission + ior, the
+    extensions Blender, three.js and most viewers read. Glass is NOT also made
+    alpha-blended: a viewer that reads transmission would then fade it twice."""
+    look = look if isinstance(look, dict) else None
+    mat = {
+        "name": f"{name} colour",
+        "pbrMetallicRoughness": {
+            "baseColorFactor": _base_color_factor(color),
+            "metallicFactor": _unit(look.get("metalness"), 0.0) if look else 0.0,
+            "roughnessFactor": _unit(look.get("roughness"), 0.7) if look else 0.7,
+        },
+        "doubleSided": False,
+    }
+    transmission = _unit(look.get("transmission"), 0.0) if look else 0.0
+    if transmission > 0:
+        try:
+            ior = float(look.get("ior", 1.5))
+        except (TypeError, ValueError):
+            ior = 1.5
+        ior = min(3.0, max(1.0, ior)) if ior == ior else 1.5
+        mat["extensions"] = {
+            "KHR_materials_transmission": {"transmissionFactor": transmission},
+            "KHR_materials_ior": {"ior": ior},
+        }
+        ext_used.update(("KHR_materials_transmission", "KHR_materials_ior"))
+    return mat
+
+
 def _vertex_normals(pos, idx):
     """Area-weighted vertex normals for a shared-vertex triangle mesh.
 
@@ -173,14 +213,17 @@ def write_glb(meshes, path, generator="SindriCAD"):
     """Write a binary glTF 2.0 (.glb).
 
     meshes : [{"name": str, "positions": flat xyz floats, "indices": flat ints,
-               "color": "#RRGGBB" or None}]  — ONE ENTRY PER BODY, kept separate
-             so each becomes its own named, individually coloured node. (STL and
-             3MF merge everything into one soup; glTF has no reason to.)
+               "color": "#RRGGBB" or None, "look": dict or None}]  — ONE ENTRY
+             PER BODY, kept separate so each becomes its own named, individually
+             coloured node. (STL and 3MF merge everything into one soup; glTF
+             has no reason to.) `look` is the body's appearance (metalness,
+             roughness, transmission, ior; see _material), absent = matte plastic.
 
     Layout: 12-byte header, then a JSON chunk and a BIN chunk, each padded to a
     4-byte boundary (JSON with spaces, BIN with zeros) as the spec requires.
     """
     nodes, gl_meshes, materials, accessors, views = [], [], [], [], []
+    ext_used = set()  # glTF extensions the materials use (glass)
     blobs, offset = [], 0
 
     def _view(raw, target):
@@ -216,15 +259,7 @@ def write_glb(meshes, path, generator="SindriCAD"):
         a = len(accessors) - 3
 
         name = str(m.get("name") or f"Body{len(gl_meshes) + 1}")
-        materials.append({
-            "name": f"{name} colour",
-            "pbrMetallicRoughness": {
-                "baseColorFactor": _base_color_factor(m.get("color")),
-                "metallicFactor": 0.0,
-                "roughnessFactor": 0.7,
-            },
-            "doubleSided": False,
-        })
+        materials.append(_material(name, m.get("color"), m.get("look"), ext_used))
         gl_meshes.append({"name": name, "primitives": [{
             "attributes": {"POSITION": a, "NORMAL": a + 1},
             "indices": a + 2,
@@ -248,6 +283,8 @@ def write_glb(meshes, path, generator="SindriCAD"):
         "bufferViews": views,
         "buffers": [{"byteLength": offset}],
     }
+    if ext_used:
+        doc["extensionsUsed"] = sorted(ext_used)
     if not gl_meshes:  # nothing meshed — keep the file structurally valid
         for k in ("meshes", "materials", "accessors", "bufferViews", "buffers"):
             doc.pop(k)

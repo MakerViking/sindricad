@@ -137,12 +137,20 @@ import { t } from "../i18n";
 // on open instead of changing the shape silently. One without is saved as
 // before, byte for byte.
 
+// v11 → v12: body appearance (2026-12). A document may carry `bodyAppearance`,
+// a visual material per body (appearance/presets.ts). Nothing to migrate: an
+// older file has none. A document holding one is saved as v12 so that an older
+// build, which keeps only the keys it knows and would drop every appearance on
+// its next save, warns on open instead of losing them silently. One without is
+// saved as before.
+
 /** .sindri file-format version: the newest this build reads (bump when the
  *  on-disk shape changes incompatibly). A document is SAVED as the oldest
  *  version that holds what it uses: savedVersion. */
-export const FORMAT_VERSION = 11;
+export const FORMAT_VERSION = 12;
 
-/** The version a document is saved as: v11 when a spline has a tangent handle
+/** The version a document is saved as: v12 when a body has an appearance
+ *  (v11 → v12 above), v11 when a spline has a tangent handle
  *  (v10 → v11 above), v10 when it holds a canvas (v9 → v10
  *  above), v9 when a sketch has a point lying on
  *  the origin that nothing holds there (v8 → v9 above), v8 when a sketch holds
@@ -150,7 +158,8 @@ export const FORMAT_VERSION = 11;
  *  above), v7 when a primitive is placed off the origin (v6 → v7 above), v6
  *  when a sketch names a shape's corner, centre or side or holds a projected
  *  point (v5 → v6 above), else v5. */
-export function savedVersion(features: readonly Feature[], canvases = 0): number {
+export function savedVersion(features: readonly Feature[], canvases = 0, appearances = 0): number {
+  if (appearances > 0) return 12;
   if (features.some(usesSplineTangents)) return 11;
   if (canvases > 0) return 10;
   if (features.some((f) => looseOnOrigin(f) !== null)) return 9;

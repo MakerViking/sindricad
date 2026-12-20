@@ -1,3 +1,5 @@
+import { resolveAppearance, type AppearancePreset } from "./appearance/presets";
+import { printColorsView, setPrintColorsView } from "./appearance/printColorsView";
 import "./styles.css";
 import { applyDocumentLang, localizeStaticChrome, onLocaleChange, trackHoveredKey, setText, t } from "./i18n";
 import { openLanguageSettings } from "./ui/languageSettings";
@@ -733,6 +735,7 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
     items: [
       { label: t("menu.view.sidePanels"), checked: () => !panelsHidden, onClick: () => handleAction("toggle-panels") },
       { label: t("menu.view.groundGrid"), checked: () => viewport.groundGridOn, onClick: () => handleAction("toggle-ground-grid") },
+      { label: t("menu.view.printColors"), checked: () => printColorsView(), onClick: () => handleAction("toggle-print-colors") },
       { separator: true, label: "" },
       // What the middle mouse button does (GitHub #76). Alt+left-drag follows it.
       { label: t("menu.view.mouse.middleOrbits"), checked: () => viewport.mouseLayout() === "middleOrbits", onClick: () => viewport.setMouseLayout("middleOrbits") },
@@ -1401,16 +1404,43 @@ store.onReplace((how) => {
   agent.documentReplaced();
 });
 
-// resolve each body's assigned palette slot to a hex color for the viewport.
+// Each body's colour for the viewport: its appearance colour when it has one
+// (unless View ▸ Print colours is on), else its assigned palette slot's colour.
 function computeBodyPaint(bodies = store.buildState.result?.bodies): Record<string, string> {
   const pal = store.colorPalette;
+  const looks = printColorsView() ? {} : store.bodyAppearances;
   const out: Record<string, string> = {};
   for (const b of bodies ?? []) {
+    const a = looks[b.id];
+    const look = a ? resolveAppearance(a) : null;
+    if (look) {
+      out[b.id] = look.color;
+      continue;
+    }
     const slot = store.bodyColorSlot(b.id);
     if (slot != null && pal[slot]) out[b.id] = pal[slot].color;
   }
   return out;
 }
+
+// Each body's material look (metal, glass, wood...) for the viewport; empty
+// under View ▸ Print colours, which shows the plain print colours.
+function computeBodyAppearance(): Record<string, AppearancePreset> {
+  if (printColorsView()) return {};
+  const out: Record<string, AppearancePreset> = {};
+  for (const [id, a] of Object.entries(store.bodyAppearances)) {
+    const look = resolveAppearance(a);
+    if (look) out[id] = look;
+  }
+  return out;
+}
+// An appearance change is a document change with no rebuild (and so is its
+// undo), so the viewport hears of it here, not from a build.
+function repaintAppearance() {
+  viewport.setBodyPaint(computeBodyPaint());
+  viewport.setBodyAppearance(computeBodyAppearance());
+}
+store.onDocChange(() => repaintAppearance());
 
 // two-tone texture inlays: per-face palette overrides (global face id → hex),
 // from the sidecar's textureColorSlots (dense per-body face array, sparse key).
@@ -1508,6 +1538,7 @@ store.onBuild((s) => {
   // The model itself: buildDisplay.ts, which the tests drive against the store.
   if (showSettledBuild(viewport, s, due, (id) => store.isBodyVisible(id))) {
     viewport.setBodyPaint(computeBodyPaint()); // apply assigned per-body colors
+    viewport.setBodyAppearance(computeBodyAppearance()); // + their material looks
     viewport.setTexturePaint(computeTexturePaint()); // + per-face inlay colors
   }
   if (s.result && !s.building) {
@@ -2098,6 +2129,10 @@ function handleAction(action: string) {
   // like Side Panels they must not finish an open sketch on the way. Save Image
   // only opens its panel here; OK says so if a sketch is still open then.
   if (action === "toggle-ground-grid") return void viewport.setGroundGrid(!viewport.groundGridOn);
+  if (action === "toggle-print-colors") {
+    setPrintColorsView(!printColorsView());
+    return void repaintAppearance();
+  }
   if (action === "save-image") return void saveImagePanel.show();
   // Undo/redo must be handled BEFORE the finish-the-sketch line below. They are
   // not 3D modeling commands: letting Ctrl+Z fall through would commit the sketch

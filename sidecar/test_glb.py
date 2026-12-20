@@ -294,6 +294,55 @@ def test_glb_stays_unwelded_so_face_edges_stay_sharp():
     print(PASS, "glb keeps per-face vertices (24 on a cube), so its corners stay sharp")
 
 
+def test_appearance_writes_metal_and_glass_materials():
+    """A body's appearance reaches the GLB: metal as metallic/roughness, glass as
+    KHR_materials_transmission + ior (declared in extensionsUsed, or a strict
+    loader rejects the file). A body without one keeps the old matte plastic."""
+    import server
+
+    doc = {"parameters": {}, "features": [
+        {"id": "b1", "type": "box", "length": 10, "width": 10, "height": 10},
+        {"id": "b2", "type": "box", "length": 10, "width": 10, "height": 10, "x": 30},
+        {"id": "b3", "type": "box", "length": 10, "width": 10, "height": 10, "x": 60},
+    ]}
+    palette = [{"name": "White", "color": "#e8e8e8"}]
+    looks = {
+        "body2": {"color": "#e0b85a", "metalness": 1, "roughness": 0.2},
+        "body3": {"color": "#ffffff", "metalness": 0, "roughness": 0, "transmission": 1, "ior": 1.5},
+    }
+    p = os.path.join(tempfile.mkdtemp(), "looks.glb")
+    res = server._export_job(doc, "glb", p, None, False, palette, {}, looks)
+    assert "error" not in res, res
+    gdoc, _blob = _read_glb_raw(p)
+    plain, brass, glass = gdoc["materials"]
+    assert plain["pbrMetallicRoughness"]["metallicFactor"] == 0.0, plain
+    assert plain["pbrMetallicRoughness"]["roughnessFactor"] == 0.7, plain
+    assert "extensions" not in plain, plain
+    assert brass["pbrMetallicRoughness"]["metallicFactor"] == 1.0, brass
+    assert brass["pbrMetallicRoughness"]["roughnessFactor"] == 0.2, brass
+    # the appearance colour, not the print colour (slot 0 white)
+    want = mesh_writers._srgb_to_linear(0xe0)
+    assert abs(brass["pbrMetallicRoughness"]["baseColorFactor"][0] - want) < 1e-5, brass
+    assert glass["extensions"]["KHR_materials_transmission"]["transmissionFactor"] == 1.0, glass
+    assert glass["extensions"]["KHR_materials_ior"]["ior"] == 1.5, glass
+    assert sorted(gdoc["extensionsUsed"]) == ["KHR_materials_ior", "KHR_materials_transmission"], gdoc
+    print(PASS, "appearance writes metal and glass materials")
+
+
+def test_bad_appearance_values_are_clamped_not_written():
+    """The look comes over the wire: junk must not reach the file."""
+    p = os.path.join(tempfile.mkdtemp(), "junk.glb")
+    e = _entry("Junk", Box(5, 5, 5))
+    e["look"] = {"metalness": "lots", "roughness": 9, "transmission": -3, "ior": float("nan")}
+    mesh_writers.write_glb([e], p)
+    gdoc, _blob = _read_glb_raw(p)
+    m = gdoc["materials"][0]
+    assert m["pbrMetallicRoughness"]["metallicFactor"] == 0.0, m
+    assert m["pbrMetallicRoughness"]["roughnessFactor"] == 1.0, m
+    assert "extensions" not in m and "extensionsUsed" not in gdoc, gdoc
+    print(PASS, "bad appearance values are clamped, not written")
+
+
 def main():
     print("GLB export/import tests")
     test_container_is_structurally_valid()
@@ -303,6 +352,8 @@ def main():
     test_one_material_per_body_with_its_palette_colour()
     test_textured_body_exports_its_displaced_mesh()
     test_export_job_routes_glb_and_threads_colours()
+    test_appearance_writes_metal_and_glass_materials()
+    test_bad_appearance_values_are_clamped_not_written()
     test_import_recovers_a_solid_not_a_surface_body()
     test_import_reads_the_dominant_material_colour()
     test_glb_stays_unwelded_so_face_edges_stay_sharp()

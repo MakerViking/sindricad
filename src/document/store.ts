@@ -3,6 +3,7 @@
 // client so any mutation re-runs the tree; results + errors are pushed to
 // listeners (viewport, timeline, tree).
 
+import { sanitizeBodyAppearance, type BodyAppearance } from "../appearance/presets";
 import { isDriven, TRIMMED_AWAY } from "../types";
 import type { AgentProvenance, CadDocument, CanvasRef, DimField, Feature, ParamDef, ParamTarget, PlaneCacheRefresh, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, RegionPointRefresh, Selector, SelectorUpgrade, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
 import { highestFeatureNumber, nextFeatureId } from "./featureIds";
@@ -3061,6 +3062,35 @@ export class DocumentStore {
     this.markDirty();
     this.emitBuild();
   }
+  // --- body appearance (display and render only; appearance/presets.ts) ---
+  /** a body's appearance, or undefined (→ its print colour, default plastic) */
+  bodyAppearance(id: string): BodyAppearance | undefined {
+    return this.doc.bodyAppearance?.[id];
+  }
+  /** every body's appearance (body id → appearance); empty when none is set */
+  get bodyAppearances(): Readonly<Record<string, BodyAppearance>> {
+    return this.doc.bodyAppearance ?? {};
+  }
+  /** Give `ids` one appearance (null clears it) as ONE undo step, and never a
+   *  rebuild: appearance is not in what is built (effectiveDoc), so undo of it
+   *  only emits the document change, as it does for a canvas. A change that
+   *  changes nothing records nothing. */
+  setBodyAppearance(ids: readonly string[], a: BodyAppearance | null) {
+    const cur = this.doc.bodyAppearance ?? {};
+    if (!ids.length || ids.every((id) => sameValue(cur[id] ?? null, a))) return;
+    this.pushUndo();
+    this.redoStack = [];
+    const next = { ...cur };
+    for (const id of ids) {
+      if (a) next[id] = structuredClone(a);
+      else delete next[id];
+    }
+    if (Object.keys(next).length) this.doc.bodyAppearance = next;
+    else delete this.doc.bodyAppearance;
+    this.markDirty();
+    this.emitDoc();
+  }
+
   /** the palette slot assigned to a body, or undefined (→ default shade). */
   bodyColorSlot(id: string): number | undefined {
     return this.bodyColors.get(id);
@@ -3163,7 +3193,8 @@ export class DocumentStore {
     // restores the full session. Empty state is omitted to keep files clean.
     // v6 only when it uses what v6 adds, so an older build opens the rest
     // without a warning (migrate.ts, v5 → v6)
-    const out: CadDocument = { ...this.doc, version: savedVersion(this.doc.features, this.doc.canvases?.length ?? 0) };
+    const appearances = Object.keys(this.doc.bodyAppearance ?? {}).length;
+    const out: CadDocument = { ...this.doc, version: savedVersion(this.doc.features, this.doc.canvases?.length ?? 0, appearances) };
     if (this.suppressed.size) out.suppressed = [...this.suppressed];
     if (this.rollback !== null) out.rollback = this.rollback;
     for (const { overlay } of this.overlays) overlay.writeJSON(out as unknown as Record<string, unknown>);
@@ -3208,6 +3239,8 @@ export class DocumentStore {
     // A file from someone else is untrusted: only well-formed canvases survive.
     const canvases = sanitizeCanvases(parsed.canvases);
     if (canvases.length) this.doc.canvases = canvases;
+    const appearance = sanitizeBodyAppearance(parsed.bodyAppearance);
+    if (Object.keys(appearance).length) this.doc.bodyAppearance = appearance;
     pruneProvenance(this.doc);
     stampCapturedVisibility(this.doc.features);
     // An opened document's own features are not "added": its consumed

@@ -2,6 +2,8 @@
 // the current model view, picking + highlighting. Exposes a small API the rest
 // of the app uses: setModel(), fit(), pick callbacks, projection/view toggles.
 
+import type { AppearancePreset } from "../appearance/presets";
+import { applyLook, DEFAULT_LOOK, lookFromPreset, studioEnvironment, type BodyLook } from "./bodyLook";
 import * as THREE from "three";
 import { createScene, scheduleLateSelfTest, groundGridZ, type SceneBundle } from "./scene";
 import {
@@ -901,6 +903,12 @@ export class Viewport {
   // per-body assigned colors (body id → hex) shown as the default base when no
   // analysis overlay is active; pushed from main.ts on color change + rebuild.
   private bodyPaint: Record<string, string> = {};
+  // per-body material look from the body's appearance (bodyLook.ts); a body
+  // missing here keeps render.ts's default satin plastic
+  private bodyLooks: Record<string, BodyLook> = {};
+  // sketch mode fades the model (setModelDimmed); the looks are applied on top
+  private modelDimmed = false;
+  private bodyLooksKey = "{}";
   private texturePaint: Record<number, string> = {};
   // zebra-stripe + curvature-comb overlays (display-only; re-applied on rebuild)
   private zebra = false;
@@ -982,6 +990,33 @@ export class Viewport {
     if (sameStringMap(this.bodyPaint, map)) return;
     this.bodyPaint = map;
     if (this.analysis === "none") this.applyAnalysis();
+  }
+
+  /** Each body's appearance preset (body id → resolved preset; absent = the
+   *  default look). The colour is NOT taken from here: it reaches the vertex
+   *  colours through setBodyPaint, like a print colour (see bodyLook.ts). */
+  setBodyAppearance(map: Record<string, AppearancePreset>) {
+    // main.ts calls this on every document change: skip when nothing changed
+    // (an assembly has thousands of bodies, nearly all with no appearance)
+    const key = JSON.stringify(map);
+    if (key === this.bodyLooksKey) return;
+    this.bodyLooksKey = key;
+    const looks: Record<string, BodyLook> = {};
+    for (const [id, p] of Object.entries(map)) looks[id] = lookFromPreset(p);
+    this.bodyLooks = looks;
+    this.applyBodyLooks();
+  }
+
+  private applyBodyLooks() {
+    if (!this.model) return;
+    let env: THREE.Texture | null = null;
+    for (const b of this.model.bodies) {
+      // `?.`: test stand-ins build a Viewport from its prototype, without fields
+      const look = this.bodyLooks?.[b.id] ?? DEFAULT_LOOK;
+      if (look.reflect && !env) env = studioEnvironment(this.scene.renderer);
+      applyLook(b.mesh, look, env, this.modelDimmed);
+    }
+    this.requestRender();
   }
 
   /** per-face texture-inlay colors (global face id → hex), from texture features
@@ -1680,6 +1715,7 @@ export class Viewport {
     // model's size and its boundary can end mid-body again (report f45fe95c).
     if (this.datumPlaneDefs.length) this.setDatumPlanes(this.datumPlaneDefs);
     this.applyAnalysis(); // paints the analysis overlay, or assigned body colors when "none"
+    this.applyBodyLooks(); // before zebra, which keeps the material it swaps out
     if (this.zebra) this.applyZebra();
     if (this.combs) this.applyCombs();
     // `fit` is a load's owed fit, not a command, so it gives way to the user:
@@ -3145,13 +3181,11 @@ export class Viewport {
   private sketchOrtho = false; // currently in the sketch's forced flat (ortho) view
 
   setModelDimmed(on: boolean) {
+    this.modelDimmed = on;
     if (!this.model) return;
-    for (const b of this.model.bodies) {
-      const mat = b.mesh.material as THREE.MeshStandardMaterial;
-      mat.transparent = on;
-      mat.opacity = on ? 0.25 : 1;
-      mat.depthWrite = !on;
-    }
+    // the bodies' fade goes through their looks, so a glass body stays glass
+    // after a sketch instead of coming back opaque
+    this.applyBodyLooks();
     for (const d of edgeObjects(this.model)) {
       d.material.opacity = on ? 0.3 : 1;
       d.material.transparent = true;

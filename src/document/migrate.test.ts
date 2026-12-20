@@ -109,8 +109,9 @@ describe("migrateDocument", () => {
     // origin) only adds a join for a point lying on the origin, which this
     // document has none of. v10 (canvases) migrates nothing: it is stamped
     // only on a document that holds a canvas. Nor does v11 (spline tangent
-    // handles): stamped only on a document with a handle set.
-    expect(FORMAT_VERSION).toBe(11);
+    // handles): stamped only on a document with a handle set. Nor does v12
+    // (body appearance): stamped only on a document with an appearance set.
+    expect(FORMAT_VERSION).toBe(12);
     const doc = v1({
       version: 3,
       features: [{ id: "f1", type: "sketch", plane: "XY", entities: [

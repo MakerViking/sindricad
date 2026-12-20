@@ -4,6 +4,7 @@
 // camera pan) and fires onContextClick only for a genuine click; toolBusy
 // gates it — an active tool (or sketch mode, which has its own canvas menu)
 // owns the gesture.
+import { openAppearancePanel } from "./appearancePanel";
 import type { DocumentStore } from "../document/store";
 import type { Viewport } from "../viewport/viewport";
 import type { SketchMode } from "../sketch/sketchMode";
@@ -240,6 +241,22 @@ export function createContextMenus(deps: ContextMenusDeps) {
     if (sel.includes(bodyId)) viewport.setSelectedBodies(sel.filter((id) => id !== bodyId));
   }
 
+  /** Appearance… for this body, or the whole selection it is part of. The
+   *  bodies are deselected as the panel opens: the selection paint covers a
+   *  whole body, and the look being picked would sit hidden under it. */
+  function appearanceItem(bodyId: string): CtxItem {
+    return {
+      label: t("context.appearance"),
+      onClick: () => {
+        const ids = actedOn(bodyId);
+        viewport.setSelectedBodies(viewport.getSelectedBodies().filter((id) => !ids.includes(id)));
+        // the name the Browser shows: the user's own, else the build's ("Box")
+        const built = (id: string) => store.buildState.result?.bodies?.find((b) => b.id === id)?.name;
+        openAppearancePanel({ store, bodyIds: ids, bodyName: (id) => store.bodyName(id) ?? built(id) ?? id });
+      },
+    };
+  }
+
   function actedOn(bodyId: string): string[] {
     const sel = viewport.getSelectedBodies();
     return sel.includes(bodyId) ? sel : [bodyId];
@@ -264,6 +281,7 @@ export function createContextMenus(deps: ContextMenusDeps) {
    *  (onBodySelectionChange), so the selection read here is the current one. */
   function bodyActions(bodyId: string): CtxItem[] {
     return [
+      appearanceItem(bodyId),
       exportBodyItem(bodyId),
       splitItem(bodyId),
       separateItem(bodyId),
@@ -318,6 +336,7 @@ export function createContextMenus(deps: ContextMenusDeps) {
       { separator: true, label: "" },
       { label: t("context.renameEllipsis"), onClick: () => tree.beginRename(bodyId) },
       { label: t("context.color"), children: bodyColorMenuItems(store, bodyId, deselectBody) },
+      appearanceItem(bodyId),
       { separator: true, label: "" },
       { label: t("context.removeBody"), danger: true, onClick: unlessBusy(() => store.removeBody(bodyId)) },
     ]);

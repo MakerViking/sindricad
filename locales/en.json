@@ -307,7 +307,7 @@
     "yes": "Yes"
   },
   "context": {
-    "color": "Color",
+    "color": "Print color",
     "combineWith": "Combine with…",
     "copySketch": "Copy sketch",
     "copySketchToPlane": "Copy sketch to plane…",
@@ -356,7 +356,8 @@
       "isometric": "Isometric",
       "right": "Right",
       "top": "Top"
-    }
+    },
+    "appearance": "Appearance…"
   },
   "engine": {
     "death": {
@@ -1543,7 +1544,8 @@
       "spaceMouseSettings": "3D Mouse Settings…",
       "title": "View",
       "toggleSelectMode": "Toggle Faces / Bodies selection",
-      "top": "Top View"
+      "top": "Top View",
+      "printColors": "Print colors"
     }
   },
   "palette": {
@@ -2783,5 +2785,30 @@
     "showOnStartup": "Show this screen on startup",
     "signIn": "Sign in with TinkerAtlas",
     "unreachable": "I can't reach TinkerAtlas. You may be offline, or the service is down."
+  },
+  "appearance": {
+    "clear": "Remove appearance",
+    "color": "Color",
+    "hint": "Looks only. Printing and 3MF export use each body's print color.",
+    "preset": {
+      "plasticSatin": "Plastic (satin)",
+      "plasticGloss": "Plastic (gloss)",
+      "plasticMatte": "Plastic (matte)",
+      "rubber": "Rubber",
+      "aluminiumBrushed": "Aluminium (brushed)",
+      "aluminiumPolished": "Aluminium (polished)",
+      "steel": "Steel",
+      "chrome": "Chrome",
+      "brass": "Brass",
+      "copper": "Copper",
+      "gold": "Gold",
+      "glass": "Glass",
+      "plexi": "Plexi",
+      "woodLight": "Wood (light)",
+      "woodDark": "Wood (dark)"
+    },
+    "roughness": "Roughness",
+    "titleMany": "Appearance: {count} bodies",
+    "titleOne": "Appearance: {name}"
   }
 }
