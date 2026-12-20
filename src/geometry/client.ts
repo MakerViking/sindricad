@@ -5,6 +5,7 @@
 import type { CadDocument, EdgeFingerprint, ExportFormat, F32Wire, Feature, FeatureError, GeomErrorCode, ImportCheck, ImportCompareRow, ImportFormat, ImportReply, InsertReply, MassPropertiesResult, PlaneSpec, ProjectedCurve, ProjectedSource, RebuildReply, RebuildResult, Selector, U32Wire } from "../types";
 import { RebuildAssembly, manifestFromBodies } from "./assembly";
 import { t } from "../i18n";
+import type { ExportLook } from "../appearance/presets";
 import type {
   WireBody, WireBodyFull, WireEdgeList, WireManifestEntry, WireRebuildResult,
 } from "./assembly";
@@ -208,6 +209,7 @@ export interface GeometryBackend {
       separate?: boolean;
       palette?: { name: string; color: string; material?: string }[];
       bodyColors?: Record<string, number>;
+      appearance?: Record<string, ExportLook>;
     },
     // Same contract as importGeometry's: hands back the request id so a Cancel
     // targets THIS export rather than whatever ran most recently. The document
@@ -1220,6 +1222,7 @@ export class Geometry implements GeometryBackend {
       separate?: boolean;
       palette?: { name: string; color: string; material?: string }[];
       bodyColors?: Record<string, number>;
+      appearance?: Record<string, ExportLook>;
     } = {},
     onStarted?: (id: string) => void,
   ): Promise<{ ok: boolean; path?: string; paths?: string[]; message?: string; cancelled?: boolean; warnings?: FeatureError[] }> {
@@ -1229,7 +1232,7 @@ export class Geometry implements GeometryBackend {
         document: doc, format, path, body: opts.body, separate: opts.separate,
         // GLB writes one material per body from these; the sidecar defaults both
         // to empty, so other formats are unaffected by sending them.
-        palette: opts.palette, bodyColors: opts.bodyColors,
+        palette: opts.palette, bodyColors: opts.bodyColors, appearance: opts.appearance,
       },
       onStarted,
     );

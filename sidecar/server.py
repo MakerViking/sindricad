@@ -1490,7 +1490,7 @@ def _compute_all_job(payload, tolerance):
 
 
 def _export_job(document, fmt, path, body=None, separate=False,
-                palette=None, body_colors=None):
+                palette=None, body_colors=None, appearance=None):
     """Worker: rebuild + export. Default exports the merged part to `path`; `body`
     (a body id) exports just that body; `separate` writes EACH body to its own
     '<base>-<name>.<ext>'. Returns {"path"} (+ {"paths"} for separate) or {"error"}.
@@ -1614,6 +1614,7 @@ def _export_job(document, fmt, path, body=None, separate=False,
 
         pal = palette or []
         slots = body_colors or {}
+        looks = appearance if isinstance(appearance, dict) else {}
         entries, ntri = [], 0
         for b in target_bodies:
             pos, idx, _fids = _export_mesh(b)
@@ -1626,11 +1627,18 @@ def _export_job(document, fmt, path, body=None, separate=False,
                 raise ValueError(refusal)
             slot = slots.get(b["id"], 0)  # unassigned -> slot 0, as the 3MF path does
             entry = pal[slot] if isinstance(slot, int) and 0 <= slot < len(pal) else None
+            # A body's appearance (glass, metal...) is how it LOOKS, and a GLB
+            # is for looking at, so it wins over the print colour here. 3MF
+            # never reads it: that file is for printing.
+            look = looks.get(b["id"])
+            look = look if isinstance(look, dict) else None
+            color = _norm_color(look.get("color"), None) if look else None
             entries.append({
                 "name": b.get("name") or b["id"],
                 "positions": pos,
                 "indices": idx,
-                "color": _norm_color(entry.get("color")) if entry else None,
+                "color": color or (_norm_color(entry.get("color")) if entry else None),
+                "look": look,
             })
         warn = _budget_warning(ntri)
         if warn:
@@ -3974,7 +3982,7 @@ async def _dispatch(ws, loop, req, req_id, op):
         await _send_reply(ws, req_id, res, bool(req.get("binary")), bool(req.get("chunked")))
 
     elif op == "export":
-        res = await _run_stall(loop, _export_job, req["document"], req["format"], req["path"], req.get("body"), req.get("separate", False), req.get("palette") or [], req.get("bodyColors") or {}, stall=_export_stall_budget(req["document"]))
+        res = await _run_stall(loop, _export_job, req["document"], req["format"], req["path"], req.get("body"), req.get("separate", False), req.get("palette") or [], req.get("bodyColors") or {}, req.get("appearance") or {}, stall=_export_stall_budget(req["document"]))
         await ws.send(_reply_for(req_id, res))
 
     elif op == "exportProject":

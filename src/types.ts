@@ -1,6 +1,8 @@
 // Shared API + document types. Source of truth for the TS side; mirrors the
 // Python sidecar contract.
 
+import type { BodyAppearance } from "./appearance/presets";
+
 export type Params = Record<string, number>;
 export type Num = number | string; // literal or parameter name
 
@@ -1273,6 +1275,12 @@ export interface CadDocument {
    *  (DocumentStore.nextId only avoids the ones used this session), and an
    *  overlay would badge the human's next feature as the agent's. */
   agentProvenance?: Record<string, AgentProvenance>;
+  /** Per-body look (body id → preset + own colour/roughness): glass, metal,
+   *  wood... Display and render only, SEPARATE from the print palette
+   *  (`bodyColors`): the build never reads it and 3MF export ignores it. Kept
+   *  IN the document, like canvases, so a change is one undo step. Body ids
+   *  are positional, the same as `bodyColors`. */
+  bodyAppearance?: Record<string, BodyAppearance>;
 }
 
 /** Who made a feature, when an agent did: the MCP client's self-reported name

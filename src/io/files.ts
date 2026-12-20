@@ -12,6 +12,7 @@ import { featureErrorText } from "../geometry/featureErrorText";
 import { clearRecovery } from "./recovery";
 import { noteRecent } from "./recentFiles";
 import { openInDefaultFolder, inDefaultFolder } from "./defaultFolder";
+import { exportLooks } from "../appearance/presets";
 import { localeTag, sourceOf, t } from "../i18n";
 import { crumb } from "../diagnostics/breadcrumbs";
 import { fmtCount } from "../ui/units";
@@ -543,6 +544,7 @@ async function runExport(
       ...opts,
       palette: store.colorPalette,
       bodyColors: store.bodyColorsMap(),
+      appearance: exportLooks(store.bodyAppearances), // GLB only: how each body looks
     }, onStarted),
   );
   if (!res.ok) {
@@ -592,6 +594,7 @@ export async function exportVisibleTo(
       ...opts,
       palette: store.colorPalette,
       bodyColors: store.bodyColorsMap(),
+      appearance: exportLooks(store.bodyAppearances), // GLB only: how each body looks
     }, onStarted),
   );
   if (!res.ok) return { ok: false, code: res.cancelled ? "cancelled" : "exportFailed", message: res.message ?? t("common.unknownError") };

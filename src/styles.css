@@ -6,6 +6,9 @@
    ============================================================================ */
 
 :root {
+  --chip-sheen: rgba(255, 255, 255, 0.55); /* appearance swatch: metal highlight */
+  --chip-shade: rgba(0, 0, 0, 0.45);       /* appearance swatch: metal shadow */
+  --chip-check: rgba(255, 255, 255, 0.18); /* appearance swatch: glass backdrop */
   /* Every NATIVE control — a <select> and its popup list, scrollbars, the focus
      ring on form fields — is drawn by the engine, not by us, and defaults to the
      LIGHT palette however dark the page around it is. That is why the Units
@@ -3172,6 +3175,70 @@ button.finish:hover {
   margin-top: 6px;
   font-size: 10px;
   color: var(--text-mute);
+}
+
+/* --- Appearance panel (ui/appearancePanel.ts) --- */
+.appearance-panel {
+  width: 300px;
+}
+.appearance-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  margin: 4px 0 8px;
+}
+.appearance-preset {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 2px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  color: var(--text);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.appearance-preset:hover { border-color: var(--line-hover); }
+.appearance-preset.on { border-color: var(--accent-hot); }
+.appearance-chip {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--chip);
+  border: 1px solid var(--line-strong);
+}
+.appearance-preset[data-kind="opaque"] .appearance-chip {
+  background: radial-gradient(circle at 35% 30%, var(--chip-sheen), var(--chip) 45%, var(--chip) 60%, var(--chip-shade));
+}
+.appearance-preset[data-kind="glass"] .appearance-chip {
+  background:
+    radial-gradient(circle at 35% 30%, var(--chip-sheen), transparent 40%),
+    repeating-conic-gradient(var(--chip-check) 0 25%, transparent 0 50%) 0 0 / 8px 8px,
+    color-mix(in srgb, var(--chip) 30%, transparent);
+}
+.appearance-preset[data-kind="wood"] .appearance-chip {
+  background: repeating-linear-gradient(100deg, var(--chip) 0 3px, var(--chip-grain) 3px 4px, var(--chip) 4px 7px);
+}
+.appearance-name {
+  text-align: center;
+  line-height: 1.15;
+}
+.appearance-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+}
+.appearance-row input[type="range"] { flex: 1; max-width: 160px; }
+.appearance-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  margin-top: 6px;
 }
 
 /* --- print pipeline: filament-mapping dialog + live status pill --- */

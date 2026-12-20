@@ -1113,6 +1113,15 @@ jobs:
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/turned_face_sketch_and_color_e2e.cjs
 
+      # Body appearance (glass, metal, wood): the Browser menu entry, the
+      # material each preset gives, undo with no rebuild, glass through a
+      # sketch's fade, and View > Print colors.
+      - name: Body appearance end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/body_appearance_e2e.cjs
+
       # Field report 9ee3fb35. The unit test pins the selection function; this is
       # the only oracle for the seam — that the repaint actually re-runs when the
       # marker moves, and that its output reaches viewport.datumQuads, the array

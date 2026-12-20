@@ -33,7 +33,7 @@ const doc = (e: SketchEntity): CadDocument => ({
 
 describe("savedVersion: v11 only for a spline with a tangent handle set", () => {
   it("is v11 with a handle, as before with none (absent or every one null)", () => {
-    expect(FORMAT_VERSION).toBe(11);
+    expect(FORMAT_VERSION).toBeGreaterThanOrEqual(11); // v12 (appearance) came after
     expect(savedVersion(doc(spline([{ x: 3, y: 1 }, null, null])).features)).toBe(11);
     expect(savedVersion(doc(spline([null, null, null])).features)).toBe(5);
     expect(savedVersion(doc(spline()).features)).toBe(5);
