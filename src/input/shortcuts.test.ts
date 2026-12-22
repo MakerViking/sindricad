@@ -356,3 +356,40 @@ describe("H / V: dimensions from the origin, in a sketch", () => {
     expect(r.ok).toBe(false);
   });
 });
+
+// The `?` HUD and the printed sheet both render shortcutSheet(), so what is
+// checked here is what lands on screen AND on paper (GH: Doug, 2026-12-22).
+describe("the shortcut sheet (screen and print)", () => {
+  const rowFor = (sheet: { rows: { key: string; label: string }[] }[], label: string) =>
+    sheet.flatMap((g) => g.rows).filter((r) => r.label === label);
+
+  it("lists the user's own key, not the default, after a rebind", async () => {
+    const { rebindShortcut, shortcutSheet, SHORTCUTS } = await load();
+    const fillet = SHORTCUTS.find((s) => s.id === "m.fillet")!;
+    expect(rowFor(shortcutSheet().slice(0, 1), fillet.label)).toEqual([{ key: "F", label: fillet.label }]);
+    rebindShortcut("m.fillet", { key: "g", shift: true });
+    expect(rowFor(shortcutSheet().slice(0, 1), fillet.label)).toEqual([{ key: "Shift+G", label: fillet.label }]);
+  });
+
+  it("leaves out an entry the user cleared, and one that ships without a key", async () => {
+    const { rebindShortcut, shortcutSheet, SHORTCUTS } = await load();
+    const chamfer = SHORTCUTS.find((s) => s.id === "m.chamfer")!;
+    const sketch = SHORTCUTS.find((s) => s.id === "m.sketch")!;
+    rebindShortcut("m.chamfer", null);
+    const model = shortcutSheet()[0]!;
+    expect(rowFor([model], chamfer.label)).toEqual([]);
+    expect(rowFor([model], sketch.label)).toEqual([]);
+  });
+
+  it("has every bound entry once, in its own group, plus the fixed Ctrl keys", async () => {
+    const { shortcutSheet, SHORTCUTS, bindingOf } = await load();
+    const sheet = shortcutSheet();
+    expect(sheet).toHaveLength(4);
+    const contexts = ["model", "sketch", "global"] as const;
+    contexts.forEach((ctx, i) => {
+      const bound = SHORTCUTS.filter((s) => s.context === ctx && bindingOf(s));
+      expect(sheet[i]!.rows).toHaveLength(bound.length);
+    });
+    expect(sheet[3]!.rows.map((r) => r.key)).toContain("Ctrl+Z / Ctrl+Y");
+  });
+});

@@ -311,24 +311,25 @@ export function resolveShortcut(
 // --- the `?` cheat-sheet HUD: auto-generated, dismissed by any key/click ---
 let hud: HTMLDivElement | null = null;
 
-export function toggleShortcutHUD() {
-  if (hud) {
-    hud.remove();
-    hud = null;
-    return;
-  }
-  // Rows come from the LIVE bindings, so a rebound key is right here too rather
-  // than only in the settings panel; a cleared entry drops out entirely.
+interface SheetGroup {
+  name: string;
+  i18n?: string; // data-i18n key for a heading that is not a context label
+  rows: { key: string; label: string }[];
+}
+
+/**
+ * What the HUD and the printed sheet both show: the LIVE bindings, so a
+ * rebound key is right here too rather than only in the settings panel, and a
+ * cleared entry drops out entirely. One function so the screen and the paper
+ * can never list different keys.
+ */
+export function shortcutSheet(): SheetGroup[] {
   const rows = (ctx: Shortcut["context"]) =>
-    SHORTCUTS.filter((s) => s.context === ctx)
-      .map((s) => ({ s, b: bindingOf(s) }))
-      .filter((r): r is { s: Shortcut; b: Binding } => r.b !== null);
-  const groups: [string, { s: Shortcut; b: Binding }[]][] = [
-    [CONTEXT_LABELS.model, rows("model")],
-    [CONTEXT_LABELS.sketch, rows("sketch")],
-    [CONTEXT_LABELS.global, rows("global")],
-  ];
-  const extra = [
+    SHORTCUTS.filter((s) => s.context === ctx).flatMap((s) => {
+      const b = bindingOf(s);
+      return b ? [{ key: formatBinding(b), label: s.label }] : [];
+    });
+  const always = [
     ["Ctrl+K", t("shortcut.hud.palette")], // the fixed twin of g.palette's S
     ["Ctrl+Z / Ctrl+Y", t("shortcut.hud.undoRedo")],
     ["Ctrl+C / Ctrl+X / Ctrl+V", t("shortcut.hud.sketchClipboard")],
@@ -337,33 +338,42 @@ export function toggleShortcutHUD() {
     ["Del", t("shortcut.hud.deleteFaceFeature")],
     ["Esc", t("shortcut.hud.cancelClear")],
   ];
+  return [
+    { name: CONTEXT_LABELS.model, rows: rows("model") },
+    { name: CONTEXT_LABELS.sketch, rows: rows("sketch") },
+    { name: CONTEXT_LABELS.global, rows: rows("global") },
+    { name: t("shortcut.hud.always"), i18n: "shortcut.hud.always", rows: always.map(([key, label]) => ({ key: key!, label: label! })) },
+  ];
+}
+
+function groupsHtml(prefix: string): string {
+  return shortcutSheet()
+    .map(
+      (g) =>
+        `<div class="${prefix}-group"><h4${g.i18n ? ` data-i18n="${g.i18n}"` : ""}>${esc(g.name)}</h4>` +
+        g.rows.map((r) => `<div class="${prefix}-row"><kbd>${esc(r.key)}</kbd><span>${esc(r.label)}</span></div>`).join("") +
+        `</div>`,
+    )
+    .join("");
+}
+
+export function toggleShortcutHUD() {
+  if (hud) {
+    hud.remove();
+    hud = null;
+    return;
+  }
   hud = document.createElement("div");
   hud.className = "shortcut-hud";
   const card = document.createElement("div");
   card.className = "shortcut-hud-card";
   card.innerHTML =
     `<div class="shortcut-hud-title" data-i18n="shortcut.hud.title">${esc(t("shortcut.hud.title"))}</div>` +
-    groups
-      .map(
-        ([name, list]) =>
-          `<div class="shortcut-hud-group"><h4>${esc(name)}</h4>` +
-          list
-            .map(
-              ({ s, b }) =>
-                `<div class="shortcut-hud-row"><kbd>${esc(formatBinding(b))}</kbd><span>${esc(s.label)}</span></div>`,
-            )
-            .join("") +
-          `</div>`,
-      )
-      .join("") +
-    `<div class="shortcut-hud-group"><h4 data-i18n="shortcut.hud.always">${esc(t("shortcut.hud.always"))}</h4>` +
-    extra
-      .map(([k, l]) => `<div class="shortcut-hud-row"><kbd>${esc(k)}</kbd><span>${esc(l)}</span></div>`)
-      .join("") +
-    `</div>` +
+    groupsHtml("shortcut-hud") +
     // The panel is the only way to discover that any of this is changeable, and
     // this HUD is where someone is already looking at the keys.
-    `<div class="shortcut-hud-foot" data-i18n="shortcut.hud.foot">${esc(t("shortcut.hud.foot"))}</div>`;
+    `<div class="shortcut-hud-foot"><span data-i18n="shortcut.hud.foot">${esc(t("shortcut.hud.foot"))}</span>` +
+    `<button type="button" class="shortcut-hud-print" data-i18n="shortcut.hud.print">${esc(t("shortcut.hud.print"))}</button></div>`;
   hud.appendChild(card);
   document.body.appendChild(hud);
   const dismiss = () => {
@@ -373,13 +383,58 @@ export function toggleShortcutHUD() {
     window.removeEventListener("pointerdown", onAny, true);
   };
   const onAny = (e: Event) => {
+    // The Print button is the one thing in here that is not "close": let its
+    // press through so the click lands, and the click closes the HUD itself.
+    if (e.type === "pointerdown" && (e.target as Element | null)?.closest?.(".shortcut-hud-print")) return;
     e.preventDefault();
     e.stopPropagation();
     dismiss();
   };
+  card.querySelector<HTMLButtonElement>(".shortcut-hud-print")!.addEventListener("click", () => {
+    dismiss();
+    printShortcutSheet();
+  });
   // defer so the `?` keydown that opened it doesn't instantly close it
   setTimeout(() => {
     window.addEventListener("keydown", onAny, true);
     window.addEventListener("pointerdown", onAny, true);
   }, 0);
+}
+
+// --- the printed sheet -------------------------------------------------------
+// Printed from the app's own window: the sheet is added to <body>, a class on
+// <body> makes the print stylesheet hide everything else, and both come off
+// again after printing. window.print() is the one print call that works in
+// every Tauri webview (WebView2, WebKitGTK and, through wry, WKWebView).
+
+const PRINTING = "printing-shortcuts";
+
+function removeSheet() {
+  document.querySelectorAll(".shortcut-print-sheet").forEach((n) => n.remove());
+  document.body.classList.remove(PRINTING);
+  document.documentElement.classList.remove(PRINTING);
+}
+
+/** Build the black-on-white sheet of the live keys. Exported for tests. */
+export function buildShortcutPrintSheet(): HTMLDivElement {
+  const sheet = document.createElement("div");
+  sheet.className = "shortcut-print-sheet";
+  sheet.innerHTML =
+    `<h1>${esc(t("shortcut.hud.printTitle"))}</h1>` +
+    `<div class="shortcut-print-groups">${groupsHtml("shortcut-print")}</div>` +
+    `<p class="shortcut-print-note">${esc(t("shortcut.hud.printNote"))}</p>`;
+  return sheet;
+}
+
+export function printShortcutSheet() {
+  removeSheet(); // a sheet left behind by a print that never reported back
+  document.body.appendChild(buildShortcutPrintSheet());
+  document.body.classList.add(PRINTING);
+  document.documentElement.classList.add(PRINTING); // the page margins are <html>'s
+  window.addEventListener("afterprint", removeSheet, { once: true });
+  try {
+    window.print();
+  } catch {
+    removeSheet();
+  }
 }
