@@ -352,6 +352,10 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Interface
 
+- **Print the keyboard shortcuts.** Press ? (or Help > Keyboard Shortcuts) and click Print… at
+  the bottom of the list. You get a one-page, black-on-white sheet with the keys as they are set on
+  your computer, so a key you changed in Help > Customize Shortcuts is printed as you changed it.
+  Choose "Save as PDF" in the print dialog to keep it as a file instead.
 - **Pick a default folder for files.** Settings > "Default folder for files" sets where Open,
   Save, Import, Export and Insert start. A document that already has a file still saves next
   to it. Clear goes back to the folder your system picks.

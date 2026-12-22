@@ -9,6 +9,9 @@
   --chip-sheen: rgba(255, 255, 255, 0.55); /* appearance swatch: metal highlight */
   --chip-shade: rgba(0, 0, 0, 0.45);       /* appearance swatch: metal shadow */
   --chip-check: rgba(255, 255, 255, 0.18); /* appearance swatch: glass backdrop */
+  --print-ink: #000; /* printed shortcut sheet (shortcuts.ts) */
+  --print-paper: #fff;
+  --print-rule: #888;
   /* Every NATIVE control — a <select> and its popup list, scrollbars, the focus
      ring on form fields — is drawn by the engine, not by us, and defaults to the
      LIGHT palette however dark the page around it is. That is why the Units
@@ -4245,9 +4248,83 @@ button.finish:hover {
 }
 .shortcut-hud-foot {
   flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-4);
   margin-top: var(--s-4);
   font-size: 10.5px;
   color: var(--text-mute);
+}
+.shortcut-hud-print {
+  padding: 4px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.shortcut-hud-print:hover { background: var(--raised); }
+
+/* The printed shortcut sheet: never on screen; on paper it is the only thing. */
+.shortcut-print-sheet { display: none; }
+@media print {
+  @page { margin: 12mm; }
+  html.printing-shortcuts,
+  body.printing-shortcuts {
+    height: auto !important;
+    overflow: visible !important;
+    background: var(--print-paper) !important;
+    color-scheme: light; /* the dark scheme paints the page margins dark */
+  }
+  body.printing-shortcuts > *:not(.shortcut-print-sheet) { display: none !important; }
+  body.printing-shortcuts > .shortcut-print-sheet {
+    display: block;
+    color: var(--print-ink);
+    font-size: 10pt;
+    line-height: 1.35;
+  }
+  .shortcut-print-sheet h1 {
+    margin: 0 0 4mm;
+    font-size: 15pt;
+  }
+  .shortcut-print-groups { columns: 2; column-gap: 10mm; }
+  /* a grid per group, so every key box in it is as wide as its widest */
+  .shortcut-print-group {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    column-gap: 3mm;
+    margin-bottom: 4mm;
+    break-inside: avoid-column;
+  }
+  .shortcut-print-group h4 {
+    grid-column: 1 / -1;
+    margin: 0 0 1.5mm;
+    padding-bottom: 0.5mm;
+    border-bottom: 0.5pt solid var(--print-rule);
+    font-size: 9pt;
+    text-transform: uppercase;
+    letter-spacing: 0.6pt;
+    break-after: avoid;
+  }
+  .shortcut-print-row { display: contents; }
+  .shortcut-print-row > * { margin: 0.4mm 0; }
+  .shortcut-print-row kbd {
+    align-self: start;
+    min-width: 12mm;
+    padding: 0 1.5mm;
+    border: 0.5pt solid var(--print-rule);
+    border-radius: 1mm;
+    font-family: inherit;
+    font-weight: 700;
+    text-align: center;
+  }
+  .shortcut-print-note {
+    margin-top: 4mm;
+    font-size: 8.5pt;
+    color: var(--print-ink);
+  }
 }
 
 /* ---- tool cursor badge (src/ui/toolCursor.ts) ----
