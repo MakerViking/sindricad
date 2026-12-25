@@ -8,7 +8,8 @@
 //! on this machine or the LAN) costs nothing.
 //!
 //! Sources: Anthropic, the claude-api reference's model table (cached
-//! 2026-11-03), cache reads as listed there, cache writes at 1.25x input
+//! 2026-11-03; Opus 5.6 and Sonnet 5.6 from the pricing page on 2026-12-22),
+//! cache reads as listed there, cache writes at 1.25x input
 //! (5-minute TTL). OpenAI, developers.openai.com/api/docs/pricing read on
 //! 2026-12-02 (Standard tier, up to 272K context), cache writes as the 30-minute
 //! rate where one is listed.
@@ -18,6 +19,8 @@ use serde::Serialize;
 use super::wire::Usage;
 
 pub const ANTHROPIC_DATE: &str = "2026-11-03";
+/// The 5.6 models, released after the table above was read.
+const ANTHROPIC_5_6_DATE: &str = "2026-12-22";
 pub const OPENAI_DATE: &str = "2026-12-02";
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -50,11 +53,13 @@ const ANTHROPIC: &[(&str, Price)] = &[
     ("claude-fable-5-2", a(8.0, 40.0, 0.20)),
     ("claude-fable-5-1", a(10.0, 50.0, 0.25)),
     ("claude-fable-5", a(10.0, 50.0, 1.00)),
+    ("claude-opus-5-6", p(4.0, 20.0, 0.20, 5.0, ANTHROPIC_5_6_DATE)),
     ("claude-opus-5-5", a(4.0, 20.0, 0.20)),
     ("claude-opus-5", a(5.0, 25.0, 0.50)),
     ("claude-opus-4-8", a(5.0, 25.0, 0.50)),
     ("claude-opus-4-7", a(5.0, 25.0, 0.50)),
     ("claude-opus-4-6", a(5.0, 25.0, 0.50)),
+    ("claude-sonnet-5-6", p(2.0, 10.0, 0.10, 2.50, ANTHROPIC_5_6_DATE)),
     ("claude-sonnet-5-5", a(2.0, 10.0, 0.10)),
     ("claude-sonnet-5", a(2.0, 10.0, 0.20)),
     ("claude-sonnet-4-6", a(3.0, 15.0, 0.30)),
@@ -172,6 +177,15 @@ mod tests {
         // 1M uncached in ($4) + 1M out ($20) + 1M cache read ($0.20) + 1M cache write ($5)
         let c = pr.cost(&Usage { input: 1_000_000, output: 1_000_000, cache_read: 1_000_000, cache_write: 1_000_000 }).unwrap();
         assert!((c - 29.2).abs() < 1e-9, "{c}");
+    }
+
+    #[test]
+    fn the_5_6_models_are_priced_so_the_spend_cap_applies() {
+        let u = Usage { input: 1_000_000, output: 1_000_000, cache_read: 1_000_000, cache_write: 1_000_000 };
+        for (m, want) in [("claude-opus-5-6", 29.2), ("claude-sonnet-5-6", 14.6)] {
+            let c = pricing("anthropic", true, false, m).cost(&u).unwrap();
+            assert!((c - want).abs() < 1e-9, "{m} {c}");
+        }
     }
 
     #[test]

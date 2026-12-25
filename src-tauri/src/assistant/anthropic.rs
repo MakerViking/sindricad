@@ -35,13 +35,13 @@ fn modern(model: &str) -> bool {
     .any(|p| model.starts_with(p))
 }
 
-/// Mid-conversation `role: "system"` messages: Opus 5 / 5.5 / 4.8, Fable and
-/// Mythos 5.x, Sonnet 5.5, Haiku 5.5. NOT Sonnet 5 (a 400).
+/// Mid-conversation `role: "system"` messages: Opus 5 / 5.5 / 5.6 / 4.8, Fable
+/// and Mythos 5.x, Sonnet 5.5 / 5.6, Haiku 5.5. NOT Sonnet 5 (a 400).
 pub fn takes_system_messages(model: &str) -> bool {
     if model == "claude-sonnet-5" || model.starts_with("claude-sonnet-5-2") {
         return false;
     }
-    ["claude-opus-5", "claude-opus-4-8", "claude-fable-5", "claude-mythos-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+    ["claude-opus-5", "claude-opus-4-8", "claude-fable-5", "claude-mythos-5", "claude-sonnet-5-5", "claude-sonnet-5-6", "claude-haiku-5-5"]
         .iter()
         .any(|p| model.starts_with(p))
 }
@@ -49,8 +49,12 @@ pub fn takes_system_messages(model: &str) -> bool {
 /// Server-side refusal fallbacks (`fallbacks: "default"`): the models the
 /// reference says to opt in by default. Haiku 5.5 has none.
 fn takes_fallbacks(model: &str) -> bool {
-    model == "claude-opus-5" || ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5"].iter().any(|p| model.starts_with(p))
+    model == "claude-opus-5" || ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6", "claude-fable-5"].iter().any(|p| model.starts_with(p))
 }
+
+/// Opus 5.6 can ignore a system message that does not open by saying what it is
+/// (the mid-conversation system message guide gives this wording).
+const NOTICE_INTRO: &str = "This app received the following while you were working.";
 
 impl Wire for Anthropic {
     fn request(&self, history: &[Value], ctx: &RequestCtx) -> HttpRequest {
@@ -115,7 +119,9 @@ impl Wire for Anthropic {
             return vec![];
         }
         let text = notes.join("\n");
-        if takes_system_messages(model) {
+        if model.starts_with("claude-opus-5-6") {
+            vec![json!({ "role": "system", "content": format!("{NOTICE_INTRO}\n{text}") })]
+        } else if takes_system_messages(model) {
             vec![json!({ "role": "system", "content": text })]
         } else {
             vec![json!({ "role": "user", "content": [{ "type": "text", "text": format!("[SindriCAD note] {text}") }] })]
@@ -528,6 +534,17 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[test]
+    fn the_5_6_models_get_thinking_effort_and_fallbacks() {
+        for m in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            let r = Anthropic.request(&[], &ctx(true, m));
+            assert_eq!(r.body["thinking"], json!({"type":"adaptive"}), "{m}");
+            assert_eq!(r.body["output_config"], json!({"effort":"medium"}), "{m}");
+            assert_eq!(r.body["fallbacks"], json!("default"), "{m}");
+            assert!(r.headers.iter().any(|(k, v)| k == "anthropic-beta" && v == FALLBACK_BETA), "{m}");
+        }
+    }
+
+    #[test]
     fn a_proxy_gets_no_beta_fields_and_old_models_no_effort() {
         let r = Anthropic.request(&[], &ctx(false, "claude-opus-5-5"));
         assert!(r.body.get("fallbacks").is_none());
@@ -542,6 +559,11 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     fn notices_use_the_system_channel_where_the_model_has_one() {
         let n = Anthropic.notices(&["doc changed".into()], "claude-opus-5-5");
         assert_eq!(n, vec![json!({"role":"system","content":"doc changed"})]);
+        let n = Anthropic.notices(&["doc changed".into()], "claude-sonnet-5-6");
+        assert_eq!(n, vec![json!({"role":"system","content":"doc changed"})]);
+        // Opus 5.6 needs the line that introduces the text
+        let n = Anthropic.notices(&["doc changed".into()], "claude-opus-5-6");
+        assert_eq!(n, vec![json!({"role":"system","content":format!("{NOTICE_INTRO}\ndoc changed")})]);
         let n = Anthropic.notices(&["doc changed".into()], "claude-sonnet-5");
         assert_eq!(n[0]["role"], "user");
         assert!(Anthropic.notices(&[], "claude-opus-5-5").is_empty());
