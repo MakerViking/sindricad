@@ -871,47 +871,55 @@ jobs:
           fi
 
           R='${{ github.repository }}'
-          if ! gh api "repos/$R/releases/tags/beta" > release.json 2>/dev/null; then
-            echo "NOTE: no beta release yet — nothing to snapshot"
-            exit 0
-          fi
 
-          jq -c --arg repo "$R" '{
-            repo: $repo,
-            release_tag: "beta",
-            assets: [.assets[] | {id, name, download_count, created_at}]
-          }' release.json > payload.json
+          # The versioned releases are snapshotted too: the oldest one is about
+          # to be pruned by the last step of this job, counters included.
+          tags=$(gh release list --repo "$R" --limit 100 --json tagName \
+            -q '.[].tagName | select(test("^v0\\.1\\.[0-9]+$"))') || tags=""
 
-          printf 'Snapshotting %s assets, %s downloads\n' \
-            "$(jq '.assets | length' payload.json)" \
-            "$(jq '[.assets[].download_count] | add // 0' payload.json)"
+          for tag in beta $tags; do
+            if ! gh api "repos/$R/releases/tags/$tag" > release.json 2>/dev/null; then
+              echo "NOTE: no $tag release — nothing to snapshot"
+              continue
+            fi
 
-          # Signed with python, not `openssl dgst -hmac "$SECRET"`: openssl takes
-          # the key as an argv element, which is readable from /proc by anything
-          # else on the runner.
-          sig=$(python3 -c '
+            jq -c --arg repo "$R" --arg tag "$tag" '{
+              repo: $repo,
+              release_tag: $tag,
+              assets: [.assets[] | {id, name, download_count, created_at}]
+            }' release.json > payload.json
+
+            printf 'Snapshotting %s: %s assets, %s downloads\n' "$tag" \
+              "$(jq '.assets | length' payload.json)" \
+              "$(jq '[.assets[].download_count] | add // 0' payload.json)"
+
+            # Signed with python, not `openssl dgst -hmac "$SECRET"`: openssl takes
+            # the key as an argv element, which is readable from /proc by anything
+            # else on the runner.
+            sig=$(python3 -c '
           import hashlib, hmac, os, sys
           key = os.environ["RELEASE_STATS_SECRET"].encode()
           body = open("payload.json", "rb").read()
           sys.stdout.write("sha256=" + hmac.new(key, body, hashlib.sha256).hexdigest())
           ')
 
-          # --data-binary, never -d: -d strips newlines, and jq -c emits a
-          # trailing one. The signature covers the exact bytes on disk, so any
-          # rewriting between signing and sending fails verification.
-          code=$(curl -sS -o response.txt -w '%{http_code}' \
-            --max-time 30 --retry 2 --retry-delay 5 \
-            -X POST "$RELEASE_STATS_URL" \
-            -H 'Content-Type: application/json' \
-            -H "x-signature-256: $sig" \
-            --data-binary @payload.json) || code=000
+            # --data-binary, never -d: -d strips newlines, and jq -c emits a
+            # trailing one. The signature covers the exact bytes on disk, so any
+            # rewriting between signing and sending fails verification.
+            code=$(curl -sS -o response.txt -w '%{http_code}' \
+              --max-time 30 --retry 2 --retry-delay 5 \
+              -X POST "$RELEASE_STATS_URL" \
+              -H 'Content-Type: application/json' \
+              -H "x-signature-256: $sig" \
+              --data-binary @payload.json) || code=000
 
-          if [ "$code" = "200" ]; then
-            echo "Snapshot recorded: $(cat response.txt)"
-          else
-            echo "WARNING: snapshot POST returned $code — this build's download counts are lost."
-            cat response.txt 2>/dev/null || true
-          fi
+            if [ "$code" = "200" ]; then
+              echo "Snapshot recorded: $(cat response.txt)"
+            else
+              echo "WARNING: snapshot POST returned $code — download counts for $tag may be lost."
+              cat response.txt 2>/dev/null || true
+            fi
+          done
 
       - name: Publish rolling beta release
         shell: bash
@@ -1005,6 +1013,44 @@ jobs:
             | while read -r asset; do
                 printf '%s\n' "$keep" | grep -qxF "$asset" \
                   || gh release delete-asset beta "$asset" --repo "$R" --yes || true
+              done
+
+      # A copy of the AppImage under a tag of its own, for packagers (FlatPark,
+      # issue #2) that pin a download by URL and checksum. The rolling tag cannot
+      # serve them: its files are gone as soon as the next build lands.
+      #
+      # Runs after the beta is fully published, so a failure here cannot hold a
+      # beta back. The updater and the README keep pointing at `beta`.
+      - name: Publish versioned pre-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          R='${{ github.repository }}'
+          SHA='${{ github.sha }}'
+          V='0.1.${{ github.run_number }}'
+          KEEP=10
+
+          # Never re-upload: a re-run of the whole workflow rebuilds the AppImage
+          # with different bytes, which would break every checksum already pinned.
+          if gh api "repos/$R/releases/tags/v$V" >/dev/null 2>&1; then
+            echo "v$V is already published, leaving it as it is"
+          else
+            files=$(find dist -type f \( -name '*.AppImage' -o -name '*.AppImage.sig' \))
+            printf 'SindriCAD %s for Linux x86_64 (commit %s), at a download address that does not change with the next build. Only the last %s of these are kept.\n\nFor Windows, macOS, .deb and .rpm, and for what changed, see the [rolling beta](https://github.com/%s/releases/tag/beta).\n' \
+              "$V" "$SHA" "$KEEP" "$R" > versioned-notes.md
+            # gh uploads to a draft and publishes last, so the release is never
+            # visible without its files.
+            gh release create "v$V" --repo "$R" --target "$SHA" --prerelease \
+              --title "SindriCAD $V" --notes-file versioned-notes.md $files
+          fi
+
+          # Prune by version, and only pre-releases named exactly v0.1.N: a real
+          # release under any other name is never touched.
+          gh release list --repo "$R" --limit 100 --json tagName,isPrerelease \
+            -q '.[] | select(.isPrerelease) | .tagName | select(test("^v0\\.1\\.[0-9]+$"))' \
+            | sort -V | head -n "-$KEEP" \
+            | while read -r old; do
+                gh release delete "$old" --repo "$R" --cleanup-tag --yes || true
               done
 
   # docs/IMPROVEMENT-AUDIT.md §5.4: the opt-in `rust-geom` feature (src-tauri/src/geom.rs,
