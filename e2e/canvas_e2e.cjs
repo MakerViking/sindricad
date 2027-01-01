@@ -23,6 +23,7 @@
 // SC_SKIP_CALIBRATION=1 runs the whole thing WITHOUT calibrating: every
 // calibration check must then FAIL (the run-level negative control).
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 const fs = require("fs");
 const path = require("path");
 
@@ -56,7 +57,7 @@ const calibrationHolds = (mm, tol) => Math.abs(mm - CAL_MM) <= tol;
 
 // --- page helpers (all reads go through what is DRAWN) -----------------------
 async function boot(page) {
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
   await page.goto(`${URL}/?token=${encodeURIComponent(TOKEN)}`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.__sindri, null, { timeout: 60000 });
   // the welcome screen holds a modal on every fresh load: close it, idempotently

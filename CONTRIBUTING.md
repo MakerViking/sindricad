@@ -39,7 +39,8 @@ See the **Dev quickstart** in [`README.md`](README.md). Before opening a PR:
 - A new `sidecar/**/test_*.py` or `e2e/*.cjs` must be added to that workflow (or
   to the `MANUAL_ONLY` list in `scripts/check-repo-hygiene.sh`, with a reason).
   `sh scripts/check-repo-hygiene.sh` fails until it is, so a suite cannot sit
-  unrun.
+  unrun. An e2e spec must also call `guardPage(page)` (`e2e/lib/page_guard.cjs`),
+  which fails it when the page throws.
 - Keep geometry in the Python sidecar; the frontend owns the document and viewport.
 - Reference geometry by **queryable selectors** (axis / normal / nearest-point),
   never by topology index, so references survive edits that renumber topology.

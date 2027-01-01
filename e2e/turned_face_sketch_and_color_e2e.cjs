@@ -17,6 +17,7 @@
 //
 // Usage: SC_TOKEN=<token> [SC_URL=...] [SC_CHROME=...] node e2e/turned_face_sketch_and_color_e2e.cjs
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const TOKEN = process.env.SC_TOKEN;
 const URL = process.env.SC_URL || "http://localhost:5173";
@@ -56,7 +57,7 @@ const near45 = (a) => Math.abs(a - 45) < 1e-3;
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
   await page.goto(`${URL}/?token=${TOKEN}`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.__sindri, null, { timeout: 30000 });
   await page.keyboard.press("Escape");

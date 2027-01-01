@@ -17,6 +17,7 @@
 // SC_CHROME overrides the browser binary (CI uses /usr/bin/google-chrome);
 // SC_URL overrides the app origin.
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const TOKEN = process.env.SC_TOKEN;
 if (!TOKEN) { console.error("set SC_TOKEN"); process.exit(1); }
@@ -94,7 +95,7 @@ function worstOff(edgePts, poly) {
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
 
   // Reload on a miss: a dev server sharing its dependency cache with another
   // checkout answers the first load with a 504 while it re-optimises.

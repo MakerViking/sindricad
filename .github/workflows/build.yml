@@ -1122,6 +1122,13 @@ jobs:
           done
           grep -q "LISTENING 8765" /tmp/ci_sidecar.log || { echo "sidecar never listened"; cat /tmp/ci_sidecar.log; exit 1; }
 
+      # Every spec below goes red when the page throws, even if its own checks
+      # pass (e2e/lib/page_guard.cjs). This proves that gate works, first.
+      - name: Page-exception gate self-test
+        env:
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/page_guard_e2e.cjs
+
       # e2e/browser_tree_perf.cjs is deliberately NOT run here: it is a
       # benchmark whose verdict compares two medians, and a shared runner's
       # noise can invert that. Run it by hand (see its header).

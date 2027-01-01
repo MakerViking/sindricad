@@ -22,6 +22,7 @@
 //   npx vite --port 5199 &
 //   SC_URL=http://localhost:5199 node e2e/webgl_context_loss_e2e.cjs
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 const fs = require("fs");
 
 const URL = process.env.SC_URL || "http://localhost:5173";
@@ -46,6 +47,7 @@ const CLEAR = [26, 29, 33];
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  guardPage(page);
   // the welcome screen would sit over the viewport we want to photograph
   await page.addInitScript(`localStorage.setItem("sindri.welcomeOnStartup", "false");`);
   await page.goto(URL, { waitUntil: "load" });

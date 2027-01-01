@@ -162,6 +162,10 @@ for f in $(git ls-files -- ':(glob)e2e/*.cjs'); do
   if ! grep -Eq "^[[:space:]]*run: node $(re_escape "$f")([[:space:]]|\$)" "$ci"; then
     note "$f is not run by CI: add a 'run: node $f' step to the e2e job in $ci, or to MANUAL_ONLY here with a reason"
   fi
+  # Without the guard a spec exits 0 while the app throws (e2e/lib/page_guard.cjs).
+  if ! grep -Eq "^[^/]*guardPage\(" "$f"; then
+    note "$f never calls guardPage(page): an uncaught page exception would not fail it (see e2e/lib/page_guard.cjs)"
+  fi
 done
 
 if [ "$fail" -ne 0 ]; then

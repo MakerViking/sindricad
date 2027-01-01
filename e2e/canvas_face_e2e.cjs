@@ -23,6 +23,7 @@
 // check must then FAIL (the negative control). SC_CONTROL_NO_FIT=1 takes the
 // canvases out of Fit: the framing check must then FAIL.
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 const fs = require("fs");
 const path = require("path");
 const { testPng } = require("./lib/canvas_kit.cjs");
@@ -52,7 +53,7 @@ const BOX = {
 };
 
 async function boot(page) {
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
   await page.goto(`${URL}/?token=${encodeURIComponent(TOKEN)}`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.__sindri, null, { timeout: 60000 });
   for (let i = 0; i < 10; i++) {

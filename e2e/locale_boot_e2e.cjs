@@ -24,6 +24,7 @@
 // SC_CHROME overrides the browser binary (CI uses /usr/bin/google-chrome).
 const fs = require("fs");
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const TOKEN = process.env.SC_TOKEN;
 if (!TOKEN) { console.error("set SC_TOKEN"); process.exit(1); }
@@ -109,7 +110,7 @@ async function waitForReady(page, ready) {
     const ctx = await browser.newContext({ locale: "en-US", viewport: { width: 1400, height: 900 } });
     await ctx.addInitScript(`localStorage.setItem("sindri.welcomeOnStartup", "false");`);
     const page = await ctx.newPage();
-    page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+    guardPage(page);
     await page.goto(`${URL}/?token=${TOKEN}`, { waitUntil: "domcontentloaded" });
     await booted(page);
     check(await page.evaluate(() => document.documentElement.lang) === "en", "en: precondition: <html lang> is en");
@@ -126,7 +127,7 @@ async function waitForReady(page, ready) {
     const ctx = await browser.newContext({ locale: "en-US", viewport: { width: 1400, height: 900 } });
     await ctx.addInitScript(`localStorage.setItem("sindri.welcomeOnStartup", "false");`);
     const page = await ctx.newPage();
-    page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+    guardPage(page);
     await page.goto(`${URL}/?token=${TOKEN}`, { waitUntil: "domcontentloaded" });
     await booted(page);
 

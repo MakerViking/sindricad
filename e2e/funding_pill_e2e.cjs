@@ -18,6 +18,7 @@
 const fs = require("fs");
 const path = require("path");
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const TOKEN = process.env.SC_TOKEN || "e2etok";
 const URL = process.env.SC_URL || "http://localhost:5173";
@@ -67,7 +68,7 @@ function installFloor({ token, answer, hold }) {
 
 async function boot(browser, answer, { welcome = true } = {}) {
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
   await page.addInitScript(installFloor, { token: TOKEN, answer, hold: true });
   await page.addInitScript((w) => {
     localStorage.setItem("sindri.welcomeOnStartup", w ? "true" : "false");
@@ -228,6 +229,7 @@ const titlebarLayout = (page) => page.evaluate(() => {
   // --- 4. next launch: the cache shows at once; then a funded month --------------
   const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
   const p2 = await ctx.newPage();
+  guardPage(p2);
   await p2.addInitScript(installFloor, { token: TOKEN, answer: FUNDED });
   await p2.addInitScript(() => {
     localStorage.setItem("sindri.welcomeOnStartup", "false");
