@@ -16,6 +16,7 @@ import { DimInput, type DimFieldDef } from "./dimInput";
 import { TextPanel } from "./textPanel";
 import type { TextValues } from "./textPanel";
 import { aboutTheText, fetchFonts, forgetText, textFailure, textFailureText, textPlaceholder } from "./textCache";
+import { isChoiceOpen } from "../ui/choice";
 import { isEditableTarget } from "../ui/focus";
 import { SketchDimensions, dimBadgeFields, type ExtraDim } from "./sketchDimensions";
 import { SketchGlyphs } from "./sketchGlyphs";
@@ -5298,6 +5299,9 @@ export class SketchMode {
   }
 
   private onKey(e: KeyboardEvent) {
+    // A dialog over the sketch has the keys. choice.ts holds them back for its
+    // own; Settings and the bug report listen after this does.
+    if (isChoiceOpen()) return;
     // The dim box auto-focuses while drawing, so nearly every in-sketch Esc
     // arrives with an editable target — it must still cancel (same carve-out
     // extrudeTool.onKey has). Only Esc aimed at OUR dim box passes; any other

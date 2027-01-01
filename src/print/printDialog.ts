@@ -118,7 +118,7 @@ export function filamentMappingDialog(
       (optWrap.querySelector<HTMLInputElement>(`[data-opt="${id}"]`)?.checked) ?? false;
 
     (selects[0] ?? cancel).focus(); // off the toolbar button behind the dialog
-    const release = ownKeyboard(t("print.mapping.title"), (e) => {
+    const release = ownKeyboard(t("print.mapping.title"), card, (e) => {
       if (e.key !== "Escape") return false;
       done(null);
       return true;

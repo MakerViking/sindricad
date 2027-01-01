@@ -29,6 +29,7 @@ class MarkupEl extends FakeEl {
     return hit;
   }
   querySelectorAll() { return []; }
+  insertAdjacentHTML() {}
 }
 
 installFakeDocument();
@@ -37,7 +38,7 @@ const g = globalThis as unknown as Record<string, unknown>;
 // A keydown goes down through the capture listeners and back up through the
 // others. Node runs a lone target's listeners in the order they were added, so
 // the two halves are told apart here.
-type Key = { key: string; ctrlKey?: boolean };
+type Key = { key: string; ctrlKey?: boolean; shiftKey?: boolean };
 type Listener = (e: unknown) => void;
 const capture: Listener[] = [];
 let reachedApp: string[] = [];
@@ -50,11 +51,11 @@ g.requestAnimationFrame = () => 1;
 g.cancelAnimationFrame = () => {};
 for (const c of ["HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement", "HTMLElement"]) g[c] ??= class {};
 
-function press({ key, ctrlKey = false }: Key) {
+function press({ key, ctrlKey = false, shiftKey = false }: Key) {
   let stopped = false;
   let now = false;
   const e = {
-    key, ctrlKey, metaKey: false, target: null, defaultPrevented: false,
+    key, ctrlKey, shiftKey, metaKey: false, target: null, defaultPrevented: false,
     preventDefault() { e.defaultPrevented = true; },
     stopPropagation() { stopped = true; },
     stopImmediatePropagation() { stopped = now = true; },
@@ -67,7 +68,7 @@ function press({ key, ctrlKey = false }: Key) {
   return e;
 }
 
-const { chooseAfterList, isChoiceOpen, listModal, openModalName, ownKeyboard } = await import("./choice");
+const { choose, chooseAfterList, chooseMulti, isChoiceOpen, listModal, openModalName, ownKeyboard } = await import("./choice");
 const { SpaceMouseSettings } = await import("./spaceMouseSettings");
 const { filamentMappingDialog } = await import("../print/printDialog");
 
@@ -90,7 +91,7 @@ describe("a dialog owns the keyboard", () => {
       expect(press({ key: "w", ctrlKey: true }).defaultPrevented, "Ctrl+W went to the webview").toBe(true);
       expect(reachedApp).toEqual([]);
       // ...while the dialog itself stays usable from the keyboard
-      expect(press({ key: "Tab" }).defaultPrevented).toBe(false);
+      expect(press({ key: "ArrowDown" }).defaultPrevented).toBe(false);
       expect(press({ key: "c", ctrlKey: true }).defaultPrevented).toBe(false);
       press({ key: "Escape" });
       expect(isChoiceOpen(), "Esc did not close it").toBe(false);
@@ -99,6 +100,49 @@ describe("a dialog owns the keyboard", () => {
       expect(reachedApp, "the keyboard was not given back").toEqual(["e"]);
     });
   }
+
+  // An open sketch or tool listens in the capture phase too, and was there first.
+  const overATool: Record<string, () => void> = {
+    ...DIALOGS,
+    "a choice (Save changes?)": () => void choose("Save changes?", [{ value: "save", label: "Save" }]),
+    "a checklist": () => void chooseMulti("Combine", [{ value: "b1", label: "Body 1" }]),
+    "the update list": () => void chooseAfterList("Update import", ["a"], [{ value: "no", label: "No" }]),
+  };
+  for (const [name, open] of Object.entries(overATool)) {
+    it(`${name}: a sketch or tool already open gets no key either`, () => {
+      const tool: string[] = [];
+      const onKey = (e: unknown) => void tool.push((e as Key).key);
+      window.addEventListener("keydown", onKey, true);
+      try {
+        open();
+        for (const key of ["Delete", "l", "Tab"]) press({ key });
+        expect(press({ key: "F5" }).defaultPrevented, "main.ts's own F5 guard no longer sees it").toBe(true);
+        press({ key: "Escape" });
+        expect(isChoiceOpen(), "Esc did not close it").toBe(false);
+        expect(tool).toEqual([]);
+        press({ key: "l" });
+        expect(tool, "the keyboard was not given back").toEqual(["l"]);
+      } finally {
+        window.removeEventListener("keydown", onKey, true);
+      }
+    });
+  }
+
+  it("keeps Tab inside the dialog, both ways round", () => {
+    const doc = globalThis.document as unknown as { activeElement: unknown };
+    const stop = (over = {}) => {
+      const el = { tabIndex: 0, disabled: false, getClientRects: () => [{}], focus() { doc.activeElement = el; }, ...over };
+      return el;
+    };
+    const [first, off, hidden, last] = [stop(), stop({ disabled: true }), stop({ getClientRects: () => [] }), stop()];
+    const release = ownKeyboard("x", { querySelectorAll: () => [first, off, hidden, last] } as never, () => false);
+    const seen = [false, false, false, true, true].map((shiftKey) => {
+      expect(press({ key: "Tab", shiftKey }).defaultPrevented).toBe(true);
+      return doc.activeElement === first ? "first" : doc.activeElement === last ? "last" : "?";
+    });
+    release();
+    expect(seen).toEqual(["first", "last", "first", "last", "first"]);
+  });
 
   it("names the update list while it waits", () => {
     void chooseAfterList("Update import", ["a"], [{ value: "no", label: "No" }]);
@@ -109,8 +153,9 @@ describe("a dialog owns the keyboard", () => {
 
   it("leaves Esc to a dialog opened on top, and lets go only once", () => {
     const seen: string[] = [];
-    const lower = ownKeyboard("lower", () => !!seen.push("lower"));
-    const upper = ownKeyboard("upper", () => !!seen.push("upper"));
+    const root = new MarkupEl("div") as never;
+    const lower = ownKeyboard("lower", root, () => !!seen.push("lower"));
+    const upper = ownKeyboard("upper", root, () => !!seen.push("upper"));
     press({ key: "Escape" });
     expect(seen).toEqual(["upper"]);
     upper();

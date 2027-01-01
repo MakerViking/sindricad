@@ -1,7 +1,8 @@
 // Nothing under an open dialog or tool may change by accident, in the running app.
 //
 //  - Delete or a tool key pressed while About, 3D Mouse Settings or the print
-//    mapping dialog is open must not reach the model behind it.
+//    mapping dialog is open must not reach the model, or the open sketch,
+//    behind it, and Tab must not leave the dialog.
 //  - The sketch being edited cannot be deleted from its Timeline chip, its
 //    Browser row or the Edit menu: Finish then dropped the whole edit.
 //  - An origin row clicked while Move runs must not open a sketch over it.
@@ -95,6 +96,42 @@ const FAILING = { ...DOC, features: [...DOC.features, { id: "f3", type: "extrude
   await chip("f2").click();
   await page.keyboard.press("Delete");
   check(await ids() === "f1", "control: with no dialog, Delete does remove it", await ids());
+
+  await load(DOC);
+  await dialogs["print mapping"][0]();
+  await page.waitForSelector(".choice-backdrop", { timeout: 5000 });
+  let inside = true;
+  for (let i = 0; i < 16; i++) {
+    await page.keyboard.press(i < 8 ? "Tab" : "Shift+Tab");
+    inside &&= await page.evaluate(() => !!document.activeElement?.closest(".choice-backdrop"));
+  }
+  check(inside, "Tab and Shift+Tab stay inside the dialog");
+  await page.keyboard.press("Escape");
+
+  console.log("\n=== keys under a dialog opened over a sketch ===");
+  // Settings and the bug report have key handling of their own.
+  const overSketch = { ...dialogs, "Settings": [() => menu("Edit", "Settings"), ".settings-card"] };
+  for (const [name, [open, sel]] of Object.entries(overSketch)) {
+    await load(DOC);
+    await chip("f1").dblclick();
+    await page.waitForFunction(() => window.__sindri.sketch.active, null, { timeout: 5000 });
+    await page.evaluate(() => window.__sindri.sketch.selected.add("e0"));
+    await open();
+    await page.waitForSelector(sel, { timeout: 5000 });
+    const state = () => page.evaluate(() => {
+      const s = window.__sindri.sketch;
+      return [s.entities.some((e) => e.id === "e0") && "e0", s.tool, [...s.selected].join()].join("/");
+    });
+    await page.locator(sel).locator("button").last().focus();
+    for (const k of ["Delete", "l", "Escape"]) await page.keyboard.press(k);
+    await page.waitForTimeout(100);
+    check(await state() === "e0/select/e0", `${name}: Delete, L and Esc leave the sketch alone`, await state());
+    check(await page.locator(sel).count() === 0, `${name}: and Esc closes it`);
+    await page.evaluate((q) => document.querySelector(q)?.remove(), sel);
+    await page.keyboard.press("Delete");
+    if (name === "About") check(await state() === "false/select/", "control: with no dialog, Delete does remove it", await state());
+    await page.evaluate(() => window.__sindri.sketch.cancel());
+  }
 
   console.log("\n=== the sketch being edited cannot be deleted under it ===");
   await load(DOC);

@@ -57,7 +57,7 @@ export class SpaceMouseSettings {
     if (this.overlay) return;
     this.build();
     // i18n-ignore what an agent is told it waits for
-    this.releaseKeys = ownKeyboard("the 3D mouse settings", (e) => {
+    this.releaseKeys = ownKeyboard("the 3D mouse settings", this.overlay!, (e) => {
       if (e.key !== "Escape") return false;
       this.close();
       return true;
