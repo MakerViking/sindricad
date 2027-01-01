@@ -1501,7 +1501,8 @@ export interface FeatureError {
   count?: number;
   parts?: number;
   /** Another feature the sentence is about, by id (blendCornerTaken: the
-   *  earlier fillet in the way). featureErrorText names it as the timeline does. */
+   *  earlier fillet in the way; sketchNotBuilt: the sketch that failed).
+   *  featureErrorText names it as the timeline or the Browser does. */
   feature_ref?: string;
   /** Degrees the coded sentence names (draftBroken: the draft angle asked
    *  for), passed to the translation as `{angle}`. Ours, never document text. */

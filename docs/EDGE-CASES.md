@@ -222,7 +222,7 @@ which names the sketch. Finding the same fault a third and fourth time is what
 turned a local guard into a shared helper — route every sketch fetch through it.
 
 **`loft` leaked `StdFail_NotDone`** when asked to blend coincident/identical
-profiles. Now: *"Loft failed to blend these profiles — they may be coincident,
+profiles. Now: *"Loft failed to blend these profiles. They may be coincident,
 identical, or too dissimilar to connect."*
 
 **`removeBody` ignored unknown ids in silence.** A Remove whose target had been

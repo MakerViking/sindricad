@@ -242,6 +242,7 @@
   },
   "common": {
     "add": "Add",
+    "aSketch": "a sketch",
     "anEarlierBlend": "an earlier fillet or chamfer",
     "angle": "Angle",
     "apply": "Apply",
@@ -404,6 +405,8 @@
       "kernelCrashed": "the geometry kernel crashed on this operation",
       "kernelNoShape": "The geometry kernel could not build this step and gave back nothing, so I left the model as it was before it. On a very large step this can mean the computer ran out of memory.",
       "upToLevel": "The face I was pushing up to is already level with the face you picked, so there was nothing to move and I left it as it is.",
+      "loftHolesDiffer": "These areas do not have the same number of holes, and a loft needs a matching hole in every area. Draw the missing hole, or take the hole out of the sketch and cut it after the loft.",
+      "loftTooManyHoles": "These areas have more than one hole each, and I can carry only one through a loft. Take the holes out of the sketches and cut them after the loft.",
       "mergeAllDamaged": {
         "one": "Merge changed nothing: the only solid part of {body} is damaged, and I leave damaged parts out rather than repair them.",
         "other": "Merge changed nothing: all {count} solid parts of {body} are damaged, and I leave damaged parts out rather than repair them."
@@ -439,6 +442,10 @@
         "one": "I left out {count} loose surface of {body}: it has no thickness, so it did not become a body. If part of the shape existed only as that surface, it is now open or missing.",
         "other": "I left out {count} loose surfaces of {body}: they have no thickness, so they did not become bodies. If part of the shape existed only as those surfaces, it is now open or missing."
       },
+      "sketchNotBuilt": "This is made from {feature}, which did not build. Fix that sketch first.",
+      "sketchPlaneFailed": "The plane this sketch sits on did not build. Fix that plane first.",
+      "sketchPlaneGone": "The plane this sketch sits on is gone. If you deleted it, open this sketch and press Finish to keep it where it is drawn. If it is suppressed or rolled back, turn it back on.",
+      "sketchPlaneLater": "The plane this sketch sits on comes after it in the timeline. Move the plane in front of this sketch.",
       "splitBodiesGone": {
         "one": "{count} of the bodies this split was made on does not exist at this point in the timeline, so I cut only the others.",
         "other": "{count} of the bodies this split was made on do not exist at this point in the timeline, so I cut only the others."

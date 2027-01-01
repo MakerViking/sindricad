@@ -227,6 +227,9 @@ jobs:
           uv run python test_join_inputs_untouched.py
           uv run python test_split.py
           uv run python test_mirror_plane.py
+          # A sketch whose plane is gone, and a loft it or a hole stops, each
+          # say which (field report fcf47e8d).
+          uv run python test_loft_refusals.py
           # A step the kernel gives back nothing for is red in words, not
           # "Null TopoDS_Shape object" (field report 6ddd01dc).
           uv run python test_kernel_no_shape.py

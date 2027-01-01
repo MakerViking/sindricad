@@ -30,8 +30,9 @@ export const BODY_SLOT = "{body}";
  *  sentence carries the slot and the name goes in here, as {body}'s does. */
 export const SKETCH_SLOT = "{sketch}";
 /** The token a translation leaves where ANOTHER feature the sentence is about
- *  is named (`blendCornerTaken`: the earlier fillet in the way). The sidecar
- *  sends that feature's id as `feature_ref`; the name is the timeline's. */
+ *  is named (`blendCornerTaken`: the earlier fillet in the way;
+ *  `sketchNotBuilt`: the sketch that failed). The sidecar sends that feature's
+ *  id as `feature_ref`; the name is the timeline's, or a sketch's own. */
 export const FEATURE_SLOT = "{feature}";
 const SLOTS = /\{body\}|\{sketch\}|\{feature\}/g;
 
@@ -92,6 +93,15 @@ function sketchNameOf(features: readonly SketchedFeature[] | undefined, featureI
   const i = sketches.findIndex((f) => f.id === sid);
   const sketch = sketches[i];
   return sketch ? sketchLabel(sketch, i) : undefined;
+}
+
+/** The feature a `{feature}` slot names: a sketch as the Browser lists it, which
+ *  is where the user goes to open it, anything else by its timeline step. */
+function refNameOf(features: readonly SketchedFeature[] | undefined, id: string | undefined): string | undefined {
+  const sketches = features?.filter((f) => f.type === "sketch") ?? [];
+  const i = sketches.findIndex((f) => f.id === id);
+  if (i < 0) return featureNameOf(features, id);
+  return sketchLabel(sketches[i]!, i).slice(0, MAX_NAME).trim() || undefined;
 }
 
 /** Feature `featureId` as the timeline shows it: its tool's name and its step,
@@ -163,7 +173,7 @@ export function featureErrorText(
   // collapse to nothing, skipping `subject` entirely.
   const name = (live?.trim() || e.subject?.trim() || "").slice(0, MAX_NAME).trim() || t("common.thisBody");
   const sketch = (sketchNameOf(features, e.feature_id)?.trim() ?? "").slice(0, MAX_NAME).trim() || t("common.itsSketch");
-  const feature = featureNameOf(features, e.feature_ref) ?? t("common.anEarlierBlend");
+  const feature = refNameOf(features, e.feature_ref) ?? t(e.code === "sketchNotBuilt" ? "common.aSketch" : "common.anEarlierBlend");
 
   // The replacement MUST go through a function. A plain string replacement
   // interprets $&, $`, $' and $$ as patterns, so a body named `$&` would splice

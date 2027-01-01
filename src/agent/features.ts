@@ -14,6 +14,7 @@ import type { CadDocument, Feature, ParamTarget, Selector } from "../types";
 import * as params from "../params/engine";
 import { extractRefs, isNumericLiteral } from "../params/parse";
 import { FEATURE_NUM_FIELDS, INT_FIELDS, releaseFromGrid, writeTarget, type FieldKind } from "../document/numFields";
+import { deleteKeepingSketches } from "../document/sketchPlaneEdits";
 import { planeFromFace } from "../sketch/plane";
 import { featureAt, featureWords, nextIdIn, noteParamRename, ownsFeature, paramConsent, withMoves, type OpContext } from "./context";
 import { resolveProfiles, type AgentProfile } from "./profiles";
@@ -551,7 +552,7 @@ function deleteFeature(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.
     // reuse it
     refuse("featureSuppressed", `ops[${i}].id: ${f.id} is suppressed; the user can unsuppress or delete it in the timeline`, { at: at(i, `ops[${i}].id`) });
   }
-  draft.features.splice(index, 1);
+  for (const s of deleteKeepingSketches(draft, f.id, ctx.planes)) ctx.touched.add(s);
   // added and deleted in the same call: the pair is nothing at all
   const addedAt = ctx.createdAt.get(f.id);
   if (addedAt !== undefined) {

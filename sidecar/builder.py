@@ -10060,12 +10060,44 @@ def _handle_sketch(f, ctx):
     # registers something, resolved or cached, so the sketch always builds.
     if f.get("face"):
         ctx.datums[f["id"]] = _face_anchored_plane(f, ctx, "Sketch")
+    else:
+        pid = f.get("planeId")
+        if pid and pid not in ctx.datums and pid not in PLANES:
+            raise _bad_sketch_plane(pid, f, ctx)
     ctx.sketches[f["id"]] = _build_sketch(f, ctx.val, ctx.datums)
     # Associative projection refresh (opt-in, like diagnostics): re-resolve
     # projected entities against the timeline-prefix state we're sitting on
     # right now (ctx.bodies holds exactly the bodies built BEFORE this sketch).
     if ctx.projections is not None:
         _recompute_projections(f, ctx)
+
+
+def _bad_sketch_plane(plane_id, f, ctx):
+    """Why the construction plane a sketch sits on is not there when the sketch
+    builds. _plane_of's own "unknown plane reference: f13" put an internal id in
+    front of the user (field report fcf47e8d).
+
+    It is refused rather than built at the cached `plane`: a suppressed or
+    rolled back plane is left out of the document this sees, so it cannot be told
+    apart from a deleted one, and the cache is only where the plane sat when the
+    sketch was last closed. The app cuts the link itself when a plane is deleted
+    (sketchPlaneEdits.deleteKeepingSketches), so what lands here as deleted is a
+    file from before it did."""
+    feats = list(ctx.features or ())
+    ids = [g.get("id") for g in feats]
+    here = ids.index(f.get("id")) if f.get("id") in ids else len(feats)
+    at = next((i for i, gid in enumerate(ids) if gid == plane_id), None)
+    if at is None:
+        return GeomError(
+            "The plane this sketch sits on is gone. If you deleted it, open this sketch "
+            "and press Finish to keep it where it is drawn. If it is suppressed or "
+            "rolled back, turn it back on.", errors_mod.SKETCH_PLANE_GONE)
+    if at > here:
+        return GeomError(
+            "The plane this sketch sits on comes after it in the timeline. Move the "
+            "plane in front of this sketch.", errors_mod.SKETCH_PLANE_LATER)
+    return GeomError("The plane this sketch sits on did not build. Fix that plane first.",
+                     errors_mod.SKETCH_PLANE_FAILED)
 
 
 def _handle_datum_plane(f, ctx):
@@ -13190,6 +13222,26 @@ def _captured_hidden(f):
     return frozenset(f.get("hiddenBodies") or ())
 
 
+def _check_loft_holes(sections):
+    """Refuse, by name, the holes build123d's loft cannot pair up: it takes the
+    same number in every face, and at most one. Its ValueError came out as
+    "coincident, identical, or too dissimilar", which the user read as the
+    sketches being too close together (field report fcf47e8d: a plate's outline
+    round a bore, lofted to a plain rectangle)."""
+    holes = {len(fc.inner_wires()) for s in sections for fc in s.faces()}
+    if len(holes) > 1:
+        raise GeomError(
+            "These areas do not have the same number of holes, and a loft "
+            "needs a matching hole in every area. Draw the missing hole, or take the "
+            "hole out of the sketch and cut it after the loft.",
+            errors_mod.LOFT_HOLES_DIFFER)
+    if holes and max(holes) > 1:
+        raise GeomError(
+            "These areas have more than one hole each, and I can carry only one "
+            "through a loft. Take the holes out of the sketches and cut them after the "
+            "loft.", errors_mod.LOFT_TOO_MANY_HOLES)
+
+
 def _handle_loft(f, ctx):
     # Fusion flow: loft through the SELECTED profile regions (each on its own
     # sketch, in the order given). Resolving the region anchor to a Face — the
@@ -13200,8 +13252,10 @@ def _handle_loft(f, ctx):
     if profs:
         sections = []
         for pr in profs:
-            entry = ctx.sketches.get(pr["sketch"])
-            if entry is None or not entry.get("faces"):
+            # A sketch that failed is not a sketch with no closed area: saying so
+            # sent the user to a profile that was fine (field report fcf47e8d).
+            entry = _require_sketch(ctx, pr["sketch"], "loft")
+            if not entry.get("faces"):
                 raise ValueError("a loft profile's sketch has no closed area")
             cells = [(fc, fc.bounding_box()) for fc in entry["faces"]]
             rf = _region_face_at(cells, Vector(*pr["region"]), ctx.diagnostics, f.get("id"))
@@ -13213,14 +13267,16 @@ def _handle_loft(f, ctx):
         sections = [s for s in sections if s is not None]
     if len(sections) < 2:
         raise ValueError("loft needs at least two profiles")
+    sections = [_clean_section(s) for s in sections]
+    _check_loft_holes(sections)
     try:
-        solid = loft([_clean_section(s) for s in sections])
+        solid = loft(sections)
     except Exception as ex:
         # OCCT reports "blend these two profiles" failures as a bare
         # StdFail_NotDone. The usual causes are profiles that are identical and
         # coincident (nothing to sweep between) or wildly mismatched.
         raise ValueError(
-            "Loft failed to blend these profiles — they may be coincident, "
+            "Loft failed to blend these profiles. They may be coincident, "
             f"identical, or too dissimilar to connect. [{type(ex).__name__}]"
         )
     _boolean_into_bodies(ctx.bodies, solid, f.get("operation", "new"), ctx.new_body,
@@ -14742,10 +14798,10 @@ def _require_sketch(ctx, sid, op):
     """
     entry = ctx.sketches.get(sid)
     if entry is None:
-        raise ValueError(
+        raise GeomError(
             f"the sketch this {op} depends on ({sid}) did not build. "
-            "Fix that sketch first"
-        )
+            "Fix that sketch first",
+            errors_mod.SKETCH_NOT_BUILT, feature_ref=sid)
     return entry
 
 
