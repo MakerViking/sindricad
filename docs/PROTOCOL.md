@@ -78,6 +78,7 @@ and on `ResolveDiag` entries.
 | `upToLevel` | warning (`ResolveDiag`): a Press/Pull's "up to" target is already level with the face, so it moved nothing. Has a `reason` the first time; once the app has stamped the feature as seen it comes with `acknowledged: true` and no `reason` |
 | `regionRebound` | warning (`ResolveDiag` with a `reason`): the sketch area an extrude was made from changed shape, so the point stored with it is outside the area its entity ids name; the extrude may cover another area than the one picked |
 | `planeStartUnsure` | warning (`ResolveDiag` with a `reason`): the edge of a Plane Normal to Edge moved or turned so far that either end could be its start; the plane is built at the likelier one |
+| `planeCornerUnsure` | warning (`ResolveDiag` with a `reason`): the edge behind a body corner that a plane goes through moved or turned so far that either of its ends could be that corner; the plane is built at the likelier one |
 | `splitMissed` | a split's plane does not pass through `{body}`; on a split over several bodies also a per-body `ResolveDiag` for each body it left as it was: a warning with a `reason` when the user picked the bodies, a record with no `reason` on an `allVisible` cut or an old "Cut all bodies" (`bodies`, no `offset`, no `face`) |
 | `splitOnFace` | a split's plane lies on a face of `{body}` and cuts nothing |
 | `splitDamaged` | a split's plane crosses only damaged parts of `{body}`, which are left whole |

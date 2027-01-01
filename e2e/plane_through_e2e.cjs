@@ -11,6 +11,7 @@
 // Usage (from the repo root), on side ports:
 //   SC_TOKEN=<token> SC_URL=http://localhost:5184 node e2e/plane_through_e2e.cjs
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 const fs = require("fs");
 
 const TOKEN = process.env.SC_TOKEN || "none";
@@ -43,7 +44,7 @@ const onPlane = (pts, pl) => !!pl && Math.max(...pts.map((p) => off(p, pl))) < 1
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
-  page.on("pageerror", (e) => check(false, "no page error", e.message));
+  guardPage(page);
   await page.goto(`${URL}/?` + new URLSearchParams({ token: TOKEN }), { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.__sindri, null, { timeout: 30000 });
   await page.keyboard.press("Escape"); // the welcome modal is part of toolBusy()

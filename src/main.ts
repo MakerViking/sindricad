@@ -1519,7 +1519,6 @@ store.onReplace(() => {
   prevErrorIds = new Set();
   prevSplitWarnings = new Set();
   failedEdgeMids.clear();
-  lastCommittedId = null;
 });
 // a sketch copy's parameter bindings belong to the document it was copied from
 store.onReplace(() => noteDocumentReplaced());

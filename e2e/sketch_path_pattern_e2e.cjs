@@ -12,6 +12,7 @@
 // SC_CHROME overrides the browser binary (CI uses /usr/bin/google-chrome);
 // SC_URL overrides the app origin; SC_SHOT=<dir> saves screenshots there.
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const TOKEN = process.env.SC_TOKEN;
 if (!TOKEN) { console.error("set SC_TOKEN"); process.exit(1); }
@@ -86,9 +87,9 @@ const doc = (entities) => ({
       ...(process.env.SC_CDP ? [`--remote-debugging-port=${process.env.SC_CDP}`] : [])],
   });
   const page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+  guardPage(page);
   const pageErrors = [];
   page.on("crash", () => console.log("PAGE CRASHED"));
-  page.on("pageerror", (e) => { pageErrors.push(e.message); console.log("PAGEERROR:", e.message); });
 
   // Reload on a miss: a dev server sharing its dependency cache with another
   // checkout answers the first load with a 504 while it re-optimises.
