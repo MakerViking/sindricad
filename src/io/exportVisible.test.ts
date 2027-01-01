@@ -33,6 +33,8 @@ function result(ids: string[]): RebuildResult {
 let reported: string[];
 let toasts: string[];
 let sent: CadDocument[];
+let names: (Record<string, string> | undefined)[];
+let picked: string;
 
 function backend(): GeometryBackend {
   return {
@@ -41,12 +43,14 @@ function backend(): GeometryBackend {
       return { ok: true, result: result(doc.features.map((_f, i) => `body${i + 1}`)) };
     },
     async init() {}, onStatus() { return () => {}; }, connected: true,
-    async export(doc: CadDocument, _fmt: string, path: string) {
+    async export(doc: CadDocument, _fmt: string, path: string, opts: { bodyNames?: Record<string, string> } = {}) {
       sent.push(doc);
+      names.push(opts.bodyNames);
       return { ok: true, path };
     },
-    async exportProject(doc: CadDocument, path: string) {
+    async exportProject(doc: CadDocument, path: string, opts: { bodyNames?: Record<string, string> } = {}) {
       sent.push(doc);
+      names.push(opts.bodyNames);
       return { ok: true, path };
     },
   } as unknown as GeometryBackend;
@@ -98,13 +102,15 @@ beforeEach(() => {
   reported = [];
   toasts = [];
   sent = [];
+  names = [];
+  picked = "";
   (globalThis as unknown as Record<string, unknown>).window = {
     __TAURI_INTERNALS__: {},
     addEventListener() {},
     removeEventListener() {},
   };
   vi.doMock("@tauri-apps/plugin-dialog", () => ({
-    save: async () => "/tmp/part.step",
+    save: async (o: { defaultPath?: string }) => { picked = o.defaultPath ?? ""; return "/tmp/part.step"; },
     open: async () => null,
     message: async (m: string) => void reported.push(m),
   }));
@@ -165,6 +171,40 @@ describe("an export writes the model on screen", () => {
     const { publishToTinkerAtlas } = await import("../tinkeratlas/publish");
     await publishToTinkerAtlas(store, backend(), viewport);
     expectVisibleDocument(sent[0]);
+  });
+});
+
+// A rename lives beside the document in the store, so an export that does not
+// send it writes the built names: Box.stl for a body shown as "Lid".
+describe("an export sends the names on screen", () => {
+  async function renamed() {
+    const store = await editedStore();
+    const built = store.buildState.result!.bodies!;
+    store.setBodyName("body1", "Lid");
+    built[1]!.pieceOf = ["body1", 2]; // a split made body2 of body1: shown as "Lid (2)"
+    return store;
+  }
+  const SHOWN = { body1: "Lid", body2: "Lid (2)" };
+
+  it("File > Export, right-click Export, an agent's export and the print project", async () => {
+    const store = await renamed();
+    const { exportModel, exportBody, exportVisibleTo, exportPrintProject } = await import("./files");
+    await exportModel(store, backend());
+    await exportBody(store, backend(), "body2", "stl");
+    await exportVisibleTo(store, backend(), "/tmp/x.step", "step");
+    await exportPrintProject(store, backend(), { path: "/tmp/p.3mf" });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(names).toEqual([SHOWN, SHOWN, SHOWN, SHOWN]);
+  });
+
+  it("names a body's file after it, safely on every system", async () => {
+    const store = await renamed();
+    const { exportBody, safeFileStem } = await import("./files");
+    await exportBody(store, backend(), "body2", "stl");
+    expect(picked.split(/[\\/]/).pop()).toBe("Lid (2).stl");
+    expect(["a/b:c", "con", "CON.x", "..", " .hid. ", "x\u202Ey\n z", "COM\u00b9", "Gehäuse"].map(safeFileStem))
+      .toEqual(["a_b_c", "_con", "_CON.x", "", "hid", "xy z", "_COM\u00b9", "Gehäuse"]);
+    expect(new TextEncoder().encode(safeFileStem("部".repeat(300))).length).toBeLessThanOrEqual(200);
   });
 });
 

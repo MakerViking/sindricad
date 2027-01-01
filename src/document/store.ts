@@ -3295,8 +3295,19 @@ export class DocumentStore {
   bodyColorsMap(): Record<string, number> {
     return Object.fromEntries(this.bodyColors.entries());
   }
-  /** body id → display-name override, as a plain object. Threaded through the
-   *  export call so exported objects carry the sidebar names. */
+  /** body id → the name the Browser shows, for every built body shown under
+   *  something other than its built name. Exports thread this through so files,
+   *  products and objects carry the names on screen, a split piece's derived
+   *  "Bracket (2)" included, which bodyNamesMap (the user's own renames) lacks. */
+  shownBodyNames(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const b of this.build.result?.bodies ?? []) {
+      const name = this.bodyName(b.id);
+      if (name !== undefined) out[b.id] = name;
+    }
+    return out;
+  }
+  /** body id → the user's own display-name override, as a plain object. */
   bodyNamesMap(): Record<string, string> {
     return Object.fromEntries(this.bodyNames.entries());
   }

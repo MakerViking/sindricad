@@ -293,6 +293,9 @@ jobs:
           # A hidden body is left out of STL/3MF/STEP export, and an export with
           # every body hidden refuses instead of writing them all.
           uv run python test_export_visible.py
+          # Files, STEP products and GLB nodes carry the body names on screen, and
+          # STEP names outside ASCII survive being written and read back.
+          uv run python test_export_names.py
           # The glyph-coverage guard: it decides whether text becomes geometry
           # at all, so an unlisted suite here is exactly the "inert regression
           # protection" the comment above warns about. On a runner with no CJK
