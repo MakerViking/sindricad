@@ -130,6 +130,11 @@ const PATHS = {
   // a curving path with a plane standing square across it
   planeNormal: `<path d="M2 19c5 0 8-2.5 10-7s5-7 10-7"/><path d="M8 7.5l6-3v11l-6 3z"/>`,
 
+  // a plane with three points on it
+  planeThreePoints: `<path d="M2 15l9-9 11 4-9 9z"/><circle cx="7.5" cy="14" r="1.5" fill="currentColor"/><circle cx="12" cy="9" r="1.5" fill="currentColor"/><circle cx="15.5" cy="12.5" r="1.5" fill="currentColor"/>`,
+  // two heavy parallel edges with a dashed plane between them
+  planeTwoEdges: `<path d="M3 16L12 5" stroke-width="2.4"/><path d="M12 20L21 9" stroke-width="2.4"/><path d="M3 16l9 4M12 5l9 4" stroke-dasharray="2 2"/>`,
+
   // print pipeline
   print: `<path d="M6 9V3h12v6"/><rect x="4" y="9" width="16" height="8" rx="1"/><rect x="7" y="14" width="10" height="6"/><circle cx="17" cy="12" r="0.9" fill="currentColor"/>`,
   slicer: `<rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><path d="M11 14h5m0 0l-2-2m2 2l-2 2"/>`,

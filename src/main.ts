@@ -2192,6 +2192,12 @@ function handleAction(action: string) {
     case "plane-normal":
       starters.createPlaneNormal();
       break;
+    case "plane-3-points":
+      starters.createPlaneThreePoints();
+      break;
+    case "plane-2-edges":
+      starters.createPlaneTwoEdges();
+      break;
     case "import":
       void importModel(store, geometry);
       break;

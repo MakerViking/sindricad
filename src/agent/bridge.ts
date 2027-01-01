@@ -284,10 +284,13 @@ function docRead(store: DocumentStore, detail: "summary" | "full" = "summary", o
           ? { midplane: "halfway between the two references in `between`, re-derived every build (`plane` is only where it last sat); `offset` moves it off that halfway plane along its normal" }
           : {}),
         ...(f.type === "datumPlane" && f.hinge
-          ? { planeAtAngle: "through the line `hinge`, turned `angle` degrees from `angleFrom` about it (`flip` the other way), re-derived every build (`plane` is only where it last sat); `offset` moves it along its normal" }
+          ? { planeAtAngle: "through the line `hinge` (or the line between its two points), turned `angle` degrees from `angleFrom` about it (`flip` the other way), re-derived every build (`plane` is only where it last sat); `offset` moves it along its normal" }
           : {}),
         ...(f.type === "datumPlane" && f.normalTo
           ? { planeNormalTo: "square to the curve `normalTo` at `along` (0 its start, 1 its end) of its length, re-derived every build (`plane` is only where it last sat); `offset` moves it along the curve's direction there" }
+          : {}),
+        ...(f.type === "datumPlane" && (f.throughPoints || f.throughLines)
+          ? { planeThrough: `through the ${f.throughPoints ? "three points in `throughPoints`" : "two lines in `throughLines`"}, re-derived every build (\`plane\` is only where it last sat, and the side it faces); \`offset\` moves it along its normal` }
           : {}),
       };
     });

@@ -118,6 +118,8 @@ const ARGS: Record<string, unknown[]> = {
   createMidplane: [],
   createPlaneAtAngle: [],
   createPlaneNormal: [],
+  createPlaneThreePoints: [],
+  createPlaneTwoEdges: [],
   offsetPlaneFromFace: [PLANE],
   startSplit: [],
   startCombine: [],

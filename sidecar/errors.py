@@ -97,6 +97,7 @@ JOIN_PIECES_APART = "joinPiecesApart"  # `count` pieces of a `joinTouchingOnly` 
 REGION_REBOUND = "regionRebound"            # an extrude's region ids name a cell that does not hold its stored point (advisory)
 # Plane warning (advisory, amber):
 PLANE_START_UNSURE = "planeStartUnsure"     # a Plane Normal to Edge's edge moved or turned so far that either end could be its start
+PLANE_CORNER_UNSURE = "planeCornerUnsure"   # a plane through a body corner: that corner's edge moved or turned so far that either end could be it
 # Fillet/chamfer error (the feature changed nothing, so it is red):
 UP_TO_LEVEL = "upToLevel"  # warning: an up-to target is already level with the face (kept as satisfied, rebuild only)
 BLEND_CORNER_TAKEN = "blendCornerTaken"  # an edge runs into a corner the earlier fillet/chamfer `feature_ref` already shaped
@@ -118,7 +119,7 @@ ALL = frozenset({
     SEPARATE_DROPPED_SURFACES, SEPARATE_DROPPED_FACES, CUT_ONLY_HIDDEN, CUT_LOST_PROJECTION,
     JOIN_ONLY_HIDDEN, JOIN_PIECES_LEFT_OUT, JOIN_PIECES_APART, INSERT_NOTHING_BUILT, INSERT_NO_BODIES,
     BLEND_CORNER_TAKEN, BLEND_EDGE_NOT_TWO_FACES, MIRROR_NO_PLANE, UP_TO_LEVEL, REGION_REBOUND,
-    PLANE_START_UNSURE, KERNEL_NO_SHAPE, DRAFT_BROKEN,
+    PLANE_START_UNSURE, PLANE_CORNER_UNSURE, KERNEL_NO_SHAPE, DRAFT_BROKEN,
 })
 
 # --- import result gate (import_gate.py) --------------------------------------

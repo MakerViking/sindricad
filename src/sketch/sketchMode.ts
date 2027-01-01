@@ -6,7 +6,7 @@ import { droppableZeroSize, isZeroSize } from "./zeroSize";
 import * as THREE from "three";
 import type { Viewport } from "../viewport/viewport";
 import type { DocumentStore } from "../document/store";
-import type { EdgeFingerprint, ExtrudeRef, Feature, ParamDef, ParamTarget, PlaceOffset, PlaneSpec, ProjectedSource, ProjectionUpdate, Selector, SketchConstraint, SketchEntity, SketchPattern } from "../types";
+import type { EdgeFingerprint, Feature, ParamDef, ParamTarget, PlaceOffset, PlaneSpec, ProjectedSource, ProjectionUpdate, Selector, SketchConstraint, SketchEntity, SketchPattern } from "../types";
 import type { ProjectionRequest } from "../geometry/client";
 import type { EdgeRef } from "../viewport/edgeLines";
 import { applyProjectionUpdate, dimPlaceOf, isBadgeEntity, isDriven, isPlacedDim } from "../types";
@@ -36,7 +36,7 @@ import { isAutoName, splitNameValue, validateName } from "../params/engine";
 import { parseExpr, refsOfNode } from "../params/parse";
 import { RIGID_ENTITY_NUM_FIELDS, coerceForField, dimValueFromParam, paramValueOfDim, type FieldKind } from "../document/numFields";
 import type { RegionCarry, SketchBinding } from "../document/store";
-import { composePointCarry, polygonSidesCarry, type PointCarry } from "../document/pointCarry";
+import { composePointCarry, polygonSidesCarry, sketchRefsOf, type PointCarry, type SketchRef } from "../document/pointCarry";
 import { advanceCenterArcSweep, centerArcEntity, circumcenter } from "./arc";
 import { coincKey, compileAndSolve, constraintIndexOf, soleDimEntity, MAX_BIAS_ANCHORS, type FixPositions, type MoverBias, type SolvePass } from "./sketchSolve";
 import { SolverOutOfMemory, SolverUnavailable } from "./solver";
@@ -6610,7 +6610,7 @@ export class SketchMode {
       if (!pk.side) { ids.push(e.id); continue; }
       let done = exploded.find((x) => x.shape.id === e.id);
       if (!done) {
-        const result = explodeCompound(entities, constraints, entities.findIndex((x) => x.id === e.id), { centre: this.extrudeNamesCentre(e.id) });
+        const result = explodeCompound(entities, constraints, entities.findIndex((x) => x.id === e.id), { centre: this.refNamesCentre(e.id) });
         if (!result) return null;
         ({ entities, constraints } = result);
         done = { shape: e, result };
@@ -6642,31 +6642,24 @@ export class SketchMode {
     return null;
   }
 
-  /** The start and up-to references, of every extrude in the document, that
-   *  name a point or a line of this sketch (types.ts ExtrudeRef). */
-  private refsIntoSketch(): Extract<ExtrudeRef, { sketch: string }>[] {
+  /** The references, of every extrude and construction plane in the document,
+   *  that name a point or a line of this sketch (types.ts ExtrudeRef). */
+  private refsIntoSketch(): SketchRef[] {
     if (!this.editingId || !this.store) return [];
-    const out: Extract<ExtrudeRef, { sketch: string }>[] = [];
-    for (const f of this.store.document.features) {
-      if (f.type !== "extrude") continue;
-      for (const r of [f.startFrom, f.upToRef]) {
-        if ((r?.kind === "sketchPoint" || r?.kind === "sketchLine") && r.sketch === this.editingId) out.push(r);
-      }
-    }
-    return out;
+    return this.store.document.features.flatMap(sketchRefsOf).filter((r) => r.sketch === this.editingId);
   }
 
   /** Add what an edit just renamed to pointCarry, after what the edits before
    *  it in this session renamed: the second of two trims can retire a line
-   *  the first one made. Nothing while no extrude names anything here. */
+   *  the first one made. Nothing while nothing names anything here. */
   private carryPoints(next: PointCarry) {
     if (this.refsIntoSketch().length) this.pointCarry = composePointCarry(this.pointCarry, next);
   }
 
-  /** Whether an extrude starts from or runs up to rectangle `id`'s centre:
+  /** Whether an extrude or a construction plane names rectangle `id`'s centre:
    *  explodeCompound then keeps that centre as a point (`centre`), since it
    *  is no end of any of the lines the rectangle becomes. */
-  private extrudeNamesCentre(id: string): boolean {
+  private refNamesCentre(id: string): boolean {
     return this.refsIntoSketch().some((r) => r.kind === "sketchPoint" && r.entity === id && r.pointIndex === RECT_CENTRE);
   }
 
@@ -6873,7 +6866,7 @@ export class SketchMode {
     for (const shape of this.entities.filter((e) => owners.has(e.id) && isCompoundShape(e))) {
       const why = this.explodeRefusal(shape);
       if (why) { toast(why, { timeout: 8000 }); continue; }
-      const result = explodeCompound(this.entities, this.constraints, this.entities.indexOf(shape), { centre: this.extrudeNamesCentre(shape.id) });
+      const result = explodeCompound(this.entities, this.constraints, this.entities.indexOf(shape), { centre: this.refNamesCentre(shape.id) });
       if (!result) continue;
       this.entities = result.entities;
       this.constraints = result.constraints;
@@ -7013,7 +7006,7 @@ export class SketchMode {
     const owners = this.selectedOwners();
     for (const shape of this.entities.filter((e) => owners.has(e.id) && e.type === "rectangle")) {
       const result = explodeCompound(this.entities, this.constraints, this.entities.indexOf(shape), {
-        square: "perpendicular", centre: this.extrudeNamesCentre(shape.id),
+        square: "perpendicular", centre: this.refNamesCentre(shape.id),
       });
       if (!result) continue;
       this.entities = result.entities;

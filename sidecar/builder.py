@@ -10086,13 +10086,19 @@ def _handle_datum_plane(f, ctx):
     #
     # `hinge` (Plane at Angle) and `normalTo` (Plane Normal to Edge) re-derive
     # the source plane the same way, from a line or a curve (_angle_plane,
-    # _normal_plane). Absent on every datum saved before them.
+    # _normal_plane), and `throughPoints` (Plane Through 3 Points) and
+    # `throughLines` (Plane Through 2 Edges) from what they name
+    # (_points_plane, _lines_plane). Absent on every datum saved before them.
     if f.get("between") is not None:
         base = _midplane(f, ctx)
     elif f.get("hinge") is not None:
         base = _angle_plane(f, ctx)
     elif f.get("normalTo") is not None:
         base = _normal_plane(f, ctx)
+    elif f.get("throughPoints") is not None:
+        base = _points_plane(f, ctx)
+    elif f.get("throughLines") is not None:
+        base = _lines_plane(f, ctx)
     else:
         base = _plane_of(_face_anchored_plane(f, ctx, "Plane") if f.get("face")
                          else f["plane"], ctx.datums)
@@ -10200,6 +10206,8 @@ def _midplane(f, ctx):
 
 _LABEL_ANGLE = "Plane at angle"
 _LABEL_NORMAL = "Plane normal to edge"
+_LABEL_POINTS = "Plane through 3 points"
+_LABEL_LINES = "Plane through 2 edges"
 _AXIS_DIRS = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
 
 
@@ -10241,9 +10249,97 @@ def _plane_edge(sel, f, ctx, label, what):
     return found[0]
 
 
-def _hinge_line(hinge, f, ctx):
-    """The line a Plane at Angle turns about: a point on it (its middle) and its
-    unit direction, in the world.
+# A body corner's end of its edge (_edge_corner): how much better one end has to
+# score before the plane trusts it, out of a possible 3. Below this it still
+# takes the better one and says so on the plane. The same quarter of a full
+# reversal _NORMAL_START_SURE uses.
+_CORNER_SURE = 0.5
+
+
+def _edge_corner(e, end, fp):
+    """The corner a {kind: "vertex"} reference names, end `end` of body edge `e`
+    along the direction its fingerprint was SAVED with, and how much better that
+    end scored than the other.
+
+    Not _edge_end: that reads the end off the edge's direction as it is now,
+    which is sign-normalised (first component positive), so an edge leaning a
+    hair the other way across an axis reverses it and the same index then names
+    the OTHER corner, with no error. Here both ends are scored against the saved
+    fingerprint, lower is better: how far the end is from where that corner was,
+    over the edge's length, plus 1 minus how well it lies the saved way along
+    the edge. An edge that only slid or grew keeps the full 2 of the direction
+    term; one turned a quarter turn about the corner keeps the distance term."""
+    a, b = e.position_at(0), e.position_at(1)
+    chord = b - a
+    import geom_select as _gs
+    mid0 = _gs._finite3(fp.get("mid"), want=3) if isinstance(fp, dict) else None
+    d0 = _gs._finite3(fp.get("dir"), want=3) if isinstance(fp, dict) else None
+    if chord.length < 1e-9:
+        return a, math.inf  # a closed edge: both ends are its seam
+    if mid0 is None or d0 is None or Vector(*d0).length < 1e-9:
+        return _edge_end(e, end), math.inf
+    way = _unit(Vector(*d0)) * (1.0 if end == 1 else -1.0)
+    length = max(e.length, 1e-9)
+    old = Vector(*mid0) + way * (float(fp.get("length") or length) / 2)
+    along = _unit(chord).dot(way)
+    c_a = (a - old).length / length + 1.0 + along
+    c_b = (b - old).length / length + 1.0 - along
+    return (a if c_a < c_b else b), abs(c_a - c_b)
+
+
+def _note_plane_corner_unsure(f, ctx, at):
+    """Amber on a plane made off a body corner whose edge moved or turned so far
+    that either end could be that corner (_edge_corner). Like
+    _note_plane_start_unsure: built at the likelier one, and its references are
+    not refreshed while it says this (_nested_upgrades)."""
+    if ctx.diagnostics is None:
+        return
+    ctx.diagnostics.append({
+        "feature_id": f.get("id"),
+        "kind": errors_mod.PLANE_CORNER_UNSURE,
+        "code": errors_mod.PLANE_CORNER_UNSURE,
+        "resolved": 1,
+        "confidence": 0.0,
+        "lossy": False,
+        "reason": ("An edge it takes a corner from moved or turned so far that I can't "
+                   "tell which of its ends that corner is, so the plane may go through "
+                   "the other end. Check it, and if it is wrong, delete it and make it "
+                   "again."),
+        "at": [round(float(at.X), 6), round(float(at.Y), 6), round(float(at.Z), 6)],
+    })
+
+
+def _plane_point(ref, f, ctx, label, what):
+    """A point a plane was made off, in the world: a sketch point by its sketch,
+    entity and point index, or a body corner as one end of a body edge (the
+    ExtrudeRef forms). Refused in this plane's words when it is gone."""
+    kind = ref.get("kind") if isinstance(ref, dict) else None
+    if kind == "sketchPoint":
+        sk, entry = _plane_sketch(ref.get("sketch"), f, ctx, label, "with a point " + what)
+        e = _ref_entity(sk, ref.get("entity"), ctx.val)
+        xy = _sketch_ref_xy(e, ref.get("pointIndex"), ctx.val) if e is not None else None
+        if xy is None:
+            raise GeomError(f"{label}: a sketch point {what} was deleted from its sketch. "
+                            "Delete this plane and make it again.",
+                            errors_mod.REFERENCE_NOT_FOUND, subject=ref.get("sketch"))
+        return entry["plane"].from_local_coords(xy)
+    if kind == "vertex" and ref.get("end") in (0, 1):
+        sel = ref.get("edge")
+        e = _plane_edge(sel, f, ctx, label, "with a corner " + what)
+        p, margin = _edge_corner(e, ref["end"], sel.get("fp"))
+        if margin < _CORNER_SURE:
+            _note_plane_corner_unsure(f, ctx, p)
+        return p
+    raise GeomError(f"{label}: a point {what} isn't a sketch point or a corner this "
+                    "version can read.", errors_mod.BAD_REQUEST)
+
+
+def _hinge_line(hinge, f, ctx, label=_LABEL_ANGLE, what="it turns about"):
+    """The line a Plane at Angle turns about, or one of the two a Plane Through 2
+    Edges goes through (`label` and `what` are for the words): a point on it (its
+    middle) and its unit direction, in the world.
+
+    Two points ({"kind": "points"}) are the line from the first to the second.
 
     The direction is the one the frontend wrote the cache with: a sketch line
     runs from its first end to its second, an axis along +X, +Y or +Z, and a
@@ -10257,8 +10353,18 @@ def _hinge_line(hinge, f, ctx):
     Against the cache it holds for any edit that turns the edge less than 90
     degrees, the way _face_anchored_plane keeps a face's normal on its cached
     side."""
-    label, what = _LABEL_ANGLE, "it turns about"
     kind = hinge.get("kind") if isinstance(hinge, dict) else None
+    if kind == "points":
+        pts = hinge.get("points")
+        if not isinstance(pts, list) or len(pts) != 2:
+            raise GeomError(f"{label}: the line {what} needs exactly two points. Delete "
+                            "this plane and make it again.", errors_mod.BAD_REQUEST)
+        a, b = (_plane_point(q, f, ctx, label, what) for q in pts)
+        if (b - a).length < _THROUGH_TOL:
+            raise ValueError(f"{label}: the two points {what} are at the same place now, so "
+                             "there is no line between them. Move one of them, or delete "
+                             "this plane.")
+        return (a + b) * 0.5, _unit(b - a)
     if kind == "axis":
         d = _AXIS_DIRS.get(hinge.get("axis"))
         if d is None:
@@ -10373,6 +10479,84 @@ def _angle_plane(f, ctx):
     return Plane(origin=p, x_dir=d, z_dir=z)
 
 
+# How far (mm) a line may sit off the plane through the other and still count as
+# lying in it, and the least distance two points or two parallel lines need to
+# be told apart. Well above float noise on a large part, well below a print.
+_THROUGH_TOL = 1e-3
+# Of a 3-point plane: how far the points have to be from lying in a line, as the
+# triangle's height over its longest side. 0.006 degrees, _REF_PARALLEL_TOL.
+_IN_LINE_TOL = 1e-4
+
+
+def _cached_side(f, ctx, n):
+    """Unit normal `n` of a plane through points or lines, turned to the side
+    the cache faces.
+
+    Points and lines say where such a plane is, not which way it faces. Reading
+    that off their order turned the plane over when one point crossed the line
+    of the other two (or a line crossed the other) although the plane had not
+    moved, and everything sketched on it with it. Against the cache it holds for
+    any one edit that turns the plane less than 90 degrees; the cache is
+    refreshed after each (_plane_cache_refresh)."""
+    return n * -1.0 if n.dot(_plane_of(f["plane"], ctx.datums).z_dir) < -1e-9 else n
+
+
+def _points_plane(f, ctx):
+    """Plane Through 3 Points: origin at the first, X toward the second, facing
+    the side it was made facing (_cached_side).
+
+    Points in a line, or two at one place, are REFUSED: every plane through the
+    line fits them, and picking one would be a guess."""
+    label = _LABEL_POINTS
+    refs = f.get("throughPoints")
+    if not isinstance(refs, list) or len(refs) != 3:
+        raise GeomError(f"{label}: it needs exactly three points. Delete this plane and "
+                        "make it again.", errors_mod.BAD_REQUEST)
+    a, b, c = (_plane_point(r, f, ctx, label, "it goes through") for r in refs)
+    sides = [(b - a).length, (c - b).length, (a - c).length]
+    n = (b - a).cross(c - a)
+    if min(sides) < _THROUGH_TOL or n.length < _IN_LINE_TOL * max(sides) ** 2:
+        raise ValueError(f"{label}: its three points are in one line now, or two of them "
+                         "are at the same place, so they don't say which plane. Move one "
+                         "of them, or delete this plane.")
+    x, z = _unit(b - a), _cached_side(f, ctx, _unit(n))
+    _plane_cache_refresh(f, _plane_spec(a, x, z))
+    return Plane(origin=a, x_dir=x, z_dir=z)
+
+
+def _lines_plane(f, ctx):
+    """Plane Through 2 Edges: the plane two straight lines lie in, parallel or
+    crossing (the lines, not only the edges: two edges that would meet if they
+    were longer do). Origin at the middle of the first, X along it, facing the
+    side it was made facing (_cached_side).
+
+    Lines that are SKEW (neither parallel nor meeting) lie in no one plane, and
+    that is refused: a plane through one of them and merely near the other is
+    not what was asked for. So is the same line twice."""
+    label = _LABEL_LINES
+    refs = f.get("throughLines")
+    if not isinstance(refs, list) or len(refs) != 2:
+        raise GeomError(f"{label}: it needs exactly two edges. Delete this plane and make "
+                        "it again.", errors_mod.BAD_REQUEST)
+    (p, d), (q, e) = (_hinge_line(r, f, ctx, label, "it goes through") for r in refs)
+    n = d.cross(e)
+    if n.length > _REF_PARALLEL_TOL:
+        n = _unit(n)
+        if abs((q - p).dot(n)) > _THROUGH_TOL:
+            raise ValueError(f"{label}: its two edges don't lie in one plane any more: they "
+                             "are neither parallel nor do they meet. Make them parallel or "
+                             "crossing again, or delete this plane.")
+    else:
+        w = (q - p) - d * (q - p).dot(d)
+        if w.length < _THROUGH_TOL:
+            raise ValueError(f"{label}: its two edges are on the same line now, so they don't "
+                             "say which plane. Move one of them, or delete this plane.")
+        n = _unit(d.cross(w))
+    z = _cached_side(f, ctx, n)
+    _plane_cache_refresh(f, _plane_spec(p, d, z))
+    return Plane(origin=p, x_dir=d, z_dir=z)
+
+
 def _sketch_curve_frame(path, f, ctx, s):
     """Point, unit tangent and the sketch's normal at fraction `s` of a sketch
     curve's length, in the world, running the way the curve was drawn: a line
@@ -10418,8 +10602,9 @@ def _plane_cache_refresh(f, spec):
     plane bound the way the fingerprint does, and only one edit's turn counts.
 
     For a normal plane `spec` is the plane at the start (along 0), what the app
-    wrote: the start is what the cache says. Only for picks on body edges, the
-    only ones that read the cache. A face the angle is measured from
+    wrote: the start is what the cache says. For a plane on a line or a curve only
+    when that is a body edge, the only pick that reads the cache; a plane through
+    points or lines reads it whatever they are (_cached_side). A face the angle is measured from
     (angleFrom.face) keeps its pick point and plane, like a sketch on a face:
     it binds only faces facing the cached way, in-plane nearest the point, so a
     face that slid along its normal is still the one found."""
@@ -16868,13 +17053,15 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
         # both), and a text feature registers no plane. A face-anchored split
         # registers its face's plane BEFORE its offset (_split_plane), which is
         # what the Split Body panel re-opens on. A midplane (`between`), a plane
-        # at an angle (`hinge`) and a plane normal to an edge (`normalTo`) move
-        # with their references, so their final placements go out too.
+        # at an angle (`hinge`), a plane normal to an edge (`normalTo`) and one
+        # through points or lines move with their references, so their final
+        # placements go out too.
         planes.update({g["id"]: dict(datums[g["id"]]) for g in features
                        if g.get("type") in ("sketch", "datumPlane", "split")
                        and (g.get("face") or (g.get("type") == "datumPlane"
                                               and any(g.get(k) is not None for k in
-                                                      ("between", "hinge", "normalTo"))))
+                                                      ("between", "hinge", "normalTo",
+                                                       "throughPoints", "throughLines"))))
                        and g.get("id") in datums})
 
     # A disjoint join (e.g. two bodies that don't touch) yields a ShapeList, which
@@ -17503,18 +17690,32 @@ _UPGRADE_FIELDS = {
 # these carries `path` beside `field` (path[0]), and an app that predates it
 # finds no selector at `field` and leaves the offer alone. A Plane at Angle's
 # reference face (angleFrom.face) is a plane anchor like a sketch's `face`:
-# deliberately absent (_plane_cache_refresh says how it is kept).
+# deliberately absent (_plane_cache_refresh says how it is kept). A number in a
+# path is a place in a list: the points and lines a plane goes through.
 _NESTED_UPGRADE_PATHS = {
-    "datumPlane": (("hinge", "edge"), ("normalTo", "edge")),
+    "datumPlane": (("hinge", "edge"), ("normalTo", "edge"),
+                   ("hinge", "points", 0, "edge"), ("hinge", "points", 1, "edge"),
+                   ("throughPoints", 0, "edge"), ("throughPoints", 1, "edge"),
+                   ("throughPoints", 2, "edge"),
+                   ("throughLines", 0, "edge"), ("throughLines", 1, "edge")),
 }
+
+
+def _at_path(f, path):
+    """What sits at `path` inside feature `f`, or None."""
+    v = f
+    for k in path:
+        if isinstance(k, int):
+            v = v[k] if isinstance(v, list) and k < len(v) else None
+        else:
+            v = v.get(k) if isinstance(v, dict) else None
+    return v
 
 
 def _nested_picks(f):
     """(path, selector) for every selector at one of `f`'s nested paths."""
     for path in _NESTED_UPGRADE_PATHS.get(f.get("type"), ()):
-        v = f
-        for k in path:
-            v = v.get(k) if isinstance(v, dict) else None
+        v = _at_path(f, path)
         if isinstance(v, dict):
             yield path, v
 
@@ -17686,7 +17887,13 @@ def _nested_upgrades(f, sink, held):
     fillet that made the arc and the arc's fingerprint lands on a straight edge;
     refreshed, it stayed there after the fillet came back, the plane moved to
     the line for good, and nothing said so. Holding only the cache (refreshing
-    the edge alone) would not do: the two are read as a pair."""
+    the edge alone) would not do: the two are read as a pair.
+
+    A body corner's `end` counts along its fingerprint's saved direction
+    (_edge_corner), and a fresh fingerprint's may be the same line read
+    backwards (_edge_dir is sign-normalised). Its refresh is offered running the
+    saved way, so `end` keeps naming the same corner; matching an edge never
+    reads which way `dir` runs."""
     fid, out = f.get("id"), []
     for _path, s in _nested_picks(f):
         rec = sink.get(id(s))
@@ -17702,8 +17909,11 @@ def _nested_upgrades(f, sink, held):
             u = {"feature": fid, "field": path[0], "path": list(path),
                  "point": list(s["point"]), "kind": rec[1], "fp": rec[2]}
         elif s.get("by") == "match":
+            fp = rec[2]
+            if (_at_path(f, path[:-1]) or {}).get("kind") == "vertex":
+                fp = _fp_running_like(fp, s.get("fp"))
             u = {"feature": fid, "field": path[0], "path": list(path), "kind": rec[1],
-                 "fp": rec[2], "refresh": True, "old": s.get("fp")}
+                 "fp": fp, "refresh": True, "old": s.get("fp")}
             for note in (rec[4] if len(rec) > 4 else ()):
                 if isinstance(note, dict):
                     note["refreshed"] = True
@@ -17719,6 +17929,14 @@ def _nested_upgrades(f, sink, held):
                     "old": {k: list(v) if isinstance(v, list) else v for k, v in cache.items()},
                     "to": rec[2]})
     return out
+
+
+def _fp_running_like(fp, old):
+    """Edge fingerprint `fp` with its `dir` turned to run the way `old`'s does."""
+    d, d0 = fp.get("dir"), (old or {}).get("dir")
+    if not d or not d0 or sum(a * b for a, b in zip(d, d0)) >= 0:
+        return fp
+    return {**fp, "dir": [-c for c in d]}
 
 
 def _region_point_refreshes(f, sink):

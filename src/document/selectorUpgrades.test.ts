@@ -241,6 +241,24 @@ describe("selector upgrades", () => {
       expect(store.dirty).toBe(false);
     });
 
+    it("writes one pick of a list in place: the list stays a list and its other picks the same objects", async () => {
+      const pick = () => ({ kind: "vertex", end: 1, edge: { kind: "edge", by: "match", fp: OLD, body: "body1" } });
+      const { store } = build((s) => {
+        Object.assign(feat(s, "a1"), { throughPoints: [pick(), pick(), pick()] });
+        offers!.push({ feature: "a1", field: "throughPoints", path: ["throughPoints", 1, "edge"], kind: "edge", fp: NEW, refresh: true, old: OLD } as never);
+      });
+      const before = feat(store, "a1").throughPoints;
+      await store.rebuildNow();
+      offers!.pop();
+      await store.rebuildNow();
+      const now = feat(store, "a1").throughPoints;
+      expect(Array.isArray(now)).toBe(true);
+      expect(now.map((p: any) => p.edge.fp)).toEqual([OLD, NEW, OLD]);
+      expect(now[1]).toEqual({ ...pick(), edge: { ...pick().edge, fp: NEW } });
+      expect(now[0]).toBe(before[0]);
+      expect(before[1].edge.fp).toEqual(OLD);
+    });
+
     it("leaves a pick or a cache the user has changed since", async () => {
       const { store } = build((s) => {
         feat(s, "a1").hinge.edge.fp = { curve: "line", length: 99 };

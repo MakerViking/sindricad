@@ -38,6 +38,52 @@ export const unit3 = (a: readonly number[]): V3 => {
 /** The direction an origin axis names. */
 export const AXIS_DIR: Record<"X" | "Y" | "Z", V3> = { X: [1, 0, 0], Y: [0, 1, 0], Z: [0, 0, 1] };
 
+/** How far (mm) a line may sit off the plane through the other and still lie in
+ *  it, and the least distance two points or parallel lines need to be told
+ *  apart. The sidecar's _THROUGH_TOL. */
+export const THROUGH_TOL = 1e-3;
+/** How far from lying in a line three points have to be: the triangle's height
+ *  over its longest side. The sidecar's _IN_LINE_TOL. */
+export const IN_LINE_TOL = 1e-4;
+
+/** A new plane's side, where what it goes through does not say one: the way the
+ *  origin planes face (XY up, XZ toward -Y, YZ toward +X), by the first of
+ *  those it is not square to. Only this cache uses the rule: from then on the
+ *  sidecar keeps the plane on the side the cache faces. */
+function facingLikeOrigin(n: V3): V3 {
+  const s = Math.abs(n[2]) > 1e-6 ? n[2] : Math.abs(n[1]) > 1e-6 ? -n[1] : n[0];
+  return s < 0 ? scale(n, -1) : n;
+}
+
+/** Plane Through 3 Points: origin at the first, X toward the second. Null when
+ *  they lie in one line or two are at one place. */
+export function planeThroughPoints(a: V3, b: V3, c: V3): PlaneDef | null {
+  const sides = [len(sub(b, a)), len(sub(c, b)), len(sub(a, c))];
+  const n = cross(sub(b, a), sub(c, a));
+  if (Math.min(...sides) < THROUGH_TOL || len(n) < IN_LINE_TOL * Math.max(...sides) ** 2) return null;
+  return { origin: [...a], normal: facingLikeOrigin(unit3(n)), xdir: unit3(sub(b, a)) };
+}
+
+/** A straight line: a point on it (its middle) and its direction. */
+export interface Line3 { p: V3; d: V3 }
+
+/** Plane Through 2 Edges: origin at the first line's middle, X along it. Says
+ *  why not when they are skew (neither parallel nor meeting, so in no one
+ *  plane) or one and the same line. */
+export function planeThroughLines(a: Line3, b: Line3): PlaneDef | "skew" | "sameLine" {
+  const d = unit3(a.d);
+  const gap = sub(b.p, a.p);
+  let n = cross(d, unit3(b.d));
+  if (len(n) > HINGE_ON_PLANE_TOL) {
+    if (Math.abs(dot(gap, unit3(n))) > THROUGH_TOL) return "skew";
+  } else {
+    const w = sub(gap, scale(d, dot(gap, d)));
+    if (len(w) < THROUGH_TOL) return "sameLine";
+    n = cross(d, unit3(w));
+  }
+  return { origin: [...a.p], normal: facingLikeOrigin(unit3(n)), xdir: d };
+}
+
 /** Plane at Angle: the plane through the line at `p` running along `d`, turned
  *  `deg` degrees about the line from the reference plane with normal `n`
  *  (`flip` turns it the other way). Null when the line pierces the reference:
