@@ -397,7 +397,7 @@ palette colour). Reply:
 Export is "export what built": a feature failure never blocks exporting the bodies that
 did build. It is a hard `{ "error": {...} }` when there is nothing to write (no live body, or
 every one of them hidden). Reference scans (`meshOnly` imports) are left out of a STEP file,
-with a warning.
+with a warning, and when nothing else is left to write the STEP export is an error.
 
 `warnings` carries two kinds of entry. One WITH a `feature_id` key (built by `_err_entry`,
 so it may also carry `code`, `body_id`, `subject`, `count`, `parts`, `feature_ref`, `angle`, and the id may be
@@ -863,7 +863,8 @@ import's frames carry no `stalled`; if it is still quiet then, the question come
 
 Reply: `{ "waiting": true, "seconds": 300 }`, or `{ "waiting": false, "seconds": 0 }` when
 `target` is not the running request or is not an import (only an import offers an extension;
-a stalled build keeps waiting until it is cancelled).
+a stalled build keeps waiting until it is cancelled). `seconds` is the import's own time
+budget again, rounded up to whole minutes and never under 300, so a large mesh gets more.
 
 ### `ping`
 
@@ -943,7 +944,9 @@ triangles), sent at most once, before the import itself starts:
 preview that cannot be made is not sent, and the import goes on.
 
 **`measuring`** (`massProperties`): `{ "id": "...", "status": "measuring", "feature": -1 }`,
-a sign of life with nothing to show.
+a sign of life. `feature` is the index of the feature being built while the model is
+rebuilt first, and `-1` during the measuring itself. There is no `stalled` here: a measure
+that makes no progress for 180 seconds is stopped and replies with the `stalled` error.
 
 **`chunk`** is a part of the reply itself, not progress: see "Chunked replies".
 

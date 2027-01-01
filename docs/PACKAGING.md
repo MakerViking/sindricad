@@ -52,6 +52,17 @@ npm run tauri build -- --config src-tauri/tauri.bundle.conf.json \
   --config '{"bundle":{"createUpdaterArtifacts":false}}'
 ```
 
+**On Linux, set two variables before the last command.** The AppImage step fails without
+them, because linuxdeploy cannot find or strip the libraries inside the sidecar runtime:
+
+```sh
+export NO_STRIP=true
+export LD_LIBRARY_PATH="$(find "$PWD/src-tauri/sidecar-runtime" -name 'lib*.so*' -printf '%h\n' | sort -u | paste -sd: -)"
+```
+
+They are only needed for the AppImage. To skip it, add `--bundles deb,rpm` to the last
+command instead.
+
 The second `--config` turns the updater files off. They are signed with a key only the
 release build has, and without it `tauri build` stops with an error about the secret key.
 

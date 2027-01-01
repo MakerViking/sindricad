@@ -1764,6 +1764,51 @@ def test_a_quiet_step_with_the_app_watching_is_left_to_the_user():
           f"{len(past)} frame(s) said stalled, last {past[-1]}s")
 
 
+def test_a_measure_sends_frames_and_is_still_reaped_when_it_wedges():
+    """massProperties, with the callback and options its op really installs,
+    driven through the real supervision loop. Its callback had no `stalled`
+    keyword, so every call raised inside _run_stall and no `measuring` frame was
+    ever sent. Once frames do arrive the app counts as listening, and nothing
+    there asks "wait, or Stop?" about a measure: a wedged one must still be
+    reaped, or it holds the only worker for good."""
+    import asyncio
+    import json
+
+    import server
+
+    class _Ws:
+        def __init__(self):
+            self.frames = []
+
+        async def send(self, raw):
+            self.frames.append(json.loads(raw))
+
+    ws, installed = _Ws(), {}
+
+    async def _capture(_loop, fn, *_args, **kw):
+        installed.update(kw, fn=fn)
+        return {"bodies": []}
+
+    real = server._run_stall
+    server._run_stall = _capture
+    try:
+        req = {"id": "m1", "op": "massProperties", "document": {"parameters": {}, "features": []}}
+        asyncio.run(server._dispatch(ws, None, req, "m1", "massProperties"))
+    finally:
+        server._run_stall = real
+    assert installed.pop("fn") is server._mass_properties_job, installed
+    assert "stall" not in installed, "a measure runs under the default stall limit"
+    ws.frames.clear()  # the reply; only progress frames from here on
+
+    res, elapsed = _drive_run_stall(_stalling_job, stall=1.0, **installed)
+    assert ws.frames, "no measuring frame was sent"
+    assert all(f == {"id": "m1", "status": "measuring", "feature": -1} for f in ws.frames), ws.frames
+    assert "stalled" in (res.get("error") or {}).get("message", ""), f"never reaped: {res}"
+    assert elapsed < 4.0, f"reaped at {elapsed:.2f}s, should be ~1s"
+    assert _RECYCLES == ["kill", "new"], _RECYCLES
+    print(f"{PASS} a measure sent {len(ws.frames)} frames and was reaped at {elapsed:.1f}s")
+
+
 def test_a_quiet_step_is_reaped_when_the_app_is_gone():
     """The wait is only safe while somebody can press Cancel. A progress frame
     that cannot be delivered (the app closed, the socket dropped) brings the
@@ -1830,6 +1875,7 @@ if __name__ == "__main__":
     test_long_but_ticking_work_is_never_reaped()
     test_silent_work_is_reaped_with_a_stalled_message()
     test_a_quiet_step_with_the_app_watching_is_left_to_the_user()
+    test_a_measure_sends_frames_and_is_still_reaped_when_it_wedges()
     test_a_quiet_step_is_reaped_when_the_app_is_gone()
     test_a_reaped_stall_names_its_step()
     test_the_building_frame_names_the_step_past_the_limit()
