@@ -29,14 +29,14 @@ import { envelope } from "./untrusted";
 import { validate } from "./validate";
 import { mcpTools, schemaDoc, toolDef } from "./schema";
 import { fail, type ToolResult } from "./result";
-import { IssuedRefs } from "./refs";
+import { IssuedRefs, unissuedPart } from "./refs";
 import { Sessions, type AgentSession } from "./session";
 import { Approvals, WAIT_MS } from "./policy";
-import type { AuditRecord, AuditSink } from "./audit";
+import { DECISION_AUDIT, type AuditSink } from "./audit";
 import { agentField, settableFields } from "./features";
 import { describeSketch, solveAgentSketch, type SketchSolver } from "./sketch";
 import {
-  BUILD_WAIT_MS, docApply, docExport, docSave, docUndoRedo, flatRefRefusal, gate, nearestRefusal, revisionOf, unresolved,
+  BUILD_WAIT_MS, buildSummary, docApply, docExport, docSave, docUndoRedo, flatRefRefusal, gate, nearestRefusal, revisionOf, sidecarFailure,
   type AgentFiles, type ApplyArgs, type WriteDeps, type WriteTrace,
 } from "./apply";
 
@@ -132,6 +132,7 @@ export class AgentState {
   documentReplaced(): void {
     this.approvals.cancelAll("approvalExpired", "the user opened another document");
     this.sessions.forgetDocument();
+    this.issued.clear();
   }
 
   writeDeps(): WriteDeps {
@@ -147,6 +148,7 @@ export class AgentState {
       ...(this.deps.files ? { files: this.deps.files } : {}),
       ...(this.deps.solve ? { solve: this.deps.solve } : {}),
       stopEpoch: () => this.epoch,
+      auditRun: (s, r, trace) => audit(this.deps, s, r, trace),
     };
   }
 }
@@ -179,6 +181,7 @@ async function buildStatus(deps: BridgeDeps, waitFor?: number): Promise<ToolResu
     await store.awaitSettled(waitFor, BUILD_WAIT_MS);
   }
   const b = store.buildState;
+  const built = buildSummary(b, store);
   return {
     ok: true,
     result: {
@@ -191,23 +194,13 @@ async function buildStatus(deps: BridgeDeps, waitFor?: number): Promise<ToolResu
       // without trying one
       userBusy: deps.toolBusy() ? (deps.busyTool?.() ?? "a tool") : null,
       revision: await revisionOf(liveDoc(store)),
-      bodies: b.result?.bodies?.length ?? 0,
+      bodies: built.bodies,
       // The composed sentence, not the raw one: it is the same text the human is
       // looking at, with the `{body}` slot already filled.
       error: b.errorMessage ?? null,
       errorFeatureId: b.errorFeatureId ?? null,
-      // features that built but act on nothing (or on less than they name):
-      // not errors to the kernel, broken to anyone reading the model
-      brokenReferences: (b.result?.diagnostics ?? []).filter(unresolved).map((d) => ({
-        feature_id: d.feature_id ?? null, kind: d.kind, resolved: d.resolved, ...(d.reason ? { reason: d.reason } : {}),
-      })),
-      featureErrors: (b.result?.featureErrors ?? []).map((e) => ({
-        feature_id: e.feature_id ?? null,
-        message: e.message,
-        code: e.code ?? null,
-        body_id: e.body_id ?? null,
-        ...(e.subject ? { subject: envelope(e.subject, "name") } : {}),
-      })),
+      brokenReferences: built.brokenReferences,
+      featureErrors: built.featureErrors,
     },
   };
 }
@@ -359,7 +352,7 @@ async function geomMeasure(deps: BridgeDeps, params: Record<string, unknown>): P
     ...(bodies ? { bodies } : {}),
     ...(checks ? { checks } : {}),
   });
-  return r.ok ? { ok: true, result: envelopeMeasured(r.result, deps.store) } : fail("measureFailed", r.message ?? "measure failed");
+  return r.ok ? { ok: true, result: envelopeMeasured(r.result, deps.store) } : sidecarFailure(r, "measureFailed", deps.store);
 }
 
 async function geomQuery(deps: BridgeDeps, params: Record<string, unknown>, state: AgentState): Promise<ToolResult> {
@@ -369,10 +362,12 @@ async function geomQuery(deps: BridgeDeps, params: Record<string, unknown>, stat
   if (!Array.isArray(params.items)) {
     return fail("badRequest", "geom_query needs an `items` array; call sindri_schema for the shape");
   }
+  const epoch = state.issued.epoch;
   const r = await deps.geometry.queryForAgent(liveDoc(deps.store), params.items as object[]);
   if (!r.ok) return fail(r.code ?? "queryFailed", r.message ?? "query failed");
-  // every reference handed out here may be stored by a later edit (refs.ts)
-  state.issued.noteQueryReply(r.result);
+  // every reference handed out here may be stored by a later edit (refs.ts),
+  // unless the user opened another document while the sidecar was looking
+  if (state.issued.epoch === epoch) state.issued.noteQueryReply(r.result);
   return { ok: true, result: r.result };
 }
 
@@ -391,12 +386,10 @@ async function viewShow(deps: BridgeDeps, params: { refs: unknown[]; frame?: boo
   if (noBody >= 0) return fail("unknownBody", `refs[${noBody}].body: there is no such body in the model as built now`, { fix: "call doc_read for the body ids" });
   // as in edits: a fingerprint this app did not hand out would still resolve,
   // and the user would be shown something the agent only imagined
-  const invented = params.refs.findIndex((ref) => {
-    const r = ref as { body?: string; sel: { kind?: string; by?: string; fp?: unknown } };
-    return r.sel.by === "match" && !state.issued.has(r.sel.kind as "face", r.body ?? "", r.sel.fp);
-  });
+  const parts = params.refs.map((ref) => unissuedPart(ref as { body?: string; sel: Record<string, unknown> }, state.issued));
+  const invented = parts.findIndex((p) => p !== null);
   if (invented >= 0) {
-    return fail("unknownReference", `refs[${invented}] is not a reference this app handed out`, { fix: "call geom_query and pass a reference from its result verbatim" });
+    return fail("unknownReference", `refs[${invented}]${parts[invented] === "sel" ? "" : `.${parts[invented]}`} is not a reference this app handed out`, { fix: "call geom_query and pass a reference from its result verbatim" });
   }
   const r = await deps.geometry.queryForAgent(liveDoc(deps.store), items as object[]);
   if (!r.ok) return fail(r.code ?? "queryFailed", r.message ?? "query failed");
@@ -489,37 +482,38 @@ export async function handleTool(
       at: { op: opIndex(invalid!.path), path: invalid!.path },
       fix: "call sindri_schema for the shapes",
     });
-    if (def.write) audit(deps, session, tool, r, {});
+    if (def.write) audit(deps, session, r, { tool });
     return r;
   }
 
   if (!def.write) return read(tool, params, deps, state);
 
-  const trace: WriteTrace = {};
+  const trace: WriteTrace = { tool };
+  let r: ToolResult | null = null;
+  try {
+    return (r = await write(tool, params, state, session, writes, trace));
+  } finally {
+    // a write that threw is logged too: it may have got as far as the document
+    audit(deps, session, r, trace);
+  }
+}
+
+async function write(tool: string, params: Record<string, unknown>, state: AgentState, s: AgentSession, writes: boolean, trace: WriteTrace): Promise<ToolResult> {
   const w = state.writeDeps();
-  let r: ToolResult;
   switch (tool) {
     case "doc.apply":
-      r = await docApply(w, session, params as unknown as ApplyArgs, writes, trace);
-      break;
+      return docApply(w, s, params as unknown as ApplyArgs, writes, trace);
     case "doc.undo":
     case "doc.redo":
-      r = await docUndoRedo(w, session, tool === "doc.undo" ? "undo" : "redo", (params.steps as number | undefined) ?? 1, writes, trace);
-      break;
+      return docUndoRedo(w, s, tool === "doc.undo" ? "undo" : "redo", (params.steps as number | undefined) ?? 1, writes, trace);
     case "approval.wait":
-      r = await approvalWait(state, session, params.id as string, writes);
-      break;
+      return approvalWait(state, s, params.id as string, writes, trace);
     case "doc.save":
-      r = await docSave(w, session, writes, trace);
-      break;
+      return docSave(w, s, writes, trace);
     case "doc.export":
-      r = await docExport(w, session, params as unknown as { format: "stl"; path: string; body?: string; separate?: boolean }, writes, trace);
-      break;
-    default:
-      r = fail("unknownTool", `no such tool: ${tool}`);
+      return docExport(w, s, params as unknown as { format: "stl"; path: string; body?: string; separate?: boolean }, writes, trace);
   }
-  audit(deps, session, tool, r, trace);
-  return r;
+  return fail("unknownTool", `no such tool: ${tool}`);
 }
 
 /** The op index a schema path points into (`ops[3].feature` -> 3), or 0. */
@@ -548,29 +542,27 @@ async function read(tool: string, params: Record<string, unknown>, deps: BridgeD
   return fail("unknownTool", `no such tool: ${tool}`);
 }
 
-async function approvalWait(state: AgentState, s: AgentSession, id: string, writes: boolean): Promise<ToolResult> {
+async function approvalWait(state: AgentState, s: AgentSession, id: string, writes: boolean, trace: WriteTrace): Promise<ToolResult> {
   if (!writes) return gate(state.deps, false)!;
-  const p = state.approvals.pending().find((a) => a.id === id);
+  const p = state.approvals.get(id);
   if (p && p.client !== s.client) return fail("approvalUnknown", `approval ${id} belongs to another client`);
-  return state.approvals.wait(id, WAIT_MS);
+  const r = await state.approvals.wait(id, WAIT_MS);
+  if (p?.decision) trace.approval = DECISION_AUDIT[p.decision];
+  else if (!r.ok && r.error.code === "approvalExpired") trace.approval = "expired";
+  return r;
 }
 
-/** One audit record per write call. Codes, op kinds and ids only (audit.ts). */
-function audit(deps: BridgeDeps, s: AgentSession, tool: string, r: ToolResult, trace: WriteTrace) {
-  if (!deps.audit) return;
-  const code = r.ok ? "ok" : r.error.code;
-  const approval: AuditRecord["approval"] | undefined = trace.approval
-    ?? (tool === "approval.wait"
-      ? (r.ok ? "allowed" : code === "approvalDenied" ? "denied" : code === "approvalExpired" ? "expired" : undefined)
-      : undefined);
-  deps.audit({
+/** One audit record: a write call, or an approved one running (`r` null: it
+ *  threw). Codes, op kinds and ids only (audit.ts). */
+function audit(deps: BridgeDeps, s: AgentSession, r: ToolResult | null, trace: WriteTrace) {
+  deps.audit?.({
     at: new Date().toISOString(),
     client: s.client,
-    tool,
-    code,
+    tool: trace.tool,
+    code: !r ? "toolThrew" : r.ok ? "ok" : r.error.code,
     ...(trace.ops ? { ops: trace.ops } : {}),
     ...(trace.ids?.length ? { ids: trace.ids } : {}),
-    ...(approval ? { approval } : {}),
+    ...(trace.approval ? { approval: trace.approval } : {}),
   });
 }
 

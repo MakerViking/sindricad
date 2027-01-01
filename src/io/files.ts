@@ -582,7 +582,7 @@ export async function exportVisibleTo(
   path: string,
   fmt: ExportFormat,
   opts: { body?: string; separate?: boolean } = {},
-): Promise<{ ok: true; paths: string[]; warnings: FeatureError[] } | { ok: false; code: string; message: string }> {
+): Promise<{ ok: true; paths: string[]; warnings: FeatureError[] } | { ok: false; code: string; message: string; feature_id?: string }> {
   const { refusal } = visibleModel(store);
   // a named body may be hidden (as with right-click Export); only a live preview stops it
   if (refusal && (refusal === "toolOpen" || !opts.body)) {
@@ -597,7 +597,12 @@ export async function exportVisibleTo(
       appearance: exportLooks(store.bodyAppearances), // GLB only: how each body looks
     }, onStarted),
   );
-  if (!res.ok) return { ok: false, code: res.cancelled ? "cancelled" : "exportFailed", message: res.message ?? t("common.unknownError") };
+  if (!res.ok) {
+    return {
+      ok: false, code: res.cancelled ? "cancelled" : (res.code ?? "exportFailed"), message: res.message ?? t("common.unknownError"),
+      ...(res.feature_id !== undefined ? { feature_id: res.feature_id } : {}),
+    };
+  }
   return { ok: true, paths: res.paths?.length ? res.paths : res.path ? [res.path] : [], warnings: res.warnings ?? [] };
 }
 

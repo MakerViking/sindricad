@@ -35,6 +35,7 @@ import { applySketchOp, solveAgentSketch, type SketchOp, type SketchSolver } fro
 import { preflight, toSelector, type AgentRef, type IssuedRefs, type Resolved } from "./refs";
 import type { AgentSession, Sessions } from "./session";
 import type { Approvals, ApprovalKind } from "./policy";
+import { DECISION_AUDIT, type AuditRecord } from "./audit";
 import { fail, OpRefusal, refuse, refused, type ToolResult } from "./result";
 import * as params from "../params/engine";
 import { INT_FIELDS } from "../document/numFields";
@@ -49,7 +50,7 @@ export const BUILD_WAIT_MS = 45_000;
  *  fakes in tests. Neither ever opens a native dialog. */
 export interface AgentFiles {
   save(): Promise<string | null>;
-  export(path: string, fmt: ExportFormat, opts: { body?: string; separate?: boolean }): Promise<{ ok: true; paths: string[]; warnings: FeatureError[] } | { ok: false; code: string; message: string }>;
+  export(path: string, fmt: ExportFormat, opts: { body?: string; separate?: boolean }): Promise<{ ok: true; paths: string[]; warnings: FeatureError[] } | { ok: false; code: string; message: string; feature_id?: string }>;
 }
 
 export interface WriteDeps {
@@ -68,6 +69,9 @@ export interface WriteDeps {
   stopEpoch: () => number;
   /** The sketch solver (the editor's planegcs, headless); tests may pass another. */
   solve?: SketchSolver;
+  /** Log a write that ran (or threw: null) after the user allowed it, which
+   *  is long after the call that asked was answered and logged. */
+  auditRun?: (s: AgentSession, r: ToolResult | null, trace: WriteTrace) => void;
 }
 
 type Op = ParamOp | FeatureOp | SketchOp;
@@ -82,9 +86,10 @@ export interface ApplyArgs {
 
 /** What a write did, for the audit (bridge.ts writes the record). */
 export interface WriteTrace {
+  tool: string;
   ops?: string[];
   ids?: string[];
-  approval?: "required";
+  approval?: AuditRecord["approval"];
 }
 
 // --- shared ------------------------------------------------------------------
@@ -129,22 +134,33 @@ const diagKey = (d: ResolveDiag) => `${d.feature_id ?? ""}|${d.kind}|${d.code ??
 const notable = (d: ResolveDiag) => d.lossy || !!d.reason;
 
 /** An error in the agent's terms. The message is the sentence the user reads
- *  (featureErrorText fills its `{body}` slot with the body's shown name),
- *  enveloped: a body name is document content. */
-function agentError(e: FeatureError, store?: DocumentStore) {
-  const text = store ? featureErrorText(e, store.namedBodies(store.buildState.result?.bodies), store.document.features) : e.message;
+ *  (featureErrorText fills its `{body}` and `{sketch}` slots with the names
+ *  shown), enveloped when a name went in: names are document content. */
+export function agentError(e: FeatureError, store: DocumentStore) {
+  const text = featureErrorText(e, store.namedBodies(store.buildState.result?.bodies), store.document.features);
+  const { subject: _subject, ...nameless } = e;
+  const named = !!e.subject || text !== featureErrorText(nameless, undefined);
   return {
     feature_id: e.feature_id ?? null,
     code: e.code ?? null,
-    message: e.subject ? envelope(text, "message", 2000) : text,
+    message: named ? envelope(text, "message", 2000) : text,
     ...(e.body_id ? { body_id: e.body_id } : {}),
     ...(e.subject ? { subject: envelope(e.subject, "name") } : {}),
   };
 }
 
-function agentDiag(d: ResolveDiag, store?: DocumentStore) {
+/** A whole-op failure of the sidecar (a measure, an export): its code, and the
+ *  feature to blame when it names one. The sidecar's own sentence, not the
+ *  code's translation: badRequest translates to "update SindriCAD", where the
+ *  sidecar says which argument was wrong. */
+export function sidecarFailure(r: { code?: string; message?: string; feature_id?: string }, fallback: string, store: DocumentStore): ToolResult {
+  const e = agentError({ message: r.message ?? fallback, ...(r.feature_id ? { feature_id: r.feature_id } : {}) } as FeatureError, store);
+  return fail(r.code ?? fallback, e.message, r.feature_id ? { details: { feature_id: r.feature_id } } : {});
+}
+
+export function agentDiag(d: ResolveDiag, store: DocumentStore) {
   // the reason's {body} slot names a body the way the Browser does
-  const shown = d.body_id ? (store?.bodyName(d.body_id) ?? d.subject ?? d.body_id) : d.subject;
+  const shown = d.body_id ? (store.bodyName(d.body_id) ?? d.subject ?? d.body_id) : d.subject;
   const reason = d.reason?.includes("{body}") && shown ? d.reason.split("{body}").join(envelope(shown, "name")) : d.reason;
   return {
     feature_id: d.feature_id ?? null,
@@ -165,6 +181,26 @@ function agentDiag(d: ResolveDiag, store?: DocumentStore) {
  *  the same as breaking that feature. */
 export const unresolved = (d: ResolveDiag) => d.lossy && (d.resolved === 0 || d.kind === "combine");
 
+/** How a build came out: "failed" is no model at all, "partial" a model with
+ *  features in error. */
+function buildOutcome(s: RebuildState): "ok" | "partial" | "failed" {
+  if (s.result?.featureErrors?.length) return "partial";
+  return s.errorMessage ? "failed" : "ok";
+}
+
+/** Everything wrong with the model as built, in the agent's terms, whoever
+ *  caused it (build_status, doc_undo, doc_redo). */
+export function buildSummary(s: RebuildState, store: DocumentStore) {
+  return {
+    state: buildOutcome(s),
+    bodies: s.result?.bodies?.length ?? 0,
+    featureErrors: (s.result?.featureErrors ?? []).map((e) => agentError(e, store)),
+    // features that built but act on nothing (or on less than they name):
+    // not errors to the kernel, broken to anyone reading the model
+    brokenReferences: (s.result?.diagnostics ?? []).filter(unresolved).map((d) => agentDiag(d, store)),
+  };
+}
+
 /** The settled build in the agent's terms: what is new since `before`. */
 function buildReport(s: RebuildState | "timeout", before: RebuildState, store: DocumentStore) {
   const noBodies: string[] = [];
@@ -174,14 +210,14 @@ function buildReport(s: RebuildState | "timeout", before: RebuildState, store: D
   const errs = s.result?.featureErrors ?? [];
   const newErrs = errs.filter((e) => !preErr.has(errKey(e)));
   const newDiags = (s.result?.diagnostics ?? []).filter((d) => notable(d) && !preDiag.has(diagKey(d)));
-  const outright = s.errorMessage && !errs.length;
+  const state = buildOutcome(s);
   const had = new Set((before.result?.bodies ?? []).map((b) => b.id));
   return {
-    state: outright ? ("failed" as const) : errs.length ? ("partial" as const) : ("ok" as const),
+    state,
     newFeatureErrors: [
       ...newErrs.map((e) => agentError(e, store)),
       // the whole build failing (no partial result) is an error of its own
-      ...(outright && !before.errorMessage ? [{ feature_id: s.errorFeatureId, code: null, message: s.errorMessage }] : []),
+      ...(state === "failed" && !before.errorMessage ? [{ feature_id: s.errorFeatureId, code: null, message: s.errorMessage }] : []),
     ],
     newDiagnostics: newDiags.map((d) => agentDiag(d, store)),
     brokenReferences: newDiags.filter(unresolved).map((d) => agentDiag(d, store)),
@@ -204,8 +240,22 @@ async function settledBaseline(store: DocumentStore): Promise<RebuildState> {
 
 /** Park `run` for the user's approval, or run it now when nothing needs asking. */
 function maybeAsk(deps: WriteDeps, s: AgentSession, kind: ApprovalKind, lines: string[], grantable: boolean, run: () => Promise<ToolResult>, trace: WriteTrace): Promise<ToolResult> | ToolResult {
-  if (!lines.length || (grantable && s.grant)) return run();
-  const p = deps.approvals.park({ client: s.client, kind, lines, run });
+  if (!lines.length) return run();
+  if (grantable && s.grant) {
+    trace.approval = "allowedForSession";
+    return run();
+  }
+  const p = deps.approvals.park({
+    client: s.client, kind, lines,
+    run: async (decision) => {
+      let r: ToolResult | null = null;
+      try {
+        return (r = await run());
+      } finally {
+        deps.auditRun?.(s, r, { ...trace, approval: DECISION_AUDIT[decision] });
+      }
+    },
+  });
   trace.approval = "required";
   return fail("approvalRequired", "this needs the user's approval; they have been asked on screen", {
     fix: JSON.stringify({ tool: "approval_wait", arguments: { id: p.id } }),
@@ -406,12 +456,12 @@ export async function docApply(deps: WriteDeps, s: AgentSession, args: ApplyArgs
     throw e;
   }
   trace.ids = [...ctx.touched];
-  return maybeAsk(deps, s, "edit", ctx.asks, true, () => commitBatch(deps, s, args, resolved), trace);
+  return maybeAsk(deps, s, "edit", ctx.asks, true, () => commitBatch(deps, s, args, resolved, trace), trace);
 }
 
 /** Steps 5 and 6. Runs again from the top on the document as it is NOW (an
  *  approval may have waited minutes), so nothing checked earlier is trusted. */
-async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, resolved: Resolved[]): Promise<ToolResult> {
+async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, resolved: Resolved[], trace: WriteTrace): Promise<ToolResult> {
   const { store } = deps;
   const again = gate(deps, s.writes);
   if (again) return again;
@@ -443,6 +493,7 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
     return fail("userEdited", "the user edited the document while this batch was being worked out, so it was not applied; read it again", { details: { generation: r.generation } });
   }
   const c = ctx as OpContext | null;
+  if (c) trace.ids = [...c.touched]; // what landed, not what the dry run would have made
   // every parameter the batch added, the auto-named ones an expression field
   // makes (d1, d2...) included: they are in the user's parameter table now
   const renamedTo = new Set((ctx as OpContext | null)?.paramsRenamed.map(([, to]) => to) ?? []);
@@ -480,6 +531,15 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
         details: { newFeatureErrors: build.newFeatureErrors, brokenReferences: build.brokenReferences, newDiagnostics: build.newDiagnostics },
       });
     }
+    // not ok: nobody asked to keep a broken model. Whether the batch is still
+    // in it depends on what the user did, so the agent has to look.
+    return fail("revertBlocked", "after this batch, features failed to build or now act on nothing (listed), and it could NOT be taken back because the document's history changed while it was building (the user edited, or undid something). It may still be in the document, with those errors", {
+      fix: "call build_status and doc_read, then repair or delete what is broken, and tell the user",
+      details: {
+        generation: store.generation, created: c?.created ?? [],
+        newFeatureErrors: build.newFeatureErrors, brokenReferences: build.brokenReferences, newDiagnostics: build.newDiagnostics,
+      },
+    });
   }
   const notes = [...(c?.notes ?? []), ...(r.notes ?? [])];
   return {
@@ -533,7 +593,7 @@ export async function docUndoRedo(deps: WriteDeps, s: AgentSession, which: "undo
         [which === "undo" ? "undone" : "redone"]: history.map((m) => ({ label: m.label === null ? null : envelope(m.label, "label"), by: m.actor === "user" ? "user" : "agent" })),
         generation: deps.store.generation,
         revision: await revisionOf(deps.store.buildDocument()),
-        build: settled === "timeout" ? { state: "pending" } : { state: settled.errorMessage ? "failed" : "ok", bodies: settled.result?.bodies?.length ?? 0 },
+        build: settled === "timeout" ? { state: "pending" } : buildSummary(settled, deps.store),
       },
     };
   };
@@ -583,7 +643,10 @@ export async function docExport(deps: WriteDeps, s: AgentSession, args: { format
     const again = gate(deps, s.writes);
     if (again) return again;
     const r = await deps.files!.export(path, format, { ...(args.body ? { body: args.body } : {}), ...(args.separate ? { separate: true } : {}) });
-    if (!r.ok) return fail(r.code === "toolOpen" || r.code === "allHidden" || r.code === "nothing" ? "exportRefused" : r.code, r.message);
+    if (!r.ok) {
+      const refused = r.code === "toolOpen" || r.code === "allHidden" || r.code === "nothing";
+      return refused ? fail("exportRefused", r.message) : sidecarFailure(r, "exportFailed", deps.store);
+    }
     return {
       ok: true,
       result: {

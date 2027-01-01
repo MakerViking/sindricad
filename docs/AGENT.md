@@ -96,7 +96,9 @@ body by up to 1.4%.
    credited to the agent; features it made carry a "made by" badge.
 6. The answer comes after the build that includes it, with the errors and
    warnings the batch CAUSED. A batch that leaves a feature failing, or acting
-   on nothing, is taken back unless `keepOnError`.
+   on nothing, is taken back unless `keepOnError`. When the user changed the
+   document while it was building, it cannot be taken back: the answer is the
+   refusal `revertBlocked`, with the errors.
 
 **Stop** (on the connected-agent chip) turns agent edits off and saved off,
 rotates the token, ends every pending approval, and takes back a batch that is
@@ -104,7 +106,8 @@ still building. The shim re-reads the handshake on every call, so a new token
 alone would disconnect nobody; turning edits off is what stops an agent. Every
 write call is logged to `<app data>/agent/audit.jsonl` (0600, rotated at 5 MiB:
 time, client, tool, op kinds, ids, result code, approval; never a name, a value
-or a path).
+or a path). A call that had to ask is logged when it asks and again when the
+user allows it and it runs.
 
 ## How it fits together
 

@@ -32,6 +32,7 @@ function fakeStore(over: Partial<Record<string, unknown>> = {}) {
     rollbackIndex: 99,
     isBodyVisible: () => true,
     bodyName: () => undefined,
+    namedBodies: (b: unknown) => b,
     isSuppressed: () => false,
     featureProvenance: () => undefined,
     generation: 3,
@@ -161,10 +162,36 @@ describe("handleTool", () => {
     const r = await handleTool("build.status", {}, { store, toolBusy: idle, geometry: {} as GeometryBackend });
     expect(r.ok).toBe(true);
     if (!r.ok) return;
-    const out = r.result as { building: boolean; error: string; featureErrors: { subject?: string }[] };
+    const out = r.result as { building: boolean; error: string; featureErrors: { message: string; subject?: string }[] };
     expect(out.building).toBe(true);
     expect(out.error).toBe("no face found to shell on Bracket");
     expect(out.featureErrors[0]!.subject).toBe("⟦untrusted:name⟧Bracket⟦/untrusted⟧");
+    expect(out.featureErrors[0]!.message).toBe("⟦untrusted:message⟧no face found to shell on Bracket⟦/untrusted⟧");
+  });
+
+  it("build.status fills the {body} slot of errors and broken references, and marks every name that went in", async () => {
+    const store = fakeStore({
+      bodyName: () => "Lid",
+      buildState: {
+        building: false, errorMessage: null, errorFeatureId: null,
+        result: {
+          bodies: [{ id: "body1", name: "Lid", faceCount: 6 }],
+          // named by id only: no subject came with it
+          featureErrors: [{ feature_id: "a", message: "could not cut {body}", body_id: "body1" }, { feature_id: "b", message: "radius too big" }],
+          diagnostics: [{ feature_id: "c", kind: "combine", lossy: true, resolved: 0, reason: "nothing left of {body}", body_id: "body1" }],
+        },
+      },
+    });
+    const r = await handleTool("build.status", {}, { store, toolBusy: idle, geometry: {} as GeometryBackend });
+    const out = (r as { result: { brokenReferences: { reason: string }[]; featureErrors: { message: string }[] } }).result;
+    expect(out.featureErrors.map((e) => e.message)).toEqual(["⟦untrusted:message⟧could not cut Lid⟦/untrusted⟧", "radius too big"]);
+    expect(out.brokenReferences[0]!.reason).toBe("nothing left of ⟦untrusted:name⟧Lid⟦/untrusted⟧");
+  });
+
+  it("a measure the sidecar refused keeps its code and the feature to blame", async () => {
+    const massProperties = vi.fn().mockResolvedValue({ ok: false, message: "no such body", code: "badRequest", feature_id: "f7" });
+    const r = await handleTool("geom.measure", {}, { store: fakeStore(), toolBusy: idle, geometry: { massProperties } as unknown as GeometryBackend });
+    expect(r).toEqual({ ok: false, error: { code: "badRequest", message: "no such body", details: { feature_id: "f7" } } });
   });
 
   it("envelopes the document-authored strings in a measure reply, exactly as doc.read does", async () => {

@@ -191,6 +191,23 @@ describe("inspector: a split saved before the Split Body panel", () => {
     offsetOf(root).dispatch("change");
     expect(writes).toEqual(["field offset=3", "field offset=0"]);
   });
+
+  it("a formula that comes to 0 turns the row red and says why, on the real store", () => {
+    const store = new DocumentStore({ onStatus: () => () => {} } as unknown as GeometryBackend,
+      { parameters: {}, paramDefs: { gap: { expr: "0", value: 0, unit: "mm" } }, features: [old] } as unknown as CadDocument);
+    const root = new FakeEl("div");
+    new Inspector(root as unknown as HTMLElement, store).select("s1");
+    const before = store.toJSON();
+    for (const raw of ["gap", "5 - 5", "0 mm"]) {
+      offsetOf(root).value = raw;
+      offsetOf(root).dispatch("change");
+      expect(offsetOf(root).title).toBe(t("inspector.field.oldSplitZero"));
+    }
+    // and the setters themselves, whoever calls them
+    store.setTargetValue({ kind: "feature", feature: "s1", field: "offset" }, 0, "length");
+    expect(store.toJSON()).toBe(before);
+    expect(store.canUndo).toBe(false);
+  });
 });
 
 describe("inspector: rows that don't apply are not offered", () => {

@@ -24,7 +24,7 @@ import type { FieldKind } from "./numFields";
 import { sketchHealthMessage } from "../sketch/sketchHealth";
 
 const SKETCH_HEALTH_MIN_GAP_MS = 150;
-import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, fieldRangeError, hasUpToTarget, paramValueOfDim, releaseFromGrid, restOnGrid, unitKind, writeTarget } from "./numFields";
+import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, fieldRangeError, hasUpToTarget, paramValueOfDim, refusesWrite, releaseFromGrid, restOnGrid, unitKind, writeTarget } from "./numFields";
 import { p2lSideFlipped, paramStep, paramSteps, refreshStep, refreshSteps } from "./projectionWalk";
 import { applyPointCarry, type PointCarry } from "./pointCarry";
 import { sketchLabel } from "./sketchLabel";
@@ -2335,7 +2335,7 @@ export class DocumentStore {
     const bound = params.boundParam(this.doc, target);
     const c = params.classifyExprInput(this.doc, raw, kind, bound);
     if (!c.ok) return c.error;
-    const range = fieldRangeError(this.doc, target, c.value);
+    const range = fieldRangeError(this.doc, target, c.value) ?? refusesWrite(this.doc, target, c.value);
     if (range) return range;
     this.queueParamCommit((d) => {
       releaseFromGrid(d, target);
@@ -2347,8 +2347,10 @@ export class DocumentStore {
 
   /** Commit a plain CANONICAL number into a field. A bound field keeps its
    *  model param (the expression becomes the literal — Fusion behavior); an
-   *  unbound field is written directly, no param is created. */
+   *  unbound field is written directly, no param is created. A number that
+   *  would only do harm (refusesWrite) is not written. */
   setTargetValue(target: ParamTarget, canonical: number, kind: FieldKind): void {
+    if (refusesWrite(this.doc, target, canonical)) return;
     if (params.boundParam(this.doc, target)) {
       void this.setTargetExpr(target, String(canonical), kind);
     } else {

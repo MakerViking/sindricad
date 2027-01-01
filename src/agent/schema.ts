@@ -434,7 +434,7 @@ export const TOOLS: ToolDef[] = [
       "Edit the document: a batch of ops applied in order, checked as a whole first, landing as ONE undo step " +
       "labelled `label`. Answers after the rebuild that includes it: new ids, errors your edit CAUSED " +
       "(newFeatureErrors) and new warnings. If the batch breaks a feature that built before, it is undone again " +
-      "(code `reverted`) unless keepOnError. Ops that change what the user made (their features or parameters, " +
+      "(code `reverted`) unless keepOnError; `revertBlocked` means the user changed the document meanwhile and it may still be there. Ops that change what the user made (their features or parameters, " +
       "an insert mid-timeline, any delete of theirs) need the user's approval: the call answers " +
       "`approvalRequired` with an id; call approval_wait with it. Adding at the end, new parameters, and editing " +
       "what you made since this document was opened are free (a feature's `madeBy` is the saved badge, not proof " +
