@@ -23,17 +23,18 @@ vi.mock("@salusoft89/planegcs/dist/planegcs_dist/planegcs.wasm?url", () => ({
 vi.mock("../ui/toast", () => ({ toast: () => {} }));
 // the real solve, until a test kills it the way a WebView that refuses the
 // WASM does
-const solver = vi.hoisted(() => ({ dead: false }));
+const solver = vi.hoisted(() => ({ err: null as Error | null }));
 vi.mock("./sketchSolve", async (importOriginal) => {
   const real = await importOriginal<typeof import("./sketchSolve")>();
   return {
     ...real,
     compileAndSolve: (...a: Parameters<typeof real.compileAndSolve>) =>
-      solver.dead ? Promise.reject(new Error("solver gone")) : real.compileAndSolve(...a),
+      solver.err ? Promise.reject(solver.err) : real.compileAndSolve(...a),
   };
 });
 
 import { SketchMode } from "./sketchMode";
+import { SolverUnavailable } from "./solver";
 import { SketchHistory } from "./history";
 import type { ResolvedEntity } from "./snap";
 import type { ProjectionUpdate, SketchConstraint } from "../types";
@@ -123,15 +124,18 @@ describe("open sketch: a projection refresh walks to the new curves", () => {
     });
   }
 
-  it("still lands the curves when the solver dies during the walk", async () => {
+  for (const [what, err, dead] of [
+    ["the solver dies", new SolverUnavailable(new Error("gone")), true],
+    ["one solve crashes", new TypeError("x is undefined"), false],
+  ] as const) it(`still lands the curves when ${what} during the walk`, async () => {
     const { s, priv, at } = openSketch();
-    solver.dead = true;
+    solver.err = err;
     try {
       s.syncProjectedCurves([upd("bottom", 30, -20, -14, -20), upd("left", -14, -20, -14, 40)]);
-      await vi.waitFor(() => expect(priv.solverDead).toBe(true), { timeout: 5000, interval: 5 });
       await vi.waitFor(() => expect(priv.solveBusy).toBe(false), { timeout: 5000, interval: 5 });
+      expect(priv.solverDead).toBe(dead);
     } finally {
-      solver.dead = false;
+      solver.err = null;
     }
     expect(at("left").curve).toEqual({ kind: "line", x1: -14, y1: -20, x2: -14, y2: 40 });
     expect(at("bottom").curve).toEqual({ kind: "line", x1: 30, y1: -20, x2: -14, y2: -20 });

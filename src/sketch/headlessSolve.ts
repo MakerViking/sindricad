@@ -57,6 +57,7 @@ export async function solveSketchFeature(
     return { entities: r.entities.filter((e) => !isOriginGeometry(e.id)).map(toSketchEntity) };
   } catch (err) {
     if (err instanceof SolverUnavailable) throw err; // no solver at all — the caller decides
+    console.error("headless sketch solve failed:", err);
     return null; // solver crashed — keep old coordinates
   }
 }

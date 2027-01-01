@@ -250,6 +250,14 @@ export class SolverOutOfMemory extends Error {
   }
 }
 
+/** Whether `err` is the solver itself failing (out of heap, a wasm trap, a
+ *  module that would not start again), and not a bug in the code around it. A
+ *  caller trying an OPTIONAL extra solve may drop the former and keep the answer
+ *  it has; the latter must be let through, or nobody ever hears of it. */
+export function isSolverFailure(err: unknown): boolean {
+  return err instanceof SolverOutOfMemory || err instanceof SolverUnavailable || err instanceof WebAssembly.RuntimeError;
+}
+
 /** Most dense-Jacobian entries (constraint rows by free parameters) one planegcs
  *  system is handed.
  *

@@ -5,7 +5,7 @@
 
 import * as THREE from "three";
 import type { DimPlace, ProjectedCurve, ProjectedSource, SketchConstraint } from "../types";
-import { RECT_CENTRE, asRound, dimRefPoints, lineOperand, lineOperandAt, refPoint } from "./entityDims";
+import { POLYGON_CENTRE, RECT_CENTRE, asRound, dimRefPoints, lineOperand, lineOperandAt, refPoint } from "./entityDims";
 import { polygonPoints, rectCorners } from "./region";
 
 export type SnapKind =
@@ -109,11 +109,11 @@ export const JOIN_TOL = 1e-6;
  *     the snapped point, never an assumed 0: the two corner orders in this
  *     codebase agree on corner 0 and nowhere else.
  *   - a POINT's one point (idx 0), from `startRef`: the Point tool's click.
- *  - a SPLINE's ends (0 and 1; a closed spline only 0), and only onto the
- *    origin: `finishSpline` keeps no snap refs, so it names the origin for an
- *    end that lies on it, the one join the solver used to make by position
- *    alone (sketchSolve's origin point). Revisit if a user reports a spline
- *    micro-gap anywhere else.
+ *  - a SPLINE's ends (0 and 1; a closed spline only 0). Its interior fit
+ *    points have no index, so a snap under one of those is only a coordinate.
+ *  - a POLYGON's centre, from `centerRef`, and the corner its second click
+ *    placed (corner 0, whose direction the polygon's angle is), from `endRef`.
+ *  - a SLOT's two arc centres (0 and 1). Its third click is a width, no point.
  *  - a CIRCLE's centre (idx 0), from `startRef`: the Circle tool's first
  *    click places the centre. Its second click lands on the rim, which is no
  *    solver point, so `endRef` is never joined. Without this a circle drawn
@@ -153,6 +153,8 @@ export function snapCoincidences(
     : entity.type === "rectangle" ? [[startRef, corners], [endRef, corners], [centerRef, [RECT_CENTRE]]]
     : entity.type === "point" || entity.type === "circle" ? [[startRef, [0]]]
     : entity.type === "spline" ? (entity.closed ? [[startRef, [0]]] : [[startRef, [0]], [endRef, [1]]])
+    : entity.type === "polygon" ? [[centerRef, [POLYGON_CENTRE]], [endRef, [0]]]
+    : entity.type === "slot" ? [[startRef, [0]], [endRef, [1]]]
     : [];
   const out: SketchConstraint[] = [];
   for (const [ref, candidates] of placed) {
@@ -234,6 +236,9 @@ export function snapPointOns(
     : entity.type === "arc" ? [[startRef, [0]], [endRef, [1]], [centerRef, [2]]]
     : entity.type === "rectangle" ? [[startRef, corners], [endRef, corners], [centerRef, [RECT_CENTRE]]]
     : entity.type === "point" || entity.type === "circle" ? [[startRef, [0]]]
+    : entity.type === "spline" ? (entity.closed ? [[startRef, [0]]] : [[startRef, [0]], [endRef, [1]]])
+    : entity.type === "polygon" ? [[centerRef, [POLYGON_CENTRE]], [endRef, [0]]]
+    : entity.type === "slot" ? [[startRef, [0]], [endRef, [1]]]
     : [];
   const out: SketchConstraint[] = [];
   for (const [ref, candidates] of placed) {
@@ -432,8 +437,6 @@ export function candidatesFromEntities(
       // Only the ENDS get a ref: endpointPoint maps idx 0 to the first fit
       // point and anything else to the LAST, so an interior fit point has no
       // index of its own. Interior points still snap, silently.
-      // NOTE: nothing consumes spline refs yet. finishSpline commits by a path
-      // that never reaches snapCoincidences.
       for (const p of e.points) add(p.x, p.y, "endpoint", 100);
     } else if (e.type === "point") {
       add(e.x, e.y, "endpoint", 110); // a placed point is a strong snap target
