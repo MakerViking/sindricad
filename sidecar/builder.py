@@ -265,6 +265,7 @@ def _maybe_unify(shape):
         from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 
         up = ShapeUpgrade_UnifySameDomain(shape.wrapped, True, True, True)
+        _fence_plane_degenerates(up, shape.wrapped)
         up.Build()
         merged = _wrap_topods(up.Shape())
         if merged is not None and len(merged.faces()) > 0:
@@ -407,6 +408,7 @@ def _unify_keeping(shape, keep):
                 ex.Next()
         up = ShapeUpgrade_UnifySameDomain(copier.Shape(), True, True, True)
         up.KeepShapes(edges)
+        _fence_plane_degenerates(up, copier.Shape())
         up.Build()
         merged = _wrap_topods(up.Shape())
     except Exception:
@@ -437,6 +439,95 @@ def _list_shapes(lst):
     if n == 2:
         return (lst.First(), lst.Last())
     return tuple(lst)  # non-manifold: rare, and correctness beats the microseconds
+
+
+def _plane_degenerates(topods):
+    """(face, edge) for every DEGENERATED edge of `topods` in the outline of a
+    PLANAR face.
+
+    A degenerated edge is a point drawn as an edge, with no curve in space. It
+    belongs where a surface runs into a point (a cone's tip, a sphere's pole);
+    a plane has no such point, so on a plane it is an artefact. OCCT's chamfer
+    makes one in the corner patch where a chamfer along a straight edge runs
+    into an earlier chamfer of an arc (field reports 2b166733 and 552af121),
+    and BRepCheck calls the body valid. The face merge
+    (ShapeUpgrade_UnifySameDomain, OCCT 7.9.3) then SEGFAULTS in
+    IntUnifyFaces the moment it merges that face with a neighbour, and only
+    then: with that one face's edges kept, the rest of the body merges
+    (measured on both field bodies and on a plate with the edge planted by
+    hand, test_plane_degenerate_edge.py). Every boolean tidies with that
+    merge, so each Cut, Join or Combine on the body after that chamfer killed
+    the worker.
+
+    One pass over the edges (a flag read each); faces are looked up only when
+    an edge is flagged, so only on a body with a cone's tip, a sphere's pole
+    or a blend's corner patch."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Plane
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import (TopTools_IndexedDataMapOfShapeListOfShape,
+                              TopTools_IndexedMapOfShape)
+
+    edges = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(topods, TopAbs_EDGE, edges)
+    # (bound once: this loop is the whole cost, 36 ms on a body of 28,800 edges)
+    key, as_edge, degenerated = edges.FindKey, TopoDS.Edge_s, BRep_Tool.Degenerated_s
+    flagged = [i for i in range(1, edges.Extent() + 1) if degenerated(as_edge(key(i)))]
+    if not flagged:
+        return []
+    flagged = [key(i) for i in flagged]
+    e2f = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(topods, TopAbs_EDGE, TopAbs_FACE, e2f)
+    out = []
+    for e in flagged:
+        for f in _list_shapes(e2f.FindFromKey(e)):
+            if BRepAdaptor_Surface(TopoDS.Face_s(f), False).GetType() == GeomAbs_Plane:
+                out.append((f, e))
+    return out
+
+
+def _without_plane_degenerates(topods):
+    """`topods` with its `_plane_degenerates` edges taken out of their outlines,
+    or `topods` itself when it has none, or when taking them out does not leave
+    a valid shape with none (the face merges fence the face off instead,
+    `_fence_plane_degenerates`). The edge has no length, so the face, and the
+    body, are the same geometry without it; every other face is the same
+    object as before."""
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepTools import BRepTools_ReShape
+
+    bad = _plane_degenerates(topods)
+    if not bad:
+        return topods
+    rs = BRepTools_ReShape()
+    for _f, e in bad:
+        rs.Remove(e)
+    out = rs.Apply(topods)
+    if (out is None or out.IsNull() or _plane_degenerates(out)
+            or not BRepCheck_Analyzer(out).IsValid()):
+        return topods
+    return out
+
+
+def _fence_plane_degenerates(up, topods):
+    """Keep `up`, a ShapeUpgrade_UnifySameDomain over `topods`, from merging a
+    planar face that carries a degenerated edge (`_plane_degenerates`: that
+    merge segfaults). Its edges are kept, so the face stays as it is and every
+    other face merges as before. For a body that arrives with such a face (an
+    import, a body some other kernel operation made); a fillet or chamfer made
+    here has them taken out where it is built (`_blend_edges`). Call it before
+    EVERY face merge: the crash is a worker death, not an exception."""
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+
+    for f, _e in _plane_degenerates(topods):
+        ex = TopExp_Explorer(f, TopAbs_EDGE)
+        while ex.More():
+            up.KeepShape(ex.Current())
+            ex.Next()
 
 
 class _PastDeadline(Exception):
@@ -9961,13 +10052,29 @@ def progress_tick(keep_index=False):
 
     `keep_index=True` publishes HB_KEEP_INDEX instead: use it from a stretch that
     runs INSIDE a phase or a feature that has already announced itself, so the
-    liveness signal does not overwrite the name of what is running."""
+    liveness signal does not overwrite the name of what is running.
+
+    While a feature is building (`_FEATURE_BUILDING`) every tick keeps the
+    index, whatever the caller asked for: the helper that ticks cannot know
+    whether a feature called it."""
     cb = globals().get("on_feature_tick")
     if cb is not None:
         try:
-            cb(HB_KEEP_INDEX if keep_index else -1)
+            cb(HB_KEEP_INDEX if keep_index or _FEATURE_BUILDING[0] else -1)
         except Exception:
             pass  # a dropped progress frame must never fail the work
+
+
+# True while `rebuild` runs one feature: its handler, the checks on its result
+# and its face attribution. The index that feature announced is all that names
+# it when the worker dies (server._run_stall reads it after the death, and
+# _survive_crashes builds the document again without that one feature), so
+# nothing the feature calls may put -1 over it. The boolean helpers did, with a
+# plain `progress_tick()` per body: a Cut, Join or Intersect that crashed the
+# kernel was reported as "feature index -1", which names nothing, so the whole
+# rebuild was refused where a Combine (no such tick) lost only itself (field
+# reports 2b166733 and 552af121). It also showed "meshing" for a slow boolean.
+_FEATURE_BUILDING = [False]
 
 
 def _feature_crash_gate(f):
@@ -12096,6 +12203,16 @@ def _blend_edges(f, ctx, label, combined, one_edge, blend_size):
                 raise GeomError(f"{label} failed on {BODY_SLOT}: {combined_err}",
                                 body_id=body["id"],
                                 subject=body.get("name")) from combined_err
+        # The kernel's chamfer can leave a degenerated edge on a flat corner
+        # patch, and the next boolean's face merge dies on it
+        # (`_plane_degenerates`): taken out here, where it is made.
+        w = _wrapped_or_none(new_shape)
+        if w is not None:
+            clean = _without_plane_degenerates(w)
+            if clean is not w:
+                rewrapped = _wrap_topods(clean)
+                if rewrapped is not None:
+                    new_shape = rewrapped
         staged.append((body, new_shape))
     for body, shape in staged:
         body["shape"] = shape
@@ -15859,6 +15976,7 @@ def _merge_unified(raw, vol_tol, keep=frozenset()):
     try:
         up = ShapeUpgrade_UnifySameDomain(raw, True, True, True)
         up.AllowInternalEdges(False)
+        _fence_plane_degenerates(up, raw)
         up.Build()
         cleaned = up.Shape()
         if (cleaned is None or cleaned.IsNull() or not _merge_sound(cleaned)
@@ -16741,6 +16859,7 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
             pre_owners_by_id = {id(b): (b.get("_owners") or {}) for b in bodies}
             pre_owners_all = ChainMap(*reversed(list(pre_owners_by_id.values())))
             pre_bodies, pre_copy, pre_n = list(bodies), [dict(b) for b in bodies], counter["n"]
+        _FEATURE_BUILDING[0] = True  # until the `finally` of this try
         try:
             t = f["type"]
             _feature_crash_gate(f)
@@ -16843,6 +16962,10 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
         else:
             if prov:
                 _update_owners(f, val, bodies, pre_shape, pre_owners_by_id, pre_owners_all)
+        finally:
+            # also on a cancel or anything else that leaves the loop: the
+            # worker is reused, and a tick of the meshing after it must say -1
+            _FEATURE_BUILDING[0] = False
         if snapshots_out is not None:  # cache point: state after this feature
             snapshots_out.append((i, _snapshot()))
         if persist is not None:
@@ -19328,6 +19451,7 @@ def _tidy_boolean_local(raw, touched, old, merge_old=True, kept=None, report=Non
     up = ShapeUpgrade_UnifySameDomain(raw, False, True, concat)
     up.AllowInternalEdges(False)
     up.KeepShapes(keep)
+    _fence_plane_degenerates(up, raw)
     up.Build()
     shape = up.Shape()
     if report is not None and merge_old:
@@ -22129,6 +22253,7 @@ def _simplify_mesh(shape, tol_deg):
     up = ShapeUpgrade_UnifySameDomain(shape.wrapped, True, True, True)
     if tol_deg and tol_deg > 0:
         up.SetAngularTolerance(math.radians(tol_deg))
+    _fence_plane_degenerates(up, shape.wrapped)
     up.Build()
     out = _wrap_topods(up.Shape())
     if out is None or not BRepCheck_Analyzer(out.wrapped).IsValid():
