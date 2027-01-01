@@ -266,3 +266,42 @@ describe("moving the rollback marker", () => {
     expect(store.dirty).toBe(false);
   });
 });
+
+// The timeline and the browser can still delete the feature a tool has open.
+// The tool's OK or Finish then had nothing to write to, and the edit vanished
+// without a word behind an undo step that undid nothing (audit 2026-12-11).
+describe("replaceFeature on a feature that is gone", () => {
+  let rebuilds: CadDocument[];
+  let store: DocumentStore;
+  let warnings: string[];
+  beforeEach(() => {
+    vi.useFakeTimers();
+    rebuilds = [];
+    warnings = [];
+    store = new DocumentStore(stubBackend(rebuilds), doc());
+    store.onWarning = (m) => void warnings.push(m);
+  });
+  afterEach(() => void vi.useRealTimers());
+
+  it("says the edit was not saved and records no undo step", async () => {
+    store.removeFeature("f1"); // while its tool is open
+    await vi.runAllTimersAsync();
+    const sent = rebuilds.length;
+    store.replaceFeature("f1", { id: "f1", type: "fillet", edges: [], radius: 9 } as unknown as Feature);
+    expect(warnings).toEqual(["That edit was not saved: the feature it changed has been deleted."]);
+    expect(store.document.features.map((f) => f.id)).toEqual(["s1", "e1", "c1"]);
+    // the tool ended its preview counting on this commit's rebuild
+    await vi.runAllTimersAsync();
+    expect(rebuilds.length).toBe(sent + 1);
+    // the latest step is still the delete: one undo brings the feature back
+    store.undo();
+    expect(store.document.features.map((f) => f.id)).toEqual(["s1", "e1", "f1", "c1"]);
+    expect(store.canUndo).toBe(false);
+  });
+
+  it("says nothing when the feature is there", () => {
+    store.replaceFeature("f1", { id: "f1", type: "fillet", edges: [], radius: 9 } as unknown as Feature);
+    expect(warnings).toEqual([]);
+    expect((store.document.features[2] as unknown as { radius: number }).radius).toBe(9);
+  });
+});

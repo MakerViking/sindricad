@@ -2562,6 +2562,7 @@
       "one": "{count} edge selected — Fillet or Chamfer to apply · Esc to clear",
       "other": "{count} edges selected — Fillet or Chamfer to apply · Esc to clear"
     },
+    "editTargetGone": "That edit was not saved: the feature it changed has been deleted.",
     "engineStarting": "starting the geometry engine…",
     "enterSketchToCheck": "Enter a sketch to check it",
     "enterSketchToModify": "Enter a sketch to use modify tools",

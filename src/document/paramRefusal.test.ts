@@ -281,3 +281,32 @@ describe("an agent's transaction a bound sketch cannot satisfy", () => {
     expect(warnings).toHaveLength(1);
   });
 });
+
+// A parameter commit works on a draft of the document and awaits the sketch
+// solves before it lands. A plain edit is not held behind it, so one made in
+// that window was quietly taken back when the draft landed over it (latent:
+// the warm solver does not yield long enough today; audit 2026-12-11, P12).
+describe("a parameter commit that an edit overtakes", () => {
+  it("lands on the document as it is now, keeping that edit", async () => {
+    const d = conflictDoc();
+    const store = new DocumentStore(backend(), d);
+    let solves = 0;
+    store.headlessSolve = async (...a) => {
+      solves++;
+      await new Promise<void>((r) => setTimeout(r, 20)); // a solver that takes a while
+      return solveSketchFeature(...a);
+    };
+    // p1 only: the free line's length, always satisfiable
+    expect(store.setParamExpr("p1", "14", "mm")).toBeNull();
+    await new Promise<void>((r) => setTimeout(r, 5)); // the commit is in its solve
+    expect(solves).toBeGreaterThan(0);
+    store.addFeature({ id: "b9", type: "box", length: 1, width: 1, height: 1 } as unknown as Feature);
+    await settle();
+    await new Promise<void>((r) => setTimeout(r, 200));
+
+    expect(store.document.features.map((f) => f.id)).toEqual(["f", "b9"]); // the edit is still there
+    expect(store.document.paramDefs?.p1?.value).toBe(14); // and the parameter landed
+    const line = sketchOf(store, "f").constraints!.find((c) => "id" in c && c.id === "cL") as { value: number };
+    expect(line.value).toBe(14);
+  });
+});
