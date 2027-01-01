@@ -245,3 +245,55 @@ describe("Pattern on Path: follow path orientation", () => {
     });
   });
 });
+
+// The preview and the build are two maths libraries that differ in the last
+// bit, so a choice on an exact tie has to have a stated winner. The parity
+// fixture's tie-* cases hold both sides to it; these say what it is.
+describe("Pattern on Path: a tie goes one stated way", () => {
+  type Poly = Extract<ResolvedEntity, { type: "polygon" }>;
+  const deg = (r: number) => (((r * 180) / Math.PI) % 360 + 360) % 360;
+
+  for (const sides of [3, 5, 6, 8, 9]) {
+    for (const angle of [0, 15, 90]) {
+      it(`${sides} corners from ${angle} degrees: each copy turns one corner more than the last`, () => {
+        for (let corner = 0; corner < sides; corner++) {
+          const a = (angle * Math.PI) / 180 + (corner / sides) * 2 * Math.PI;
+          const ents: ResolvedEntity[] = [
+            { type: "polygon", id: "P", x: 50, y: 50, radius: 30, sides, angle },
+            { type: "polygon", id: "S", x: 50 + 35 * Math.cos(a), y: 50 + 35 * Math.sin(a), radius: 3, sides: 5, angle: 0 },
+          ];
+          const out = copies({ id: "p", type: "patternPath", sources: ["S"], path: ["P"], count: sides, orient: true }, ents) as Poly[];
+          expect(out).toHaveLength(sides - 1);
+          out.forEach((c, i) => {
+            const turn = deg((c.angle * Math.PI) / 180), want = (360 / sides) * (i + 1);
+            expect(turn, `corner ${corner}, copy ${i}`).toBeCloseTo(want, 6);
+            // turned about the corner, so still outside it, 35 mm from the centre
+            expect(Math.hypot(c.x - 50, c.y - 50)).toBeCloseTo(35, 6);
+          });
+        }
+      });
+    }
+  }
+
+  it("from the middle of a symmetric arc or spline, the copies run forward along the path", () => {
+    const spline = { type: "spline", id: "P", asDrawn: true, points: [[-20, 0], [-10, 10], [0, 12.5], [10, 10], [20, 0]].map(([x, y]) => ({ x, y })) } as ResolvedEntity;
+    for (const [path, y] of [[{ type: "arc", id: "P", x1: -25, y1: 0, x2: 25, y2: 0, mx: 0, my: 5 } as ResolvedEntity, 5], [spline, 12.5]] as const) {
+      const out = copies({ id: "p", type: "patternPath", sources: ["C"], path: ["P"], count: 3, mode: "spacing", spacing: 7.5 }, [path, circle("C", 0, y)]);
+      const xs = centres(out).map(([x]) => x!);
+      expect(xs).toHaveLength(2);
+      expect(xs[0]).toBeGreaterThan(7);
+      expect(xs[1]).toBeGreaterThan(xs[0]!);
+    }
+  });
+
+  it("a source as near two places on the path is measured from the first", () => {
+    // the centre of a square: the bottom side, drawn first, and its middle
+    const out = copies({ id: "p", type: "patternPath", sources: ["C"], path: ["R"], count: 4 },
+      [{ type: "rectangle", id: "R", x: 10, y: 20, width: 30, height: 30 }, circle("C", 10, 20)]);
+    const want = [[25, 35], [10, 50], [-5, 35]]; // a quarter of the loop each, from the bottom middle
+    centres(out).forEach(([x, y], i) => {
+      expect(x).toBeCloseTo(want[i]![0]!, 9);
+      expect(y).toBeCloseTo(want[i]![1]!, 9);
+    });
+  });
+});

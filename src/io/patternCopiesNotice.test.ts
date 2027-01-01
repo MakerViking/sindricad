@@ -20,6 +20,7 @@ const h = vi.hoisted(() => {
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: async (cmd: string, args: Record<string, unknown>) => {
     if (cmd === "container_is_container") return true;
+    if (cmd === "container_save") { h.files.set(args["path"] as string, args["documentJson"] as string); return null; }
     if (cmd === "container_open") return h.files.get(args["path"] as string);
     return undefined;
   },
@@ -30,7 +31,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 vi.mock("../ui/toast", () => ({ toast: (m: string) => { h.toasts.push(m); return () => {}; } }));
 
 import { DocumentStore } from "../document/store";
-import { openDocumentAtPath } from "./files";
+import { openDocumentAtPath, saveToCurrentPath } from "./files";
 import type { GeometryBackend } from "../geometry/client";
 
 const backend = {
@@ -80,6 +81,16 @@ describe("the pattern-copies notice", () => {
 
   it("says nothing for a document whose patterns copy only what always built", async () => {
     expect(await open(PLAIN)).toEqual([]);
+  });
+
+  it("says nothing about a file drawn and saved here, where nothing changed", async () => {
+    const mine = "/home/me/mine.sindri";
+    const store = new DocumentStore(backend, JSON.parse(h.files.get(AFFECTED)!));
+    store.markSaved(mine);
+    expect(await saveToCurrentPath(store)).toBeNull();
+    expect(await open(mine)).toEqual([]);
+    // an older file beside it is still named
+    expect(await open(AFFECTED)).toHaveLength(1);
   });
 
   it("says it once: opening the same file again is silent", async () => {

@@ -374,6 +374,44 @@ const doc = (entities) => ({
   expectAt((await model()).map((e) => e.c), [...L, ...ring], "7 round the corner of the L, 6 round the circle");
   await shot("5-chain-model");
 
+  // ===== exact ties ==========================================================
+  // Every copy at a corner, and a source in the very middle of its path: which
+  // way to turn or to run is a tie, and the browser and the sidecar, whose
+  // maths differ in the last bit, used to settle it differently.
+  console.log("\n=== the sketch and the model agree where a choice is a tie ===");
+  const centreOf = (e) => ("x" in e ? [e.x, e.y] : [(e.x1 + e.x2) / 2, (e.y1 + e.y2) / 2]);
+  const tie = async (label, entities, pat, source) => {
+    const d = doc(entities);
+    d.features[0].patterns = [{ id: "pp", type: "patternPath", ...pat }];
+    await open(d);
+    const built = (await model()).map((e) => e.c);
+    await enter();
+    const drawn = await page.evaluate(() => JSON.parse(JSON.stringify(window.__sindri.sketch.derivedEntities())));
+    expectAt(built, [...source, ...drawn.map(centreOf)], label);
+    return drawn;
+  };
+  const hexDrawn = await tie("a hexagon path, every copy at a corner, turned with it",
+    [{ type: "polygon", id: "h", x: 50, y: 50, radius: 30, sides: 6, angle: 90, construction: true },
+      { type: "rectangle", id: "r", x: 19.689, y: 67.5, width: 6, height: 2 }],
+    { sources: ["r"], path: ["h"], count: 6, orient: true },
+    [[19.689, 66.5], [22.689, 67.5], [19.689, 68.5], [16.689, 67.5]]);
+  const l0 = hexDrawn[0]; // the first copy's bottom side, one corner on
+  const turned = (Math.atan2(l0.y2 - l0.y1, l0.x2 - l0.x1) * 180) / Math.PI;
+  check(Math.abs(turned - 60) < 1e-6, "the first copy is turned by one corner", `${turned.toFixed(4)} degrees`);
+
+  // ===== leaving the sketch with the panel open ==============================
+  await page.evaluate(() => window.__sindri.sketch.editPattern("pp"));
+  await page.waitForTimeout(300);
+  check(await panelOpen(), "the panel is open again");
+  await page.evaluate(() => window.__sindri.sketch.cancel()); // Cancel Sketch, after its confirm
+  await page.waitForTimeout(300);
+  check(!(await panelOpen()), "Cancel Sketch takes the panel with it");
+
+  await tie("a source in the middle of a symmetric spline",
+    [{ type: "spline", id: "s", asDrawn: true, points: P([[-20, 0], [-10, 10], [0, 12.5], [10, 10], [20, 0]]), construction: true },
+      { type: "circle", id: "c", x: 0, y: 12.5, radius: 1.5 }],
+    { sources: ["c"], path: ["s"], count: 4, mode: "spacing", spacing: 7.5 }, [[0, 12.5]]);
+
   check(pageErrors.length === 0, "no page errors", pageErrors.join("; "));
   await browser.close();
   console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");

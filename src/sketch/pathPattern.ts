@@ -25,6 +25,16 @@ export const SPLINE_STEPS = 64;
 /** two curve ends this close are joined (region.ts EPS, the chain select's) */
 export const PATH_JOIN_EPS = 1e-4;
 
+// Where a choice sits on an exact tie, the preview and the build must fall the
+// same way, and V8's and libm's cos, atan2 and hypot differ in the last bit. So
+// no choice below is left to that bit: each tie has a band and a stated winner.
+// The bands are not round numbers, so that round coordinates do not land on
+// their edges. builder.py _PATH_STATION_TIE and _PATH_NEAR_TIE.
+/** two places along the path this close (mm) are one: a corner, the middle */
+const STATION_TIE = 2.3e-6;
+/** two distances from the path this close (mm) are equal: the first wins */
+const NEAR_TIE = 1.3e-9;
+
 type Pt = { x: number; y: number };
 type SplineSeg = { k: "spline"; pts: Pt[]; closed: boolean; tans: Tan[] | null; n: number; cum: number[]; len: number; rev: boolean };
 type Seg =
@@ -288,16 +298,36 @@ function segPoint(s: Seg, d: number): PathPoint {
 }
 
 /** The point at arc length `s` from the path's start (wrapped round a closed
- *  path), with the tangent angle there. At a joint the segment ending there
- *  answers. */
+ *  path), with the tangent angle there. At a joint (within STATION_TIE) the
+ *  segment ending there answers, and that holds at a closed path's seam too:
+ *  the last segment ends there. So copies on successive corners each turn by
+ *  the corner they passed. */
 export function pathPointAt(c: PathChain, s: number): PathPoint {
   let d = s;
   if (c.closed) d = ((d % c.len) + c.len) % c.len;
   d = Math.min(c.len, Math.max(0, d));
+  if (c.closed && d <= STATION_TIE) d = c.len;
   let i = 0;
-  while (i < c.segs.length - 1 && d > c.ends[i]!) i++;
+  while (i < c.segs.length - 1 && d > c.ends[i]! + STATION_TIE) i++;
   const start = i > 0 ? c.ends[i - 1]! : 0;
   return segPoint(c.segs[i]!, d - start);
+}
+
+/** How far Follow path turns a copy: from the path's direction at the source to
+ *  its direction at the copy, in (-180, 180] degrees. Half a turn is +180,
+ *  whichever side of atan2's cut the two directions fell. */
+export function pathTurn(from: number, to: number): number {
+  let d = to - from;
+  while (d > Math.PI + 1e-9) d -= TAU;
+  while (d <= -Math.PI + 1e-9) d += TAU;
+  return d;
+}
+
+/** The first of [distance, place] candidates that is as near as any (NEAR_TIE). */
+function firstNearest(cands: readonly [number, number][]): [number, number] {
+  let min = Infinity;
+  for (const [dist] of cands) if (dist < min) min = dist;
+  return cands.find(([dist]) => dist <= min + NEAR_TIE) ?? [Infinity, 0];
 }
 
 /** Nearest place on segment `s` to (x,y): [distance, arc length along it]. */
@@ -308,14 +338,16 @@ function segNearest(s: Seg, x: number, y: number): [number, number] {
     return [Math.hypot(s.ax + vx * f - x, s.ay + vy * f - y), f * s.len];
   }
   if (s.k === "arc") {
+    // at the centre every place is as near: the start of the arc
+    if (Math.hypot(x - s.cx, y - s.cy) <= NEAR_TIE) return [s.r, 0];
     const sg = s.sweep >= 0 ? 1 : -1;
     const u = ((((Math.atan2(y - s.cy, x - s.cx) - s.a0) * sg) % TAU) + TAU) % TAU;
     if (u <= Math.abs(s.sweep)) return [Math.abs(Math.hypot(x - s.cx, y - s.cy) - s.r), u * s.r];
     const e = segPoint(s, s.len), b = segPoint(s, 0);
     const de = Math.hypot(e.x - x, e.y - y), db = Math.hypot(b.x - x, b.y - y);
-    return de < db ? [de, s.len] : [db, 0];
+    return firstNearest([[db, 0], [de, s.len]]);
   }
-  let best = Infinity, at = 0;
+  const cands: [number, number][] = [];
   const steps = s.closed ? s.pts.length : s.pts.length - 1;
   let [px, py] = splineAt(s, 0, 0);
   for (let g = 1; g <= s.n; g++) {
@@ -323,21 +355,20 @@ function segNearest(s: Seg, x: number, y: number): [number, number] {
     const [qx, qy] = splineAt(s, i, (g - i * SPLINE_STEPS) / SPLINE_STEPS);
     const vx = qx - px, vy = qy - py, l2 = vx * vx + vy * vy;
     const f = l2 > 0 ? Math.min(1, Math.max(0, ((x - px) * vx + (y - py) * vy) / l2)) : 0;
-    const dist = Math.hypot(px + vx * f - x, py + vy * f - y);
-    if (dist < best) { best = dist; at = s.cum[g - 1]! + f * (s.cum[g]! - s.cum[g - 1]!); }
+    cands.push([Math.hypot(px + vx * f - x, py + vy * f - y), s.cum[g - 1]! + f * (s.cum[g]! - s.cum[g - 1]!)]);
     px = qx; py = qy;
   }
+  const [best, at] = firstNearest(cands);
   return [best, s.rev ? s.len - at : at];
 }
 
-/** Arc length, from the path's start, of the place on it nearest (x,y). */
+/** Arc length, from the path's start, of the place on it nearest (x,y); of two
+ *  places as near, the first along the path's segments. */
 export function pathNearest(c: PathChain, x: number, y: number): number {
-  let best = Infinity, at = 0;
-  c.segs.forEach((s, i) => {
+  return firstNearest(c.segs.map((s, i) => {
     const [dist, d] = segNearest(s, x, y);
-    if (dist < best) { best = dist; at = (i > 0 ? c.ends[i - 1]! : 0) + d; }
-  });
-  return at;
+    return [dist, (i > 0 ? c.ends[i - 1]! : 0) + d];
+  }))[1];
 }
 
 /** Where the copies go, as arc lengths, given the source's own place `s0`.
@@ -346,7 +377,7 @@ export function pathNearest(c: PathChain, x: number, y: number): number {
  *  fit: closed, the count is spread evenly round the whole loop from the
  *  source (no copy doubles it at the seam); open, from the source to the far
  *  end of the path, both ends included, so a source at one end spreads the
- *  count over the whole length.
+ *  count over the whole length. From the very middle they run forward.
  *  spacing: one copy every `spacing` from the source toward the far end (round
  *  a closed path), and none past the end or round onto the source again. */
 export function pathStations(c: PathChain, s0: number, count: number, mode: "fit" | "spacing", spacing: number): number[] {
@@ -363,7 +394,7 @@ export function pathStations(c: PathChain, s0: number, count: number, mode: "fit
     }
     return out;
   }
-  const dir = s0 <= c.len / 2 ? 1 : -1;
+  const dir = s0 <= c.len / 2 + STATION_TIE ? 1 : -1;
   const room = dir > 0 ? c.len - s0 : s0;
   if (mode === "fit") {
     if (count < 2) return out;

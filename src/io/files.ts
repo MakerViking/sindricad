@@ -131,6 +131,10 @@ async function writeContainer(store: DocumentStore, path: string): Promise<strin
       names: new Intl.ListFormat(localeTag(), { type: "conjunction" }).format(names),
     }), { kind: "warning" });
   }
+  // what is saved here was built here: no notice about it at the next open
+  await import("./patternCopiesNotice")
+    .then(({ patternCopiesSaved }) => patternCopiesSaved(store.document, path))
+    .catch(() => {}); // never a failed save: at worst the notice shows once more
   return null;
 }
 

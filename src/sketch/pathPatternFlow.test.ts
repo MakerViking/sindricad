@@ -18,6 +18,7 @@ installFakeDocument();
 // isEditableTarget asks instanceof of these; no element here is one
 const g = globalThis as unknown as Record<string, unknown>;
 for (const k of ["HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement", "HTMLElement"]) g[k] ??= class {};
+g["window"] ??= { addEventListener() {}, removeEventListener() {} }; // leaving a sketch unhooks its keys
 const { liveSketch } = await import("./liveSketch.testkit");
 const { PathPatternFlow } = await import("./pathPatternFlow");
 import type { ResolvedEntity } from "./snap";
@@ -228,6 +229,22 @@ describe("Pattern on Path, through the sketch", () => {
     s.setTool("line");
     expect(s.patterns).toHaveLength(1);
     (s as unknown as { undoEdit(): boolean }).undoEdit();
+    expect(s.patterns).toEqual([]);
+  });
+
+  it("leaving by Cancel Sketch takes the open panel with it, and keeps nothing", () => {
+    const { live, s } = setup();
+    live.click(0, 2);
+    s.setTool("patternPath");
+    live.click(50, 0);
+    expect(() => row("count")).not.toThrow(); // on screen
+    // the rest of what cleanup() puts away is drawn, and not under test
+    const inert: unknown = new Proxy(() => inert, { get: (_t, k) => (k === Symbol.toPrimitive ? () => "" : inert), set: () => true });
+    Object.assign(s, { viewport: inert, overlay: inert, glyphs: inert, dims: inert, constraintTools: inert, store: null, removeGrid: () => {} });
+    (s as unknown as { cancel(): void }).cancel();
+    expect((s as unknown as { active: boolean }).active).toBe(false);
+    expect(s.pathFlow.active).toBe(false);
+    expect(() => row("count")).toThrow(/no panel row/);
     expect(s.patterns).toEqual([]);
   });
 

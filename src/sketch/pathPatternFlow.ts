@@ -226,6 +226,12 @@ export class PathPatternFlow {
     return keep;
   }
 
+  /** The sketch is going away without its edits (Cancel Sketch, New, Open):
+   *  the panel goes with it, and nothing is kept. */
+  abandon() {
+    if (this.pat) this.close();
+  }
+
   private close() {
     this.pat = null;
     this.original = null;

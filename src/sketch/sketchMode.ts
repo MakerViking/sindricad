@@ -1018,6 +1018,7 @@ export class SketchMode {
     this.glyphs.hide();
     this.textPanel.hide();
     this.projectPanel.hide();
+    this.pathFlow?.abandon(); // finish() flushed it already; cancel() did not
     // The prompt is a transient like the rest of these, and was the one thing
     // cleanup() forgot: leaving the sketch used to leave "Rectangle: click two
     // corners · type W, Tab, H · Enter · Esc" on screen while the context tab

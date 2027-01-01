@@ -10,7 +10,9 @@
 // one notice names its sketches. Seen is remembered per file (and per set of
 // patterns, so a pattern added later is told about too), in localStorage:
 // display state, never written into the document, so opening one does not
-// mark it changed.
+// mark it changed. SAVING counts as seen: what is in the document then was
+// drawn or opened here, by a build that makes the copies, so nothing has
+// changed when it opens again.
 
 import type { CadDocument, Feature } from "../types";
 import { t } from "../i18n";
@@ -47,6 +49,29 @@ function readSeen(storage: Storage): string[] {
   }
 }
 
+/** The file and the affected patterns in it (a storage key, not UI text). */
+function seenKey(hit: ReturnType<typeof patternCopiesAffected>, path: string): string {
+  const ids = hit.flatMap((h) => h.patterns.map((p) => [h.sketch.id, p].join("/"))).sort();
+  return [path, ids.join(",")].join("\n");
+}
+
+function addSeen(storage: Storage, seen: string[], key: string): void {
+  try {
+    storage.setItem(SEEN_KEY, JSON.stringify([...seen, key].slice(-SEEN_MAX)));
+  } catch {
+    // storage full or blocked: the notice may be said again next open
+  }
+}
+
+/** After a document is saved to `path`: its patterns need no notice there. */
+export function patternCopiesSaved(doc: CadDocument, path: string, storage: Storage = localStorage): void {
+  const hit = patternCopiesAffected(doc);
+  if (!hit.length) return;
+  const key = seenKey(hit, path);
+  const seen = readSeen(storage);
+  if (!seen.includes(key)) addSeen(storage, seen, key);
+}
+
 /** After a document opens from `path`: the notice, the first time this file
  *  is opened with these patterns in it; nothing otherwise. True when shown. */
 export function notePatternCopies(
@@ -57,16 +82,10 @@ export function notePatternCopies(
 ): boolean {
   const hit = patternCopiesAffected(doc);
   if (!hit.length) return false;
-  // the file and the patterns it was told about (a storage key, not UI text)
-  const ids = hit.flatMap((h) => h.patterns.map((p) => [h.sketch.id, p].join("/"))).sort();
-  const key = [path, ids.join(",")].join("\n");
+  const key = seenKey(hit, path);
   const seen = readSeen(storage);
   if (seen.includes(key)) return false;
-  try {
-    storage.setItem(SEEN_KEY, JSON.stringify([...seen, key].slice(-SEEN_MAX)));
-  } catch {
-    // storage full or blocked: still say it (it may be said again next open)
-  }
+  addSeen(storage, seen, key);
   const names = hit.map((h) => featureLabel(doc.features, h.sketch.id)).join(", ");
   show(t("file.patternCopies.notice", { count: hit.length, names }));
   return true;

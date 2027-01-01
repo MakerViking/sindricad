@@ -8,7 +8,7 @@ import { dimPlaceOf } from "../types";
 import type { ResolvedEntity } from "./snap";
 import { resolveNum } from "./resolve";
 import { splineFlags, splineTangents } from "./spline";
-import { pathChain, pathNearest, pathPointAt, pathStations, sourceAnchor } from "./pathPattern";
+import { pathChain, pathNearest, pathPointAt, pathStations, pathTurn, sourceAnchor } from "./pathPattern";
 
 /** an entity translated by (dx,dy) as a fresh object — shared by pattern
  *  expansion (derived copies) and the select tool's whole-entity body drag */
@@ -178,7 +178,7 @@ export function expandPattern(
         for (const e of srcs) {
           const id = did();
           const moved = translated(e, p.x - p0.x, p.y - p0.y, id);
-          out.push(...(pat.orient ? rotated(moved, p.x, p.y, p.ang - p0.ang, id) : [moved]));
+          out.push(...(pat.orient ? rotated(moved, p.x, p.y, pathTurn(p0.ang, p.ang), id) : [moved]));
         }
       }
     }

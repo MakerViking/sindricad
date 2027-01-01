@@ -26947,7 +26947,7 @@ def _expand_pattern(pat, by_id, val):
                     eid = did()
                     moved = _translate_entity(e, p[0] - p0[0], p[1] - p0[1], eid, val)
                     if pat.get("orient"):
-                        out.extend(_rotate_entity(moved, p[0], p[1], p[2] - p0[2], eid, val))
+                        out.extend(_rotate_entity(moved, p[0], p[1], _path_turn(p0[2], p[2]), eid, val))
                     else:
                         out.append(moved)
     elif t == "boltCircle":
@@ -27007,6 +27007,10 @@ def _hexagon_lines(cx, cy, R, eid):
 
 _PATH_SPLINE_STEPS = 64   # pathPattern.ts SPLINE_STEPS
 _PATH_JOIN_EPS = 1e-4     # pathPattern.ts PATH_JOIN_EPS
+# Ties: this libm and the app's differ in the last bit, so no choice between two
+# equal places may hang on it (pathPattern.ts says more).
+_PATH_STATION_TIE = 2.3e-6  # pathPattern.ts STATION_TIE
+_PATH_NEAR_TIE = 1.3e-9     # pathPattern.ts NEAR_TIE
 _TAU = math.pi * 2
 
 
@@ -27309,16 +27313,35 @@ def _path_seg_point(s, d):
 
 
 def _path_point_at(c, s):
-    """pathPattern.ts pathPointAt: (x, y, tangent angle) at arc length `s`."""
+    """pathPattern.ts pathPointAt: (x, y, tangent angle) at arc length `s`. At a
+    joint, a closed path's seam included, the segment ending there answers."""
     d = s
     if c["closed"]:
         d = _js_mod(_js_mod(d, c["len"]) + c["len"], c["len"])
     d = min(c["len"], max(0, d))
+    if c["closed"] and d <= _PATH_STATION_TIE:
+        d = c["len"]
     i = 0
-    while i < len(c["segs"]) - 1 and d > c["ends"][i]:
+    while i < len(c["segs"]) - 1 and d > c["ends"][i] + _PATH_STATION_TIE:
         i += 1
     start = c["ends"][i - 1] if i > 0 else 0
     return _path_seg_point(c["segs"][i], d - start)
+
+
+def _path_turn(a, b):
+    """pathPattern.ts pathTurn: the turn from direction `a` to `b`, in (-pi, pi]."""
+    d = b - a
+    while d > math.pi + 1e-9:
+        d -= _TAU
+    while d <= -math.pi + 1e-9:
+        d += _TAU
+    return d
+
+
+def _path_first_nearest(cands):
+    """pathPattern.ts firstNearest: the first (distance, place) as near as any."""
+    least = min((dist for dist, _ in cands), default=math.inf)
+    return next((c for c in cands if c[0] <= least + _PATH_NEAR_TIE), (math.inf, 0.0))
 
 
 def _path_seg_nearest(s, x, y):
@@ -27329,14 +27352,16 @@ def _path_seg_nearest(s, x, y):
         f = min(1, max(0, ((x - s["ax"]) * vx + (y - s["ay"]) * vy) / l2)) if l2 > 0 else 0
         return (math.hypot(s["ax"] + vx * f - x, s["ay"] + vy * f - y), f * s["len"])
     if k == "arc":
+        if math.hypot(x - s["cx"], y - s["cy"]) <= _PATH_NEAR_TIE:
+            return (s["r"], 0)
         sg = 1 if s["sweep"] >= 0 else -1
         u = _js_mod(_js_mod((math.atan2(y - s["cy"], x - s["cx"]) - s["a0"]) * sg, _TAU) + _TAU, _TAU)
         if u <= abs(s["sweep"]):
             return (abs(math.hypot(x - s["cx"], y - s["cy"]) - s["r"]), u * s["r"])
         e, b = _path_seg_point(s, s["len"]), _path_seg_point(s, 0)
         de, db = math.hypot(e[0] - x, e[1] - y), math.hypot(b[0] - x, b[1] - y)
-        return (de, s["len"]) if de < db else (db, 0)
-    best, at = math.inf, 0.0
+        return _path_first_nearest([(db, 0), (de, s["len"])])
+    cands = []
     steps = len(s["pts"]) if s["closed"] else len(s["pts"]) - 1
     cum = s["cum"]
     px, py, _, _ = _path_spline_at(s, 0, 0.0)
@@ -27346,20 +27371,19 @@ def _path_seg_nearest(s, x, y):
         vx, vy = qx - px, qy - py
         l2 = vx * vx + vy * vy
         f = min(1, max(0, ((x - px) * vx + (y - py) * vy) / l2)) if l2 > 0 else 0
-        dist = math.hypot(px + vx * f - x, py + vy * f - y)
-        if dist < best:
-            best, at = dist, cum[g - 1] + f * (cum[g] - cum[g - 1])
+        cands.append((math.hypot(px + vx * f - x, py + vy * f - y), cum[g - 1] + f * (cum[g] - cum[g - 1])))
         px, py = qx, qy
+    best, at = _path_first_nearest(cands)
     return (best, s["len"] - at if s["rev"] else at)
 
 
 def _path_nearest(c, x, y):
-    best, at = math.inf, 0.0
+    """pathPattern.ts pathNearest: of two places as near, the first wins."""
+    cands = []
     for i, s in enumerate(c["segs"]):
         dist, d = _path_seg_nearest(s, x, y)
-        if dist < best:
-            best, at = dist, (c["ends"][i - 1] if i > 0 else 0) + d
-    return at
+        cands.append((dist, (c["ends"][i - 1] if i > 0 else 0) + d))
+    return _path_first_nearest(cands)[1]
 
 
 def _path_stations(c, s0, count, mode, spacing):
@@ -27376,7 +27400,7 @@ def _path_stations(c, s0, count, mode, spacing):
                     break
                 out.append(s0 + k * spacing)
         return out
-    direction = 1 if s0 <= c["len"] / 2 else -1
+    direction = 1 if s0 <= c["len"] / 2 + _PATH_STATION_TIE else -1
     room = c["len"] - s0 if direction > 0 else s0
     if mode == "fit":
         if count < 2:
