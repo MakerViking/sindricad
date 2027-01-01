@@ -1453,11 +1453,17 @@ export interface ResolveDiag {
   // of their own. A warning with a `reason`, on the amber chip only, never
   // toasted: nothing was lost (splitWarnings.ts). Kind and code are the same
   // string.
+  // "distanceLimited" / "revolveOverTurn" / "patternOverlap" = the feature built,
+  // but not what was typed: a Press/Pull or Offset Face moved `count` faces less
+  // than asked (the 90% cap), a revolve past a full turn built the rest of its
+  // angle only, a pattern's copies land on each other. Warnings with a `reason`,
+  // amber chip, toasted by code. Kind and code are the same string.
   kind:
     | "edge" | "face" | "combine" | "edgeOpFailed" | "sealedVoid" | "cleanUpFitted"
     | "splitSeparated" | "splitSeparatedKept" | "splitDamagedParts" | "splitMissed" | "splitBodiesGone" | "splitLegacyVolume"
     | "mergeDroppedSurfaces" | "mergeDamagedLeftOut" | "mergeSeparatePieces"
-    | "separateDroppedSurfaces" | "separateDroppedFaces" | "cutOnlyHidden" | "joinOnlyHidden" | "joinPiecesLeftOut" | "joinPiecesApart";
+    | "separateDroppedSurfaces" | "separateDroppedFaces" | "cutOnlyHidden" | "joinOnlyHidden" | "joinPiecesLeftOut" | "joinPiecesApart"
+    | "distanceLimited" | "revolveOverTurn" | "patternOverlap";
   resolved: number; // how many entities matched (0 for a skipped combine)
   confidence: number; // 0..1 — margin to the runner-up candidate (1 = lone clear winner)
   lossy: boolean; // a marginal / drift-path match was taken (or a feature was skipped)
@@ -1479,8 +1485,18 @@ export interface ResolveDiag {
    *  separateDroppedFaces: loose faces dropped;
    *  mergeDamagedLeftOut: damaged solids left out; mergeSeparatePieces: the
    *  pieces the merged body is now; joinPiecesLeftOut: pieces left out of a join;
-   *  joinPiecesApart: pieces of a join that stay apart in the body */
+   *  joinPiecesApart: pieces of a join that stay apart in the body;
+   *  distanceLimited: faces moved less than asked; patternOverlap: different
+   *  places the copies stand in */
   count?: number;
+  /** patternOverlap: the copies asked for. */
+  parts?: number;
+  /** revolveOverTurn: the degrees that were built. */
+  angle?: number;
+  /** distanceLimited, mm: how far the face that moved least went, and how far
+   *  it was asked to. */
+  distance?: number;
+  asked?: number;
   failed?: { mid: [number, number, number] }[]; // edgeOpFailed only: failed edges' midpoints
   // Ambiguous-reference repair (reason === "ambiguous nearest pick"): `at` is the
   // SELECTOR's own stored point — not the geometry that was found — which is what

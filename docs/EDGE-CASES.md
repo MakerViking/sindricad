@@ -131,6 +131,11 @@ Fixed, because the feature reported success having done nothing:
 - **`revolve` with `angle: 0`** → `Revolve: angle must not be 0 — nothing would be swept`
 - **`patternRect`/`patternCircular` with `count: 0`** → `Pattern: countX must be greater than 0 (got 0)`
 
+- **`revolve` about an axis square to the sketch, and a loft between areas in one
+  plane**: refused (`revolveFlat`, `loftFlat`). Both left a body of volume 0.
+- **A pattern whose copies land on each other** (angle 720, spacing 0): builds as
+  before, in amber (`patternOverlap`). An angle of -360 is a full turn, like 360.
+
 **OPEN, deliberately.** These are judgement calls, listed so the decision is
 conscious rather than accidental:
 
@@ -141,7 +146,9 @@ conscious rather than accidental:
   visible bodies".
 - **Self-intersecting sketch profile** (figure-eight) — extrudes without comment.
   Detecting this cheaply is not obvious, and OCCT produces *a* result.
-- **`revolve` with `angle: 720`** — accepts a self-overlapping sweep.
+- **`revolve` with an angle past a full turn**: still builds (whole turns are
+  left out, so 400 is 40 degrees and 720 a full ring), but says so in amber
+  (`revolveOverTurn`).
 - **`scale` with a negative factor** — mirrors through the origin. Probably
   intended; noted in case it is not.
 

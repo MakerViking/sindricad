@@ -64,7 +64,10 @@ const TOASTED: ReadonlySet<string> = new Set<FeatureType>(["split", "mergeSolids
  *  a new body with nothing merged, which looks the same on the chip as a join
  *  that touches nothing at all — on the chip alone the user sees an unexplained
  *  extra body (field report 14f32f87). */
-const TOASTED_CODES: ReadonlySet<string> = new Set(["cutOnlyHidden", "joinOnlyHidden", "joinPiecesLeftOut"]);
+const TOASTED_CODES: ReadonlySet<string> = new Set(["cutOnlyHidden", "joinOnlyHidden", "joinPiecesLeftOut",
+  // built, but not what was typed: on the chip alone a hole of the wrong size
+  // gets printed
+  "distanceLimited", "revolveOverTurn", "patternOverlap"]);
 
 export function toastsWarnings(type: string | undefined): boolean {
   return type !== undefined && TOASTED.has(type);
@@ -74,7 +77,7 @@ export interface SplitWarning {
   featureId: string;
   text: string;
   /** What the toast is ABOUT, to say it once: the feature, and per note its
-   *  code, body and count. Not the text: renaming a body after the split
+   *  code, body, count and what was asked for (a new distance typed is news). Not the text: renaming a body after the split
    *  changes the words, not the news, and keyed on the words the same warning
    *  toasted again on every rename. */
   key: string;
@@ -127,7 +130,7 @@ export function splitWarningsToShow(
     const list = toasts(featureId) ? all : all.filter((d) => d.code !== undefined && TOASTED_CODES.has(d.code));
     if (!list.length) continue;
     const said = splitNoteLines(list, text, name, TOAST_NAMES).join(" ");
-    const key = [featureId, ...list.map((d) => `${d.code ?? d.kind}:${d.body_id ?? ""}:${d.count ?? ""}`)].join("\u0000");
+    const key = [featureId, ...list.map((d) => `${d.code ?? d.kind}:${d.body_id ?? ""}:${d.count ?? ""}:${d.asked ?? d.angle ?? d.parts ?? ""}`)].join("\u0000");
     if (said) out.push({ featureId, text: said, key });
   }
   return out;

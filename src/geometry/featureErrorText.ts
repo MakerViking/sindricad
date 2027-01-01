@@ -19,6 +19,7 @@
 
 import { sketchLabel } from "../document/sketchLabel";
 import { hasKey, type Params, t } from "../i18n";
+import { fmtLength } from "../ui/units";
 
 /** The token the sidecar leaves where a body's name belongs. Mirrors
  *  `errors.BODY_SLOT` in the sidecar; the contract is in docs/PROTOCOL.md. */
@@ -65,6 +66,11 @@ export interface FeatureErrorLike {
    *  (`draftBroken`). Passed as `{angle}`, to at most six significant digits
    *  like the sidecar's own `:g` prose. Ours, never document text. */
   angle?: number;
+  /** Lengths in mm the coded sentence names (`distanceLimited`: how far a face
+   *  moved, and how far it was asked to). Passed as `{distance}` and `{asked}`
+   *  in the display unit. Ours, never document text. */
+  distance?: number;
+  asked?: number;
 }
 
 /** Just enough of a body to name it. */
@@ -163,6 +169,8 @@ export function featureErrorText(
   if (typeof e.count === "number") params.count = e.count;
   if (typeof e.parts === "number") params.parts = e.parts;
   if (typeof e.angle === "number" && Number.isFinite(e.angle)) params.angle = Number(e.angle.toPrecision(6));
+  if (typeof e.distance === "number") params.distance = fmtLength(e.distance);
+  if (typeof e.asked === "number") params.asked = fmtLength(e.asked);
   const coded = e.code && hasKey(codeText) ? t(codeText, params) : undefined;
   const msg = coded ?? e.message ?? "";
   if (!msg.includes(BODY_SLOT) && !msg.includes(SKETCH_SLOT) && !msg.includes(FEATURE_SLOT)) return msg;

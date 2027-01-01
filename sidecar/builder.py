@@ -13402,6 +13402,7 @@ def _handle_press_pull(f, ctx):
     # click, an unreachable up-to) used to leave the faces before it pushed in
     # the body, so a red step still changed the model (+4562 mm3 on a field doc).
     shape = act["shape"]
+    limited = []
     for sel in sels:
         found = resolve_faces(shape, sel, diag=ctx.diagnostics, feature_id=f.get("id"))
         if not found:
@@ -13476,8 +13477,35 @@ def _handle_press_pull(f, ctx):
         # up-to distances are exact by construction — the inward
         # clamp would silently stop short of the chosen target
         shape = _press_pull(shape, src, d, clamp=(not up_any), trim=trim,
-                            keep=frozenset(act.get("_faceSlots") or ()))
+                            keep=frozenset(act.get("_faceSlots") or ()), limited=limited)
     act["shape"] = shape
+    _note_distance_limited(f, ctx, dist, limited)
+
+
+def _note_distance_limited(f, ctx, asked, limited):
+    """Amber on a Press/Pull or Offset Face whose distance `_clamp_cylinder` or
+    `_clamp_planar` cut short. `limited` is the distance each such face really
+    moved. The cap itself stays (a saved document builds what it always built),
+    but it used to be silent: a 4 mm hole widened by 3 came out 7.6 mm across
+    under a green chip. One note per feature, naming the face that moved least."""
+    if not limited or ctx.diagnostics is None:
+        return
+    built = min(limited, key=abs)
+    what = (f"The face moved {built:.6g} mm instead of {asked:.6g} mm." if len(limited) == 1
+            else f"{len(limited)} of the faces moved less than the {asked:.6g} mm asked for, "
+                 f"the one that moved least by {built:.6g} mm.")
+    ctx.diagnostics.append({
+        "feature_id": f.get("id"),
+        "kind": errors_mod.DISTANCE_LIMITED,
+        "code": errors_mod.DISTANCE_LIMITED,
+        "resolved": 0, "confidence": 0.0, "lossy": False,  # a note on the RESULT
+        "count": len(limited),
+        "distance": float(built),
+        "asked": float(asked),
+        "reason": (f"{what} One step moves a round face by at most 90% of its radius, and pushes "
+                   "a flat face in by at most 90% of the body's thickness. Add another step "
+                   "for the rest, or change the sketch."),
+    })
 
 
 def _handle_delete_face(f, ctx):
@@ -13605,8 +13633,24 @@ def _handle_revolve(f, ctx):
     # timeline showed a healthy feature that had done nothing at all.
     if angle == 0:
         raise ValueError("Revolve: angle must not be 0 — nothing would be swept")
+    axis = AXES[f.get("axis", "Z")]
+    # An axis square to the sketch only spins the profile in its own plane. OCCT
+    # hands that back as a valid two-face "solid" of volume 0, so it used to be
+    # a body in the Browser under a green chip.
+    profile = sk.faces()
+    if profile and all(abs(fc.normal_at().dot(axis.direction)) > 1 - 1e-12 for fc in profile):
+        raise _no_body_made(
+            f, ctx,
+            "Revolve: this axis points straight out of the sketch, so turning the profile "
+            "around it only spins it flat and makes no solid. Pick an axis that lies in "
+            "the sketch's plane.", errors_mod.REVOLVE_FLAT)
+    # build123d takes the angle modulo a turn: 400 builds 40 degrees. A rounding
+    # hair over the full turn (an expression) would leave a sliver of volume 0.
+    turn = math.copysign(360.0, angle)
+    if 0 < abs(angle) - 360 < 1e-6:
+        angle = turn
     try:
-        solid = revolve(sk, axis=AXES[f.get("axis", "Z")], revolution_arc=angle)
+        solid = revolve(sk, axis=axis, revolution_arc=angle)
     except Exception as ex:
         # OCCT reports a profile that straddles the axis as a bare
         # `StdFail_NotDone` ("BRep_API: command not done"), which tells the user
@@ -13620,6 +13664,38 @@ def _handle_revolve(f, ctx):
     _boolean_into_bodies(ctx.bodies, solid, f.get("operation", "new"), ctx.new_body,
                          _captured_hidden(f), diag=ctx.diagnostics, feature_id=f.get("id"),
                          kind="revolve", touching_only=bool(f.get("joinTouchingOnly")))
+    if abs(angle) > 360 and ctx.diagnostics is not None:
+        built = math.fmod(angle, 360.0) or turn
+        ctx.diagnostics.append({
+            "feature_id": f.get("id"),
+            "kind": errors_mod.REVOLVE_OVER_TURN,
+            "code": errors_mod.REVOLVE_OVER_TURN,
+            "resolved": 0, "confidence": 0.0, "lossy": False,
+            "angle": float(built),
+            "reason": (f"A revolve goes around once at most, so I left out the full turns and "
+                       f"built {built:.6g}°. For a complete ring, use 360°."),
+        })
+
+
+def _no_body_made(f, ctx, message, code):
+    """The refusal of a revolve or loft that encloses nothing. Those used to
+    leave an empty body behind, and body ids are positional, so refusing one in
+    a saved document would hand its number to the next body and re-aim every
+    later pick. `spent_body` has the rebuild loop keep the number taken."""
+    ex = GeomError(message, code)
+    op = f.get("operation", "new")
+    ex.spent_body = op == "new" or (op == "join" and not ctx.bodies)
+    return ex
+
+
+def _all_in_one_plane(sections):
+    """True when every face of every section lies in one and the same plane."""
+    faces = [fc for s in sections for fc in s.faces()]
+    if not faces or not all(_is_planar(fc) for fc in faces):
+        return False
+    n, p = faces[0].normal_at(), faces[0].center()
+    return all(abs(fc.normal_at().dot(n)) > 1 - 1e-12 and abs((fc.center() - p).dot(n)) < 1e-7
+               for fc in faces[1:])
 
 
 def _captured_hidden(f):
@@ -13689,6 +13765,14 @@ def _handle_loft(f, ctx):
         raise ValueError("loft needs at least two profiles")
     sections = [_clean_section(s) for s in sections]
     _check_loft_holes(sections)
+    # OCCT "builds" both of these instead of failing: a green chip on a body
+    # with nothing in it.
+    if _all_in_one_plane(sections):
+        raise _no_body_made(
+            f, ctx,
+            "Loft: these areas all lie in the same plane, so there is no depth between them "
+            "and no solid to make. Put one of them on a sketch in another plane.",
+            errors_mod.LOFT_FLAT)
     try:
         solid = loft(sections)
     except Exception as ex:
@@ -13699,6 +13783,12 @@ def _handle_loft(f, ctx):
             "Loft failed to blend these profiles. They may be coincident, "
             f"identical, or too dissimilar to connect. [{type(ex).__name__}]"
         )
+    if abs(_as_compound(solid).volume) < 1e-9:
+        raise _no_body_made(
+            f, ctx,
+            "Loft: the shape between these areas has no volume. It may fold back over "
+            "itself: check which areas you picked, and in what order.",
+            errors_mod.LOFT_EMPTY)
     _boolean_into_bodies(ctx.bodies, solid, f.get("operation", "new"), ctx.new_body,
                          _captured_hidden(f), diag=ctx.diagnostics, feature_id=f.get("id"),
                          kind="loft", touching_only=bool(f.get("joinTouchingOnly")))
@@ -15316,6 +15406,7 @@ def _handle_offset_face(f, ctx):
         for fc in faces
     ]
     act["shape"] = _offset_faces(act["shape"], pairs, keep=frozenset(act.get("_faceSlots") or ()))
+    _note_distance_limited(f, ctx, d, [dd for _fc, dd in pairs if _was_limited(d, dd)])
 
 
 def _handle_thicken(f, ctx):
@@ -15930,18 +16021,40 @@ def _handle_pattern_rect(f, ctx):
     # A count of 0 used to return the original body with no error at all, so the
     # pattern silently did nothing and the timeline showed a healthy feature.
     _require_positive("Pattern", countX=cx, countY=cy)
-    act["shape"] = _pattern_rect(
-        act["shape"], cx, cy, ctx.val(f["spacingX"]), ctx.val(f["spacingY"])
-    )
+    dx, dy = ctx.val(f["spacingX"]), ctx.val(f["spacingY"])
+    act["shape"] = _pattern_rect(act["shape"], cx, cy, dx, dy)
+    nx, ny = max(1, int(round(cx))), max(1, int(round(cy)))
+    _note_pattern_overlap(f, ctx, (nx if abs(dx) > 1e-6 else 1) * (ny if abs(dy) > 1e-6 else 1),
+                          nx * ny)
+
+
+def _note_pattern_overlap(f, ctx, distinct, copies):
+    """Amber when copies of a pattern land exactly on each other (no spacing, or
+    an angle past a full turn that brings a later copy back onto an earlier
+    one): the model has fewer than Count says, and nothing used to tell."""
+    if distinct >= copies or ctx.diagnostics is None:
+        return
+    ctx.diagnostics.append({
+        "feature_id": f.get("id"),
+        "kind": errors_mod.PATTERN_OVERLAP,
+        "code": errors_mod.PATTERN_OVERLAP,
+        "resolved": 0, "confidence": 0.0, "lossy": False,
+        "count": distinct,
+        "parts": copies,
+        "reason": (f"Some copies land exactly on top of each other: the pattern has {copies} "
+                   f"copies, in only {distinct} different place{'' if distinct == 1 else 's'}. "
+                   "Change the angle or the spacing to spread them out."),
+    })
 
 
 def _handle_pattern_circular(f, ctx):
     act = ctx.require_active("Pattern")
     n = ctx.val(f["count"])
     _require_positive("Pattern", count=n)
-    act["shape"] = _pattern_circular(
-        act["shape"], n, ctx.val(f.get("angle", 360)), f.get("axis", "Z")
-    )
+    angle = ctx.val(f.get("angle", 360))
+    act["shape"] = _pattern_circular(act["shape"], n, angle, f.get("axis", "Z"))
+    turns = _circular_angles(n, angle)
+    _note_pattern_overlap(f, ctx, _distinct_angles(turns), len(turns))
 
 
 def _handle_simplify_mesh(f, ctx):
@@ -17260,6 +17373,8 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
                 _flag_invalidated(f, bodies, pre_shape, diagnostics)
 
         except ValueError as ex:  # name the feature so the timeline can flag it red
+            if getattr(ex, "spent_body", False):
+                counter["n"] += 1  # _no_body_made: later bodies keep their ids
             ex = _plain_null_shape(ex)
             # MCAD-style: a failed feature is a recorded NO-OP and the build
             # CONTINUES — the body state stays as it was and every feature after
@@ -18128,7 +18243,10 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
     blocked = set(red)
     for d in diagnostics or ():
         fid = d.get("feature_id") if isinstance(d, dict) else None
-        if fid is not None and d.get("reason") != _gs.REASON_MARGINAL:
+        # A limited distance says nothing about which face was picked, and these
+        # picks were hardened before the note existed.
+        if (fid is not None and d.get("reason") != _gs.REASON_MARGINAL
+                and d.get("code") != errors_mod.DISTANCE_LIMITED):
             blocked.add(fid)
     # A sweep that says its path lost edges (two picks on one edge, a path in
     # pieces) has its path picks bound to something other than what was meant:
@@ -23326,13 +23444,27 @@ def _pattern_rect(shape, nx, ny, dx, dy):
     return _fuse_pattern_cells([Pos(i * dx, j * dy, 0) * shape for i in range(nx) for j in range(ny)])
 
 
+def _circular_angles(count, total_angle):
+    """Where each copy of a circular pattern goes, in degrees from the original.
+    A full turn EITHER way doesn't double the seam: -360 used to be spaced as an
+    open arc, so its last copy landed on the original. Same rule as a sketch's
+    circular pattern (_expand_pattern)."""
+    count = max(1, int(round(count)))
+    full = abs(abs(total_angle) - 360) < 1e-6
+    step = total_angle / count if full else (total_angle / (count - 1) if count > 1 else 0)
+    return [k * step for k in range(count)]
+
+
+def _distinct_angles(angles):
+    """How many different directions `angles` (degrees) point in."""
+    at = sorted(a % 360.0 for a in angles)
+    return max(1, sum(1 for a, b in zip(at, at[1:] + [at[0] + 360.0]) if b - a > 1e-6))
+
+
 def _pattern_circular(shape, count, total_angle, axis):
     """Replicate a body `count` times about a global axis spanning `total_angle`
-    degrees and union the copies. A full 360° spread doesn't double the seam."""
-    count = max(1, int(round(count)))
-    full = abs(total_angle - 360) < 1e-6
-    step = total_angle / count if full else (total_angle / (count - 1) if count > 1 else 0)
-    return _fuse_pattern_cells([_rot_for(axis, k * step) * shape for k in range(count)])
+    degrees and union the copies (`_circular_angles`)."""
+    return _fuse_pattern_cells([_rot_for(axis, a) * shape for a in _circular_angles(count, total_angle)])
 
 
 def _draft(shape, faces, angle_deg, axis):
@@ -23897,7 +24029,7 @@ def _neighbour_dihedrals(f, emap):
     return out
 
 
-def _press_pull(part, face, d, clamp=True, trim=None, keep=frozenset()):
+def _press_pull(part, face, d, clamp=True, trim=None, keep=frozenset(), limited=None):
     """Push/pull a single solid face by signed distance `d` (mm): +d grows the body
     (boss), -d cuts inward (pocket). `clamp=False` skips the inward-push safety
     cap: the up-to-surface path computes an EXACT distance to a user-chosen
@@ -23909,6 +24041,9 @@ def _press_pull(part, face, d, clamp=True, trim=None, keep=frozenset()):
     target, not just the ones under its centre. Which way each point travels is
     the plane's business, not `d`'s — a target that crosses the face pulls part of
     it out and pushes the rest in, so the up-to path adds AND subtracts.
+
+    `limited`: a list that gets the distance really used when a cap shortened
+    `d`, for the caller to say so (`_note_distance_limited`).
 
     PLANAR faces extrude the face region into a prism and boolean it (union for +d,
     subtract for -d). This is far more robust than a local surface offset
@@ -23956,6 +24091,8 @@ def _press_pull(part, face, d, clamp=True, trim=None, keep=frozenset()):
         except Exception:
             pass
         dd = _clamp_planar(part, face, d) if clamp else d  # cap an inward push so it can't go through
+        if limited is not None and _was_limited(d, dd):
+            limited.append(dd)
         if trim is None and abs(dd) < _PP_NO_MOVE:
             return part
         # `part` is the rebuild's private copy of the body (`_COPY_FIRST`): the
@@ -23995,7 +24132,10 @@ def _press_pull(part, face, d, clamp=True, trim=None, keep=frozenset()):
             _refuse_a_freed_facet_result(part, out, [add, cut], plain=False)
         return out
     if gt == GeomType.CYLINDER:
-        return _offset_face(part, face, _clamp_cylinder(face, d))
+        dd = _clamp_cylinder(face, d)
+        if limited is not None and _was_limited(d, dd):
+            limited.append(dd)
+        return _offset_face(part, face, dd)
     raise ValueError("Press/Pull supports flat and cylindrical faces only")
 
 
@@ -24277,9 +24417,16 @@ def _distance_to_target(src_face, target_pt, target_n, offset=0.0, label="Press/
     return d + shift, target_pt + n * shift
 
 
+def _was_limited(asked, built):
+    """True when a cap below shortened the distance, past rounding."""
+    return abs(asked - built) > 1e-6
+
+
 def _clamp_cylinder(face, d):
     """Cap |d| to 90% of the cylinder radius so an inward offset can't collapse the
-    radius to ~0 (which segfaults OCCT).
+    radius to ~0 (which segfaults OCCT). It caps an OUTWARD move too, which
+    nothing needs, but saved documents are built with it, so it stays. Every
+    caller says so on the feature (`_note_distance_limited`).
 
     `face.radius` is None on a face whose surface is a
     `Geom_RectangularTrimmedSurface` — which is exactly what `ShapeFix_Face`
