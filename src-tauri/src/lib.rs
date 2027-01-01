@@ -21,7 +21,7 @@ mod tinkeratlas;
 #[cfg(target_os = "linux")]
 mod webkit;
 
-use sidecar::Sidecar;
+use sidecar::{Sidecar, SidecarDeath, SidecarHealth};
 use tauri::{Manager, RunEvent};
 
 /// Hand the per-launch sidecar WebSocket auth token to the webview so the
@@ -31,6 +31,14 @@ use tauri::{Manager, RunEvent};
 #[tauri::command]
 fn sidecar_token(state: tauri::State<'_, Sidecar>) -> String {
     state.token.clone()
+}
+
+/// How the geometry engine died, or `null` while nothing is known to be wrong.
+/// The frontend asks once its `sidecar:died` listener exists, because a death
+/// before that (a sidecar that could not be launched at all) emitted to nobody.
+#[tauri::command]
+fn sidecar_status(health: tauri::State<'_, SidecarHealth>) -> Option<SidecarDeath> {
+    health.death()
 }
 
 /// Restart the app after an update, tearing down the geometry engine and
@@ -316,6 +324,7 @@ pub fn run() {
         geom::geom_rebuild,
         geom::geom_export,
         sidecar_token,
+        sidecar_status,
         close_guard::close_guard_ack,
         restart_for_update,
         updates_supported,
@@ -368,6 +377,7 @@ pub fn run() {
     #[cfg(not(feature = "rust-geom"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
         sidecar_token,
+        sidecar_status,
         close_guard::close_guard_ack,
         restart_for_update,
         updates_supported,
@@ -419,6 +429,7 @@ pub fn run() {
     ]);
 
     let app = builder
+        .manage(SidecarHealth::default())
         .manage(printer::Monitors::default())
         .manage(printer::Cameras::default())
         .manage(spacemouse::Inventory::default())
@@ -427,7 +438,7 @@ pub fn run() {
                 Ok(s) => {
                     app.manage(s);
                 }
-                Err(e) => eprintln!("failed to spawn sidecar: {e}"),
+                Err(death) => sidecar::report_death(app.handle(), death),
             }
             // after the sidecar, so the renderer line also reaches sidecar.log
             #[cfg(target_os = "linux")]

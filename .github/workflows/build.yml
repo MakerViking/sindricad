@@ -1516,6 +1516,14 @@ jobs:
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/funding_pill_e2e.cjs
 
+      # A sidecar that could not be launched fails before the page can hear about
+      # it. The app must ask the shell and say so, not stay at "connecting". The
+      # fake IPC floor plays the shell; this one needs no sidecar.
+      - name: Engine start failure end-to-end
+        env:
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/engine_start_failure_e2e.cjs
+
       # Canvas (a reference image on a plane): calibrated by two clicks and a typed
       # length, the picture's size is measured in world mm AND in a screenshot, a
       # locked canvas does not move, and Save/Open brings it back at the same

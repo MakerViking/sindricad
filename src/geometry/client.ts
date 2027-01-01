@@ -5,6 +5,7 @@
 import type { CadDocument, EdgeFingerprint, ExportFormat, F32Wire, Feature, FeatureError, GeomErrorCode, ImportCheck, ImportCompareRow, ImportFormat, ImportReply, InsertReply, MassPropertiesResult, PlaneSpec, ProjectedCurve, ProjectedSource, RebuildReply, RebuildResult, Selector, U32Wire } from "../types";
 import { RebuildAssembly, manifestFromBodies } from "./assembly";
 import { t } from "../i18n";
+import { ENGINE_DOWN } from "./sidecarDeath";
 import type { ExportLook } from "../appearance/presets";
 import type {
   WireBody, WireBodyFull, WireEdgeList, WireManifestEntry, WireRebuildResult,
@@ -599,11 +600,23 @@ export class Geometry implements GeometryBackend {
     // fetched from the Rust shell before the first socket open.
   }
 
+  /** Why the shell could not hand over the auth token, or null. Without it the
+   *  sidecar refuses every handshake, so this is a dead engine, not a blip. */
+  tokenError: string | null = null;
+
   async init(): Promise<void> {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      this.token = await invoke<string>("sidecar_token");
-    } catch {
+    this.tokenError = null;
+    if ("__TAURI_INTERNALS__" in window) {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        this.token = await invoke<string>("sidecar_token");
+      } catch (e) {
+        this.tokenError = e instanceof Error ? e.message : String(e);
+        console.error("[geometry] sidecar_token failed:", this.tokenError);
+        this.haltReconnect(ENGINE_DOWN);
+        return;
+      }
+    } else {
       // Plain browser, no Tauri. DEV builds accept a token on the URL so the app
       // can be driven against a hand-started sidecar (demo capture, e2e); a
       // production bundle keeps the old "" and simply has no sidecar.
@@ -611,7 +624,8 @@ export class Geometry implements GeometryBackend {
         ? (new URLSearchParams(location.search).get("token") ?? "")
         : "";
     }
-    this.connect();
+    // The shell may have reported the engine dead while the token was on its way.
+    if (this.halted === null) this.connect();
   }
 
   private wsUrl(): string {
@@ -791,7 +805,10 @@ export class Geometry implements GeometryBackend {
     if (this.reconnectTimer != null) return;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
-      this.connect();
+      // "Try again" after a failed token starts from the token: dialling without
+      // one can only be refused.
+      if (this.tokenError !== null) void this.init();
+      else this.connect();
     }, this.reconnectDelay);
     // back off for next time; a successful onopen resets this to the floor
     this.reconnectDelay = Math.min(this.reconnectDelay * 2, 10_000);

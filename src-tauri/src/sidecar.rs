@@ -112,7 +112,7 @@ fn pick_runtime(resource_dir: Option<PathBuf>, manifest_dir: &Path) -> std::io::
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::NotFound,
-        "no Python sidecar runtime found (neither the bundled resource nor a dev .venv)",
+        "no Python sidecar runtime found: neither the bundled resource nor a dev .venv",
     ))
 }
 
@@ -145,14 +145,14 @@ fn resolve_runtime(app: &AppHandle) -> std::io::Result<Runtime> {
 /// `EXIT_PORT_IN_USE` in sidecar/server.py). Anything else is an ordinary crash.
 const EXIT_PORT_IN_USE: i32 = 3;
 
-/// Payload of the `sidecar:died` event.
+/// Payload of the `sidecar:died` event, and the answer of `sidecar_status`.
 ///
 /// This used to be a bare cause string, which forced the frontend toast to open
 /// with "The geometry engine crashed" no matter what had happened — including the
 /// case where nothing crashed and the port was simply taken. `kind` lets the
 /// frontend pick the sentence; `cause` still carries the detail a screenshot of
 /// the toast has to be triageable from.
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct SidecarDeath {
     /// "port_in_use", "startup_failure" or "crash"
     pub kind: &'static str,
@@ -161,6 +161,91 @@ pub struct SidecarDeath {
     /// (`cause` itself stays the raw, untranslated diagnostic a triager needs
     /// verbatim). `Some("cpuTooOld")` or `Some("dllInit")`, see `startup_hint`.
     pub hint: Option<&'static str>,
+}
+
+/// How the sidecar died, kept for as long as the app runs.
+///
+/// An event reaches only the listeners that exist when it is emitted, and the
+/// engine can be gone before the page has registered one: a spawn that fails
+/// does so inside `setup`. So the death is recorded here first and emitted
+/// second, and the frontend asks (`sidecar_status`) once it is listening.
+/// Managed on the builder, before `setup`, so the question always has an answer.
+#[derive(Default)]
+pub struct SidecarHealth(Mutex<Option<SidecarDeath>>);
+
+impl SidecarHealth {
+    fn record(&self, death: SidecarDeath) {
+        if let Ok(mut g) = self.0.lock() {
+            *g = Some(death);
+        }
+    }
+
+    pub fn death(&self) -> Option<SidecarDeath> {
+        self.0.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+/// Record a death and tell the frontend. In that order: a page that starts
+/// listening between the two still finds it when it asks.
+pub fn report_death(app: &AppHandle, death: SidecarDeath) {
+    if let Some(health) = app.try_state::<SidecarHealth>() {
+        health.record(death.clone());
+    }
+    let _ = app.emit("sidecar:died", death);
+}
+
+type Log = Arc<Mutex<std::fs::File>>;
+
+/// Start this launch's `<dir>/sidecar.log`, replacing the previous launch's.
+///
+/// Windows release builds are windows_subsystem="windows": everything printed
+/// goes nowhere, which made the first field failure undiagnosable, so it is all
+/// mirrored here too. Opened before anything that can fail: a bug report attaches
+/// this file, and a launch that never got as far as creating it sent the previous
+/// launch's healthy log instead.
+fn open_log(dir: &Path, header: &str) -> Option<Log> {
+    std::fs::create_dir_all(dir).ok()?;
+    let mut f = std::fs::File::create(dir.join("sidecar.log")).ok()?;
+    // self-identifying header: field logs get pasted without context
+    let _ = writeln!(f, "{header}");
+    Some(Arc::new(Mutex::new(f)))
+}
+
+/// A sidecar that could not be launched at all: written to the log, and phrased
+/// as the same "startup_failure" an engine that dies during import reports.
+fn start_failure(err: &std::io::Error, log: Option<&Log>) -> SidecarDeath {
+    let cause = err.to_string();
+    let line = format!("[sidecar] DID NOT START: {cause}");
+    eprintln!("{line}");
+    if let Some(l) = log {
+        if let Ok(mut f) = l.lock() {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+    // Windows only, like the DLL hints in `classify_exit`: nothing on the other
+    // platforms removes or blocks the bundled interpreter behind the user's back.
+    #[cfg(windows)]
+    let hint = spawn_hint(err.kind());
+    #[cfg(not(windows))]
+    let hint = None;
+    SidecarDeath { kind: "startup_failure", cause, hint }
+}
+
+/// The interpreter being missing or refused is the "antivirus took or blocked a
+/// file, or the install is damaged" case, which the "dllInit" sentence already
+/// describes. Anything else (out of memory, say) gets no such advice.
+#[cfg(any(test, windows))]
+fn spawn_hint(kind: std::io::ErrorKind) -> Option<&'static str> {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    matches!(kind, NotFound | PermissionDenied).then_some("dllInit")
+}
+
+/// Name the program in a failed launch. The OS text alone ("Access is denied.")
+/// does not say what was denied. The file name only: the full path is in the log,
+/// and this ends up in a screenshot of the toast.
+fn launch_error(python: &Path, e: std::io::Error) -> std::io::Error {
+    let name = python.file_name().unwrap_or(python.as_os_str()).to_string_lossy();
+    std::io::Error::new(e.kind(), format!("could not run {name}: {e}"))
 }
 
 /// Turn an exit status into something the frontend can phrase.
@@ -358,7 +443,7 @@ fn spawn_supervisor(
                     let _ = writeln!(f, "{line}");
                 }
             }
-            let _ = app.emit("sidecar:died", death);
+            report_death(&app, death);
             break;
         }
     });
@@ -438,7 +523,20 @@ fn configure_env(cmd: &mut Command, rt: &Runtime, token: &str, blobs: Option<&st
 }
 
 impl Sidecar {
-    pub fn spawn(app: &AppHandle) -> std::io::Result<Self> {
+    /// Launch the sidecar. The error is ready for `report_death`, and is already
+    /// in `sidecar.log`.
+    pub fn spawn(app: &AppHandle) -> Result<Self, SidecarDeath> {
+        let header = format!(
+            "SindriCAD {} ({} {})",
+            app.package_info().version,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        let log = app.path().app_data_dir().ok().and_then(|d| open_log(&d, &header));
+        Self::start(app, log.clone()).map_err(|e| start_failure(&e, log.as_ref()))
+    }
+
+    fn start(app: &AppHandle, log: Option<Log>) -> std::io::Result<Self> {
         let token = random_token();
         let rt = resolve_runtime(app)?;
 
@@ -458,29 +556,8 @@ impl Sidecar {
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
-        // Windows release builds are windows_subsystem="windows": the println!
-        // mirroring below goes nowhere, which made the first field failure
-        // undiagnosable. Mirror everything to <app_data>/sidecar.log too
-        // (truncated each launch).
-        let log = app
-            .path()
-            .app_data_dir()
-            .ok()
-            .and_then(|d| {
-                std::fs::create_dir_all(&d).ok()?;
-                std::fs::File::create(d.join("sidecar.log")).ok()
-            })
-            .map(|f| Arc::new(Mutex::new(f)));
         if let Some(l) = &log {
             if let Ok(mut f) = l.lock() {
-                // self-identifying header: field logs get pasted without context
-                let _ = writeln!(
-                    f,
-                    "SindriCAD {} ({} {})",
-                    app.package_info().version,
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                );
                 // display(), not {:?}: Debug doubles every Windows backslash
                 let _ = writeln!(
                     f,
@@ -492,7 +569,7 @@ impl Sidecar {
             }
         }
 
-        let mut child = cmd.spawn()?;
+        let mut child = cmd.spawn().map_err(|e| launch_error(&rt.python, e))?;
 
         // Windows: put the child (and its future pool workers) in a kill-on-close job.
         #[cfg(windows)]
@@ -1132,5 +1209,56 @@ Original error was: DLL load failed while importing _multiarray_umath: A dynamic
 
         let err = pick_runtime(None, &manifest_dir).expect_err("neither runtime present");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// The audit's case: with no runtime to launch, the log a bug report attaches
+    /// was still the previous launch's, and the failure was printed nowhere else.
+    #[test]
+    fn a_failed_launch_replaces_the_previous_log_and_says_why() {
+        let tmp = TmpDir::new("spawn-fail");
+        std::fs::write(tmp.0.join("sidecar.log"), "LISTENING 8765 (yesterday)\n").unwrap();
+
+        let log = open_log(&tmp.0, "SindriCAD 1.2.3 (os arch)").expect("log opens");
+        let err = pick_runtime(None, &tmp.0.join("src-tauri")).expect_err("no runtime");
+        let death = start_failure(&err, Some(&log));
+
+        assert_eq!(death.kind, "startup_failure");
+        assert!(death.cause.contains("no Python sidecar runtime found"), "{}", death.cause);
+        let text = std::fs::read_to_string(tmp.0.join("sidecar.log")).unwrap();
+        assert!(!text.contains("yesterday"), "the previous launch's log survived: {text}");
+        assert!(text.starts_with("SindriCAD 1.2.3"), "{text}");
+        assert!(text.contains(&format!("DID NOT START: {}", death.cause)), "{text}");
+    }
+
+    #[test]
+    fn a_program_that_cannot_run_is_named_without_its_path() {
+        let tmp = TmpDir::new("no-such-python");
+        let python = tmp.0.join("python-gone");
+        let e = Command::new(&python).spawn().expect_err("nothing there to run");
+        let e = launch_error(&python, e);
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        let text = e.to_string();
+        assert!(text.contains("could not run python-gone: "), "{text}");
+        assert!(!text.contains(&*tmp.0.to_string_lossy()), "{text}");
+    }
+
+    #[test]
+    fn only_a_missing_or_blocked_interpreter_gets_the_antivirus_hint() {
+        use std::io::ErrorKind;
+        assert_eq!(spawn_hint(ErrorKind::NotFound), Some("dllInit"));
+        assert_eq!(spawn_hint(ErrorKind::PermissionDenied), Some("dllInit"));
+        assert_eq!(spawn_hint(ErrorKind::OutOfMemory), None);
+    }
+
+    /// A death nobody was listening for is still there to be asked about, more
+    /// than once (a webview reload asks again).
+    #[test]
+    fn a_recorded_death_can_be_asked_for_later() {
+        let health = SidecarHealth::default();
+        assert!(health.death().is_none());
+        health.record(SidecarDeath { kind: "crash", cause: "exit code 1".into(), hint: None });
+        for _ in 0..2 {
+            assert_eq!(health.death().expect("kept").cause, "exit code 1");
+        }
     }
 }

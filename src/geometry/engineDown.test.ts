@@ -10,7 +10,7 @@
 // and refuse calls with one steady message, until the user asks it to try again.
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { Geometry } from "./client";
-import { ENGINE_DOWN, sidecarDeathMessage } from "./sidecarDeath";
+import { ENGINE_DOWN, sidecarDeathMessage, watchSidecarDeath, type SidecarDeathPayload } from "./sidecarDeath";
 import { EMPTY_DOCUMENT } from "../document/store";
 import { installFakeDocument, byClass, type FakeEl } from "../ui/fakeDom.testkit";
 import { createBugReporter } from "../ui/bugReporter";
@@ -62,6 +62,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -134,6 +135,97 @@ describe("engine-down halt", () => {
     ws.readyState = FakeSocket.OPEN;
     void g.rebuild(EMPTY_DOCUMENT);
     expect(ws.sent).toHaveLength(1);
+  });
+});
+
+describe("the auth token", () => {
+  /** A Tauri window whose shell answers `sidecar_token` with `answer`. */
+  const shell = (answer: () => Promise<unknown>) => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { invoke: answer };
+  };
+
+  it("does not dial without a token the shell failed to give, and asks again on request", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    shell(() => Promise.reject("state not managed"));
+    const g = new Geometry("ws://127.0.0.1:8765");
+    await g.init();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeSocket.made, "dialled with no token: only a refusal can come back").toHaveLength(0);
+    expect(g.tokenError).toBe("state not managed");
+    const reply = await g.rebuild(EMPTY_DOCUMENT);
+    expect(reply.ok === false && reply.error.message).toBe(ENGINE_DOWN);
+
+    shell(() => Promise.resolve("secret"));
+    g.resumeReconnect();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(FakeSocket.made.map((w) => w.url)).toEqual(["ws://127.0.0.1:8765/?token=secret"]);
+    expect(g.tokenError).toBeNull();
+  });
+
+  it("does not dial when the engine was reported dead while the token was on its way", async () => {
+    let give = (_: string) => {};
+    shell(() => new Promise<string>((r) => { give = r; }));
+    const g = new Geometry("ws://127.0.0.1:8765");
+    const ready = g.init();
+    await vi.advanceTimersByTimeAsync(0);
+    g.haltReconnect(ENGINE_DOWN);
+    give("secret");
+    await ready;
+    expect(FakeSocket.made).toHaveLength(0);
+  });
+
+  it("still dials in a plain browser, where there is no shell to ask", async () => {
+    vi.stubGlobal("location", { search: "?token=dev" });
+    const g = new Geometry("ws://127.0.0.1:8765");
+    await g.init();
+    expect(g.tokenError).toBeNull();
+    expect(FakeSocket.made.map((w) => w.url)).toEqual(["ws://127.0.0.1:8765/?token=dev"]);
+  });
+});
+
+describe("watchSidecarDeath", () => {
+  const DEATH = { kind: "startup_failure", cause: "could not run python.exe: Access is denied." };
+  const run = async (over: Partial<Parameters<typeof watchSidecarDeath>[0]>) => {
+    const told: SidecarDeathPayload[] = [];
+    let emit = (_: SidecarDeathPayload) => {};
+    await watchSidecarDeath({
+      listen: async (fn) => { emit = fn; },
+      status: async () => null,
+      tokenError: async () => null,
+      onDeath: (p) => told.push(p),
+      ...over,
+    });
+    return { told, emit: (p: SidecarDeathPayload) => emit(p) };
+  };
+
+  it("reports an engine that was dead before anyone listened", async () => {
+    expect((await run({ status: async () => DEATH })).told).toEqual([DEATH]);
+  });
+
+  it("asks only once it is listening, and reports a death seen both ways once", async () => {
+    const { told } = await run({
+      listen: async (fn) => { await Promise.resolve(); fn(DEATH); },
+      status: async () => DEATH,
+      tokenError: async () => "state not managed",
+    });
+    expect(told).toEqual([DEATH]);
+  });
+
+  it("stays quiet about a healthy engine, then reports its crash", async () => {
+    const { told, emit } = await run({});
+    expect(told).toEqual([]);
+    emit({ kind: "crash", cause: "exit code 1" });
+    expect(told).toEqual([{ kind: "crash", cause: "exit code 1" }]);
+  });
+
+  it("survives a source that fails, and falls back to the token's error", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { told } = await run({
+      listen: () => Promise.reject(new Error("denied")),
+      status: () => Promise.reject(new Error("no such command")),
+      tokenError: async () => "state not managed",
+    });
+    expect(told).toEqual([{ kind: "startup_failure", cause: "state not managed" }]);
   });
 });
 
