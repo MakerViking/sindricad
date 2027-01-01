@@ -1537,6 +1537,67 @@ def test_the_running_feature_is_named_while_it_runs():
     print(f"{PASS} the running feature is published before it runs, not after")
 
 
+def test_a_boolean_inside_a_feature_keeps_it_named():
+    """The index published while a Cut's boolean runs is still the Cut's.
+
+    Field reports 2b166733 and 552af121: the worker died in the boolean of an
+    extrude Cut, and the death was logged as "feature/phase index -1". The
+    boolean helpers tick once per body with a plain `progress_tick()`, which
+    publishes -1 ("no feature is building") over the index the feature had
+    announced. -1 names nothing, so the server could not build the document
+    again without the one feature: the whole rebuild was refused, again on
+    every try, where a Combine (which has no such tick) lost only itself.
+
+    Read at the moment of the boolean, through the REAL hook: that value is
+    what a death there leaves behind for server._run_stall to read. The same
+    goes for the face attribution after the handler. And once the features are
+    done a tick must say -1 again, or the meshing that follows is reported as
+    the last feature (and a death in it blamed on that feature)."""
+    import server
+
+    hb, hb_idx = _StubValue(0), _StubValue(-1)
+    doc = {"parameters": {}, "features": [
+        {"id": "b", "type": "box", "length": 40, "width": 20, "height": 5},
+        {"id": "h", "type": "sketch", "plane": "XY",
+         "entities": [{"type": "circle", "radius": 2, "x": 0, "y": 0}]},
+        {"id": "c", "type": "extrude", "sketch": "h", "distance": 5, "operation": "cut"},
+    ]}
+    in_bool, in_owners = [], []
+    real_bool, real_owners = builder._serial_bool, builder._update_owners
+
+    def _bool_spy(*a, **k):
+        in_bool.append(hb_idx.value)
+        return real_bool(*a, **k)
+
+    def _owners_spy(f, *a, **k):
+        real_owners(f, *a, **k)
+        if f.get("id") == "c":
+            in_owners.append(hb_idx.value)  # after its per-body ticks
+
+    prev = builder.on_feature_tick
+    builder.on_feature_tick = server._heartbeat_hook(hb, hb_idx)
+    builder._serial_bool, builder._update_owners = _bool_spy, _owners_spy
+    try:
+        _part, err, bodies = builder.rebuild(doc)
+        after_features = hb_idx.value
+        builder.progress_tick()  # what the meshing after a rebuild publishes
+        while_meshing = hb_idx.value
+    finally:
+        builder._serial_bool, builder._update_owners = real_bool, real_owners
+        builder.on_feature_tick = prev
+    assert not err, err
+    assert in_bool == [2], (
+        "the heartbeat named feature index %r while the Cut at index 2 ran its boolean: "
+        "a kernel crash there is reported as a crash in nothing, and the whole rebuild "
+        "is refused instead of that one feature" % (in_bool,))
+    assert in_owners == [2], (
+        "after the Cut's face attribution the heartbeat named %r, not 2" % (in_owners,))
+    assert after_features == -1 and while_meshing == -1, (
+        "after the last feature the heartbeat still named feature %r / %r: the meshing "
+        "would be shown, and blamed, as that feature" % (after_features, while_meshing))
+    print(f"{PASS} a Cut's boolean and face attribution keep its index; meshing says -1 again")
+
+
 def test_a_job_starts_from_nothing_in_progress():
     """A job inherits no progress from the job before it.
 
@@ -1857,6 +1918,7 @@ if __name__ == "__main__":
     test_the_import_budget_cannot_be_talked_into_infinity()
     test_the_document_ops_no_longer_use_a_wall_clock()
     test_the_running_feature_is_named_while_it_runs()
+    test_a_boolean_inside_a_feature_keeps_it_named()
     test_a_job_starts_from_nothing_in_progress()
     test_a_blend_probe_costs_one_fork_for_every_size_under_it()
     test_a_slow_blend_probe_keeps_publishing_liveness()

@@ -219,6 +219,9 @@ jobs:
           # A merge the tidy-up gave up on left a face beside it broken in
           # place: three Press/Pulls on a native plate went invalid, green.
           uv run python test_native_tidy_valid.py
+          # A flat face with a degenerated edge (a chamfer's corner patch) no
+          # longer kills the worker in the face merge every boolean tidies with.
+          uv run python test_plane_degenerate_edge.py
           # An edit never writes into the body it reads (a refused Press/Pull
           # raised a body's tolerance to 0.28 mm in every cached snapshot),
           # and a result far looser than its inputs is refused.

@@ -230,6 +230,59 @@ async def test_crash_isolation_survives_compute_all_and_unrelated_param_drags():
         await server_.wait_closed()
 
 
+# The real pool initializer, read at import: the spawned worker imports this file
+# too, and there nothing has swapped server._worker_init.
+_REAL_WORKER_INIT = server._worker_init
+
+
+def _worker_that_dies_in_every_boolean(*args):
+    """Pool initializer: the real one, then every boolean aborts the worker. A
+    native crash in the MIDDLE of a feature, after the boolean helpers have
+    published their per-body ticks, which SINDRI_TEST_CRASH_FEATURE (an abort
+    before the handler starts) cannot stand in for."""
+    _REAL_WORKER_INIT(*args)
+    import builder
+
+    def _die(*_a, **_k):
+        os.abort()
+
+    builder._serial_bool = _die
+
+
+async def test_a_death_inside_a_cuts_boolean_costs_that_cut_only():
+    """Field reports 2b166733 and 552af121: an extrude Cut whose boolean crashed
+    the kernel was logged as "feature/phase index -1" and the whole rebuild was
+    refused, on every try, while a Combine dying the same way lost only itself.
+    The boolean helpers' per-body ticks had put -1 over the feature's index."""
+    doc = {"parameters": {}, "features": [
+        {"id": "b1", "type": "box", "length": 40, "width": 20, "height": 5},
+        {"id": "h", "type": "sketch", "plane": "XY",
+         "entities": [{"type": "circle", "radius": 2, "x": 0, "y": 0}]},
+        {"id": "c", "type": "extrude", "sketch": "h", "distance": 5, "operation": "cut"},
+        {"id": "b3", "type": "box", "length": 10, "width": 10, "height": 10, "x": 90},
+    ]}
+    server._CRASHED_SIGS.clear()
+    server._worker_init = _worker_that_dies_in_every_boolean
+    _boot_pool()
+    server_ = await websockets.serve(handle, HOST, PORT)
+    try:
+        async with websockets.connect(URL) as ws:
+            reply = await _rebuild(ws, "x1", doc)
+            assert reply.get("ok") is True, (
+                f"a death inside the Cut's boolean refused the whole rebuild: {reply}")
+            res = reply["result"]
+            assert len(res["bodies"]) == 2, f"the plate and the later box: {[b['id'] for b in res['bodies']]}"
+            errs = res.get("featureErrors") or []
+            assert [e.get("feature_id") for e in errs] == ["c"], errs
+            assert errs[0].get("code") == "featureCrashed", errs
+            print(f"{PASS} the worker died in the Cut's boolean: ok reply, 2 bodies, the Cut red")
+    finally:
+        server._worker_init = _REAL_WORKER_INIT
+        server._CRASHED_SIGS.clear()
+        server_.close()
+        await server_.wait_closed()
+
+
 def errs_code(res):
     return (res.get("featureErrors") or [{}])[0].get("code")
 
@@ -239,7 +292,8 @@ async def main():
                test_a_crash_in_a_delta_edit_costs_that_feature_only,
                test_a_known_crashing_feature_is_not_run_again_on_a_later_edit,
                test_crash_isolation_survives_compute_all_and_unrelated_param_drags,
-               test_a_second_and_third_crash_are_survived_but_not_a_fourth):
+               test_a_second_and_third_crash_are_survived_but_not_a_fourth,
+               test_a_death_inside_a_cuts_boolean_costs_that_cut_only):
         print(fn.__name__)
         await fn()
     print("\nall crash-one-feature tests passed")
