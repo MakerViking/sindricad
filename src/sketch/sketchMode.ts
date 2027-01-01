@@ -16,6 +16,7 @@ import { DimInput, type DimFieldDef } from "./dimInput";
 import { TextPanel } from "./textPanel";
 import type { TextValues } from "./textPanel";
 import { aboutTheText, fetchFonts, forgetText, textFailure, textFailureText, textPlaceholder } from "./textCache";
+import { isChoiceOpen } from "../ui/choice";
 import { isEditableTarget, isImeComposing } from "../ui/focus";
 import { SketchDimensions, dimBadgeFields, type ExtraDim } from "./sketchDimensions";
 import { SketchGlyphs } from "./sketchGlyphs";
@@ -5402,6 +5403,9 @@ export class SketchMode {
   }
 
   private onKey(e: KeyboardEvent) {
+    // A dialog over the sketch has the keys. choice.ts holds them back for its
+    // own; Settings and the bug report listen after this does.
+    if (isChoiceOpen()) return;
     // Pattern on Path's panel: Enter is OK and Esc is Cancel from anywhere,
     // its own fields included (the panel tools' rule, moveTool.onKey).
     if (this.pathFlow?.active && !isImeComposing(e)) {

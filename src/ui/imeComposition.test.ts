@@ -208,7 +208,7 @@ describe("adding a parameter while an IME is composing", () => {
 
 describe("a modal while an IME is composing", () => {
   beforeEach(() => {
-    winKeys.length = 0;
+    // winKeys stays: choice.ts adds its one listener when it loads
     body.children.length = 0;
   });
 

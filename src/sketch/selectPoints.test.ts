@@ -25,6 +25,7 @@ vi.mock("../ui/menu", () => ({ contextMenu: vi.fn(), dismissContextMenu: vi.fn()
 
 import * as THREE from "three";
 import { liveSketch, PX } from "./liveSketch.testkit";
+import { popModal, pushModal } from "../ui/choice";
 import { constraintLabel } from "./constraintMenu";
 import { lineOperand, refPoint } from "./entityDims";
 import { DimInput } from "./dimInput";
@@ -339,6 +340,18 @@ describe("what acts on geometry acts on the entity a point or side belongs to", 
     (live.s as unknown as { onKey(e: unknown): void }).onKey({ key: "Delete", target: null, preventDefault() {} });
     expect(live.ent("R")).toBeUndefined();
     expect(live.ent("A")).toBeDefined();
+  });
+
+  it("but not with a dialog open over the sketch", () => {
+    const live = liveSketch([RECT()]);
+    Object.assign((live.s as unknown as { dims: object }).dims, { deleteSelected: () => false });
+    click(live, mid(live, "R~2"));
+    const press = () => (live.s as unknown as { onKey(e: unknown): void }).onKey({ key: "Delete", target: null, preventDefault() {} });
+    pushModal("the settings");
+    try { press(); } finally { popModal(); }
+    expect(live.ent("R")).toBeDefined();
+    press();
+    expect(live.ent("R")).toBeUndefined();
   });
 
   it("Move with a corner selected moves the whole rectangle, and the corner stays selected", async () => {

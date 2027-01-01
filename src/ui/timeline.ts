@@ -120,6 +120,11 @@ export class Timeline {
   /** Items a feature's right-click adds after Re-pick (a sketch's Copy sketch
    *  to plane and Move sketch plane); [] for a feature with none. */
   featureMenu: ((id: string) => CtxItem[]) | null = null;
+  /** Why the history must not change right now (a tool or sketch is open and
+   *  will write its own feature back), or null. Asked at each click. */
+  lockReason: () => string | null = () => null;
+  /** Says a refusal from lockReason to the user. */
+  onLocked: ((why: string) => void) | null = null;
   private selectedId: string | null = null;
   private dragId: string | null = null; // node being reordered
   private lastCount = -1; // feature count at last render (append → follow)
@@ -198,6 +203,14 @@ export class Timeline {
     } finally {
       this.cancelBtn.disabled = false;
     }
+  }
+
+  /** Run a change to the history, or say why not. Returns whether it ran. */
+  private whenUnlocked(change: () => void): boolean {
+    const why = this.lockReason();
+    if (why) this.onLocked?.(why);
+    else change();
+    return !why;
   }
 
   select(id: string | null) {
@@ -360,7 +373,7 @@ export class Timeline {
       setTitle(b, titleKey);
       b.setAttribute("aria-label", b.title);
       b.disabled = disabled;
-      b.addEventListener("click", go);
+      b.addEventListener("click", () => this.whenUnlocked(go));
       this.transport.appendChild(b);
     };
     btn("stepFirst", "timeline.rollToStart", rollback <= 0, () => this.store.setRollback(0));
@@ -444,7 +457,7 @@ export class Timeline {
     // reorder via native drag-and-drop
     node.draggable = true;
     node.addEventListener("dragstart", (e) => {
-      this.dragId = f.id;
+      if (!this.whenUnlocked(() => { this.dragId = f.id; })) return e.preventDefault();
       e.dataTransfer!.effectAllowed = "move";
     });
     node.addEventListener("dragover", (e) => {
@@ -454,8 +467,9 @@ export class Timeline {
     node.addEventListener("drop", (e) => {
       e.preventDefault();
       node.classList.remove("drop-target");
-      if (this.dragId && this.dragId !== f.id) this.store.moveFeature(this.dragId, i);
+      const dragged = this.dragId;
       this.dragId = null;
+      if (dragged && dragged !== f.id) this.whenUnlocked(() => this.store.moveFeature(dragged, i));
     });
     return node;
   }
@@ -480,12 +494,13 @@ export class Timeline {
     m.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (!this.whenUnlocked(() => {})) return;
       m.classList.add("dragging");
       const move = (ev: PointerEvent) => m.style.setProperty("--x", `${ev.clientX}px`);
       const up = (ev: PointerEvent) => {
         window.removeEventListener("pointermove", move);
         window.removeEventListener("pointerup", up);
-        this.store.setRollback(this.gapIndexAt(ev.clientX));
+        this.whenUnlocked(() => this.store.setRollback(this.gapIndexAt(ev.clientX)));
       };
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", up);
@@ -521,11 +536,11 @@ export class Timeline {
       // (contextMenus.ts): a loft has nothing to edit, so offering "Edit" here
       // just moves the broken promise one gesture over.
       { label: editable ? t("common.edit") : t("common.select"), onClick: () => this.onEdit?.(id) },
-      { label: suppressed ? t("timeline.unsuppress") : t("timeline.suppress"), onClick: () => this.store.toggleSuppress(id) },
-      { label: t("timeline.rollToHere"), onClick: () => this.store.setRollback(i) },
-      { label: t("timeline.rollPastHere"), onClick: () => this.store.setRollback(i + 1) },
+      { label: suppressed ? t("timeline.unsuppress") : t("timeline.suppress"), onClick: () => this.whenUnlocked(() => this.store.toggleSuppress(id)) },
+      { label: t("timeline.rollToHere"), onClick: () => this.whenUnlocked(() => this.store.setRollback(i)) },
+      { label: t("timeline.rollPastHere"), onClick: () => this.whenUnlocked(() => this.store.setRollback(i + 1)) },
       { separator: true, label: "" },
-      { label: t("common.delete"), danger: true, onClick: () => this.store.removeFeature(id) },
+      { label: t("common.delete"), danger: true, onClick: () => this.whenUnlocked(() => this.store.removeFeature(id)) },
     ]);
   }
 }

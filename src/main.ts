@@ -45,7 +45,7 @@ import "./diagnostics/breadcrumbs"; // installs window error listeners (bug-repo
 import { stickyFact, crumb, isBenignBrowserNoise } from "./diagnostics/breadcrumbs";
 import { installAutosave, checkRecovery, clearRecovery } from "./io/recovery";
 import { installWindowCloseGuard } from "./io/windowClose";
-import { WelcomeScreen, welcomeOnStartup, warmAccount } from "./ui/welcome";
+import { WELCOME_MODAL, WelcomeScreen, welcomeOnStartup, warmAccount } from "./ui/welcome";
 import { FundingSupport } from "./ui/funding";
 import { startFundingUpdates } from "./tinkeratlas/funding";
 import { openSignInDialog, signOutFlow } from "./tinkeratlas/account";
@@ -410,7 +410,7 @@ if (import.meta.env.DEV) {
     busyWhy: () => ({ sketch: sketch.active, extrude: extrude.active, edgeFeature: edgeFeature.active,
       pressPull: pressPull.active, faceOffset: faceOffset.active, loft: loftTool.active,
       planeOffset: planeOffset.active, move: moveTool.active, measure: measure.active,
-      section: section.active, texture: textureTool.active, split: splitTool.active, planePick, choice: isChoiceOpen(),
+      section: section.active, texture: textureTool.active, textOnFace: textOnFaceTool.active, thread: threadTool.active, split: splitTool.active, planePick, choice: isChoiceOpen(),
       canvas: canvasTool?.active ?? false }),
     // the agent bridge, entered exactly where the broker's event enters it
     agent: {
@@ -729,6 +729,7 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
         shortcut: "Del",
         disabled: () => !selectedFeature,
         onClick: () => {
+          if (refuseHistoryChange()) return;
           if (deleteSelectedFace()) return;
           if (selectedFeature) {
             store.removeFeature(selectedFeature);
@@ -739,7 +740,7 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
       {
         label: t("menu.edit.suppress"),
         disabled: () => !selectedFeature,
-        onClick: () => selectedFeature && store.toggleSuppress(selectedFeature),
+        onClick: () => { if (selectedFeature && !refuseHistoryChange()) store.toggleSuppress(selectedFeature); },
       },
       { separator: true, label: "" },
       { label: t("settings.menuItem"), onClick: () => openLanguageSettings({ isDirty: () => store.dirty, agentWrites: AGENT_WRITES_AVAILABLE, onAgentWrites: (on) => { if (!on) agent.writesTurnedOff(); } }) },
@@ -1001,7 +1002,7 @@ function busyTool(): string | null {
     [pressPull.active, "press/pull"], [faceOffset.active, "offset face"], [loftTool.active, "loft"],
     [planeOffset.active, "offset plane"], [moveTool.active, "move"], [textureTool.active, "texture"],
     [textOnFaceTool.active, "text"], [threadTool.active, "thread"], [splitTool.active, "split"],
-    [planePick, "picking a plane"], [measure.active, "measure"], [section.active, "section view"],
+    [canvasTool?.active ?? false, "canvas"], [planePick, "picking a plane"], [measure.active, "measure"], [section.active, "section view"],
     [isChoiceOpen(), openModalName() || "a dialog"],
   ];
   // i18n-ignore-end
@@ -1023,6 +1024,21 @@ let canvasTool: CanvasTool | null = null;
 // lockReason runs inside every render, and featureToolActive() reads planePick,
 // so a render reaching it any earlier would hit planePick's temporal dead zone.
 inspector.lockReason = () => (featureToolActive() ? t("inspector.lockedDuringTool") : null);
+
+// The timeline, the Browser's Delete and the Edit menu's Delete and Suppress.
+// Deleting the sketch or feature being edited made Finish or OK drop the whole
+// edit without a word. Unlike the inspector, an open sketch locks these too.
+function historyLock(): string | null {
+  if (sketch.active) return t("timeline.lockedDuringSketch");
+  return featureToolActive() ? TOOL_BUSY_MESSAGE : null;
+}
+function refuseHistoryChange(): boolean {
+  const why = historyLock();
+  if (why) setStatus(why, "");
+  return why !== null;
+}
+timeline.lockReason = tree.lockReason = historyLock;
+timeline.onLocked = tree.onLocked = (why) => setStatus(why, "");
 
 // "Repeat <last command>" (Onshape-style): the empty-space menu re-runs the last
 // real command. Navigation / view / file actions aren't commands you repeat, so
@@ -1161,13 +1177,13 @@ store.onBuild((s) => {
 
 tree.onEditSketch = (id) => editFeature(id);
 tree.onSketchOnPlane = (plane) => {
-  if (!sketch.active && !extrude.active && !edgeFeature.active && !pressPull.active && !loftTool.active && !planeOffset.active && !splitTool.active) {
-    // Answering "select a plane" from the Browser instead of the viewport: end
-    // the interactive pick, or its planePick flag stays set and toolBusy() is
-    // true forever, silently disabling every tool from here on.
-    starters.cancelPlanePick();
-    sketch.enter(plane, store);
-  }
+  // Answering "select a plane" from the Browser instead of the viewport: end
+  // the interactive pick, or its planePick flag stays set and toolBusy() is
+  // true forever, silently disabling every tool from here on.
+  starters.cancelPlanePick();
+  if (section.active) section.stop(true); // the cut stays, as in handleAction
+  if (toolBusy()) { setStatus(TOOL_BUSY_MESSAGE, ""); return; }
+  sketch.enter(plane, store);
 };
 
 // --- sketch visibility (MCAD-style: a sketch consumed by a feature hides by
@@ -1250,9 +1266,8 @@ let escForCut = false;
 /** Something on screen that this Esc closes, whose listener does not stop the
  *  key, so the capture-phase decision has to ask: a floating panel (Properties,
  *  Change Parameters, Interference, the printer camera), a menubar dropdown,
- *  the ViewCube's menu or its face pick, a dialog (the print mapping one is not
- *  counted by isChoiceOpen). Missing these took the cut with an Esc that only
- *  closed Properties. */
+ *  the ViewCube's menu or its face pick, a dialog. Missing these took the cut
+ *  with an Esc that only closed Properties. */
 function escClosesSomethingElse(): boolean {
   return (
     FloatingPanel.anyClosesOnEsc ||
@@ -1499,6 +1514,12 @@ store.onReplace(() => {
   // Ids restart with each document, so the selection would otherwise move to
   // whatever feature of the new one has the same id, and Delete would take it.
   selectFeature(null);
+  // What was already said was about the old document's features. The new one
+  // has ids of its own, so its failing f5 is news even if the old f5 failed.
+  prevErrorIds = new Set();
+  prevSplitWarnings = new Set();
+  failedEdgeMids.clear();
+  lastCommittedId = null;
 });
 // a sketch copy's parameter bindings belong to the document it was copied from
 store.onReplace(() => noteDocumentReplaced());
@@ -2472,13 +2493,14 @@ const VIEW_STEP_DIRS: Record<string, { right: number; down: number }> = {
 };
 installKeymap(
   (a) => {
+    // No key reaches the model from under a dialog: some (Settings, the welcome
+    // screen) let keys through, to move focus between their buttons.
+    if (isChoiceOpen()) return false;
     // An arrow-key view step is camera motion, the keyboard's mouse orbit, not a
     // command: it must not reach handleAction, which would take a section cut's
-    // gizmo down and record "Repeat". Not under a modal either — the chooser and
-    // the settings panels let the arrows through to move focus between buttons.
+    // gizmo down and record "Repeat".
     const step = VIEW_STEP_DIRS[a];
     if (step) {
-      if (isChoiceOpen()) return false; // the arrow is the modal's
       viewport.stepView(step.right, step.down);
       return;
     }
@@ -2543,6 +2565,12 @@ window.addEventListener("keydown", (e) => {
   if (isImeComposing(e)) return; // the IME owns this keystroke
   if (!(e.ctrlKey || e.metaKey)) return;
   const k = e.key.toLowerCase();
+  // Not from under a dialog, but still not the webview's either: see Ctrl+W.
+  // The welcome screen is where New and Open belong, so it lets them through.
+  if (isChoiceOpen() && openModalName() !== WELCOME_MODAL) {
+    if (["n", "o", "w", "s", "e"].includes(k)) e.preventDefault();
+    return;
+  }
   if (k === "n") { e.preventDefault(); void newDocument(); }
   else if (k === "o") { e.preventDefault(); void openDoc(); }
   // preventDefault matters more here than elsewhere in this block: in a webview

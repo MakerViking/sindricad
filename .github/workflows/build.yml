@@ -1609,6 +1609,14 @@ jobs:
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/sketch_visibility_cache_e2e.cjs
 
+      # Keys under an open dialog, deleting the sketch being edited, and a second
+      # document's failure: what main.ts wires together, which no unit test runs.
+      - name: Dialog and tool gating end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/modal_gating_e2e.cjs
+
       - name: Sidecar log on failure
         if: failure()
         run: tail -50 /tmp/ci_sidecar.log /tmp/ci_vite.log || true
