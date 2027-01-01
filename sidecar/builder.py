@@ -265,6 +265,7 @@ def _maybe_unify(shape):
         from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 
         up = ShapeUpgrade_UnifySameDomain(shape.wrapped, True, True, True)
+        _keep_degenerate_faces_apart(up, shape.wrapped)
         up.Build()
         merged = _wrap_topods(up.Shape())
         if merged is not None and len(merged.faces()) > 0:
@@ -407,6 +408,7 @@ def _unify_keeping(shape, keep):
                 ex.Next()
         up = ShapeUpgrade_UnifySameDomain(copier.Shape(), True, True, True)
         up.KeepShapes(edges)
+        _keep_degenerate_faces_apart(up, copier.Shape())
         up.Build()
         merged = _wrap_topods(up.Shape())
     except Exception:
@@ -437,6 +439,160 @@ def _list_shapes(lst):
     if n == 2:
         return (lst.First(), lst.Last())
     return tuple(lst)  # non-manifold: rare, and correctness beats the microseconds
+
+
+def _degenerate_face_borders(shape, e2f=None):
+    """The edges of the TopoDS `shape` that a face merge must not cross, as a
+    list for `ShapeUpgrade_UnifySameDomain.KeepShapes`: every edge between a
+    face that carries a DEGENERATED edge and another face. `e2f` is the
+    shape's edge -> faces map (MapShapesAndUniqueAncestors) when the caller
+    has one already.
+
+    UnifySameDomain dies on such a face when it merges it into a neighbour: a
+    native crash, so nothing catches it and the worker goes down with it. While
+    it rebuilds the merged outline it asks for each edge's curve on the surface
+    of the group's first face and dereferences what comes back. A degenerated
+    edge has no 3D curve to project onto a plane, and on a cone or sphere whose
+    frame differs from the first face's its curve is deliberately not carried
+    over, so what comes back is null (OCCT 7.9.3, IntUnifyFaces). BRepCheck
+    calls every one of these shapes valid. Measured:
+
+      - field report 97bdf89d: two one-edge chamfers meeting at a reentrant
+        corner leave a triangular tip face, coplanar with the chamfer beside
+        it, whose fourth side is a zero-length degenerated edge. Every later
+        boolean on that body killed the worker ("I crashed building this
+        feature"), a Combine first.
+      - two half cones sharing an apex, frames half a turn apart (two
+        half-turn revolves): the same crash on a plain Join.
+      - two half spheres: no crash, but a "merged" sphere of volume 0.
+
+    Kept apart, the face is the only one in its merge group and OCCT leaves
+    its outline alone. The price is a seam the merge would have removed, on
+    those faces only, and no face of the body moves.
+
+    Nearly every body has none, and that is settled without a Python loop:
+    OCCT counts the edges that are NOT degenerated (BRepTools.Map3DEdges), and
+    a count equal to the number of edges ends it (one or two passes in C++;
+    a call per edge from Python was 12 ms on a 1,527-face plate)."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepTools import BRepTools
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import (TopTools_IndexedDataMapOfShapeListOfShape,
+                              TopTools_IndexedMapOfShape, TopTools_MapOfShape)
+
+    real = TopTools_IndexedMapOfShape()
+    BRepTools.Map3DEdges_s(shape, real)
+    if e2f is None:
+        edges = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(shape, TopAbs_EDGE, edges)
+        if edges.Extent() == real.Extent():
+            return []
+        e2f = TopTools_IndexedDataMapOfShapeListOfShape()
+        TopExp.MapShapesAndUniqueAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, e2f)
+    elif e2f.Extent() == real.Extent():
+        return []
+    out, seen = [], TopTools_MapOfShape()
+    for i in range(1, e2f.Extent() + 1):
+        if not BRep_Tool.Degenerated_s(TopoDS.Edge_s(e2f.FindKey(i))):
+            continue
+        for face in _list_shapes(e2f.FindFromIndex(i)):
+            if not seen.Add(face):
+                continue
+            ex = TopExp_Explorer(face, TopAbs_EDGE)
+            while ex.More():
+                e = ex.Current()
+                if e2f.FindFromKey(e).Extent() > 1:
+                    out.append(e)
+                ex.Next()
+    return out
+
+
+def _keep_degenerate_faces_apart(up, shape):
+    """Tell the UnifySameDomain `up`, about to run on the TopoDS `shape`, to
+    leave every face with a degenerated edge unmerged
+    (`_degenerate_face_borders`). KeepShapes adds to what `up` already keeps."""
+    from OCP.TopTools import TopTools_MapOfShape
+
+    edges = _degenerate_face_borders(shape)
+    if edges:
+        keep = TopTools_MapOfShape()
+        for e in edges:
+            keep.Add(e)
+        up.KeepShapes(keep)
+
+
+def _without_null_edges(shape):
+    """`shape` (a build123d solid or compound) without its NULL edges: the
+    degenerated edges that are a single point on their face's surface as well
+    as in space, so they bound nothing.
+
+    OCCT's chamfer leaves one where a chamfer strip runs out to a point against
+    an earlier chamfer (field report 97bdf89d: two of them after 29 one-edge
+    chamfers, one on a plane and one on a cone, 3.6e-15 and 8.9e-16 long in
+    the surface's own coordinates). A real degenerated edge, a cone's apex or
+    a sphere's pole, spans the face's whole angle there and is never touched.
+    Taking a null edge out of its wire changes no geometry: the wire passes
+    through the same vertex either way. It does let the face merge with its
+    neighbour again (`_degenerate_face_borders` keeps it apart otherwise), and
+    it stops the edge travelling on into an export.
+
+    The result is taken only when it is valid, has the faces and solids it had
+    and the volume it had; anything else returns `shape` as it was."""
+    from build123d.topology.shape_core import downcast
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve2d
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepTools import BRepTools, BRepTools_ReShape
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SOLID
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import (TopTools_IndexedDataMapOfShapeListOfShape,
+                              TopTools_IndexedMapOfShape)
+
+    def count(topods, kind):
+        m = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(topods, kind, m)
+        return m.Extent()
+
+    try:
+        topods = shape.wrapped
+        real = TopTools_IndexedMapOfShape()
+        BRepTools.Map3DEdges_s(topods, real)
+        if count(topods, TopAbs_EDGE) == real.Extent():
+            return shape  # no degenerated edge at all: nearly every blend
+        e2f = TopTools_IndexedDataMapOfShapeListOfShape()
+        TopExp.MapShapesAndUniqueAncestors_s(topods, TopAbs_EDGE, TopAbs_FACE, e2f)
+        null = []
+        for i in range(1, e2f.Extent() + 1):
+            faces = e2f.FindFromIndex(i)
+            if faces.Extent() != 1:
+                continue
+            e = TopoDS.Edge_s(e2f.FindKey(i))
+            if not BRep_Tool.Degenerated_s(e):
+                continue
+            c = BRepAdaptor_Curve2d(e, TopoDS.Face_s(faces.First()))
+            a, b = c.FirstParameter(), c.LastParameter()
+            start = c.Value(a)
+            if max(start.Distance(c.Value(b)), start.Distance(c.Value((a + b) / 2))) <= 1e-9:
+                null.append(e)
+        if not null:
+            return shape
+        reshape = BRepTools_ReShape()
+        for e in null:
+            reshape.Remove(e)
+        fixed = reshape.Apply(topods)
+        before = _topods_volume(topods)
+        if (fixed is None or fixed.IsNull()
+                or count(fixed, TopAbs_FACE) != count(topods, TopAbs_FACE)
+                or count(fixed, TopAbs_SOLID) != count(topods, TopAbs_SOLID)
+                or abs(_topods_volume(fixed) - before) > 1e-9 * max(1.0, abs(before))
+                or not BRepCheck_Analyzer(fixed).IsValid()):
+            return shape
+        return type(shape)(downcast(fixed))
+    except Exception:
+        return shape  # a tidy-up: never the reason a blend fails
 
 
 class _PastDeadline(Exception):
@@ -12096,7 +12252,10 @@ def _blend_edges(f, ctx, label, combined, one_edge, blend_size):
                 raise GeomError(f"{label} failed on {BODY_SLOT}: {combined_err}",
                                 body_id=body["id"],
                                 subject=body.get("name")) from combined_err
-        staged.append((body, new_shape))
+        # A chamfer strip that runs out to a point can leave a null edge on
+        # its tip face, which killed the worker in every later boolean on the
+        # body (field report 97bdf89d).
+        staged.append((body, _without_null_edges(new_shape)))
     for body, shape in staged:
         body["shape"] = shape
 
@@ -15859,6 +16018,7 @@ def _merge_unified(raw, vol_tol, keep=frozenset()):
     try:
         up = ShapeUpgrade_UnifySameDomain(raw, True, True, True)
         up.AllowInternalEdges(False)
+        _keep_degenerate_faces_apart(up, raw)
         up.Build()
         cleaned = up.Shape()
         if (cleaned is None or cleaned.IsNull() or not _merge_sound(cleaned)
@@ -19246,6 +19406,10 @@ def _tidy_boolean_local(raw, touched, old, merge_old=True, kept=None, report=Non
     edge (18 of 18 native booleans identical to the whole-body pass: faces,
     edges, validity, volume).
 
+    In every form a face with a degenerated edge merges with nothing: OCCT's
+    merge dies on it, and a native crash there is the worker gone, not an
+    attempt that failed (`_degenerate_face_borders`, field report 97bdf89d).
+
     EDGES are what made the edit slow. When OCCT's pass merges any edge it
     re-checks face orientation over the whole shell: 46 to 151 s on the case.
     Here straight edges between two planes are joined by hand, at vertices of
@@ -19315,6 +19479,8 @@ def _tidy_boolean_local(raw, touched, old, merge_old=True, kept=None, report=Non
         if fixed.Contains(e) or (not merge_old and not near.Contains(e)
                                  and e2f.FindFromIndex(i).Extent() > 1):
             keep.Add(e)
+    for e in _degenerate_face_borders(raw, e2f):
+        keep.Add(e)
     verts = indexed(raw, TopAbs_VERTEX)
     for i in range(1, verts.Extent() + 1):
         v = verts.FindKey(i)
@@ -22129,6 +22295,7 @@ def _simplify_mesh(shape, tol_deg):
     up = ShapeUpgrade_UnifySameDomain(shape.wrapped, True, True, True)
     if tol_deg and tol_deg > 0:
         up.SetAngularTolerance(math.radians(tol_deg))
+    _keep_degenerate_faces_apart(up, shape.wrapped)
     up.Build()
     out = _wrap_topods(up.Shape())
     if out is None or not BRepCheck_Analyzer(out.wrapped).IsValid():
