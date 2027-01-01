@@ -5,6 +5,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { t } from "../i18n";
 
 export const TA_WELCOME_URL =
   import.meta.env.VITE_TA_WELCOME_URL ?? "https://tinkeratlas.com/sindricad/welcome";
@@ -20,13 +21,30 @@ export interface TaUser {
 
 // The Rust side returns Err({code, message}); surface both so callers can toast.
 export interface TaError {
-  code: "Unreachable" | "Unauthorized" | "Rejected" | "Protocol" | "Config";
+  code:
+    | "Unreachable" | "Unauthorized" | "Rejected" | "Protocol" | "Config"
+    | "TimedOut" | "RateLimited" | "TitleLength" | "DocumentTooLarge";
   message: string;
 }
 
 export function asTaError(e: unknown): TaError | null {
   if (e && typeof e === "object" && "code" in e && "message" in e) return e as TaError;
   return null;
+}
+
+/** Why a TinkerAtlas call failed, in the user's language where the code says
+ *  why. The rest (a refusal the server worded, an OS error) is shown as it came. */
+export function taReason(e: unknown): string {
+  const ta = asTaError(e);
+  switch (ta?.code) {
+    case "Unreachable": return t("tinkeratlas.error.unreachable");
+    case "Unauthorized": return t("tinkeratlas.error.expired");
+    case "TimedOut": return t("tinkeratlas.error.timedOut");
+    case "RateLimited": return t("tinkeratlas.error.rateLimited");
+    case "TitleLength": return t("tinkeratlas.error.titleLength");
+    case "DocumentTooLarge": return t("tinkeratlas.error.documentTooLarge");
+    default: return ta?.message ?? String(e);
+  }
 }
 
 // --- account cache -------------------------------------------------------------
@@ -93,6 +111,10 @@ export function taBugReport(args: {
   sidecarConnected: boolean;
   includeLog: boolean;
   breadcrumbs: string[];
+  /** UI language the report was filed from. */
+  locale: string;
+  /** The picker's choice: "bug", "translation" or "other". */
+  category: string;
   documentJson?: string;
 }): Promise<{ bug_id: string | null; deduplicated: boolean }> {
   return invoke("ta_bug_report", {
@@ -101,6 +123,8 @@ export function taBugReport(args: {
     sidecarConnected: args.sidecarConnected,
     includeLog: args.includeLog,
     breadcrumbs: args.breadcrumbs,
+    locale: args.locale,
+    category: args.category,
     documentJson: args.documentJson ?? null,
   });
 }

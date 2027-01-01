@@ -15,6 +15,7 @@ import {
   taSignOut,
   taAccount,
   asTaError,
+  taReason,
   currentAccount,
   type TaUser,
 } from "./client";
@@ -105,7 +106,9 @@ export function openSignInDialog(): Promise<TaUser | null> {
           ? t("tinkeratlas.signIn.unauthorized")
           : ta?.code === "Unreachable"
             ? t("tinkeratlas.error.unreachableRetry")
-            : t("tinkeratlas.signIn.failed", { reason: ta?.message ?? String(e) });
+            : ta?.code === "TimedOut"
+              ? t("tinkeratlas.signIn.timedOut")
+              : t("tinkeratlas.signIn.failed", { reason: taReason(e) });
     };
 
     const setWaiting = (on: boolean) => {
@@ -198,6 +201,6 @@ export async function signOutFlow(): Promise<void> {
     await taSignOut();
     toast(t("tinkeratlas.signOut.done"), { kind: "info" });
   } catch (e) {
-    toast(t("tinkeratlas.signOut.failed", { reason: asTaError(e)?.message ?? String(e) }), { kind: "error" });
+    toast(t("tinkeratlas.signOut.failed", { reason: taReason(e) }), { kind: "error" });
   }
 }

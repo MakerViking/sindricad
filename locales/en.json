@@ -181,7 +181,7 @@
       "translation": "A translation is wrong or missing",
       "other": "Something else"
     },
-    "copied": " A copy is on your clipboard — paste it in the SindriCAD Discord.",
+    "copied": " A copy is on your clipboard. Paste it in the SindriCAD Discord.",
     "failed": "Couldn't send the report{reason}.",
     "includeDoc": "Include current document (contains your design)",
     "includeLog": "Include geometry-engine log (recommended — usernames are removed)",
@@ -2615,9 +2615,13 @@
   },
   "tinkeratlas": {
     "error": {
+      "documentTooLarge": "this document is too large to attach, so untick it and send again",
       "expired": "TinkerAtlas sign-in expired or was revoked",
-      "unreachable": "Can't reach TinkerAtlas — check your connection",
-      "unreachableRetry": "Can't reach TinkerAtlas — check your connection and retry."
+      "rateLimited": "too many requests to TinkerAtlas from this connection in a short time, try again in an hour",
+      "timedOut": "TinkerAtlas took too long to answer",
+      "titleLength": "The title must be 3 to 200 characters long",
+      "unreachable": "Can't reach TinkerAtlas, check your connection",
+      "unreachableRetry": "Can't reach TinkerAtlas. Check your connection and retry."
     },
     "publish": {
       "allHidden": "Every body is hidden, so there is nothing on screen to publish. Show a body first.",
@@ -2635,8 +2639,8 @@
       "savedDraft": "Saved to TinkerAtlas as a draft",
       "submit": "Publish",
       "title": "Publish to TinkerAtlas",
+      "timedOut": "TinkerAtlas took too long to answer, so the upload may or may not have arrived. Look at your models on TinkerAtlas before publishing again.",
       "titlePlaceholder": "Title",
-      "titleTooShort": "Title needs at least 3 characters.",
       "toolOpen": "Finish or cancel the current tool first (Esc). Publishing uploads the committed model, not a tool's preview.",
       "untitled": "Untitled design",
       "view": "View on TinkerAtlas",
@@ -2649,6 +2653,7 @@
       "hint": "Publish your designs straight from SindriCAD with your TinkerAtlas account.",
       "pasteFirst": "Paste the token first.",
       "register": "Create a free account",
+      "timedOut": "The sign-in took too long. Try again.",
       "title": "Connect to TinkerAtlas",
       "tokenToggle": "Have a desktop token? Paste it instead",
       "unauthorized": "TinkerAtlas didn't accept the sign-in — try again.",
