@@ -1272,6 +1272,12 @@
       "self": "I can't insert the document you have open into itself. To repeat bodies inside it, use Pattern or Mirror."
     },
     "newDocument": "New Document",
+    "patternCopies": {
+      "notice": {
+        "one": "{names}: the pattern copies of polygons, slots and text now build as they're drawn. Earlier versions left them out of the model, or failed to build the sketch.",
+        "other": "{names}: the pattern copies of polygons, slots and text now build as they're drawn. Earlier versions left them out of the model, or failed to build those sketches."
+      }
+    },
     "warning": {
       "newerVersion": "This file was made by a newer version of SindriCAD — unknown data (e.g. parameter expressions) may be lost if you save it here."
     }
@@ -1711,6 +1717,7 @@
   "ribbon": {
     "abbrev": {
       "patternCircular": "Circular Pat.",
+      "patternPath": "Path Pat.",
       "perpendicular": "Perpendic."
     },
     "alsoHere": "Also here: {tools}",
@@ -2335,6 +2342,45 @@
       },
       "selectFirst": "Select entities first, then choose a pattern tool"
     },
+    "pathPattern": {
+      "clearObjects": "Clear the objects",
+      "clearPath": "Clear the path",
+      "distribution": "Distribution",
+      "fit": "Fit to path",
+      "fitTitle": "Spread the count evenly over the whole path, its ends included",
+      "needPath": "Pick a path: a line, arc, circle, spline, or a chain of them joined end to end",
+      "needSources": "Pick at least one object to copy",
+      "objectCount": {
+        "one": "{count} object",
+        "other": "{count} objects"
+      },
+      "objects": "Objects",
+      "onlyFit": {
+        "one": "Only {count} fits on the path at this spacing",
+        "other": "Only {count} fit on the path at this spacing"
+      },
+      "orient": "Follow path",
+      "orientTitle": "Turn each copy with the direction of the path, as the object sits to it",
+      "orientation": "Orientation",
+      "path": "Path",
+      "pathClosed": {
+        "one": "{count} curve, closed loop, {length}",
+        "other": "{count} curves, closed loop, {length}"
+      },
+      "pathOpen": {
+        "one": "{count} curve, {length}",
+        "other": "{count} curves, {length}"
+      },
+      "pickObjects": "Click the objects to copy",
+      "pickPath": "Click a curve of the path",
+      "projectedSource": "Projected geometry stays linked where it is, so it cannot be copied",
+      "promptObjects": "Pattern on Path: click the objects to copy, then click the Path box",
+      "promptPath": "Pattern on Path: click a curve to take it and every curve joined to it · Shift-click adds or removes one curve · Enter or OK to apply · Esc to cancel",
+      "sourceNotPath": "That curve is one of the objects being copied. Pick another curve for the path.",
+      "spacing": "Spacing",
+      "spacingMode": "Spacing",
+      "spacingTitle": "One copy every set distance along the path, starting at the object"
+    },
     "polygonEdit": {
       "badValue": "I can't use that value ({error}). Fix it, or press Esc to leave the polygon as it was.",
       "sidesRange": "a polygon has 3 to 64 sides"
@@ -2487,6 +2533,7 @@
     "engineStarting": "starting the geometry engine…",
     "enterSketchToCheck": "Enter a sketch to check it",
     "enterSketchToModify": "Enter a sketch to use modify tools",
+    "patternPathNeedsSketch": "Open a sketch that holds the objects and the path, then choose Pattern on Path",
     "enterSketchToSelect": "Enter a sketch to select sketch geometry",
     "faceHit": "Del to delete this face (removes it + heals) · Extrude to push/cut it",
     "hideSelectFirst": "Hide: select bodies first (press 2 for body select)",
@@ -2678,6 +2725,7 @@
     "parameters": "Parameters",
     "pattern": "Pattern",
     "patternCircular": "Circular Pattern",
+    "patternPath": "Pattern on Path",
     "patternRect": "Rect Pattern",
     "point": "Point",
     "polygon": "Polygon",

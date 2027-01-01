@@ -825,6 +825,9 @@ async function editSketch(draft: CadDocument, o: Extract<SketchOp, { op: "sketch
     if ((sk.patterns ?? []).some((p) => "sources" in p && p.sources.includes(id))) {
       refuse("entityInUse", `${path}: a pattern in this sketch copies ${id}`, { at: { op: i, path } });
     }
+    if ((sk.patterns ?? []).some((p) => p.type === "patternPath" && p.path.includes(id))) {
+      refuse("entityInUse", `${path}: a pattern in this sketch runs along ${id}`, { at: { op: i, path } });
+    }
     goneEnts.add(id);
   }
   const goneCons = new Set<number>();

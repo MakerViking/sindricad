@@ -26771,6 +26771,12 @@ def _offset_faces(part, pairs, keep=frozenset()):
 
 
 def _translate_entity(e, dx, dy, eid, val):
+    """An entity moved by (dx, dy) under a new id: src/sketch/pattern.ts
+    translated(), type for type. A polygon and a slot used to fall through to
+    the `point` at the bottom (a slot without an `x` raised), so a Rect Pattern
+    of one showed its copies in the sketch and left them out of the model, or
+    failed the sketch; text likewise. Fixed for every document (2026-12), and
+    the app says so once when it opens one that had them (patternCopiesNotice.ts)."""
     t = e["type"]
     c = {"construction": True} if e.get("construction") else {}
     if t == "line":
@@ -26783,6 +26789,15 @@ def _translate_entity(e, dx, dy, eid, val):
         return {"type": "arc", "id": eid, "x1": val(e["x1"]) + dx, "y1": val(e["y1"]) + dy, "x2": val(e["x2"]) + dx, "y2": val(e["y2"]) + dy, "mx": val(e["mx"]) + dx, "my": val(e["my"]) + dy, **c}
     if t == "spline":
         return {"type": "spline", "id": eid, "points": [{"x": val(p["x"]) + dx, "y": val(p["y"]) + dy} for p in e.get("points", [])], **_spline_flags(e), **_spline_tangents_copy(e), **c}
+    if t == "polygon":
+        return {"type": "polygon", "id": eid, "x": val(e.get("x", 0)) + dx, "y": val(e.get("y", 0)) + dy,
+                "radius": val(e["radius"]), "sides": val(e["sides"]), "angle": val(e.get("angle", 0)), **c}
+    if t == "slot":
+        return {"type": "slot", "id": eid, "x1": val(e["x1"]) + dx, "y1": val(e["y1"]) + dy,
+                "x2": val(e["x2"]) + dx, "y2": val(e["y2"]) + dy, "width": val(e["width"]), **c}
+    if t == "text":
+        # every field kept (font, style, path...), as translated() spreads it
+        return {**e, "id": eid, "x": val(e.get("x", 0)) + dx, "y": val(e.get("y", 0)) + dy}
     return {"type": "point", "id": eid, "x": val(e["x"]) + dx, "y": val(e["y"]) + dy, **c}
 
 
@@ -26835,6 +26850,19 @@ def _rotate_entity(e, cx, cy, ang, eid, val):
 
     t = e["type"]
     c = {"construction": True} if e.get("construction") else {}
+    # pattern.ts rotated(), type for type; a polygon, a slot or text used to
+    # fall through to the rectangle below and fail the sketch (KeyError)
+    if t == "polygon":
+        x, y = R(val(e.get("x", 0)), val(e.get("y", 0)))
+        return [{"type": "polygon", "id": eid, "x": x, "y": y, "radius": val(e["radius"]), "sides": val(e["sides"]),
+                 "angle": val(e.get("angle", 0)) + (ang * 180) / math.pi, **c}]
+    if t == "slot":
+        x1, y1 = R(val(e["x1"]), val(e["y1"]))
+        x2, y2 = R(val(e["x2"]), val(e["y2"]))
+        return [{"type": "slot", "id": eid, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "width": val(e["width"]), **c}]
+    if t == "text":
+        x, y = R(val(e.get("x", 0)), val(e.get("y", 0)))
+        return [{**e, "id": eid, "x": x, "y": y, "angle": val(e.get("angle", 0)) + (ang * 180) / math.pi}]
     if t == "circle":
         x, y = R(val(e.get("x", 0)), val(e.get("y", 0)))
         return [{"type": "circle", "id": eid, "radius": val(e["radius"]), "x": x, "y": y, **c}]
@@ -26899,6 +26927,29 @@ def _expand_pattern(pat, by_id, val):
         for k in range(1, count):
             for s in srcs:
                 out.extend(_rotate_entity(s, cx, cy, k * step, did(), val))
+    elif t == "patternPath":
+        # Mirrors the patternPath branch of expandPattern: each copy is its
+        # source moved by the path's displacement from the place nearest the
+        # source to the copy's station, and turned (orient) by the change in the
+        # path's direction.
+        srcs = srcs_of(pat.get("sources", []))
+        chain = _path_chain(pat.get("path", []), by_id, set(pat.get("sources", [])), val)
+        if chain is not None and srcs:
+            count = max(1, _js_round(val(pat["count"])))
+            spacing = val(pat["spacing"]) if pat.get("spacing") is not None else 0.0
+            ax, ay = _path_source_anchor(srcs, val)
+            s0 = _path_nearest(chain, ax, ay)
+            p0 = _path_point_at(chain, s0)
+            mode = "spacing" if pat.get("mode") == "spacing" else "fit"
+            for st in _path_stations(chain, s0, count, mode, spacing):
+                p = _path_point_at(chain, st)
+                for e in srcs:
+                    eid = did()
+                    moved = _translate_entity(e, p[0] - p0[0], p[1] - p0[1], eid, val)
+                    if pat.get("orient"):
+                        out.extend(_rotate_entity(moved, p[0], p[1], p[2] - p0[2], eid, val))
+                    else:
+                        out.append(moved)
     elif t == "boltCircle":
         count = max(1, round(val(pat["count"])))
         r, rad = val(pat["bcd"]) / 2, val(pat["diameter"]) / 2
@@ -26942,6 +26993,432 @@ def _hexagon_lines(cx, cy, R, eid):
         {"type": "line", "id": f"{eid}.{k}", "x1": v[k][0], "y1": v[k][1], "x2": v[(k + 1) % 6][0], "y2": v[(k + 1) % 6][1]}
         for k in range(6)
     ]
+
+
+# --- Pattern on Path -----------------------------------------------------------
+# Mirrors src/sketch/pathPattern.ts line for line (same operations in the same
+# order, so the two agree to the last bit wherever the maths library does):
+# the path is read from the curves' own definitions, never from the built
+# edges, so the preview and the build cannot drift through OCCT. A spline is
+# walked on the Catmull-Rom curve the sketch draws; an `asDrawn` one builds as
+# exactly that curve, tangent handles included (_catmull_rom_edge), an older one as make_spline through
+# the same points, which is a different curve, and the copies still follow the
+# drawn one. src/sketch/fixtures/sketchPatternParity.json pins both sides.
+
+_PATH_SPLINE_STEPS = 64   # pathPattern.ts SPLINE_STEPS
+_PATH_JOIN_EPS = 1e-4     # pathPattern.ts PATH_JOIN_EPS
+_TAU = math.pi * 2
+
+
+def _js_round(x):
+    """Math.round: halves go up, as the app rounds a count (Python's round()
+    goes to the even neighbour)."""
+    return int(math.floor(x + 0.5))
+
+
+def _js_mod(a, b):
+    """JS `a % b` (the sign of `a`), which is math.fmod, not Python's %."""
+    return math.fmod(a, b)
+
+
+def _path_line(ax, ay, bx, by):
+    return {"k": "line", "ax": ax, "ay": ay, "bx": bx, "by": by, "len": math.hypot(bx - ax, by - ay)}
+
+
+def _path_arc(x1, y1, x2, y2, mx, my):
+    d = 2 * (x1 * (y2 - my) + x2 * (my - y1) + mx * (y1 - y2))
+    if abs(d) < 1e-9:
+        return _path_line(x1, y1, x2, y2)
+    a2, b2, c2 = x1 * x1 + y1 * y1, x2 * x2 + y2 * y2, mx * mx + my * my
+    cx = (a2 * (y2 - my) + b2 * (my - y1) + c2 * (y1 - y2)) / d
+    cy = (a2 * (mx - x2) + b2 * (x1 - mx) + c2 * (x2 - x1)) / d
+    r = math.hypot(x1 - cx, y1 - cy)
+
+    def norm(x):
+        return _js_mod(_js_mod(x, _TAU) + _TAU, _TAU)
+
+    a0 = math.atan2(y1 - cy, x1 - cx)
+    d_through = norm(math.atan2(my - cy, mx - cx) - a0)
+    d_end = norm(math.atan2(y2 - cy, x2 - cx) - a0)
+    sweep = d_end if d_through <= d_end else d_end - _TAU
+    return {"k": "arc", "cx": cx, "cy": cy, "r": r, "a0": a0, "sweep": sweep, "len": abs(sweep) * r}
+
+
+def _path_circle(cx, cy, r):
+    return {"k": "arc", "cx": cx, "cy": cy, "r": r, "a0": 0.0, "sweep": _TAU, "len": _TAU * r}
+
+
+def _path_spline_tangents(e):
+    """spline.ts splineHandles: the tangent handles a path's spline honours, or
+    None. A malformed list is ignored here and refused, in words, by the sketch
+    guard (_build_sketch), which runs after the patterns are expanded."""
+    tans = e.get("tangents")
+    if not _spline_as_drawn(e) or not isinstance(tans, list) or len(tans) != len(e.get("points") or []):
+        return None
+
+    def num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+    out = [(q["x"], q["y"]) if isinstance(q, dict) and num(q.get("x")) and num(q.get("y")) else None for q in tans]
+    return out if any(q is not None for q in out) else None
+
+
+def _path_spline_at(s, i, t):
+    """pathPattern.ts splineAt: point and derivative of span `i` at `t`."""
+    pts, closed, tans = s["pts"], s["closed"], s["tans"]
+    n = len(pts)
+
+    def at(k):
+        return pts[k % n if closed else min(n - 1, max(0, k))]  # ints: Python's % is the wrap
+
+    p0, p1, p2, p3 = at(i - 1), at(i), at(i + 1), at(i + 2)
+    t2 = t * t
+    t3 = t2 * t
+
+    if tans is not None:
+        k1, k2 = i, (i + 1) % n if closed else i + 1
+        if tans[k1] is not None or tans[k2] is not None:  # spline.ts spanTangents
+            def auto(k):
+                a, b = at(k - 1), at(k + 1)
+                return ((b[0] - a[0]) / 2, (b[1] - a[1]) / 2)
+
+            m1 = tans[k1] if tans[k1] is not None else auto(k1)
+            m2 = tans[k2] if tans[k2] is not None else auto(k2)
+
+            def h(a, ma, b, mb):
+                return (2 * t3 - 3 * t2 + 1) * a + (t3 - 2 * t2 + t) * ma + (-2 * t3 + 3 * t2) * b + (t3 - t2) * mb
+
+            def dh(a, ma, b, mb):
+                return (6 * t2 - 6 * t) * a + (3 * t2 - 4 * t + 1) * ma + (-6 * t2 + 6 * t) * b + (3 * t2 - 2 * t) * mb
+
+            return (h(p1[0], m1[0], p2[0], m2[0]), h(p1[1], m1[1], p2[1], m2[1]),
+                    dh(p1[0], m1[0], p2[0], m2[0]), dh(p1[1], m1[1], p2[1], m2[1]))
+
+    def c(a, b, cc, d):
+        return 0.5 * (2 * b + (-a + cc) * t + (2 * a - 5 * b + 4 * cc - d) * t2 + (-a + 3 * b - 3 * cc + d) * t3)
+
+    def dc(a, b, cc, d):
+        return 0.5 * ((-a + cc) + 2 * (2 * a - 5 * b + 4 * cc - d) * t + 3 * (-a + 3 * b - 3 * cc + d) * t2)
+
+    return (c(p0[0], p1[0], p2[0], p3[0]), c(p0[1], p1[1], p2[1], p3[1]),
+            dc(p0[0], p1[0], p2[0], p3[0]), dc(p0[1], p1[1], p2[1], p3[1]))
+
+
+def _path_spline(pts, closed, tans):
+    curve = {"pts": pts, "closed": closed, "tans": tans}
+    spans = len(pts) if closed else len(pts) - 1
+    n = spans * _PATH_SPLINE_STEPS
+    cum = [0.0]
+    px, py, _, _ = _path_spline_at(curve, 0, 0.0)
+    length = 0.0
+    for g in range(1, n + 1):
+        i = min(spans - 1, g // _PATH_SPLINE_STEPS)
+        x, y, _, _ = _path_spline_at(curve, i, (g - i * _PATH_SPLINE_STEPS) / _PATH_SPLINE_STEPS)
+        length += math.hypot(x - px, y - py)
+        cum.append(length)
+        px, py = x, y
+    return {"k": "spline", **curve, "n": n, "cum": cum, "len": length, "rev": False}
+
+
+def _path_piece(e, val):
+    """pathPattern.ts pieceOf: (segments, closed, start, end), or None."""
+    def open_(segs, sx, sy, ex, ey):
+        return (segs, False, (sx, sy), (ex, ey))
+
+    def loop(segs, x, y):
+        return (segs, True, (x, y), (x, y))
+
+    def poly(p):
+        return [_path_line(p[i][0], p[i][1], p[i + 1][0], p[i + 1][1]) for i in range(len(p) - 1)]
+
+    t = e.get("type")
+    if t == "line":
+        x1, y1, x2, y2 = val(e["x1"]), val(e["y1"]), val(e["x2"]), val(e["y2"])
+        return open_([_path_line(x1, y1, x2, y2)], x1, y1, x2, y2)
+    if t == "arc":
+        x1, y1, x2, y2 = val(e["x1"]), val(e["y1"]), val(e["x2"]), val(e["y2"])
+        return open_([_path_arc(x1, y1, x2, y2, val(e["mx"]), val(e["my"]))], x1, y1, x2, y2)
+    if t == "circle":
+        x, y, r = val(e.get("x", 0)), val(e.get("y", 0)), val(e["radius"])
+        return loop([_path_circle(x, y, r)], x + r, y) if r > 0 else None
+    if t == "rectangle":
+        x, y = val(e.get("x", 0)), val(e.get("y", 0))
+        hw, hh = val(e["width"]) / 2, val(e["height"]) / 2
+        c = [(x - hw, y - hh), (x + hw, y - hh), (x + hw, y + hh), (x - hw, y + hh), (x - hw, y - hh)]
+        return loop(poly(c), c[0][0], c[0][1])
+    if t == "polygon":
+        x, y, r = val(e.get("x", 0)), val(e.get("y", 0)), val(e["radius"])
+        n = max(3, _js_round(val(e["sides"])))
+        a = (val(e.get("angle", 0)) * math.pi) / 180
+        c = []
+        for i in range(n + 1):
+            k = i % n
+            c.append((x + math.cos(a + (k / n) * _TAU) * r, y + math.sin(a + (k / n) * _TAU) * r))
+        return loop(poly(c), c[0][0], c[0][1])
+    if t == "slot":
+        x1, y1, x2, y2 = val(e["x1"]), val(e["y1"]), val(e["x2"]), val(e["y2"])
+        L, w = math.hypot(x2 - x1, y2 - y1), val(e["width"]) / 2
+        if L < 1e-9 or w <= 0:
+            return None
+        ux, uy = (x2 - x1) / L, (y2 - y1) / L
+        nx, ny = -uy * w, ux * w
+        segs = [
+            _path_line(x1 - nx, y1 - ny, x2 - nx, y2 - ny),
+            _path_arc(x2 - nx, y2 - ny, x2 + nx, y2 + ny, x2 + ux * w, y2 + uy * w),
+            _path_line(x2 + nx, y2 + ny, x1 + nx, y1 + ny),
+            _path_arc(x1 + nx, y1 + ny, x1 - nx, y1 - ny, x1 - ux * w, y1 - uy * w),
+        ]
+        return loop(segs, x1 - nx, y1 - ny)
+    if t == "spline":
+        pts = [(val(p["x"]), val(p["y"])) for p in e.get("points", [])]
+        if not pts:
+            return None
+        tans = _path_spline_tangents(e)
+        if e.get("closed"):
+            return loop([_path_spline(pts, True, tans)], pts[0][0], pts[0][1]) if len(pts) >= 3 else None
+        if len(pts) < 2:
+            return None
+        if len(pts) == 2 and tans is None:
+            return open_([_path_line(pts[0][0], pts[0][1], pts[1][0], pts[1][1])], *pts[0], *pts[1])
+        return open_([_path_spline(pts, False, tans)], *pts[0], *pts[-1])
+    if t == "projected":
+        cv = e.get("curve") or {}
+        k = cv.get("kind")
+        if k == "line":
+            return open_([_path_line(cv["x1"], cv["y1"], cv["x2"], cv["y2"])], cv["x1"], cv["y1"], cv["x2"], cv["y2"])
+        if k == "arc":
+            return open_([_path_arc(cv["x1"], cv["y1"], cv["x2"], cv["y2"], cv["mx"], cv["my"])],
+                         cv["x1"], cv["y1"], cv["x2"], cv["y2"])
+        if k == "circle":
+            return loop([_path_circle(cv["x"], cv["y"], cv["r"])], cv["x"] + cv["r"], cv["y"]) if cv["r"] > 0 else None
+        if k == "poly" and len(cv.get("pts") or []) >= 2:
+            p = [(q[0], q[1]) for q in cv["pts"]]
+            if p[0] == p[-1]:
+                return loop(poly(p), p[0][0], p[0][1])
+            return open_(poly(p), p[0][0], p[0][1], p[-1][0], p[-1][1])
+        return None
+    return None
+
+
+def _path_reversed_seg(s):
+    if s["k"] == "line":
+        return {**s, "ax": s["bx"], "ay": s["by"], "bx": s["ax"], "by": s["ay"]}
+    if s["k"] == "arc":
+        return {**s, "a0": s["a0"] + s["sweep"], "sweep": -s["sweep"]}
+    return {**s, "rev": not s["rev"]}
+
+
+def _path_reversed_piece(p):
+    segs, closed, start, end = p
+    return ([_path_reversed_seg(s) for s in reversed(segs)], closed, end, start)
+
+
+def _path_near(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1]) <= _PATH_JOIN_EPS
+
+
+def _path_chain(ids, by_id, exclude, val):
+    """pathPattern.ts pathChain: the path named by `ids`, ordered end to end,
+    as {segs, ends, len, closed}, or None when none of it is a curve."""
+    pieces = []
+    for i in ids:
+        if i in exclude:
+            continue
+        e = by_id.get(i)
+        p = _path_piece(e, val) if e is not None else None
+        if p is not None:
+            pieces.append(p)
+    if not pieces:
+        return None
+    first = pieces[0]
+    order = [first]
+    closed = first[1]
+    if not closed:
+        used = {0}
+        head, tail = first[2], first[3]
+        for at_tail in (True, False):
+            while True:
+                if _path_near(head, tail):
+                    break
+                found, piece = -1, None
+                for j, p in enumerate(pieces):
+                    if j in used or p[1]:
+                        continue
+                    if at_tail:
+                        if _path_near(p[2], tail):
+                            found, piece = j, p
+                            break
+                        if _path_near(p[3], tail):
+                            found, piece = j, _path_reversed_piece(p)
+                            break
+                    else:
+                        if _path_near(p[3], head):
+                            found, piece = j, p
+                            break
+                        if _path_near(p[2], head):
+                            found, piece = j, _path_reversed_piece(p)
+                            break
+                if found < 0:
+                    break
+                used.add(found)
+                if at_tail:
+                    order.append(piece)
+                    tail = piece[3]
+                else:
+                    order.insert(0, piece)
+                    head = piece[2]
+        closed = _path_near(head, tail)
+    segs = [s for p in order for s in p[0] if s["len"] > 1e-12]
+    ends = []
+    length = 0.0
+    for s in segs:
+        length += s["len"]
+        ends.append(length)
+    if not length > 1e-9:
+        return None
+    return {"segs": segs, "ends": ends, "len": length, "closed": closed}
+
+
+def _path_seg_point(s, d):
+    k = s["k"]
+    if k == "line":
+        f = d / s["len"] if s["len"] > 0 else 0
+        return (s["ax"] + (s["bx"] - s["ax"]) * f, s["ay"] + (s["by"] - s["ay"]) * f,
+                math.atan2(s["by"] - s["ay"], s["bx"] - s["ax"]))
+    if k == "arc":
+        a = s["a0"] + ((d / s["len"]) * s["sweep"] if s["len"] > 0 else 0)
+        sg = 1 if s["sweep"] >= 0 else -1
+        return (s["cx"] + math.cos(a) * s["r"], s["cy"] + math.sin(a) * s["r"],
+                math.atan2(sg * math.cos(a), -sg * math.sin(a)))
+    dd = s["len"] - d if s["rev"] else d
+    cum = s["cum"]
+    lo, hi = 0, s["n"]
+    while hi - lo > 1:
+        mid = (lo + hi) >> 1
+        if cum[mid] <= dd:
+            lo = mid
+        else:
+            hi = mid
+    span = cum[lo + 1] - cum[lo]
+    f = min(1, max(0, (dd - cum[lo]) / span)) if span > 0 else 0
+    spans = len(s["pts"]) if s["closed"] else len(s["pts"]) - 1
+    i = min(lo // _PATH_SPLINE_STEPS, spans - 1)
+    t = (lo - i * _PATH_SPLINE_STEPS + f) / _PATH_SPLINE_STEPS
+    x, y, dx, dy = _path_spline_at(s, i, t)
+    return (x, y, math.atan2(-dy, -dx) if s["rev"] else math.atan2(dy, dx))
+
+
+def _path_point_at(c, s):
+    """pathPattern.ts pathPointAt: (x, y, tangent angle) at arc length `s`."""
+    d = s
+    if c["closed"]:
+        d = _js_mod(_js_mod(d, c["len"]) + c["len"], c["len"])
+    d = min(c["len"], max(0, d))
+    i = 0
+    while i < len(c["segs"]) - 1 and d > c["ends"][i]:
+        i += 1
+    start = c["ends"][i - 1] if i > 0 else 0
+    return _path_seg_point(c["segs"][i], d - start)
+
+
+def _path_seg_nearest(s, x, y):
+    k = s["k"]
+    if k == "line":
+        vx, vy = s["bx"] - s["ax"], s["by"] - s["ay"]
+        l2 = vx * vx + vy * vy
+        f = min(1, max(0, ((x - s["ax"]) * vx + (y - s["ay"]) * vy) / l2)) if l2 > 0 else 0
+        return (math.hypot(s["ax"] + vx * f - x, s["ay"] + vy * f - y), f * s["len"])
+    if k == "arc":
+        sg = 1 if s["sweep"] >= 0 else -1
+        u = _js_mod(_js_mod((math.atan2(y - s["cy"], x - s["cx"]) - s["a0"]) * sg, _TAU) + _TAU, _TAU)
+        if u <= abs(s["sweep"]):
+            return (abs(math.hypot(x - s["cx"], y - s["cy"]) - s["r"]), u * s["r"])
+        e, b = _path_seg_point(s, s["len"]), _path_seg_point(s, 0)
+        de, db = math.hypot(e[0] - x, e[1] - y), math.hypot(b[0] - x, b[1] - y)
+        return (de, s["len"]) if de < db else (db, 0)
+    best, at = math.inf, 0.0
+    steps = len(s["pts"]) if s["closed"] else len(s["pts"]) - 1
+    cum = s["cum"]
+    px, py, _, _ = _path_spline_at(s, 0, 0.0)
+    for g in range(1, s["n"] + 1):
+        i = min(steps - 1, g // _PATH_SPLINE_STEPS)
+        qx, qy, _, _ = _path_spline_at(s, i, (g - i * _PATH_SPLINE_STEPS) / _PATH_SPLINE_STEPS)
+        vx, vy = qx - px, qy - py
+        l2 = vx * vx + vy * vy
+        f = min(1, max(0, ((x - px) * vx + (y - py) * vy) / l2)) if l2 > 0 else 0
+        dist = math.hypot(px + vx * f - x, py + vy * f - y)
+        if dist < best:
+            best, at = dist, cum[g - 1] + f * (cum[g] - cum[g - 1])
+        px, py = qx, qy
+    return (best, s["len"] - at if s["rev"] else at)
+
+
+def _path_nearest(c, x, y):
+    best, at = math.inf, 0.0
+    for i, s in enumerate(c["segs"]):
+        dist, d = _path_seg_nearest(s, x, y)
+        if dist < best:
+            best, at = dist, (c["ends"][i - 1] if i > 0 else 0) + d
+    return at
+
+
+def _path_stations(c, s0, count, mode, spacing):
+    """pathPattern.ts pathStations: the copies' arc lengths (count counts the source)."""
+    out = []
+    if c["closed"]:
+        if mode == "fit":
+            step = c["len"] / count
+            for k in range(1, count):
+                out.append(s0 + k * step)
+        elif spacing > 0:
+            for k in range(1, count):
+                if k * spacing >= c["len"] - 1e-9:
+                    break
+                out.append(s0 + k * spacing)
+        return out
+    direction = 1 if s0 <= c["len"] / 2 else -1
+    room = c["len"] - s0 if direction > 0 else s0
+    if mode == "fit":
+        if count < 2:
+            return out
+        step = room / (count - 1)
+        for k in range(1, count):
+            out.append(s0 + direction * k * step)
+    elif spacing > 0:
+        for k in range(1, count):
+            if k * spacing > room + 1e-9:
+                break
+            out.append(s0 + direction * k * spacing)
+    return out
+
+
+def _path_source_anchor(srcs, val):
+    """pathPattern.ts sourceAnchor: the mean of each source's reference point."""
+    sx = sy = 0.0
+    n = 0
+    for e in srcs:
+        t = e.get("type")
+        p = None
+        if t in ("circle", "point", "rectangle", "polygon", "text"):
+            p = (val(e.get("x", 0)), val(e.get("y", 0)))
+        elif t in ("line", "slot"):
+            p = ((val(e["x1"]) + val(e["x2"])) / 2, (val(e["y1"]) + val(e["y2"])) / 2)
+        elif t == "arc":
+            p = (val(e["mx"]), val(e["my"]))
+        elif t == "spline":
+            pts = e.get("points") or []
+            if pts:
+                ax = ay = 0.0
+                for q in pts:
+                    ax += val(q["x"])
+                for q in pts:
+                    ay += val(q["y"])
+                p = (ax / len(pts), ay / len(pts))
+        if p is not None:
+            sx += p[0]
+            sy += p[1]
+            n += 1
+    return (sx / n, sy / n) if n else (0.0, 0.0)
 
 
 _TEXT_FONT_STYLE = {

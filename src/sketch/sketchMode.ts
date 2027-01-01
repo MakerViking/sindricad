@@ -16,7 +16,7 @@ import { DimInput, type DimFieldDef } from "./dimInput";
 import { TextPanel } from "./textPanel";
 import type { TextValues } from "./textPanel";
 import { aboutTheText, fetchFonts, forgetText, textFailure, textFailureText, textPlaceholder } from "./textCache";
-import { isEditableTarget } from "../ui/focus";
+import { isEditableTarget, isImeComposing } from "../ui/focus";
 import { SketchDimensions, dimBadgeFields, type ExtraDim } from "./sketchDimensions";
 import { SketchGlyphs } from "./sketchGlyphs";
 import { constraintGlyphs, diagnosisOf, type ConstraintGlyph } from "./glyphs";
@@ -73,6 +73,7 @@ import { applicableConstraints, constraintLabel, menuOperands, operandUnder, sym
 import { addKey, additiveClick, clickKey, dropOwner, pointKey, selOwner, selOwners, selPart } from "./selection";
 import { ConstraintTools, CONSTRAINT_TOOLS, alreadyRelates, dedupeHolds, splineTangentFor, type ConstraintHost } from "./constraintTools";
 import { PatternFlow, PATTERN_TOOLS, ENTITY_PATTERNS, type PatternHost } from "./patternFlow";
+import { PathPatternFlow, type PathPatternHost } from "./pathPatternFlow";
 import { ProjectPanel } from "./projectPanel";
 import { checkSketch } from "./check";
 import { showCheckPanel, hideCheckPanel } from "./checkPanel";
@@ -124,6 +125,7 @@ export type SketchTool =
   | "lockDimension"
   | "patternRect"
   | "patternCircular"
+  | "patternPath"
   | "hexHoles"
   | "honeycomb"
   | "boltCircle"
@@ -234,7 +236,7 @@ function exprRefs(expr: string): string[] {
 // The entity patterns replicate the selection too (patternFlow.click reads it).
 // They used to clear it like a drawing tool, so "select, then choose Rect
 // Pattern" always ended in "Select entities first" (field report 84d7021f).
-const KEEPS_SELECTION = new Set<SketchTool>(["mirror", "move", "copy", "rotate", "scale", "patternRect", "patternCircular"]);
+const KEEPS_SELECTION = new Set<SketchTool>(["mirror", "move", "copy", "rotate", "scale", "patternRect", "patternCircular", "patternPath"]);
 /** The tools that move the selection about a point the user clicks. Armed with
  *  nothing selected, they take clicks AS the selection first (see
  *  SketchMode.choosingTargets). */
@@ -698,6 +700,10 @@ export class SketchMode {
   // Host interfaces) rather than a copy of its state.
   private constraintTools: ConstraintTools;
   private patternFlow: PatternFlow;
+  /** Pattern on Path: its own flow, in a docked panel (pathPatternFlow.ts) */
+  private pathFlow: PathPatternFlow;
+  /** the curves drawn as the path while Pattern on Path is picking one */
+  private pathPreviewIds: string[] = [];
 
   constructor(
     private viewport: Viewport,
@@ -771,6 +777,7 @@ export class SketchMode {
     };
     this.constraintTools = new ConstraintTools(constraintHost);
     this.patternFlow = new PatternFlow(this.patternHost());
+    this.pathFlow = new PathPatternFlow(this.pathPatternHost());
     // Filter chip clicks land on the panel, not the canvas, so projectHover
     // doesn't run — clear the other mode's hover feedback explicitly.
     this.projectPanel.onChange = () => {
@@ -808,6 +815,9 @@ export class SketchMode {
     this.history.reset(); // fresh history per session (armed once entities load)
     if (!this.fonts.length) void fetchFonts().then((f) => { this.fonts = f; });
 
+    // a panel left open by the last session closes, before its lists go (`?.`:
+    // the test kits build SketchMode without its constructor)
+    this.pathFlow?.flush();
     // load existing entities if editing
     this.entities = [];
     this.constraints = [];
@@ -932,6 +942,7 @@ export class SketchMode {
     if (!this.active) return;
     const store = this.store!;
     this.patternFlow.flushOnFinish(); // may add patterns — must precede the snapshot
+    this.pathFlow?.flush(); // likewise, and it closes the panel
     // Shapes with no size that nothing refers to go now (zeroSize.ts): a document
     // that already holds one, like field 7ff177f8's, is fixed by opening the
     // sketch and closing it, which is what the engine's message tells the user
@@ -1094,6 +1105,9 @@ export class SketchMode {
     if (preselected.length) this.seedDimPicks(preselected);
     if (this.choosingTargets) this.sayWhatToSelect();
     this.patternFlow.flushPending(); // don't lose an in-progress pattern
+    const keptPath = this.pathFlow?.flush(); // nor a path pattern that can stand
+    this.pathPreviewIds = [];
+    if (t === "patternPath") this.pathFlow.start();
     // Labels and glyphs take clicks in `select` and, since 2026-08-03, in
     // `dimension`. Two field reports (0.1.76 and 0.1.77) said dimensions could
     // not be edited or deleted "after the fact": the dimension tool re-arms
@@ -1104,6 +1118,7 @@ export class SketchMode {
     const annotationsLive = t === "select" || t === "dimension";
     this.dims.setInteractive(annotationsLive);
     this.glyphs.setInteractive(annotationsLive);
+    if (keptPath) this.requestSolve(); // its undo step
     this.onState?.();
   }
 
@@ -3211,6 +3226,15 @@ export class SketchMode {
       this.trimClick(raw);
       return;
     }
+    // Pattern on Path picks curves (the objects, then the path) on the raw
+    // cursor, for the same reason as Lock Dimension below.
+    if (this.tool === "patternPath") {
+      const raw = this.planePoint(e);
+      if (!raw) return;
+      e.preventDefault();
+      this.pathFlow.click(raw, e.shiftKey || e.ctrlKey || e.metaKey);
+      return;
+    }
     // Lock Dimension picks an entity, so it takes the raw cursor for the same
     // reason: a grid snap can pull the point off the curve it was aimed at.
     if (this.tool === "lockDimension") {
@@ -4045,6 +4069,11 @@ export class SketchMode {
   /** Associative editing: re-open an existing pattern's placement flow with its
    *  current values, so dragging/typing re-derives it live. Esc restores it. */
   private editPattern(patId: string) {
+    if (this.patterns.find((p) => p.id === patId)?.type === "patternPath") {
+      this.overlay.setSnap(null); // the ring the double-click's hover lit
+      this.pathFlow.edit(patId);
+      return;
+    }
     this.patternFlow.edit(patId);
   }
 
@@ -4882,6 +4911,39 @@ export class SketchMode {
     this.viewport.requestRender();
   }
 
+  /** The slice of this sketch Pattern on Path works through (PathPatternFlow). */
+  private pathPatternHost(): PathPatternHost {
+    return {
+      entities: () => this.ownEntities(),
+      selected: () => this.selected,
+      patterns: () => this.patterns,
+      pickTol: () => this.pickTol(),
+      chainOf: (id) => this.entityChain(id),
+      params: () => this.store?.document.parameters ?? {},
+      setActiveTool: (t) => { this.tool = t; },
+      setTool: (t) => this.setTool(t),
+      showPath: (ids) => {
+        this.pathPreviewIds = ids;
+        this.drawPathPreview(null);
+      },
+      refreshActive: () => this.refreshActive(),
+      onState: () => this.onState?.(),
+      changed: () => this.requestSolve(),
+      warn: (msg) => toast(msg),
+    };
+  }
+
+  /** The path Pattern on Path holds, lit, and the curve under the cursor that a
+   *  click would take, lit lighter. */
+  private drawPathPreview(hoverId: string | null) {
+    const ids = new Set(this.pathPreviewIds);
+    const objs = curveObjects(this.entities.filter((e) => ids.has(e.id)), this.plane, PREVIEW_COLOR, true);
+    const hover = hoverId && !ids.has(hoverId) ? this.entities.find((e) => e.id === hoverId) : undefined;
+    if (hover) objs.push(...curveObjects([hover], this.plane, ENDPOINT_COLOR, true));
+    this.overlay.setPreview(objs);
+    this.viewport.requestRender();
+  }
+
   /** The slice of this sketch the pattern tools work through (PatternFlow). */
   private patternHost(): PatternHost {
     return {
@@ -5062,6 +5124,12 @@ export class SketchMode {
     }
     if (this.active && TRANSFORM_TOOLS.has(this.tool)) {
       this.transformHover(e);
+      return;
+    }
+    if (this.active && this.tool === "patternPath") {
+      const p = this.planePoint(e);
+      const idx = p ? pickEntity(this.ownEntities(), p, this.pickTol()) : -1;
+      this.drawPathPreview(idx >= 0 ? this.ownEntities()[idx]?.id ?? null : null);
       return;
     }
     if (this.active && MODIFY_TOOLS.has(this.tool)) {
@@ -5298,6 +5366,15 @@ export class SketchMode {
   }
 
   private onKey(e: KeyboardEvent) {
+    // Pattern on Path's panel: Enter is OK and Esc is Cancel from anywhere,
+    // its own fields included (the panel tools' rule, moveTool.onKey).
+    if (this.pathFlow?.active && !isImeComposing(e)) {
+      if (this.pathFlow.onKey(e)) {
+        e.stopPropagation(); // the app's own Escape (leave the sketch) must not also run
+        return;
+      }
+      if (this.pathFlow.panel.owns(e.target)) return; // its fields and chips keep their keys
+    }
     // The dim box auto-focuses while drawing, so nearly every in-sketch Esc
     // arrives with an editable target — it must still cancel (same carve-out
     // extrudeTool.onKey has). Only Esc aimed at OUR dim box passes; any other
@@ -5653,7 +5730,11 @@ export class SketchMode {
   /** All pattern definitions including the one being placed (for live preview). */
   private allPatterns(): SketchPattern[] {
     const pending = this.patternFlow.pending;
-    return pending ? [...this.patterns, pending] : this.patterns;
+    const onPath = this.pathFlow?.pending;
+    if (!pending && !onPath) return this.patterns;
+    // one being edited is still in the list as it was: drawn in its place
+    const others = onPath ? this.patterns.filter((p) => p.id !== onPath.id) : this.patterns;
+    return [...others, ...(pending ? [pending] : []), ...(onPath ? [onPath] : [])];
   }
 
   /** Derived (copy) entities from every pattern — render/region only, never edited
@@ -6441,6 +6522,8 @@ export class SketchMode {
     const became = this.entities.filter((e) => e.id === cut.id || !had.has(e.id)).map((e) => e.id);
     for (const pat of this.patterns) {
       if ("sources" in pat && pat.sources.includes(cut.id)) pat.sources = pat.sources.flatMap((id) => (id === cut.id ? became : [id]));
+      // a path keeps what is left of a trimmed curve; a gap the trim made ends it there
+      if (pat.type === "patternPath" && pat.path.includes(cut.id)) pat.path = pat.path.flatMap((id) => (id === cut.id ? became : [id]));
     }
     this.carryPieces(cut, res);
     const trimmed = this.trimmedCurves ?? []; // a SketchMode built without its constructor (the test kits)
@@ -6693,6 +6776,10 @@ export class SketchMode {
         if ("sources" in pat && pat.sources.includes(shape.id)) {
           pat.sources = pat.sources.flatMap((id) => (id === shape.id ? result.outline : [id]));
         }
+        // a path round the shape goes on round its lines
+        if (pat.type === "patternPath" && pat.path.includes(shape.id)) {
+          pat.path = pat.path.flatMap((id) => (id === shape.id ? result.outline : [id]));
+        }
       }
       // Selected, it stays selected as everything it became, helpers too: a
       // Move that took the polygon's lines and left its circle behind would
@@ -6737,6 +6824,8 @@ export class SketchMode {
     const fresh = made.filter((e) => !had.has(e.id)).map((e) => e.id);
     for (const pat of this.patterns) {
       if ("sources" in pat && pat.sources.includes(a) && pat.sources.includes(b)) pat.sources = [...pat.sources, ...fresh];
+      // a path through the corner goes round the new round or bevel
+      if (pat.type === "patternPath" && pat.path.includes(a) && pat.path.includes(b)) pat.path = [...pat.path, ...fresh];
     }
     const name = tool === "chamfer" ? t("tool.chamfer") : t("tool.fillet");
     if (joins.lost > 0) toast(t("sketch.modify.cornerLost", { count: joins.lost, tool: name }), { timeout: 8000 });
@@ -7605,6 +7694,9 @@ export class SketchMode {
       if ("sources" in pat && pat.sources.some((id) => res.from.includes(id))) {
         pat.sources = [...new Set(pat.sources.map((id) => (res.from.includes(id) ? res.id : id)))];
       }
+      if (pat.type === "patternPath" && pat.path.some((id) => res.from.includes(id))) {
+        pat.path = [...new Set(pat.path.map((id) => (res.from.includes(id) ? res.id : id)))];
+      }
     }
     const wasSelected = res.from.some((id) => this.selected.has(id));
     for (const id of res.from) this.selected.delete(id);
@@ -8053,6 +8145,12 @@ export class SketchMode {
       const survivors = pat.sources.filter((id) => ids.has(id));
       if (survivors.length === 0) { droppedCount++; return false; }
       pat.sources = survivors;
+      if (pat.type === "patternPath") {
+        // a path that lost every curve has nowhere to put a copy: it goes too
+        const path = pat.path.filter((id) => ids.has(id));
+        if (path.length === 0) { droppedCount++; return false; }
+        if (path.length !== pat.path.length) pat.path = path;
+      }
       return true;
     });
     if (droppedCount > 0) {
@@ -8157,6 +8255,9 @@ export class SketchMode {
    *  vaporised the whole sketch. */
   undoEdit(): boolean {
     if (!this.active) return false;
+    // an open Pattern on Path panel is what the undo takes back: its picks name
+    // the geometry an older state may not have
+    if (this.pathFlow?.active) { this.pathFlow.cancel(); return true; }
     const prev = this.history.undo(this.snapshot());
     if (!prev) { setPrompt(t("sketch.history.nothingToUndo")); return true; }
     this.applyHistory(prev);
@@ -8165,6 +8266,7 @@ export class SketchMode {
 
   redoEdit(): boolean {
     if (!this.active) return false;
+    if (this.pathFlow?.active) this.pathFlow.cancel();
     const next = this.history.redo(this.snapshot());
     if (!next) { setPrompt(t("sketch.history.nothingToRedo")); return true; }
     this.applyHistory(next);

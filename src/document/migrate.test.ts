@@ -110,8 +110,9 @@ describe("migrateDocument", () => {
     // document has none of. v10 (canvases) migrates nothing: it is stamped
     // only on a document that holds a canvas. Nor does v11 (spline tangent
     // handles): stamped only on a document with a handle set. Nor does v12
-    // (body appearance): stamped only on a document with an appearance set.
-    expect(FORMAT_VERSION).toBe(12);
+    // (body appearance): stamped only on a document with an appearance set. Nor
+    // does v13 (Pattern on Path): stamped only on a document that holds one.
+    expect(FORMAT_VERSION).toBe(13);
     const doc = v1({
       version: 3,
       features: [{ id: "f1", type: "sketch", plane: "XY", entities: [
@@ -146,6 +147,18 @@ describe("migrateDocument", () => {
     expect(JSON.stringify(doc)).toBe(before);
     migrateDocument(doc); // idempotent
     expect(JSON.stringify(doc)).toBe(before);
+  });
+
+  it("v13 only for a document with a Pattern on Path, and the build before it warns on one", () => {
+    const doc = (type: string) => v1({ features: [{ id: "s", type: "sketch", plane: "XY",
+      entities: [{ type: "line", id: "L", x1: 5, y1: 5, x2: 50, y2: 5 }, { type: "circle", id: "C", x: 5, y: 5, radius: 1 }],
+      patterns: [type === "patternPath"
+        ? { id: "p", type, sources: ["C"], path: ["L"], count: 4 }
+        : { id: "p", type: "patternCircular", sources: ["C"], cx: 0, cy: 0, count: 4, angle: 360 }] }] });
+    expect(savedVersion(doc("patternCircular").features)).toBe(5);
+    expect(savedVersion(doc("patternPath").features)).toBe(13);
+    expect(migrateDocument({ ...doc("patternPath"), version: 13 }, 12).length).toBeGreaterThan(0);
+    expect(migrateDocument({ ...doc("patternPath"), version: 13 })).toEqual([]);
   });
 
   it("the sketch/datum `face` anchor does NOT bump FORMAT_VERSION", () => {

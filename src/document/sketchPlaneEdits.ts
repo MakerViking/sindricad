@@ -101,6 +101,7 @@ export function copySketch(d: CadDocument, srcId: string, newId: string, target:
   const patterns = (src.patterns ?? []).map((p): SketchPattern => {
     const id = newPatternId();
     patIds.set(p.id, id);
+    if (p.type === "patternPath") return { ...p, id, sources: p.sources.map(op), path: p.path.map(op) };
     return "sources" in p ? { ...p, id, sources: p.sources.map(op) } : { ...p, id };
   });
 

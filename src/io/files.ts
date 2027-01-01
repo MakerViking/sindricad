@@ -393,6 +393,10 @@ export async function openDocumentAtPath(
   // Imports an older importer made are OFFERED an update, never re-run: one
   // notice, nothing changes unless the user presses Update.
   if (geometry) void import("./importUpdate").then(({ offerImportUpdates }) => offerImportUpdates(store, geometry));
+  // Pattern copies of polygons, slots and text build since 2026-12: said once
+  // per file that has them (patternCopiesNotice.ts).
+  void Promise.all([import("./patternCopiesNotice"), import("../ui/toast")]).then(([{ notePatternCopies }, { toast }]) =>
+    notePatternCopies(store.document, path, (m) => toast(m, { kind: "info", timeout: 0 })));
   return "ok";
 }
 

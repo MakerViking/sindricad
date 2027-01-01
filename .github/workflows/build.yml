@@ -157,6 +157,7 @@ jobs:
           # TA 848b5ed1: a spline drawn since 2026-10 builds as the curve the
           # sketch draws, a closed one with no kink; an older one as it did.
           uv run python test_spline_as_drawn.py
+          uv run python test_pattern_path.py
           # Ratchet, not cases: it enumerates the ops server.py dispatches and
           # sends each one every malformed shape it derives from the request
           # fields server.py reads. An op added without a _REQUIRED_FIELDS row
@@ -1360,6 +1361,14 @@ jobs:
           SC_TOKEN: citoken
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/sketch_spline_handles_e2e.cjs
+      # Pattern on Path, through the real ribbon, canvas and panel: the copies
+      # have to be in the MODEL, on the path, a spline bent by its tangent
+      # handles included, and survive an edit, an undo and a save.
+      - name: Sketch pattern on path end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/sketch_path_pattern_e2e.cjs
       # GitHub #85: a circle drawn with its centre snapped onto a point must be
       # joined to it. The join is decided from what the cursor snapped to, so
       # only real clicks can show it, and the check is that the circle follows.

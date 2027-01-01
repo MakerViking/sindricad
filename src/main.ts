@@ -1964,7 +1964,7 @@ function editFeature(id: string) {
 const SKETCH_TOOLS = new Set([
   "line", "rectangle", "centerRectangle", "circle", "circle2", "circle3",
   "arc", "arcCenter", "polygon", "slot", "spline", "point", "text", "project",
-  "boltCircle", "hexHoles", "gridHoles", "patternRect", "patternCircular", "honeycomb",
+  "boltCircle", "hexHoles", "gridHoles", "patternRect", "patternCircular", "patternPath", "honeycomb",
 ]);
 // sketch MODIFY tools (ribbon action -> sketch tool name)
 const SKETCH_MODIFY: Record<string, SketchTool> = {
@@ -2085,6 +2085,12 @@ function handleAction(action: string) {
   // speaks if there is no body to pattern.
   if (!sketch.active && (action === "patternRect" || action === "patternCircular")) {
     starters.startBodyPattern(action === "patternRect" ? "rect" : "circular");
+    return;
+  }
+  // Pattern on Path copies sketch geometry along a sketch curve: there is
+  // nothing for it to do until a sketch with both is open.
+  if (!sketch.active && action === "patternPath") {
+    setStatus(t("status.patternPathNeedsSketch"), "");
     return;
   }
   // sketch CREATE tools: switch tool while sketching, else start a sketch with it
