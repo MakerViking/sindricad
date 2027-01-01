@@ -82,7 +82,7 @@ interface Handlers {
 /** A SketchMode with the given entities on the sketch and `tool` armed.
  *  `typed` is what the user has typed into the dim box, by field name. */
 function drawing(
-  tool: "line" | "arc" | "select" | "rectangle" | "centerRectangle" | "arcCenter" | "point",
+  tool: "line" | "arc" | "select" | "rectangle" | "centerRectangle" | "arcCenter" | "point" | "polygon" | "slot" | "spline",
   entities: ResolvedEntity[],
   typed: Record<string, number> = {},
 ) {
@@ -97,7 +97,7 @@ function drawing(
     candidates: candidatesFromEntities(entities),
     base: null, chainStart: null, basePinned: false, baseRef: null,
     lastSnapKind: "free", lastSnapRef: null, lastSnapCurve: null, lastCursor: new THREE.Vector2(),
-    arcStart: null, arcEnd: null, arcStartRef: null, arcEndRef: null, arcCenterRef: null, clickPts: [], arcSweep: 0,
+    arcStart: null, arcEnd: null, arcStartRef: null, arcEndRef: null, arcCenterRef: null, clickPts: [], arcSweep: 0, splinePts: [], polygonSides: 6,
     constructionMode: false, gridSnap: false, glyphsVisible: false, pendingGlyphs: null,
     dim: {
       isActive: false,
@@ -1054,6 +1054,136 @@ describe("a point placed with the Point tool is joined to what it snapped onto",
     expect(pts()).toHaveLength(1);
     expect(ofType(d.h.constraints, "midpoint")).toEqual([{ type: "midpoint", e: pts()[0]!.id, p: 0, line: "a", snap: true }]);
     expect(s.lastDof).toBe(4);
+  });
+});
+
+// --- 11. polygon, slot and spline -----------------------------------------------
+//
+// The three tools that committed without handing their snaps on: a hexagon drawn
+// centred on a hole, a slot drawn from one hole to the next and a spline drawn
+// from a line's end all LOOKED attached and were not (the class of GitHub #85).
+
+describe("a polygon, a slot and a spline are joined to what their clicks snapped onto", () => {
+  type Poly = Extract<ResolvedEntity, { type: "polygon" }>;
+  type Slot = Extract<ResolvedEntity, { type: "slot" }>;
+  type Spline = Extract<ResolvedEntity, { type: "spline" }>;
+  const hole = (id: string, x: number, y: number): ResolvedEntity => ({ type: "circle", id, x, y, radius: 2 });
+  const join = (e1: string, p1: number, e2: string, p2: number) => ({ type: "coincident", e1, p1, e2, p2, snap: true });
+  const only = <T extends ResolvedEntity>(d: ReturnType<typeof drawing>) => {
+    expect(d.drawn()).toHaveLength(1);
+    return d.drawn()[0] as T;
+  };
+  /** solves with `id` moved: clean, and every join closed; the control leaves one open */
+  const holds = async (d: ReturnType<typeof drawing>, id: string, patch: Record<string, number>) => {
+    const still = await compileAndSolve(d.h.entities, d.h.constraints);
+    expect(still.overDefined, "the join itself reads as over-defined").toEqual([]);
+    const r = await displaced(d.h.entities, d.h.constraints, id, patch);
+    expect(r.fixed.ok && r.fixed.conflicts.length === 0).toBe(true);
+    const open = (es: ResolvedEntity[]) => Math.max(...(coincidents(d.h.constraints) as Extract<SketchConstraint, { type: "coincident" }>[])
+      .map((c) => gap(refPoint(byId(es, c.e1), c.p1)!, refPoint(byId(es, c.e2), c.p2)!)));
+    expect(open(r.fixed.entities)).toBeLessThan(1e-6);
+    expect(open(r.control.entities), "the control closed the gap too: this oracle measures nothing").toBeGreaterThan(1);
+    return r.fixed.entities;
+  };
+
+  it("a polygon centred on a hole follows it, and keeps its size", async () => {
+    const d = drawing("polygon", [hole("c", 20, 10)]);
+    d.click(20, 10);
+    d.hover(24, 12); // moves between the clicks must not lose the centre's snap
+    d.click(26, 10);
+    const p = only<Poly>(d);
+    expect(d.h.constraints).toEqual([join("c", 0, p.id, -1)]);
+    const after = byId<Poly>(await holds(d, "c", { x: 23 }), p.id);
+    expect(after.radius).toBeCloseTo(6, 6);
+  });
+
+  it("a polygon's corner is joined to the end its second click landed on", async () => {
+    const d = drawing("polygon", [line("a", 0, 0, 10, 0)]);
+    d.click(20, 5);
+    d.click(10, 0);
+    const p = only<Poly>(d);
+    expect(d.h.constraints).toEqual([join("a", 1, p.id, 0)]);
+    await holds(d, "a", { x2: 7, y2: -2 });
+  });
+
+  it("a TYPED radius that keeps the corner off the hovered point joins nothing there", () => {
+    const d = drawing("polygon", [line("a", 0, 0, 10, 0)], { radius: 4 });
+    d.click(20, 5);
+    d.click(10, 0);
+    expect(only<Poly>(d).radius).toBeCloseTo(4, 9);
+    expect(d.h.constraints).toEqual([]);
+  });
+
+  it("a slot drawn from hole to hole is joined at both centres", async () => {
+    const d = drawing("slot", [hole("c", 0, 0), hole("k", 30, 0)]);
+    d.click(0, 0);
+    d.hover(15, 3);
+    d.click(30, 0);
+    d.click(15, 4);
+    const s = only<Slot>(d);
+    expect(d.h.constraints).toEqual([join("c", 0, s.id, 0), join("k", 0, s.id, 1)]);
+    await holds(d, "k", { x: 34, y: 5 });
+  });
+
+  it("a slot's width click joins nothing, whatever it lands on", () => {
+    const d = drawing("slot", [line("a", 15, 4, 15, 20)]);
+    d.click(0, 0);
+    d.click(30, 0);
+    d.click(15, 4);
+    only(d);
+    expect(d.h.constraints).toEqual([]);
+  });
+
+  it("a spline is joined at both ends, and not at the points between", async () => {
+    const d = drawing("spline", [line("a", 0, 0, 10, 0), line("b", 40, 5, 50, 5), hole("c", 25, 12)]);
+    d.click(10, 0);
+    d.click(25, 12);
+    d.click(40, 5);
+    d.hover(25, 12); // on the way to Enter the cursor passes over another snap
+    (d.h as unknown as { finishSpline(): void }).finishSpline();
+    const sp = only<Spline>(d);
+    expect(d.h.constraints).toEqual([join("a", 1, sp.id, 0), join("b", 0, sp.id, 1)]);
+    await holds(d, "b", { x1: 43, y1: 8 });
+  });
+
+  it("a closed spline is joined at its first point only", async () => {
+    const d = drawing("spline", [line("a", 0, 0, 10, 0), line("b", 20, 15, 50, 15)]);
+    d.click(10, 0);
+    d.click(30, 0);
+    d.click(20, 15);
+    d.click(10, 0);
+    const sp = only<Spline>(d);
+    expect(sp.closed).toBe(true);
+    expect(d.h.constraints).toEqual([join("a", 1, sp.id, 0)]);
+    await holds(d, "a", { x2: 7, y2: 2 });
+  });
+
+  it("on a line's MIDDLE each gets the midpoint a line's end gets, and it solves", async () => {
+    const at = [[5, 0], [5, 20]] as const;
+    for (const [tool, points] of [["polygon", [-1, 0]], ["slot", [0, 1]], ["spline", [0, 1]]] as const) {
+      const d = drawing(tool, [line("a", 0, 0, 10, 0), line("b", 0, 20, 10, 20)]);
+      for (const [x, y] of at) d.click(x, y);
+      if (tool === "slot") d.click(8, 10);
+      if (tool === "spline") (d.h as unknown as { finishSpline(): void }).finishSpline();
+      const e = only(d);
+      expect(d.h.constraints, tool).toHaveLength(2);
+      expect(d.h.constraints, tool).toEqual(expect.arrayContaining([
+        { type: "midpoint", e: e.id, p: points[0], line: "a", snap: true },
+        { type: "midpoint", e: e.id, p: points[1], line: "b", snap: true },
+      ]));
+      const r = await displaced(d.h.entities, d.h.constraints, "b", { x1: 6, x2: 16 });
+      expect(r.fixed.ok && r.fixed.conflicts.length === 0, tool).toBe(true);
+      const b = byId<Line>(r.fixed.entities, "b");
+      expect(gap(refPoint(byId(r.fixed.entities, e.id), points[1])!, { x: (b.x1 + b.x2) / 2, y: (b.y1 + b.y2) / 2 }), tool).toBeLessThan(1e-6);
+    }
+  });
+
+  it("CONTROL: with Ctrl held nothing snaps, and nothing is joined", () => {
+    const d = drawing("polygon", [hole("c", 20, 10), line("a", 0, 0, 10, 0)]);
+    d.click(20, 10, true);
+    d.click(10, 0, true);
+    only(d);
+    expect(d.h.constraints).toEqual([]);
   });
 });
 

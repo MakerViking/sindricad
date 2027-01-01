@@ -289,6 +289,10 @@ const ZOOM_REDRAW = 0.1;
  *  solve whole in 11-13 ms). */
 const DRAG_SOLVE_BUDGET_MS = 50;
 
+/** what one click was snapped onto: a point, a curve, or neither */
+interface ClickSnap { ref: PointRef | null; curve: CurveRef | null }
+const NO_SNAP: ClickSnap = { ref: null, curve: null };
+
 /** SketchMode.skippedBody */
 interface SkippedBody { group: number[]; from: { x: number; y: number } | null; path: { x: number; y: number }[] }
 
@@ -399,6 +403,14 @@ export class SketchMode {
   private rectCenterRef: PointRef | null = null;
   private rectCenterCurve: CurveRef | null = null;
   private splinePts: THREE.Vector2[] = []; // in-progress spline fit points
+  /** what the spline's first and latest points were snapped onto: set as each
+   *  is placed, for the same reason as the arc's (the finishing click or Enter
+   *  comes after other moves) */
+  private splineStartSnap: ClickSnap = NO_SNAP;
+  private splineEndSnap: ClickSnap = NO_SNAP;
+  /** what a polygon's centre click, or a slot's two centre clicks, were snapped
+   *  onto: set with their `clickPts` entries, for the same reason */
+  private clickSnaps: ClickSnap[] = [];
   private clickPts: THREE.Vector2[] = []; // accumulated clicks for multi-point primitives (polygon/slot/circle variants, centre arc)
   /** centre-point arc: the running signed sweep (radians) from the start, kept
    *  as the cursor moves so the arc follows it the long way round (arc.ts) */
@@ -538,6 +550,7 @@ export class SketchMode {
   // than letting every stroke raise the same unhandled rejection
   private solverDead = false;
   private solverDeadToast = false;
+  private solveCrashToast = false; // a solve failed on an error of its own: said until one lands again, and for every edit on trial
   private solverTooLargeToast = false; // said once: a solve ran out of the solver's heap
   /** The entities (ids, joined) THIS gesture stopped solving live: their drag
    *  solve ran out of the solver's heap, or took longer than
@@ -3597,7 +3610,14 @@ export class SketchMode {
       this.finishSpline(true);
       return;
     }
+    this.splineEndSnap = this.lastSnap();
+    if (!last) this.splineStartSnap = this.splineEndSnap;
     this.splinePts.push(p.clone());
+  }
+
+  /** What the click being handled was snapped onto, to keep past later moves. */
+  private lastSnap(): ClickSnap {
+    return { ref: this.lastSnapRef, curve: this.lastSnapCurve };
   }
 
   /** Whether a click at `p` closes the spline being drawn: it lands on the
@@ -3642,10 +3662,14 @@ export class SketchMode {
       };
       if (this.constructionMode) ent.construction = true;
       this.entities.push(ent);
-      // an end drawn onto the origin is joined to it, as a line's end is
+      // each end is joined to what it was snapped onto, as a line's end is; one
+      // that only lies on the origin (a grid snap, say) is joined to that
+      const start = this.splineStartSnap, end = this.splineEndSnap;
       const onOrigin = (q: THREE.Vector2 | undefined): PointRef | null =>
         q && q.length() <= JOIN_TOL ? { id: ORIGIN_ID, idx: 0 } : null;
-      this.emitSnapCoincidences(ent, onOrigin(this.splinePts[0]), onOrigin(this.splinePts.at(-1)));
+      this.emitSnapCoincidences(
+        ent, start.ref ?? onOrigin(this.splinePts[0]), end.ref ?? onOrigin(this.splinePts.at(-1)), null, start.curve, end.curve,
+      );
       this.refreshActive();
       this.requestSolve();
     }
@@ -4086,6 +4110,7 @@ export class SketchMode {
   private polygonClick(p: THREE.Vector2) {
     if (!this.clickPts.length) {
       this.clickPts = [p.clone()];
+      this.clickSnaps = [this.lastSnap()];
       this.showMultiDimFields(); // R
       return;
     }
@@ -4098,11 +4123,11 @@ export class SketchMode {
     if (rawN != null && Number.isFinite(rawN)) this.polygonSides = Math.max(3, Math.min(64, Math.round(rawN)));
     const vertex = this.polygonVertex(center, p);
     this.dim.hide();
-    this.commitPolygon(center, vertex);
+    this.commitPolygon(center, vertex, this.clickSnaps[0] ?? NO_SNAP, this.lastSnap());
   }
   /** Commit a regular polygon as one parametric entity (rigid — the solver
    *  skips it; `angle` is the first-vertex angle in DEGREES). */
-  private commitPolygon(center: THREE.Vector2, vertex: THREE.Vector2) {
+  private commitPolygon(center: THREE.Vector2, vertex: THREE.Vector2, onCenter: ClickSnap, onVertex: ClickSnap) {
     const r = center.distanceTo(vertex);
     if (r < 1e-4) return;
     const angle = (Math.atan2(vertex.y - center.y, vertex.x - center.x) * 180) / Math.PI;
@@ -4112,6 +4137,8 @@ export class SketchMode {
     };
     if (this.constructionMode) e.construction = true;
     this.entities.push(e);
+    // joined to what the clicks were snapped onto, as a centre rectangle is
+    this.emitSnapCoincidences(e, null, onVertex.ref, onCenter.ref, null, onVertex.curve, onCenter.curve);
     this.refreshActive();
     this.requestSolve();
     this.onState?.();
@@ -4255,12 +4282,14 @@ export class SketchMode {
   private slotClick(p: THREE.Vector2) {
     if (!this.clickPts.length) {
       this.clickPts = [p.clone()];
+      this.clickSnaps = [this.lastSnap()];
       this.showMultiDimFields(); // L
       return;
     }
     if (this.clickPts.length === 1) {
       const a = this.clickPts[0];
       this.clickPts.push(a ? this.slotEnd(a, p) : p.clone());
+      this.clickSnaps.push(this.lastSnap());
       this.showMultiDimFields(); // W (replaces the L field)
       return;
     }
@@ -4271,7 +4300,7 @@ export class SketchMode {
     if (!a || !b) return;
     const w = this.slotHalf(a, b, p);
     this.dim.hide();
-    this.commitSlot(a, b, w);
+    this.commitSlot(a, b, w, this.clickSnaps[0] ?? NO_SNAP, this.clickSnaps[1] ?? NO_SNAP);
   }
   private slotHalfWidth(a: THREE.Vector2, b: THREE.Vector2, cursor: THREE.Vector2): number {
     const dir = b.clone().sub(a);
@@ -4280,12 +4309,14 @@ export class SketchMode {
     const n = new THREE.Vector2(-dir.y, dir.x);
     return Math.max(0.5, Math.abs(cursor.clone().sub(a).dot(n)));
   }
-  private commitSlot(a: THREE.Vector2, b: THREE.Vector2, w: number) {
+  private commitSlot(a: THREE.Vector2, b: THREE.Vector2, w: number, onA: ClickSnap, onB: ClickSnap) {
     // w is the half-width (distance from the axis); the slot entity stores overall width
     if (a.distanceTo(b) < 1e-4 || w < 1e-4) return;
     const e: ResolvedEntity = { type: "slot", id: newEntityId(), x1: a.x, y1: a.y, x2: b.x, y2: b.y, width: 2 * w };
     if (this.constructionMode) e.construction = true;
     this.entities.push(e);
+    // its two centres are joined to what they were snapped onto
+    this.emitSnapCoincidences(e, onA.ref, onB.ref, null, onA.curve, onB.curve);
     this.refreshActive();
     this.requestSolve();
     this.onState?.();
@@ -8552,23 +8583,35 @@ export class SketchMode {
           this.overIdx = parseConflictIdx(r.overDefined);
           if (!this.conflict) this.entities = r.entities; // keep last good on conflict
           this.lastDof = r.dof;
+          this.solveCrashToast = false;
           this.refreshActive();
         }
       }
     } catch (err) {
+      // Without this catch the rejection escapes `void this.pump()` into the
+      // global net and toasts a nameless "Something went wrong" on EVERY stroke.
+      //
       // The solver's WASM never came up (seen in the field on a WebView2 that
-      // refuses to compile it). Without this, the rejection escapes `void
-      // this.pump()` into the global net and toasts a nameless "Something went
-      // wrong" on EVERY stroke. Say what is actually unavailable, once, and
-      // stop asking — the geometry is still perfectly usable unconstrained.
+      // refuses to compile it, and on our own CSP): say what is unavailable,
+      // once, and stop asking. The geometry is still usable unconstrained.
       console.error("sketch solve failed:", err);
       // A part of the sketch too big for one solve is NOT a dead solver:
       // solver.ts dropped the module that ran out of heap, so the next solve
       // starts on a fresh one, and a point drag, which solves only its own
       // cluster, still fits. Only this pass is lost. Turning the solver off
       // here, as it once was, stopped every drag for the rest of the session.
+      //
+      // Nor is any other error: a bug in how this one sketch is compiled, or a
+      // trap, whose module solver.ts drops too. Only this pass is lost, and the
+      // next change is solved again.
       const tooLarge = err instanceof SolverOutOfMemory;
-      if (tooLarge) {
+      const dead = err instanceof SolverUnavailable;
+      // The edit on trial went unjudged and stays in the sketch, trial over. Kept
+      // armed, a later solve that conflicts would go back to the lists from
+      // before it and drop all that was drawn since.
+      const unjudged = this.trial !== null;
+      this.trial = null;
+      if (!dead) {
         if (dragPart !== null) this.liveSolveOff = { part: dragPart, slow: false };
         this.solveDirty = false;
         this.pendingDrag = null;
@@ -8586,22 +8629,19 @@ export class SketchMode {
         this.entities = this.entities.map((e) =>
           e.type === "projected" && refresh.has(e.id) ? applyProjectionUpdate(e, refresh.get(e.id)!) : e);
       }
-      if (tooLarge ? !this.solverTooLargeToast : !this.solverDeadToast) {
-        if (tooLarge) this.solverTooLargeToast = true;
-        else this.solverDeadToast = true;
-        toast(
-          err instanceof SolverUnavailable || tooLarge
-            ? err.message
-            : t("sketch.solver.stopped"),
-          { kind: "error", timeout: 12000 },
-        );
+      const said = dead ? "solverDeadToast" : tooLarge ? "solverTooLargeToast" : "solveCrashToast";
+      // Said once, except that an edit asked for by hand (a typed dimension, a
+      // constraint) is answered each time it is not applied.
+      if (!this[said] || (unjudged && said === "solveCrashToast")) {
+        this[said] = true;
+        toast(dead || tooLarge ? err.message : t("sketch.solver.crashed"), { kind: "error", timeout: 12000 });
       }
       // The dimension that was in flight when the solver died still has to
       // land, or the very first one a user types is the one that vanishes.
-      // Not for a part too big to solve: its dimensions stay constraints that
+      // Only then: after any other failure its dimensions stay constraints that
       // the next solve can still meet, and written one entity at a time into a
       // connected part they would pull it apart.
-      if (!tooLarge) this.applyDrivingDimsDirectly();
+      if (dead) this.applyDrivingDimsDirectly();
       this.refreshActive();
     } finally {
       this.solveBusy = false;
