@@ -28,7 +28,7 @@ has authorized it).
 
 ## Development
 
-See the **Dev quickstart** in [`README.md`](README.md). Before opening a PR:
+See [Build and run](README.md#build-and-run) in the README. Before opening a PR:
 
 - `npm run build` (TypeScript + Vite) must pass.
 - `npx vitest run` (frontend unit tests) must pass.

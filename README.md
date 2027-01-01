@@ -276,7 +276,13 @@ for them.
 
 ## Document format
 
-A `.sindri` file is JSON: a parameter table and an ordered list of features.
+A `.sindri` file is a ZIP archive. The model itself is `document.json` inside it: a
+parameter table and an ordered list of features. Beside it, when the document needs them,
+are the geometry of imported parts (`geom/`), a copy of each imported mesh file
+(`source/`), canvas images (`canvas/`) and display meshes (`mesh/`). Older files that are
+plain JSON still open.
+
+`document.json` looks like this:
 
 ```jsonc
 {
@@ -549,7 +555,7 @@ to the sidecar directly connects to `ws://127.0.0.1:8765/?token=<t>`.
                       ▼
 ┌─ Geometry sidecar (Python + build123d + OCCT) ────────────┐
 │  • rebuild(document) -> mesh + per-triangle faceIds + edges │
-│  • export(document, format, path) -> STEP / STL / 3MF       │
+│  • export(document, format, path) -> STEP / STL / 3MF / GLB │
 │  • selector resolution (topological-naming mitigation)     │
 └────────────────────────────────────────────────────────────┘
 ```

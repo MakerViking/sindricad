@@ -134,8 +134,11 @@ Fixed, because the feature reported success having done nothing:
 **OPEN, deliberately.** These are judgement calls, listed so the decision is
 conscious rather than accidental:
 
-- **`split` by a plane that misses the body** — silently no-ops. Matches how
-  mainstream MCAD behaves; arguably fine.
+- **`split` by a plane that misses the body**: no longer silent (decided since):
+  a split that cuts nothing is an error that says why (`splitMissed`,
+  `splitOnFace`, `splitDamaged`, `splitMissedAll`). When it cuts some of several
+  bodies, the ones it missed are named in a warning, unless the choice was "All
+  visible bodies".
 - **Self-intersecting sketch profile** (figure-eight) — extrudes without comment.
   Detecting this cheaply is not obvious, and OCCT produces *a* result.
 - **`revolve` with `angle: 720`** — accepts a self-overlapping sweep.
@@ -243,7 +246,7 @@ silent no-op class as `revolve angle:0` and `pattern count:0`.
   error rather than silently picking a far-away face. The gate working.
 - **A nearest-selector on a cylinder's AXIS** resolves cleanly (every rim point
   is equidistant by construction, which is why `NEAREST_TIE_BAND` is separate
-  from `TIE_BAND` — see the 2026-07-28 round in handoff.md).
+  from `TIE_BAND`; both are explained in `sidecar/geom_select.py`).
 - **`removeBody` of the last body** leaves an empty document. Legitimate.
 
 ### Still OPEN after round 2
