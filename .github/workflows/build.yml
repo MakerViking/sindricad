@@ -1177,6 +1177,15 @@ jobs:
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/shortcut_print_e2e.cjs
 
+      # A failure of the step the user just made is selected and its message
+      # stays up; any other feature's is not. The rule is unit-tested, but who
+      # notes a commit and when it is let go is decided in main.ts.
+      - name: Own-commit failures end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/own_commit_e2e.cjs
+
       # Field report 9ee3fb35. The unit test pins the selection function; this is
       # the only oracle for the seam — that the repaint actually re-runs when the
       # marker moves, and that its output reaches viewport.datumQuads, the array

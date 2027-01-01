@@ -51,6 +51,8 @@ interface Under { curve?: string; face?: { plane: unknown; anchor: unknown }; da
 function world(doc: CadDocument) {
   const store = new DocumentStore(stubBackend(), doc);
   const selected: (string | null)[] = [];
+  const noted: (string | null)[] = [];
+  let dragDone: ((def: unknown) => void) | null = null;
   const status: string[] = [];
   let under: Under = {};
   let planePick = false;
@@ -82,7 +84,7 @@ function world(doc: CadDocument) {
     viewport,
     overlay,
     sketch: { enter() {}, setTool() {} },
-    planeOffset: { active: false },
+    planeOffset: { active: false, start: (_src: unknown, done: (def: unknown) => void) => { dragDone = done; } },
     canvas: {
       addEventListener: (type: string, fn: (e: unknown) => void) => { if (type === "pointerdown") canvasDown.push(fn); },
       removeEventListener: (type: string, fn: (e: unknown) => void) => {
@@ -94,7 +96,7 @@ function world(doc: CadDocument) {
     setStatus: (s: string) => { if (s) status.push(s); },
     selectFeature: (id: string | null) => { selected.push(id); },
     refreshInspector: () => {},
-    noteCommitted: () => {},
+    noteCommitted: (id: string | null) => { noted.push(id); },
     isSketchConsumed: () => false,
     getSelectedFeature: () => null,
     setPlanePick: (v: boolean) => { planePick = v; },
@@ -108,7 +110,9 @@ function world(doc: CadDocument) {
     flushFrame();
   };
   const datums = () => store.document.features.filter((f): f is Datum => f.type === "datumPlane");
-  return { store, selected, status, starters, click, datums, waiting: () => canvasDown.length };
+  /** Let go of the offset arrow 5 mm up from the XY plane. */
+  const dropAt5 = () => dragDone!({ origin: [0, 0, 5], normal: [0, 0, 1], xdir: [1, 0, 0] });
+  return { store, selected, noted, dropAt5, status, starters, click, datums, waiting: () => canvasDown.length };
 }
 
 const SQUARE = [{ id: "e1", type: "line" as const, x1: 0, y1: 0, x2: 10, y2: 0 }];
@@ -155,6 +159,7 @@ describe("Midplane", () => {
     expect(plane.xdir).toEqual([0, 0, 1]);
     expect(mid.offset, "a midplane carries no offset of its own").toBeUndefined();
     expect(w.selected.at(-1), "the new plane is not what got selected").toBe(mid.id);
+    expect(w.noted, "not noted as the user's own commit").toEqual([mid.id]);
     expect(w.waiting(), "the pick is still armed after the plane was made").toBe(0);
   });
 
@@ -230,5 +235,22 @@ describe("a plane a midplane is built on", () => {
     // once a midplane hangs off it, moving the sketch must not drag the midplane
     doc.features.push({ id: "m1", type: "datumPlane", plane: { origin: [0, 0, 10], normal: [0, 0, 1], xdir: [1, 0, 0] }, between: [{ plane: "XY" }, { planeId: "d0" }] });
     expect(ownDatumOf(doc.features, "s1")).toBeNull();
+  });
+});
+
+describe("Construction plane, and Offset plane from face", () => {
+  it("are the user's own commit: noted, and selected", () => {
+    const viaPick = world({ parameters: {}, features: [] });
+    viaPick.starters.createDatumPlane();
+    viaPick.click({ base: "XY" });
+    const viaMenu = world({ parameters: {}, features: [] });
+    viaMenu.starters.offsetPlaneFromFace({ origin: [0, 0, 0], normal: [0, 0, 1], xdir: [1, 0, 0] });
+    for (const w of [viaPick, viaMenu]) {
+      w.dropAt5();
+      const made = w.datums();
+      expect(made.map((d) => d.offset)).toEqual([5]);
+      expect(w.noted).toEqual([made[0]!.id]);
+      expect(w.selected.at(-1)).toBe(made[0]!.id);
+    }
   });
 });

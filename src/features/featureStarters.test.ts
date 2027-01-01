@@ -607,13 +607,15 @@ describe("a starter that adds a feature outright commits it like a tool does", (
     ["startRevolve", "Z", "revolve"],
     ["startSweep", "s9", "sweep"],
     ["startPrimitive", "box", "box"],
+    ["startPrimitive", "cylinder", "cylinder"],
+    ["startPrimitive", "sphere", "sphere"],
     ["startSimplifyMesh", null, "simplifyMesh"],
     ["startCleanUp", null, "cleanUp"],
     ["startScale", null, "scale"],
     ["startDraft", null, "draft"],
     ["startPattern", "circular", "patternCircular"],
     ["startBodyPattern", null, "patternRect"],
-  ] as const)("%s", async (name, answer, type) => {
+  ] as const)("%s (%s) adds a %s", async (name, answer, type) => {
     expect(await commitsOf(name, answer)).toEqual([`add ${type}`, "note new1", "select new1"]);
   });
 });

@@ -273,7 +273,7 @@ describe("main.ts: a feature's failure toast", () => {
 
   it("stays until the user closes it when it is their own commit, and Show does not close it", () => {
     expect(at, "the feature-failure toast call moved; re-anchor this test").toBeGreaterThan(-1);
-    expect(call).toContain("...(id === lastCommittedId ? { timeout: 0 } : {})");
+    expect(call).toContain("...(ownCommit.is(id) ? { timeout: 0 } : {})");
     expect(call).toContain("keepOnAction: !repairable?.at");
   });
 
