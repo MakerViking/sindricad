@@ -548,7 +548,7 @@ export class SketchMode {
   // than letting every stroke raise the same unhandled rejection
   private solverDead = false;
   private solverDeadToast = false;
-  private solveCrashToast = false; // said until a solve lands again: one failed on an error of its own
+  private solveCrashToast = false; // a solve failed on an error of its own: said until one lands again, and for every edit on trial
   private solverTooLargeToast = false; // said once: a solve ran out of the solver's heap
   /** The entities (ids, joined) THIS gesture stopped solving live: their drag
    *  solve ran out of the solver's heap, or took longer than
@@ -8499,6 +8499,11 @@ export class SketchMode {
       // next change is solved again.
       const tooLarge = err instanceof SolverOutOfMemory;
       const dead = err instanceof SolverUnavailable;
+      // The edit on trial went unjudged and stays in the sketch, trial over. Kept
+      // armed, a later solve that conflicts would go back to the lists from
+      // before it and drop all that was drawn since.
+      const unjudged = this.trial !== null;
+      this.trial = null;
       if (!dead) {
         if (dragPart !== null) this.liveSolveOff = { part: dragPart, slow: false };
         this.solveDirty = false;
@@ -8518,7 +8523,9 @@ export class SketchMode {
           e.type === "projected" && refresh.has(e.id) ? applyProjectionUpdate(e, refresh.get(e.id)!) : e);
       }
       const said = dead ? "solverDeadToast" : tooLarge ? "solverTooLargeToast" : "solveCrashToast";
-      if (!this[said]) {
+      // Said once, except that an edit asked for by hand (a typed dimension, a
+      // constraint) is answered each time it is not applied.
+      if (!this[said] || (unjudged && said === "solveCrashToast")) {
         this[said] = true;
         toast(dead || tooLarge ? err.message : t("sketch.solver.crashed"), { kind: "error", timeout: 12000 });
       }

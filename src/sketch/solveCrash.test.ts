@@ -72,6 +72,53 @@ describe("the open sketch after a solve that failed", () => {
     });
   }
 
+  // The edit on trial when a solve fails was never judged. Left armed, it was
+  // withdrawn by whatever later solve conflicted, back to the lists from before
+  // it: everything drawn in between went with it.
+  for (const [name, err] of [
+    ["a bug of mine", new TypeError("x is undefined")],
+    ["out of heap", new SolverOutOfMemory(new Error("Aborted(OOM)"))],
+  ] as const) {
+    it(`${name}: a dimension that conflicts once solving works again takes nothing drawn since with it`, async () => {
+      const held: SketchConstraint = { type: "p2pDistance", e1: "l", p1: 0, e2: "l", p2: 1, value: 30 };
+      const live = liveSketch([line()], [held]);
+      const s = live.s as unknown as {
+        entities: ResolvedEntity[]; constraints: SketchConstraint[]; conflict: boolean;
+        requestSolve(): void;
+        setDrivingDimension(c: SketchConstraint, moves?: string, restoreEntities?: ResolvedEntity[]): void;
+      };
+      solver.fail = () => err;
+      s.setDrivingDimension(length(50), undefined, [...s.entities]);
+      await live.settle();
+
+      solver.fail = () => null;
+      const join: SketchConstraint = { type: "coincident", e1: "l", p1: 1, e2: "m", p2: 0 };
+      s.entities.push({ type: "line", id: "m", x1: 30, y1: 0, x2: 30, y2: 20 });
+      s.constraints.push(join);
+      s.requestSolve();
+      await live.settle();
+      expect(live.ent("m"), "the line drawn since is gone").toBeDefined();
+      expect(s.constraints).toContain(join);
+      // the two lengths do fight, and that shows rather than being hidden
+      expect(s.constraints.some((c) => c.type === "distance")).toBe(true);
+      expect(s.conflict).toBe(true);
+    });
+  }
+
+  it("answers every typed dimension it could not apply, and a plain change only once", async () => {
+    const live = liveSketch([line()], []);
+    const s = live.s as unknown as { requestSolve(): void; setDrivingDimension(c: SketchConstraint): void };
+    solver.fail = () => new TypeError("x is undefined");
+    s.setDrivingDimension(length(50));
+    await live.settle();
+    s.requestSolve();
+    await live.settle();
+    expect(toasts).toHaveLength(1);
+    s.setDrivingDimension(length(60));
+    await live.settle();
+    expect(toasts).toEqual([t("sketch.solver.crashed"), t("sketch.solver.crashed")]);
+  });
+
   it("CONTROL: no solver at all still turns it off and writes the dimension in directly", async () => {
     const live = liveSketch([line()], [length(50)]);
     solver.fail = () => new SolverUnavailable(new Error("blocked"));
