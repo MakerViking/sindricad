@@ -290,6 +290,12 @@ export class BrowserTree {
    *  and a datum row only selects the feature. The tool sets it when it starts
    *  and clears it when it ends; nothing else writes it. */
   pickHook: ((pick: TreePick) => boolean) | null = null;
+  /** Why a plane, body or sketch must not be deleted right now (a tool or
+   *  sketch is open and may be using it), or null. Display-only actions and
+   *  renames never ask. */
+  lockReason: () => string | null = () => null;
+  /** Says a refusal from lockReason to the user. */
+  onLocked: ((why: string) => void) | null = null;
   // rename / delete from the tree (context menu + double-click).
   onRenameSketch: ((id: string, name: string) => void) | null = null;
   onDeleteSketch: ((id: string) => void) | null = null;
@@ -343,6 +349,12 @@ export class BrowserTree {
   clickBodyRow(id: string, additive: boolean) {
     if (this.pickHook?.({ kind: "body", id, additive })) return;
     this.onSelectBody?.(id, additive);
+  }
+
+  private deleteUnlessLocked(remove: () => void) {
+    const why = this.lockReason();
+    if (why) this.onLocked?.(why);
+    else remove();
   }
 
   /** force a re-render (e.g. after a visibility toggle). */
@@ -488,7 +500,7 @@ export class BrowserTree {
           onToggleVis: this.onTogglePlane ? () => this.onTogglePlane!(f.id) : undefined,
           extraMenu: [{ label: t("context.splitWithPlane"), onClick: () => this.onSplitWithPlane?.(f.id) }],
           rename: this.onRenamePlane ? (name: string) => this.onRenamePlane!(f.id, name) : undefined,
-          onDelete: this.onDeletePlane ? () => this.onDeletePlane!(f.id) : undefined,
+          onDelete: this.onDeletePlane ? () => this.deleteUnlessLocked(() => this.onDeletePlane!(f.id)) : undefined,
           title: t("browser.planeTitle"),
         })),
         t("browser.empty.planes"),
@@ -516,7 +528,7 @@ export class BrowserTree {
           ...(this.bodyMenu?.(b.id) ?? []),
         ],
         rename: this.onRenameBody ? (name: string) => this.onRenameBody!(b.id, name) : undefined,
-        onDelete: this.onDeleteBody ? () => this.onDeleteBody!(b.id) : undefined,
+        onDelete: this.onDeleteBody ? () => this.deleteUnlessLocked(() => this.onDeleteBody!(b.id)) : undefined,
         title: t("browser.bodyTitle"),
       };
     };
@@ -588,7 +600,7 @@ export class BrowserTree {
         onToggleVis: this.onToggleSketch ? () => this.onToggleSketch!(f.id) : undefined,
         extraMenu: this.sketchMenu?.(f.id) ?? [],
         rename: this.onRenameSketch ? (name: string) => this.onRenameSketch!(f.id, name) : undefined,
-        onDelete: this.onDeleteSketch ? () => this.onDeleteSketch!(f.id) : undefined,
+        onDelete: this.onDeleteSketch ? () => this.deleteUnlessLocked(() => this.onDeleteSketch!(f.id)) : undefined,
         title: t("browser.sketchTitle"),
       })),
       t("browser.empty.sketches"),

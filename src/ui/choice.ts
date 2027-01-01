@@ -5,7 +5,7 @@
 
 import { esc } from "./escape";
 import { t } from "../i18n";
-import { isImeComposing } from "./focus";
+import { isEditableTarget, isImeComposing } from "./focus";
 
 export interface ChoiceOption<T extends string> {
   value: T;
@@ -42,6 +42,43 @@ export function pushModal(name = ""): void {
 export function popModal(): void {
   openModals = Math.max(0, openModals - 1);
   modalNames.pop();
+}
+
+/** Keys a modal leaves to the browser: they move focus, press the focused
+ *  button or scroll a long list. */
+const MODAL_NAV_KEYS = new Set([
+  "Tab", "Enter", " ", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End",
+]);
+
+/** Count a modal in (pushModal) and give it the keyboard until the returned
+ *  function is called, which is safe to call twice. `onKey` returns true for a
+ *  key it used. Every other key is kept from the app, so Delete or a tool key
+ *  cannot act on the model underneath; what the browser does with it is left
+ *  alone only for moving around, copying text, and a field inside the modal. */
+export function ownKeyboard(name: string, onKey: (e: KeyboardEvent) => boolean): () => void {
+  pushModal(name);
+  const level = openModals;
+  const listener = (e: KeyboardEvent) => {
+    if (isImeComposing(e)) return; // Escape cancels a conversion, Enter confirms one
+    if (openModals > level) return; // a dialog opened over this one has the keys
+    if (onKey(e)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    e.stopPropagation();
+    const ctrl = e.ctrlKey || e.metaKey;
+    const copies = ctrl && ["a", "c"].includes(e.key.toLowerCase());
+    if (!copies && !MODAL_NAV_KEYS.has(e.key) && (ctrl || !isEditableTarget(e.target))) e.preventDefault();
+  };
+  window.addEventListener("keydown", listener, true);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    window.removeEventListener("keydown", listener, true);
+    popModal();
+  };
 }
 
 export function choose<T extends string>(
@@ -237,20 +274,20 @@ export function listModal(title: string, items: string[]): Promise<void> {
     backdrop.appendChild(card);
     document.body.appendChild(backdrop);
 
-    const onKey = (e: KeyboardEvent) => {
-      // Escape cancels an IME conversion and Enter confirms one; neither is a
-      // dismissal while a composition is running.
-      if (isImeComposing(e)) return;
-      if (e.key === "Escape" || e.key === "Enter") done();
-    };
+    const button = card.querySelector("button")!;
+    button.focus();
+    const release = ownKeyboard(title, (e) => {
+      if (e.key !== "Escape" && e.key !== "Enter") return false;
+      done();
+      return true;
+    });
     backdrop.addEventListener("pointerdown", (e) => {
       if (e.target === backdrop) done();
     });
-    card.querySelector("button")!.addEventListener("click", () => done());
-    window.addEventListener("keydown", onKey, true);
+    button.addEventListener("click", () => done());
 
     function done() {
-      window.removeEventListener("keydown", onKey, true);
+      release();
       backdrop.remove();
       resolve();
     }
@@ -268,7 +305,7 @@ export function chooseAfterList<T extends string>(
   options: ChoiceOption<T>[],
 ): Promise<T | null> {
   return new Promise((resolve) => {
-    openModals++;
+    pushModal(title);
     const backdrop = document.createElement("div");
     backdrop.className = "choice-backdrop";
     const card = document.createElement("div");
@@ -314,7 +351,7 @@ export function chooseAfterList<T extends string>(
 
     function done(value: T | null) {
       window.removeEventListener("keydown", onKey, true);
-      openModals--;
+      popModal();
       backdrop.remove();
       resolve(value);
     }

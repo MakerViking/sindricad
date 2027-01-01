@@ -6,6 +6,7 @@
 // choice.ts's chooseMulti can't express per-row dropdowns, so this is a bespoke
 // modal built on the shared .choice-* styles.
 
+import { ownKeyboard } from "../ui/choice";
 import { esc } from "../ui/escape";
 import { icon } from "../ui/icons";
 import { t } from "../i18n";
@@ -116,9 +117,12 @@ export function filamentMappingDialog(
     const readOpt = (id: string) =>
       (optWrap.querySelector<HTMLInputElement>(`[data-opt="${id}"]`)?.checked) ?? false;
 
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") done(null);
-    };
+    (selects[0] ?? cancel).focus(); // off the toolbar button behind the dialog
+    const release = ownKeyboard(t("print.mapping.title"), (e) => {
+      if (e.key !== "Escape") return false;
+      done(null);
+      return true;
+    });
     backdrop.addEventListener("pointerdown", (e) => {
       if (e.target === backdrop) done(null);
     });
@@ -136,10 +140,9 @@ export function filamentMappingDialog(
         },
       });
     });
-    window.addEventListener("keydown", onKey, true);
 
     function done(v: MappingResult | null) {
-      window.removeEventListener("keydown", onKey, true);
+      release();
       backdrop.remove();
       resolve(v);
     }

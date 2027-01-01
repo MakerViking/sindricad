@@ -2540,6 +2540,7 @@
     "agentBadge": "AI",
     "failingFeatures": "Failing features — click to jump to the next one",
     "markerTitle": "Drag to roll the model back / forward",
+    "lockedDuringSketch": "Finish or cancel the sketch before changing the history.",
     "madeBy": "Made by {client}",
     "meshingProgress": "meshing {done}/{total}",
     "moreNotes": {
