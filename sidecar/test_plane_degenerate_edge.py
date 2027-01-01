@@ -14,7 +14,7 @@ took the worker down.
 Two things hold now, and each is enough alone:
   * a fillet or chamfer takes the edge out of its result (`_blend_edges`), so a
     body made here never carries it;
-  * every face merge leaves such a face alone (`_fence_plane_degenerates`), for
+  * every face merge leaves such a face alone (`_keep_degenerate_faces_apart`), for
     a body that arrives with one (an import).
 
 The reports' documents are users' files and are not committed. The body here is
@@ -112,6 +112,29 @@ def _plate_with_the_artefact():
     return rs.Apply(solid)
 
 
+def _plane_degenerates(topods):
+    """Degenerated edges in the outline of a PLANAR face: always an artefact."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Plane
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    out = []
+    faces = TopExp_Explorer(topods, TopAbs_FACE)
+    while faces.More():
+        face = TopoDS.Face_s(faces.Current())
+        if BRepAdaptor_Surface(face, False).GetType() == GeomAbs_Plane:
+            edges = TopExp_Explorer(face, TopAbs_EDGE)
+            while edges.More():
+                if BRep_Tool.Degenerated_s(TopoDS.Edge_s(edges.Current())):
+                    out.append(edges.Current())
+                edges.Next()
+        faces.Next()
+    return out
+
+
 def _valid(topods):
     from OCP.BRepCheck import BRepCheck_Analyzer
     return BRepCheck_Analyzer(topods).IsValid()
@@ -160,7 +183,7 @@ def test_the_synthetic_body_is_the_field_artefact():
     plate = _plate_with_the_artefact()
     assert _valid(plate), "the field body was valid by BRepCheck; this one must be too"
     assert abs(_volume(plate) - PLATE_VOL) < 1e-6, _volume(plate)
-    found = builder._plane_degenerates(plate)
+    found = _plane_degenerates(plate)
     assert len(found) == 1, f"one flat face with a degenerated edge, found {len(found)}"
     print(f"{PASS} a valid plate, one flat face with a degenerated edge in its outline")
 
@@ -171,23 +194,22 @@ def test_a_cone_tip_is_not_mistaken_for_it():
 
     cone = BRepPrimAPI_MakeCone(10.0, 0.0, 12.0).Shape()
     sphere = BRepPrimAPI_MakeSphere(8.0).Shape()
-    assert builder._plane_degenerates(cone) == [], "a cone's tip is a real degenerated edge"
-    assert builder._plane_degenerates(sphere) == [], "a sphere's poles are real degenerated edges"
-    assert builder._without_plane_degenerates(cone) is cone
+    for solid in (builder.Solid(cone), builder.Solid(sphere)):
+        assert builder._without_null_edges(solid) is solid, "a tip or a pole is a real degenerated edge"
     print(f"{PASS} a cone's tip and a sphere's poles are left as they are")
 
 
 def test_taking_the_edge_out_changes_nothing_else():
     plate = _plate_with_the_artefact()
-    clean = builder._without_plane_degenerates(plate)
-    assert clean is not plate and builder._plane_degenerates(clean) == []
+    clean = builder._without_null_edges(builder.Solid(plate)).wrapped
+    assert clean is not plate and _plane_degenerates(clean) == []
     assert _valid(clean), "the plate without the edge is not valid"
     assert abs(_volume(clean) - PLATE_VOL) < 1e-6, _volume(clean)
     assert _n_faces(clean) == _n_faces(plate) == 10, (_n_faces(clean), _n_faces(plate))
     from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
 
-    box = BRepPrimAPI_MakeBox(10.0, 10.0, 10.0).Shape()
-    assert builder._without_plane_degenerates(box) is box, "a body without one is handed back as is"
+    box = builder.Solid(BRepPrimAPI_MakeBox(10.0, 10.0, 10.0).Shape())
+    assert builder._without_null_edges(box) is box, "a body without one is handed back as is"
     print(f"{PASS} without the edge: valid, same volume, same faces; a clean body comes back untouched")
 
 
@@ -277,7 +299,7 @@ def child_a_chamfer_hands_on_a_body_without_the_edge():
         errors, bodies = _rebuilt(doc)
         assert not errors, errors
         shape = bodies[0]["shape"].wrapped
-        assert builder._plane_degenerates(shape) == [], "the chamfer handed the edge on"
+        assert _plane_degenerates(shape) == [], "the chamfer handed the edge on"
         assert _valid(shape) and abs(_volume(shape) - PLATE_VOL) < 1e-6, _volume(shape)
 
         doc["features"] += _holes()
