@@ -5,6 +5,12 @@
 // planar faces / straight edges at any tessellation), draws a marker line
 // between the closest pair, and lists the closest-approach ΔX/ΔY/ΔZ + angle.
 // Computed from the tessellated model: instant, no rebuild round-trip.
+//
+// The triangles are chords, so on anything round that instant answer is a little
+// off (a hole's rim reads short, its wall reads small). It is marked "≈", and
+// the kernel's own area, length, radius and centre replace it as soon as the
+// sidecar answers. The shortest distance has no kernel query yet, so against
+// curved geometry it keeps its "≈".
 
 import * as THREE from "three";
 import type { EdgeRef } from "../viewport/edgeLines";
@@ -14,16 +20,26 @@ import { setPrompt } from "../ui/prompt";
 import { getUnit, toDisplay, fmtNumber, fmtLength, fieldText } from "../ui/units";
 import { esc } from "../ui/escape";
 import { isImeComposing } from "../ui/focus";
-import { polylineMid } from "../viewport/edgeMatch";
+import { edgeSelectorFrom, polylineMid } from "../viewport/edgeMatch";
+import type { EdgeFingerprint, FaceFingerprint, Selector } from "../types";
+import type { DocumentStore } from "../document/store";
 import { t } from "../i18n";
 
 type Probe =
-  | { kind: "face"; faceId: number; point: THREE.Vector3; dir: THREE.Vector3; area: number }
-  | { kind: "edge"; line: EdgeRef; point: THREE.Vector3; dir: THREE.Vector3; length: number }
+  | { kind: "face"; faceId: number; point: THREE.Vector3; dir: THREE.Vector3; area: number; fp?: FaceFingerprint }
+  | { kind: "edge"; line: EdgeRef; point: THREE.Vector3; dir: THREE.Vector3; length: number; fp?: EdgeFingerprint }
   // A point on an imported scan. A scan is ONE face of up to millions of
   // triangles, so it can never be a face probe: closestPair would walk every
   // one of them against the other probe. A point is what you measure a scan by.
   | { kind: "point"; point: THREE.Vector3; dir: THREE.Vector3 };
+
+/** The closest pair of points between two probes, and how far apart they are. */
+interface Near { d: number; pa: THREE.Vector3; pb: THREE.Vector3 }
+
+/** The kernel's size may differ from the triangles' by this much (relative) and
+ *  still be the same face or edge. Chords take off a few percent at most; a
+ *  neighbour that won the lookup instead is usually further out than that. */
+const SAME_SIZE = 0.1;
 
 /** Geometry soup for shortest-distance: triangles (faces only), segments, points. */
 interface Soup {
@@ -35,13 +51,19 @@ interface Soup {
 export class MeasureTool {
   active = false;
   private probes: Probe[] = [];
+  /** closestPair of the two probes: kept, because a kernel answer redraws the
+   *  readout and the pair walk is far too slow to repeat for that. */
+  private near: Near | null = null;
   private panel: HTMLDivElement | null = null;
   private onDone: (() => void) | null = null;
   private boundDown: (e: PointerEvent) => void;
   private boundMove: (e: PointerEvent) => void;
   private boundKey: (e: KeyboardEvent) => void;
 
-  constructor(private viewport: Viewport) {
+  constructor(
+    private viewport: Viewport,
+    private store: Pick<DocumentStore, "queryReferences" | "rebuildDue" | "buildEpoch">,
+  ) {
     this.boundDown = (e) => this.onDown(e);
     this.boundMove = (e) => this.onMove(e);
     this.boundKey = (e) => this.onKey(e);
@@ -52,6 +74,7 @@ export class MeasureTool {
     this.active = true;
     this.onDone = onDone ?? null;
     this.probes = [];
+    this.near = null;
     this.viewport.suspendPicking = true;
     this.viewport.clearSelection();
     const el = this.viewport.domElement;
@@ -70,10 +93,51 @@ export class MeasureTool {
     this.start(onDone);
     const probe = this.toProbe(hit);
     if (!probe) return;
+    this.addProbe(probe);
+    setPrompt(t("feature.measure.promptSecond"));
+  }
+
+  private addProbe(probe: Probe) {
     this.probes.push(probe);
+    const [a, b] = this.probes;
+    if (a && b) this.near = this.closestPair(a, b);
     this.highlight();
     this.update();
-    setPrompt(t("feature.measure.promptSecond"));
+    this.refine(probe);
+  }
+
+  /** Ask the sidecar what the picked face or edge really measures, and redraw
+   *  with that. Anything short of a sure answer (no body, a model that has moved
+   *  on, a refused or implausible lookup, no sidecar) leaves the "≈" readout. */
+  private refine(probe: Probe) {
+    if (probe.kind === "point" || isStraightEdge(probe)) return; // exact already
+    // the document is ahead of what is on screen: its answer is not about this pick
+    if (this.store.rebuildDue) return;
+    let body: string | null | undefined;
+    let sel: Selector | undefined;
+    if (probe.kind === "face") {
+      // The middle of the face rather than the click: a click near a border can
+      // sit closer to the neighbour than to this face, whose chords run a little
+      // off the true surface.
+      const { x, y, z } = probe.point;
+      body = this.viewport.faceIdToBodyId(probe.faceId);
+      sel = { kind: "face", by: "nearest", point: [x, y, z] };
+    } else {
+      body = probe.line.body;
+      sel = edgeSelectorFrom(probe.line);
+    }
+    if (!body || !sel) return;
+    const epoch = this.store.buildEpoch;
+    const ask = this.store.queryReferences([{ kind: probe.kind, body, sel }], null);
+    void ask?.then((res) => {
+      if (!this.probes.includes(probe) || this.store.buildEpoch !== epoch) return;
+      const got = res[0]?.ok ? res[0].entities[0]?.sel : undefined;
+      if (got?.by !== "match") return;
+      if (probe.kind === "face" && got.kind === "face" && sameSize(got.fp.area, probe.area)) probe.fp = got.fp;
+      else if (probe.kind === "edge" && got.kind === "edge" && sameSize(got.fp.length, probe.length)) probe.fp = got.fp;
+      else return;
+      this.update();
+    }, () => {}); // sidecar unreachable: the approximate readout stands
   }
 
   private onMove(e: PointerEvent) {
@@ -96,11 +160,10 @@ export class MeasureTool {
     if (!probe) return;
     if (this.probes.length >= 2) {
       this.probes = []; // a 3rd pick starts fresh
+      this.near = null;
       this.viewport.setMeasureMarker(null);
     }
-    this.probes.push(probe);
-    this.highlight();
-    this.update();
+    this.addProbe(probe);
   }
 
   private onKey(e: KeyboardEvent) {
@@ -163,7 +226,7 @@ export class MeasureTool {
   /** True shortest distance between two probes: min over vertex↔triangle (both
    *  directions) and segment↔segment. Exact for planar faces and straight
    *  edges; a fine-tessellation approximation on curved geometry. */
-  private closestPair(a: Probe, b: Probe): { d: number; pa: THREE.Vector3; pb: THREE.Vector3 } {
+  private closestPair(a: Probe, b: Probe): Near {
     const A = this.soupOf(a);
     const B = this.soupOf(b);
     let best = { d: Infinity, pa: a.point.clone(), pb: b.point.clone() };
@@ -195,6 +258,38 @@ export class MeasureTool {
     return best;
   }
 
+  /** Is the tessellated shortest distance the true one? Yes between shapes the
+   *  triangles reproduce exactly, and across the gap between a flat face and
+   *  something level with it, where the outline plays no part. */
+  private distanceIsExact(a: Probe, b: Probe, near: Near): boolean {
+    if (this.isFaceted(a) && this.isFaceted(b)) return true;
+    const gap = near.pb.clone().sub(near.pa);
+    return near.d > 1e-6 && (spansFlatGap(a, b, gap) || spansFlatGap(b, a, gap));
+  }
+
+  /** Nothing round about it: a point, a straight edge, or a flat face with only
+   *  straight edges round it. */
+  private isFaceted(p: Probe): boolean {
+    if (p.kind === "point") return true;
+    if (p.kind === "edge") return isStraightEdge(p);
+    const n = planeNormal(p);
+    if (!n || !p.fp) return false;
+    const c = new THREE.Vector3(...p.fp.centroid);
+    const tol = 1e-3 + 1e-6 * c.length(); // mesh vertices are 32-bit floats
+    const body = this.viewport.faceIdToBodyId(p.faceId);
+    // A curved edge bounds this face when it runs in its plane and ends on its
+    // vertices (a B-rep vertex is always a vertex of the mesh too).
+    const v = new THREE.Vector3();
+    const inPlane = this.viewport.visibleEdgeLines().filter((e) =>
+      e.body === body && e.points.length > 2 && e.points.every((q) => Math.abs(v.set(...q).sub(c).dot(n)) < tol));
+    if (!inPlane.length) return true;
+    const corners = this.viewport.faceTriangles(p.faceId).flatMap((t) => [t.a, t.b, t.c]);
+    return !inPlane.some((e) => {
+      const end = new THREE.Vector3(...e.points[0]!);
+      return corners.some((q) => q.distanceTo(end) < tol);
+    });
+  }
+
   private highlight() {
     const faceIds = this.probes.filter((p) => p.kind === "face").map((p) => (p as { faceId: number }).faceId);
     const lines = this.probes.filter((p) => p.kind === "edge").map((p) => (p as { line: EdgeRef }).line);
@@ -224,15 +319,25 @@ export class MeasureTool {
     if (!a) {
       rows.push(["", t("feature.measure.pick")]);
     } else if (!b) {
-      if (a.kind === "face") rows.push([t("feature.measure.area"), A(a.area)]);
-      else if (a.kind === "edge") rows.push([t("feature.measure.length"), L(a.length)]);
-      rows.push([t("feature.measure.at"), xyz(a.point)]);
+      const sure = isExact(a);
+      if (a.kind === "face") rows.push([t("feature.measure.area"), about(sure, A(a.fp?.area ?? a.area))]);
+      else if (a.kind === "edge") rows.push([t("feature.measure.length"), about(sure, L(a.fp?.length ?? a.length))]);
+      // a cylinder, a sphere, a circle or an arc
+      const radius = a.kind === "point" ? undefined : a.fp?.radius;
+      if (radius != null) {
+        rows.push([t("feature.measure.diameter"), L(radius * 2)]);
+        rows.push([t("feature.measure.radius"), L(radius)]);
+      }
+      const at = exactPoint(a);
+      rows.push([t("feature.measure.at"), about(!!at, xyz(at ?? a.point))]);
     } else {
-      const near = this.closestPair(a, b);
+      const near = (this.near ??= this.closestPair(a, b));
       const delta = near.pb.clone().sub(near.pa);
-      rows.push([t("feature.measure.distance"), L(near.d)]);
-      rows.push([t("feature.measure.delta"), xyz(delta)]);
-      rows.push([t("feature.measure.centers"), L(a.point.distanceTo(b.point))]);
+      const sure = this.distanceIsExact(a, b, near);
+      rows.push([t("feature.measure.distance"), about(sure, L(near.d))]);
+      rows.push([t("feature.measure.delta"), about(sure, xyz(delta))]);
+      const ca = exactCentre(a), cb = exactCentre(b);
+      rows.push([t("feature.measure.centers"), about(!!ca && !!cb, L((ca ?? a.point).distanceTo(cb ?? b.point)))]);
       // A point has no direction, so there is no angle to report against one.
       if (a.kind !== "point" && b.kind !== "point") {
         const ang = THREE.MathUtils.radToDeg(a.dir.angleTo(b.dir));
@@ -266,11 +371,60 @@ export class MeasureTool {
     this.viewport.suspendPicking = false;
     this.active = false;
     this.probes = [];
+    this.near = null;
     setPrompt(null);
     const done = this.onDone;
     this.onDone = null;
     done?.();
   }
+}
+
+const about = (exact: boolean, text: string) => (exact ? text : `≈ ${text}`);
+
+function sameSize(kernel: number | undefined, mesh: number): boolean {
+  return kernel != null && Math.abs(kernel - mesh) <= SAME_SIZE * Math.max(kernel, mesh);
+}
+
+/** The tessellator sends a straight edge as its two endpoints and samples
+ *  everything else, so two points ARE the edge. */
+function isStraightEdge(p: Probe): boolean {
+  return p.kind === "edge" && p.line.points.length === 2;
+}
+
+/** Are this probe's own numbers the true ones, rather than the triangles'? */
+function isExact(p: Probe): boolean {
+  return p.kind === "point" || isStraightEdge(p) || !!p.fp;
+}
+
+/** Unit normal of a face the kernel says is flat, else null. */
+function planeNormal(p: Probe): THREE.Vector3 | null {
+  return p.kind === "face" && p.fp?.surface === "plane" ? new THREE.Vector3(...p.fp.normal) : null;
+}
+
+/** Where the probe is: the middle of an edge, the centroid of a flat face. A
+ *  curved face has no such point to be exact about (null). */
+function exactPoint(p: Probe): THREE.Vector3 | null {
+  if (p.kind === "point" || isStraightEdge(p)) return p.point;
+  if (p.kind === "edge") return p.fp ? new THREE.Vector3(...p.fp.mid) : null;
+  return planeNormal(p) && p.fp ? new THREE.Vector3(...p.fp.centroid) : null;
+}
+
+/** What "Centers" measures to: the centre of a circle or arc, not the point
+ *  halfway along it, so two hole rims of different size read their spacing. */
+function exactCentre(p: Probe): THREE.Vector3 | null {
+  if (p.kind === "edge" && p.fp?.center) return new THREE.Vector3(...p.fp.center);
+  return exactPoint(p);
+}
+
+/** `flat` is a flat face, `gap` runs straight out of it, and `other` is level
+ *  with it all along: then the distance is the one between the two levels. */
+function spansFlatGap(flat: Probe, other: Probe, gap: THREE.Vector3): boolean {
+  const n = planeNormal(flat);
+  if (!n || Math.abs(gap.dot(n)) < gap.length() * (1 - 1e-8)) return false;
+  if (other.kind === "point") return true;
+  if (other.kind === "edge") return isStraightEdge(other) && Math.abs(other.dir.dot(n)) < 1e-6;
+  const m = planeNormal(other);
+  return !!m && Math.abs(m.dot(n)) > 1 - 1e-10;
 }
 
 /** Closest points between segments [p1,q1] and [p2,q2] (Ericson, Real-Time

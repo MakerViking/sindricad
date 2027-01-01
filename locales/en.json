@@ -702,12 +702,14 @@
       "at": "At",
       "centers": "Centers",
       "delta": "ΔX ΔY ΔZ",
+      "diameter": "Diameter",
       "distance": "Distance",
       "escToExit": "Esc to exit",
       "length": "Length",
       "pick": "Pick a face or edge",
       "prompt": "Measure: click a face or edge · click a second to measure between them · Esc to exit",
-      "promptSecond": "Measure: click a second face or edge for the distance · Esc to exit"
+      "promptSecond": "Measure: click a second face or edge for the distance · Esc to exit",
+      "radius": "Radius"
     },
     "move": {
       "editPrompt": "Editing the move: drag an axis arrow, or change a distance or an angle in the panel · Enter or OK to apply · Esc to cancel (later features are hidden while editing)",
