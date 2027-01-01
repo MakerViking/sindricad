@@ -258,7 +258,12 @@ export class EdgeFeatureTool {
       value = v;
       sels = Array.isArray(f.edges) ? f.edges : [f.edges];
     }
-    if (!sels.length || !sels.every((s) => selectorPoint(s))) return false; // structural selectors — can't re-anchor
+    if (!sels.length) return false;
+    // A face an older version's "Re-pick face" stored among the edges is no edge
+    // and has no ghost to click away, so it is left out here: the build refuses
+    // it (geom_select._refuse_a_face_pick), and this edit is the way out.
+    sels = sels.filter((s) => s.kind !== "face");
+    if (!sels.every((s) => selectorPoint(s))) return false; // structural selectors — can't re-anchor
 
     this.active = true;
     this.kind = f.type;
@@ -301,7 +306,8 @@ export class EdgeFeatureTool {
         this.seedGhosts(sels);
         if (this.kind === "sweep") this.findUnseenPath();
         this.enterEditUI();
-        this.pushPreview();
+        if (sels.length) this.pushPreview();
+        else this.afterMembershipChange(); // only a stray face was saved: ask for edges
       } else if (this.editId) {
         this.reportPreviewFailure(s.result);
         this.recolorGhostsFromDiagnostics(s.result.diagnostics);

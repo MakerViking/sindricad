@@ -622,13 +622,17 @@ export class ConstraintTools {
 
   /** Plane coords of the addressable point under `p`, or null. For the hover
    *  highlight, and deliberately routed through the SAME pick the click flows
-   *  use (plain pickEndpoint, or axisPickPoint for Horizontal/Vertical's
-   *  first click): if these two ever disagree the highlight becomes a lie,
+   *  use (plain pickEndpoint, axisPickPoint for Horizontal/Vertical's first
+   *  click, or fixPoint for Fix): if these two ever disagree the highlight becomes a lie,
    *  which is the failure this whole affordance exists to remove (a target
    *  you can see but not hit is the GH #17 shape, and one you can hit but not
    *  see is what rectangle corners were until this release). */
   hoverPoint(p: THREE.Vector2): { x: number; y: number } | null {
     const tool = this.host.tool();
+    if (tool === "fix") {
+      const at = this.fixPoint(p);
+      return at ? this.endpointXY(at) : null;
+    }
     const axisFirstClick = (tool === "horizontal" || tool === "vertical") && !this.pendingEndpoint;
     const ep = axisFirstClick ? this.axisPickPoint(p) : this.pickEndpoint(p, this.pendingEndpoint);
     return ep ? this.endpointXY(ep) : null;
@@ -995,26 +999,21 @@ export class ConstraintTools {
     this.addConstraint({ type: "concentric", c1: pair[0].id, c2: pair[1].id }, pair[0].ent.id);
   }
 
-  /** fix/lock: pin the nearest addressable point of any entity. Reuses
-   *  dimRefPoints (line/arc endpoints, arc/circle centers, rect corners, spline
-   *  ends) so the `p`-index convention lives in exactly one place. */
+  /** The point Fix takes at `p`: refPointNear's, like every other tool's, over
+   *  everything but projected geometry, which is fixed already. */
+  private fixPoint(p: THREE.Vector2): { id: string; idx: number } | null {
+    return refPointNear(this.host.entities().filter((e) => e.type !== "projected"), p, this.host.pickTol());
+  }
+
+  /** fix/lock: pin the nearest addressable point of any entity (fixPoint). */
   private fixClick(p: THREE.Vector2) {
-    const tol = this.host.pickTol();
-    let best: { id: string; p: number } | null = null;
-    let bestD = tol * tol;
-    for (const e of this.host.entities()) {
-      if (e.type === "projected") continue; // already fixed — fixing it is meaningless
-      for (const r of dimRefPoints(e)) {
-        const dx = r.pos.x - p.x, dy = r.pos.y - p.y, d = dx * dx + dy * dy;
-        if (d <= bestD) { bestD = d; best = { id: e.id, p: r.p }; }
-      }
-    }
-    if (best) return this.addConstraint({ type: "fix", e: best.id, p: best.p });
+    const at = this.fixPoint(p);
+    if (at) return this.addConstraint({ type: "fix", e: at.id, p: at.idx });
     // no addressable point — explain a click on projected geometry (skipped
     // above: it is already fixed) instead of silently doing nothing. This
     // specific message beats the generic one, so it goes first.
     const entities = this.host.entities();
-    const idx = pickEntity(entities, p, tol);
+    const idx = pickEntity(entities, p, this.host.pickTol());
     if (entities[idx]?.type === "projected") return this.host.warn(PROJECTED_FIXED_MSG);
     return this.missed();
   }

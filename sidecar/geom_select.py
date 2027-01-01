@@ -1344,8 +1344,7 @@ def _on_a_corner(won, p):
 
 def _refuse_a_corner_pick(part, sel, p, diag, feature_id):
     """Refuse an edge pick that lands on a corner (`_on_a_corner`), naming the
-    edges that meet there. Same code as any ambiguous pick, so the timeline
-    offers the re-pick."""
+    edges that meet there. Same code as any ambiguous pick."""
     meet = sorted((e for e in part.edges() if e.distance_to(p) <= VANISHED_EDGE_TOL),
                   key=_canonical_key_edge)
     described = [_describe_edge(e) for e in meet[:3]]
@@ -1358,6 +1357,21 @@ def _refuse_a_corner_pick(part, sel, p, diag, feature_id):
         "meant. Pick the edge again.",
         errors.AMBIGUOUS_REFERENCE,
     )
+
+
+def _refuse_a_face_pick(sel):
+    """Refuse a FACE selector stored where an edge belongs.
+
+    An app up to 0.1.334 offered "Re-pick face" on a fillet whose edge pick had
+    gone ambiguous and wrote the face into its `edges`. Both kinds share their
+    `by` names, so nothing stopped it here: a face point bound the edge nearest
+    the click, and a face fingerprint died as a KeyError. The fillet tool drops
+    such a pick when the feature is opened (edgeFeatureTool.startEdit)."""
+    if isinstance(sel, dict) and sel.get("kind") == "face":
+        raise errors.GeomError(
+            "One of the picks here is a face where an edge belongs, so I can't tell "
+            "which edge was meant. Edit this feature and pick the edge again.",
+            errors.BAD_REQUEST)
 
 
 def _nearest_edge(part, sel, diag, feature_id):
@@ -1383,6 +1397,7 @@ def resolve_edges(part, sel, diag=None, feature_id=None):
     if isinstance(sel, list):
         return resolve_edges_per_pick(part, sel, diag, feature_id)[0]
 
+    _refuse_a_face_pick(sel)
     by = sel.get("by")
     if by == "axis":
         return list(part.edges().filter_by(AXES[sel["axis"]]))
@@ -1477,6 +1492,7 @@ def resolve_edges_per_pick(part, sels, diag=None, feature_id=None):
     # it is left out with a note; otherwise it is refused, never rebound.
     got = []
     for s in sels:
+        _refuse_a_face_pick(s)
         if isinstance(s, dict) and s.get("by") == "nearest":
             won, p, corner = _nearest_edge(part, s, diag, feature_id)
             got.append((s, [won], p if corner else None))
@@ -1931,9 +1947,15 @@ def _face_dedup_key(f):
     return (round(p.X, 4), round(p.Y, 4), round(p.Z, 4), ar)
 
 
+# How far (1 - |dot|) two edges' tangents may differ where they meet and still be
+# one smooth chain. NOT a _TUNING entry, for the reason _NORMAL_SEL_SLACK is not:
+# a tuning run on ANG_TOL would silently change which edges a saved chain blends.
+CHAIN_ANG_TOL = 0.02
+
+
 def _tangent_chain(part, seed):
     """Grow a tangent-continuous chain from `seed`: edges connected through a shared
-    vertex whose tangents are collinear within ANG_TOL. Best-effort BFS over the
+    vertex whose tangents are collinear within CHAIN_ANG_TOL. Best-effort BFS over the
     body's edges (OCCT has no one-call tangent walker).
 
     Visited edges are tracked by GEOMETRIC key, not id(): `seed` was resolved from a
@@ -1975,7 +1997,7 @@ def _tangent_chain(part, seed):
                 continue
             for shared in (a, b):
                 if _dist(ea, shared) < 1e-6 or _dist(eb, shared) < 1e-6:
-                    if abs(tangent_at_point(cur, shared).dot(tangent_at_point(e, shared))) > 1.0 - ANG_TOL:
+                    if abs(tangent_at_point(cur, shared).dot(tangent_at_point(e, shared))) > 1.0 - CHAIN_ANG_TOL:
                         seen.add(k)
                         chain.append(e)
                         frontier.append(e)
