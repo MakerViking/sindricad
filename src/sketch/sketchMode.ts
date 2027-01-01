@@ -15,7 +15,7 @@ import { SketchOverlay, curveObjects, dimensionLineObjects, pointHighlight, poly
 import { DimInput, type DimFieldDef } from "./dimInput";
 import { TextPanel } from "./textPanel";
 import type { TextValues } from "./textPanel";
-import { aboutTheText, fetchFonts, forgetText, textFailure, textFailureText, textPlaceholder } from "./textCache";
+import { aboutTheText, fetchFonts, forgetText, getCachedText, textFailure, textFailureText, textPlaceholder } from "./textCache";
 import { isChoiceOpen } from "../ui/choice";
 import { isEditableTarget, isImeComposing } from "../ui/focus";
 import { SketchDimensions, dimBadgeFields, type ExtraDim } from "./sketchDimensions";
@@ -954,6 +954,24 @@ export class SketchMode {
    *  empty-commit guard below and whether Cancel Sketch is worth a confirm. */
   hasDrawnGeometry(): boolean {
     return hasDrawnContent(this.snapshotFeature());
+  }
+
+  /** World box around what is drawn in the open sketch, pattern copies and
+   *  projected references included, for Fit. Empty when no sketch is open or
+   *  nothing is drawn: the synthetic axes are not part of the drawing. */
+  drawnBox(): THREE.Box3 {
+    const box = new THREE.Box3();
+    if (!this.active) return box;
+    for (const e of [...this.entities, ...this.derivedEntities()]) {
+      if (isOriginGeometry(e.id)) continue;
+      // text has no polyline: the frame that stands in, its glyph outlines, or
+      // the anchor while those are on the way
+      const pts: { x: number; y: number }[] = e.type === "text"
+        ? textPlaceholder(e) ?? getCachedText(e)?.flatMap((f) => f.outer.map(([x, y]) => ({ x, y }))) ?? [e]
+        : entityPolyline(e);
+      for (const p of pts) box.expandByPoint(this.plane.to3D(p.x, p.y));
+    }
+    return box;
   }
 
   finish(commit = true) {

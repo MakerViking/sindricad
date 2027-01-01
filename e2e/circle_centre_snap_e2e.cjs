@@ -68,7 +68,9 @@ const DOC = {
   await page.evaluate(() => {
     const s = window.__sindri;
     s.sketch.enter("XY", s.store, "f1");
-    s.viewport.fitView?.();
+    // about the origin (an empty box): Fit frames the drawing itself, which
+    // leaves its rightmost point under the sketch palette
+    s.viewport.rig.fit(s.sketch.drawnBox().makeEmpty(), true);
   });
   await page.waitForTimeout(1500); // camera settle + the first solve
 

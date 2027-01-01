@@ -1617,6 +1617,15 @@ jobs:
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/modal_gating_e2e.cjs
 
+      # Fit, the standard views, the projection and the Faces button closed an
+      # open sketch, and a sketch on a wall opened upside down from ISO. Both are
+      # main.ts and camera timing, which only a running app goes through.
+      - name: View controls inside a sketch end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/sketch_view_controls_e2e.cjs
+
       - name: Sidecar log on failure
         if: failure()
         run: tail -50 /tmp/ci_sidecar.log /tmp/ci_vite.log || true

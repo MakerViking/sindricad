@@ -61,7 +61,7 @@ const S2 = Math.SQRT1_2;
   await page.keyboard.press("Escape"); // dismiss the welcome modal if it came up anyway
   await page.waitForTimeout(300);
 
-  /** load `doc` and open its sketch, framed on its geometry */
+  /** load `doc` and open its sketch */
   const openSketch = async (doc) => {
     await page.evaluate((d) => {
       const s = window.__sindri;
@@ -74,7 +74,12 @@ const S2 = Math.SQRT1_2;
       const p = document.getElementById("palette");
       return p && !p.classList.contains("hidden");
     }, null, { timeout: 20000 });
-    await page.evaluate(() => window.__sindri.viewport.fitView());
+    // about the ORIGIN, which the clips below are measured from: an empty box
+    // does that, where the Fit command frames the drawing
+    await page.evaluate(() => {
+      const s = window.__sindri;
+      s.viewport.rig.fit(s.sketch.drawnBox().makeEmpty(), true);
+    });
     await page.waitForTimeout(900); // rig.fit() transitions
     await page.evaluate(() => { window.__sindri.viewport.rig.zoomBy(1.6); window.__sindri.viewport.requestRender(); });
     await page.waitForTimeout(700);

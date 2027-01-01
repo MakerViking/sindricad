@@ -2006,7 +2006,7 @@ export class Viewport {
   }
 
   /** More for the Fit command to frame beside the visible bodies: the visible
-   *  canvases' box (main.ts wires it to the canvas layer). Only the command
+   *  canvases and the open sketch's drawing (main.ts wires it). Only the command
    *  reads it, not the load fit or the resize re-fit, which frame the model. */
   fitExtra: (() => THREE.Box3 | null) | null = null;
 
@@ -2769,10 +2769,16 @@ export class Viewport {
   }
 
   cycleProjection(): ProjectionMode {
-    const mode = this.rig.projectionMode();
+    // A sketch forces ortho over the user's own mode and puts that back on the
+    // way out, so in a sketch the button steps the user's mode: the one its
+    // label shows, and the one the sketch must leave behind.
+    const mode = this.sketchOrtho ? this.sketchPrevMode : this.rig.projectionMode();
     const next: ProjectionMode =
       mode === "persp" ? "ortho" : mode === "ortho" ? "auto" : "persp";
-    this.rig.setProjectionMode(next);
+    if (this.sketchOrtho) this.sketchPrevMode = next;
+    // Auto means flat when straight-on, and a sketch is, on any plane: the rig's
+    // own Auto only knows the world axes and would tip a slanted one into persp.
+    this.rig.setProjectionMode(this.sketchOrtho && next === "auto" ? "ortho" : next);
     this.requestRender();
     return next;
   }
@@ -3123,8 +3129,19 @@ export class Viewport {
     // the one closest to the camera's current visual up — entering a sketch
     // keeps your bearings instead of snapping to the plane's canonical v
     // (which could be 90°/180° off and forced Q/E view-rolling to fix it).
-    const camUp = new THREE.Vector3().setFromMatrixColumn(
-      this.rig.active.matrixWorld, 1);
+    //
+    // Refresh the world matrix first: only a render writes it, and SketchMode
+    // squares up twice on entry with no frame between. The second pass reads the
+    // ortho camera the first one switched to, whose matrix is still from
+    // whenever ortho was last drawn, which opened sketches upside down.
+    const cam = this.rig.active;
+    cam.updateMatrixWorld();
+    const camUp = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1);
+    // A hair of world +Z, then +Y, so float noise never decides a tie. Ties are
+    // ordinary: ISO onto a top face (+Y against -X), or Top onto a wall, which
+    // the camera's up is square to (all four). Not the plane's own v: a picked
+    // face's frame can lie on its side.
+    camUp.add(new THREE.Vector3(0, 0.5e-3, 1e-3));
     const n = normal.clone().normalize();
     const v = up.clone().normalize();
     const u = new THREE.Vector3().crossVectors(n, v).normalize();
