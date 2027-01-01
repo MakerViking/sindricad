@@ -232,3 +232,13 @@ describe("featureErrorText on a refused draft", () => {
     expect(featureErrorText(broken(0.1 + 0.2), BODIES)).toContain("Draft at 0.3° came back broken");
   });
 });
+
+// The refusal of a face stored among a fillet's edges first went out as
+// badRequest, whose sentence replaced the advice with "update SindriCAD".
+describe("featureErrorText on a face stored among the edges", () => {
+  it("says how to repair the feature, not to update the app", () => {
+    const text = featureErrorText({ message: "x", code: "faceAmongEdges", feature_id: "f1" }, BODIES);
+    expect(text).toContain("Edit this feature and pick the edge again");
+    expect(text).not.toContain("update");
+  });
+});

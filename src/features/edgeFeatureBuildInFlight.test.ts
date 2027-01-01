@@ -283,3 +283,41 @@ describe("re-opening a committed fillet while a rebuild is in flight", () => {
     expect(h.requests.at(-1)!.features).toContain("f9");
   });
 });
+
+// "Re-pick face" on an ambiguous EDGE wrote a face into the fillet's edges. The
+// build refuses that fillet and says to edit it, so the edit has to shed the
+// face: it has no ghost, so nothing on screen could be clicked to remove it.
+describe("re-opening a fillet that has a face stored among its edges", () => {
+  const edge = edgeSelectorFrom(BEFORE[9]!)! as Selector;
+  const faces = [
+    { kind: "face", by: "nearest", point: [0, 0, 27.2], body: "b" },
+    { kind: "face", by: "match", fp: { surface: "plane" }, body: "b" },
+  ] as unknown as Selector[];
+
+  async function open(edges: Selector[]) {
+    const h = rig([{ id: "f9", type: "fillet", edges, radius: 1 } as Feature]);
+    void h.store.rebuildNow();
+    h.requests[0]!.release();
+    await h.settle();
+    const opened = h.tool.startEdit("f9", () => {});
+    h.requests[1]?.release();
+    await h.settle();
+    const members = (h.tool as unknown as { currentSelectors(): Selector[] }).currentSelectors();
+    return { h, opened, members };
+  }
+
+  it("keeps the edges and leaves the faces out", async () => {
+    const { opened, members } = await open([edge, ...faces]);
+    expect(opened).toBe(true);
+    expect(members).toEqual([edge]);
+  });
+
+  it("opens with nothing picked when a face is all it has, and asks for edges", async () => {
+    const { h, opened, members } = await open([faces[0]!]);
+    expect(opened).toBe(true);
+    expect(members).toEqual([]);
+    expect(prompt()).toBe(t("feature.edge.noEdges"));
+    h.click(CONSUMED);
+    expect(h.ghosts().length, "an edge can be picked from there").toBeGreaterThan(0);
+  });
+});
