@@ -1,7 +1,8 @@
 // Ivy Bridge draws MSAA wrong (Chromium bug 116370; Doug's HD 4000). The match
 // runs on WebKit's GL_RENDERER string, so it has to catch Mesa's spellings and
 // leave every other Intel generation alone.
-import { describe, it, expect, vi } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
+import * as THREE from "three";
 import { msaaBroken } from "./gpuQuirks";
 
 describe("msaaBroken", () => {
@@ -29,6 +30,8 @@ describe("msaaBroken", () => {
 });
 
 describe("graphics compatibility switches", () => {
+  beforeEach(() => vi.resetModules()); // each test is a new start of the app
+
   it("remember what the user turned on, and nothing that is not a switch", async () => {
     const store = new Map<string, string>();
     vi.stubGlobal("localStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) });
@@ -54,7 +57,24 @@ describe("graphics compatibility switches", () => {
     expect(q.shaderOffsetEverywhere()).toBe(true);
     q.setAutoShaderOffset(false);
     q.setCompatSwitch("shaderOffset", true);
-    expect(q.shaderOffsetEverywhere()).toBe(true);
+    vi.resetModules();
+    expect((await import("./gpuQuirks")).shaderOffsetEverywhere()).toBe(true);
+    vi.unstubAllGlobals();
+  });
+
+  it("a switch flipped now waits for the next start, as the menu says, and the menu shows it at once", async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) });
+    const q = await import("./gpuQuirks");
+    const { withDepthOffset } = await import("./depthOffset");
+    q.setCompatSwitch("shaderOffset", true);
+    q.setCompatSwitch("frontFaces", true);
+    expect([...q.compatSwitches()]).toEqual(["shaderOffset", "frontFaces"]);
+    // a body rebuilt after the click must be drawn like the ones before it
+    expect([...q.activeCompat()]).toEqual([]);
+    expect(withDepthOffset(new THREE.MeshStandardMaterial()).polygonOffset).toBe(true);
+    vi.resetModules();
+    expect([...(await import("./gpuQuirks")).activeCompat()]).toEqual(["shaderOffset", "frontFaces"]);
     vi.unstubAllGlobals();
   });
 });

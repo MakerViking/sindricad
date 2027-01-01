@@ -42,6 +42,7 @@ import { makeZebraMaterial, buildCurvatureCombs } from "./overlays";
 import { Picker, throughCut, type Hit, type EdgeHit, type PickClip } from "./picking";
 import { PickRaycaster } from "./pickRaycaster";
 import { ViewCube, FACE_VIEWS } from "./viewCube";
+import { noteFrameError } from "./frameErrors";
 import {
   loadPivotMode,
   mountPivotButton,
@@ -514,18 +515,24 @@ export class Viewport {
     this.canvas.style.backgroundColor = this.wakeFlip ? "rgba(0, 0, 1, 0)" : "rgba(0, 0, 0, 0)";
   }
 
-  // The document store is wired lazily (the Viewport is constructed before the
-  // store in main.ts). Persisted ViewCube overrides live on the document.
-  private storeSubscribed = false;
-  private get store(): DocumentStore | undefined {
-    const s = (window as any).store as DocumentStore | undefined;
-    if (s && !this.storeSubscribed) {
-      this.storeSubscribed = true;
-      // refresh the cube's redefined-side markers whenever the document changes
-      // (open file, undo/redo, override set/reset).
-      s.onDocChange(() => this.cube.refreshOverrideMarks());
-    }
-    return s;
+  // Persisted ViewCube overrides live on the document. main.ts hands the store
+  // over right after construction; this used to read the DEV-only window.store,
+  // so redefining a cube side did nothing in an installed build.
+  private store: DocumentStore | undefined;
+
+  attachStore(store: DocumentStore) {
+    this.store = store;
+    // Refresh the cube's redefined-side markers when the document brings other
+    // ones (open file, undo/redo). Most changes do not, and each refresh paints
+    // and uploads six label textures.
+    let marked = "";
+    store.onDocChange(() => {
+      const sides = Object.keys(store.viewOverrides).sort().join();
+      if (sides === marked) return;
+      marked = sides;
+      this.cube.refreshOverrideMarks();
+      this.requestRender();
+    });
   }
 
   private installPointer() {
@@ -733,13 +740,11 @@ export class Viewport {
     // raycast against the quads, only on frames that hit nothing solid, and
     // pickDatumAt returns immediately when the document has no planes.
     this.hoverDatum(hit ? null : this.pickDatumAt(e.clientX, e.clientY));
-    this.highlighter.clearHover();
     this.requestRender();
-    if (hit?.kind === "edge") { this.highlighter.hoverEdge(hit.edge); this.regionHoverAt?.(-1, -1); return; }
+    if (hit?.kind === "edge") { this.highlighter.setHover(hit); this.regionHoverAt?.(-1, -1); return; }
     // Sketch has PRIORITY over the body: hover a visible sketch's region if one is
     // under the cursor; only fall back to the solid face when no region is there.
-    if (this.regionHoverAt?.(e.clientX, e.clientY)) return;
-    if (hit?.kind === "face") { this.highlighter.hoverFace(hit.faceId); return; }
+    this.highlighter.setHover(this.regionHoverAt?.(e.clientX, e.clientY) ? null : hit);
   }
 
   private handleClick(e: PointerEvent) {
@@ -2350,10 +2355,7 @@ export class Viewport {
 
   /** Hover-highlight whatever a pick returned (Measure aiming feedback). */
   hoverEntity(hit: import("./picking").Hit | null) {
-    this.highlighter?.clearHover();
-    if (!hit) { this.requestRender(); return; }
-    if (hit.kind === "edge") this.highlighter?.hoverEdge(hit.edge);
-    else this.highlighter?.hoverFace(hit.faceId);
+    this.highlighter?.setHover(hit);
     this.requestRender();
   }
 
@@ -2608,8 +2610,7 @@ export class Viewport {
 
   /** Hover-highlight a specific edge line (or clear with null). */
   hoverEdge(line: EdgeRef | null) {
-    this.highlighter?.clearHover();
-    if (line) this.highlighter?.hoverEdge(line);
+    this.highlighter?.setHover(line && { kind: "edge", edge: line });
     this.requestRender();
   }
 
@@ -2627,13 +2628,10 @@ export class Viewport {
   /** Raycast the solid and hover-highlight the face under the cursor; returns
    *  the faceId (for plane/offset face selection feedback). */
   hoverFaceAt(clientX: number, clientY: number): number | null {
-    this.highlighter?.clearHover();
     this.requestRender();
-    if (!this.model) return null;
-    const hit = this.modelHitsAt(clientX, clientY).hits[0];
-    if (!hit || isScanHit(hit)) return null;
-    const faceId = faceIdOfHit(hit);
-    this.highlighter?.hoverFace(faceId);
+    const hit = this.model ? this.modelHitsAt(clientX, clientY).hits[0] : undefined;
+    const faceId = !hit || isScanHit(hit) ? null : faceIdOfHit(hit);
+    this.highlighter?.setHover(faceId === null ? null : { kind: "face", faceId });
     return faceId;
   }
 
@@ -2819,17 +2817,18 @@ export class Viewport {
   private beginSetOverride(side: ViewCubeSide) {
     this.setOverrideSide = side;
     setPrompt(t("viewport.cube.pickFace", { side: FACE_VIEWS[side].label }));
-    // listen once for Escape to cancel
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        this.cancelSetOverride();
-        window.removeEventListener("keydown", onKey);
-      }
-    };
-    window.addEventListener("keydown", onKey);
+    // one listener, added once however often the mode is entered, and gone with
+    // it: left behind after a capture it would clear the prompt of whatever
+    // tool the next Escape was meant for
+    window.addEventListener("keydown", this.onOverrideKey);
   }
 
+  private onOverrideKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") this.cancelSetOverride();
+  };
+
   private cancelSetOverride() {
+    window.removeEventListener("keydown", this.onOverrideKey);
     this.setOverrideSide = null;
     this.clearHover();
     setPrompt(null);
@@ -3375,7 +3374,6 @@ export class Viewport {
       // sets needsRender, so this same frame draws at the new size.
       this.flushResize();
       const dt = this.clock.getDelta();
-      void this.store; // lazily wire the store subscription once it exists
       // The ViewCube drives the camera through camera-controls' own animated
       // setLookAt, so we just always advance the controls — no busy/adopt dance.
       // Always run this (needed for damping/transitions to progress); its
@@ -3403,7 +3401,7 @@ export class Viewport {
         if (this.lingerFrames > 0) this.lingerFrames--;
       }
     } catch (e) {
-      console.error("[viewport] render loop frame error (continuing):", e);
+      noteFrameError("render loop", e); // i18n-ignore diagnostic
     }
     // Two callbacks, in this order, for beforeNextDraw: the pre-draw work runs
     // first, the browser drains its microtasks, then the draw.
@@ -3421,7 +3419,7 @@ export class Viewport {
       try {
         fn();
       } catch (e) {
-        console.error("[viewport] pre-draw callback error (continuing):", e);
+        noteFrameError("pre-draw callback", e); // i18n-ignore diagnostic
       }
     }
   }
