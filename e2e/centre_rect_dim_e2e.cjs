@@ -26,6 +26,7 @@
 // SC_CHROME overrides the browser binary (CI uses /usr/bin/google-chrome);
 // SC_URL overrides the dev-server origin, SC_PORT just the vite port.
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 let fails = 0;
 const check = (ok, label, extra) => {
@@ -66,7 +67,7 @@ const OVER_OWN_LINE = {
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
   // SC_THROTTLE=<n> slows the page's CPU n times (a slow user machine or a
   // loaded CI runner) so the timing-sensitive presses below can be tried under load.
   if (Number(process.env.SC_THROTTLE) > 1) {

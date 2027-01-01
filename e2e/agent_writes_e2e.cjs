@@ -37,6 +37,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const TOKEN = process.env.SC_TOKEN;
 if (!TOKEN) { console.error("set SC_TOKEN"); process.exit(1); }
@@ -99,7 +100,7 @@ async function settled(page) {
 
 async function runFile(browser, file) {
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
   await page.goto(`${URL}/?token=${TOKEN}`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.__sindri?.agent, null, { timeout: 30000 });
   await page.keyboard.press("Escape"); // the startup welcome

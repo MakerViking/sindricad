@@ -1122,12 +1122,22 @@ jobs:
         run: |
           cd sidecar && SINDRI_SIDECAR_PORT=8765 SINDRI_SIDECAR_TOKEN=citoken \
             uv run python server.py > /tmp/ci_sidecar.log 2>&1 &
-          cd "$GITHUB_WORKSPACE" && npx vite --port 5173 > /tmp/ci_vite.log 2>&1 &
+          # The welcome screen embeds the live tinkeratlas.com page, and that site
+          # allows framing from this port. An exception thrown there would fail
+          # the specs (e2e/lib/page_guard.cjs), so CI frames a blank page instead.
+          cd "$GITHUB_WORKSPACE" && VITE_TA_WELCOME_URL=about:blank npx vite --port 5173 > /tmp/ci_vite.log 2>&1 &
           for i in $(seq 1 60); do
             grep -q "LISTENING 8765" /tmp/ci_sidecar.log 2>/dev/null && break
             sleep 2
           done
           grep -q "LISTENING 8765" /tmp/ci_sidecar.log || { echo "sidecar never listened"; cat /tmp/ci_sidecar.log; exit 1; }
+
+      # Every spec below goes red when the page throws, even if its own checks
+      # pass (e2e/lib/page_guard.cjs). This proves that gate works, first.
+      - name: Page-exception gate self-test
+        env:
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/page_guard_e2e.cjs
 
       # e2e/browser_tree_perf.cjs is deliberately NOT run here: it is a
       # benchmark whose verdict compares two medians, and a shared runner's

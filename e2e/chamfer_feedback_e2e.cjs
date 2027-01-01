@@ -27,6 +27,7 @@
 //   SC_TOKEN=<token> node e2e/chamfer_feedback_e2e.cjs
 // SC_URL (or SC_BASE) overrides the dev-server origin, for a side-port worktree.
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const TOKEN = process.env.SC_TOKEN || "";
 if (!TOKEN) { console.error("set SC_TOKEN"); process.exit(1); }
@@ -59,8 +60,7 @@ const DOC = {
     args: ["--use-angle=swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  const errors = [];
-  page.on("pageerror", (e) => errors.push(String(e)));
+  const errors = guardPage(page);
 
   const busy = () => page.evaluate(() => window.__sindri.busyWhy());
   const featureCount = () => page.evaluate(() => window.__sindri.store.document.features.length);

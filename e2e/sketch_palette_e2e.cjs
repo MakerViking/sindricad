@@ -27,6 +27,7 @@
 //   SC_URL=http://localhost:5199 node e2e/sketch_palette_e2e.cjs
 // SC_CHROME overrides the browser binary (CI uses /usr/bin/google-chrome).
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 const fs = require("fs");
 
 const URL = process.env.SC_URL || "http://localhost:5173";
@@ -53,7 +54,7 @@ const S2 = Math.SQRT1_2;
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
   await page.addInitScript(() => localStorage.setItem("sindri.welcomeOnStartup", "false"));
   await page.goto(URL, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.__sindri, null, { timeout: 30000 });

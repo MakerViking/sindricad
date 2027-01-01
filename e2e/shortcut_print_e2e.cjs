@@ -8,6 +8,7 @@
 //
 // Usage: SC_TOKEN=<token> [SC_URL=...] [SC_CHROME=...] [SC_PDF=out.pdf] node e2e/shortcut_print_e2e.cjs
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const TOKEN = process.env.SC_TOKEN;
 const URL = process.env.SC_URL || "http://localhost:5173";
@@ -26,8 +27,7 @@ const check = (ok, label, extra) => {
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  const errors = [];
-  page.on("pageerror", (e) => { console.log("PAGEERROR:", e.message); errors.push(e.message); });
+  const errors = guardPage(page);
   // Fillet moved to Shift+G, as Help > Customize Shortcuts would store it.
   // (Top window only: an embedded frame may not touch storage at all.)
   await page.addInitScript(() => {

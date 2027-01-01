@@ -22,6 +22,7 @@
 //   npx vite --port 5199 &
 //   SC_URL=http://localhost:5199 node e2e/webgl_fallback_e2e.cjs
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const URL = process.env.SC_URL || "http://localhost:5173";
 // Playwright's own download is not required: any recent Chromium speaks CDP, and
@@ -52,8 +53,9 @@ const breakGl = (kinds) => `
 
 async function boot(browser, kinds) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  const errors = [];
-  page.on("pageerror", (e) => errors.push(String(e)));
+  // With GL broken the Viewport throws NoWebGLError on purpose: the panel under
+  // test is what catches it. Nothing else may throw, and with GL nothing at all.
+  const errors = guardPage(page, { allow: kinds.length ? [/NoWebGLError/] : [] });
   await page.addInitScript(breakGl(kinds));
   await page.goto(URL, { waitUntil: "load" });
   await page.waitForTimeout(1500); // module eval + the panel's own DOM writes

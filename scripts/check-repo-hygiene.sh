@@ -162,7 +162,20 @@ for f in $(git ls-files -- ':(glob)e2e/*.cjs'); do
   if ! grep -Eq "^[[:space:]]*run: node $(re_escape "$f")([[:space:]]|\$)" "$ci"; then
     note "$f is not run by CI: add a 'run: node $f' step to the e2e job in $ci, or to MANUAL_ONLY here with a reason"
   fi
+  # Without the guard a spec exits 0 while the app throws (e2e/lib/page_guard.cjs).
+  # One call per page opened, so a second page cannot slip through unguarded.
+  pages=$(grep -Ec "^[^/]*newPage\(" "$f" || true)
+  guards=$(grep -Ec "^[^/]*guardPage\(" "$f" || true)
+  if [ "$guards" -eq 0 ] || [ "$guards" -lt "$pages" ]; then
+    note "$f opens $pages page(s) but calls guardPage(page) $guards time(s): call it next to every newPage(), or an uncaught page exception would not fail the spec (see e2e/lib/page_guard.cjs)"
+  fi
 done
+# The welcome screen frames the live tinkeratlas.com page. Playwright reports a
+# frame's exceptions on the page around it, so a fault on that site would fail
+# the e2e job and block a beta. CI's vite must point the frame somewhere else.
+if grep -E "^[^#]*npx vite --port" "$ci" | grep -qv "VITE_TA_WELCOME_URL=about:blank npx vite"; then
+  note "$ci starts vite without VITE_TA_WELCOME_URL=about:blank: the specs would load the live welcome page"
+fi
 
 if [ "$fail" -ne 0 ]; then
   echo
