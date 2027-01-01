@@ -443,6 +443,7 @@
         "one": "{count} of the bodies this split was made on does not exist at this point in the timeline, so I cut only the others.",
         "other": "{count} of the bodies this split was made on do not exist at this point in the timeline, so I cut only the others."
       },
+      "faceAmongEdges": "One of the picks here is a face where an edge belongs, so I can't tell which edge was meant. Edit this feature and pick the edge again. If its size comes from a parameter, delete it and make it again instead.",
       "featureCrashed": "I crashed building this feature, so I left it out and built the rest. Try a slightly different value.",
       "splitCrashed": "Split crashed the geometry kernel, so nothing was split. Moving the plane slightly with an offset may help.",
       "splitDamaged": "Split changed nothing: every part of {body} that the plane crosses is damaged, and I leave damaged parts whole rather than cut them.",

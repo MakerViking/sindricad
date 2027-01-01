@@ -1366,12 +1366,15 @@ def _refuse_a_face_pick(sel):
     gone ambiguous and wrote the face into its `edges`. Both kinds share their
     `by` names, so nothing stopped it here: a face point bound the edge nearest
     the click, and a face fingerprint died as a KeyError. The fillet tool drops
-    such a pick when the feature is opened (edgeFeatureTool.startEdit)."""
+    such a pick when the feature is opened (edgeFeatureTool.startEdit). The code
+    is its own because the app shows `engine.error.<code>` in place of this prose,
+    and badRequest's says to update the app."""
     if isinstance(sel, dict) and sel.get("kind") == "face":
         raise errors.GeomError(
             "One of the picks here is a face where an edge belongs, so I can't tell "
-            "which edge was meant. Edit this feature and pick the edge again.",
-            errors.BAD_REQUEST)
+            "which edge was meant. Edit this feature and pick the edge again. If its size comes "
+            "from a parameter, delete it and make it again instead.",
+            errors.FACE_AMONG_EDGES)
 
 
 def _nearest_edge(part, sel, diag, feature_id):

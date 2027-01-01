@@ -21,6 +21,9 @@ and it still refuses everything that is genuinely undetermined.
 Run: uv run python test_selector_ambiguity.py
 """
 
+import json
+import os
+
 from build123d import Box, Cylinder, Pos
 from geom_select import resolve_faces, resolve_edges
 
@@ -436,15 +439,21 @@ def test_a_face_stored_among_the_edges_is_refused():
         try:
             got = resolve_edges(BOX, sel, diag=[], feature_id="f1")
         except errors.GeomError as ex:
-            assert ex.code == errors.BAD_REQUEST and "pick the edge again" in str(ex), (ex.code, str(ex))
+            assert ex.code == errors.FACE_AMONG_EDGES and "pick the edge again" in str(ex), (ex.code, str(ex))
         else:
             raise AssertionError(f"a face bound {len(got)} edges")
     doc = {"parameters": {}, "features": [
         {"id": "b1", "type": "box", "length": 20, "width": 20, "height": 20},
         {"id": "f1", "type": "fillet", "radius": 1, "edges": [edge, by_point]}]}
     _, err, bodies = builder.rebuild(doc)
-    assert [e["feature_id"] for e in err] == ["f1"] and err[0].get("code") == errors.BAD_REQUEST, err
+    assert [e["feature_id"] for e in err] == ["f1"] and err[0].get("code") == errors.FACE_AMONG_EDGES, err
     assert abs(bodies[0]["shape"].volume - 8000) < 1e-6, bodies[0]["shape"].volume
+    # The app shows the code's own sentence in place of this one (featureErrorText),
+    # so it has to give the same way out. RED before: badRequest's says to update.
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "locales", "en.json"),
+              encoding="utf-8") as fh:
+        shown = json.load(fh)["engine"]["error"].get(err[0]["code"])
+    assert shown == err[0]["message"], (shown, err[0]["message"])
     print(PASS, "a face stored among a fillet's edges is refused, not filleted")
 
 
