@@ -9,7 +9,7 @@ import type { GeometryBackend } from "../geometry/client";
 import type { CadDocument, ExportFormat, Feature, FeatureError, ImportFormat, ImportReply, InsertReply } from "../types";
 import { displayBodyName, savedBuildDocument, savedPalette } from "../document/store";
 import { featureErrorText } from "../geometry/featureErrorText";
-import { clearRecovery } from "./recovery";
+import { clearMovedRecovery, clearRecovery } from "./recovery";
 import { noteRecent } from "./recentFiles";
 import { openInDefaultFolder, inDefaultFolder } from "./defaultFolder";
 import { exportLooks } from "../appearance/presets";
@@ -181,9 +181,12 @@ export async function saveDocumentAs(store: DocumentStore) {
         await reportError(t("file.error.save", { path, reason: err }));
         return;
       }
+      const from = store.filePath;
       store.markSaved(path);
       noteRecent(path);
       await clearRecovery(path); // awaited for the same reason as in Save
+      // the autosave has been writing under the OLD path until now
+      if (from !== path) await clearMovedRecovery(from);
     }
   } else {
     // Plain dev browser: no Tauri, so no container. Geometry lives in the
