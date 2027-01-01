@@ -57,7 +57,6 @@ const calibrationHolds = (mm, tol) => Math.abs(mm - CAL_MM) <= tol;
 
 // --- page helpers (all reads go through what is DRAWN) -----------------------
 async function boot(page) {
-  guardPage(page);
   await page.goto(`${URL}/?token=${encodeURIComponent(TOKEN)}`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.__sindri, null, { timeout: 60000 });
   // the welcome screen holds a modal on every fresh load: close it, idempotently
@@ -222,6 +221,7 @@ async function dragOnCanvas(page, from, dx, dy) {
   });
   const context = await browser.newContext({ viewport: { width: W, height: H }, acceptDownloads: true });
   const page = await context.newPage();
+  guardPage(page);
   await boot(page);
   await page.evaluate(() => window.__sindri.viewport.setStandardView("top"));
   await page.waitForTimeout(1200);
@@ -397,6 +397,7 @@ async function dragOnCanvas(page, from, dx, dy) {
   check(text.length < 20000 && !text.includes("iVBOR"), "and not the image bytes", `${text.length} bytes`);
 
   const page2 = await context.newPage();
+  guardPage(page2);
   await boot(page2);
   await page2.evaluate(() => window.__sindri.viewport.setStandardView("top"));
   await page2.waitForTimeout(1200);

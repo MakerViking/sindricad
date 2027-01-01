@@ -1115,7 +1115,10 @@ jobs:
         run: |
           cd sidecar && SINDRI_SIDECAR_PORT=8765 SINDRI_SIDECAR_TOKEN=citoken \
             uv run python server.py > /tmp/ci_sidecar.log 2>&1 &
-          cd "$GITHUB_WORKSPACE" && npx vite --port 5173 > /tmp/ci_vite.log 2>&1 &
+          # The welcome screen embeds the live tinkeratlas.com page, and that site
+          # allows framing from this port. An exception thrown there would fail
+          # the specs (e2e/lib/page_guard.cjs), so CI frames a blank page instead.
+          cd "$GITHUB_WORKSPACE" && VITE_TA_WELCOME_URL=about:blank npx vite --port 5173 > /tmp/ci_vite.log 2>&1 &
           for i in $(seq 1 60); do
             grep -q "LISTENING 8765" /tmp/ci_sidecar.log 2>/dev/null && break
             sleep 2

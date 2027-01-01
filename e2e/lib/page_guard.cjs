@@ -13,6 +13,11 @@
 // `allow` is for an exception the spec provokes itself. Never use it to get a
 // real bug past the gate. console.error is printed but does not fail a spec:
 // specs refuse connections and break sketches on purpose, and the app logs that.
+//
+// Exceptions inside an iframe count too. Outside Tauri the welcome screen frames
+// the live tinkeratlas.com page, which loads only when vite is on port 5173. CI
+// starts vite with VITE_TA_WELCOME_URL=about:blank to keep that site out of the
+// verdict; do the same when you run the specs against 5173 by hand.
 
 // The same noise src/diagnostics/breadcrumbs.ts ignores (isBenignBrowserNoise).
 const BENIGN = [/ResizeObserver loop (limit exceeded|completed with undelivered notifications)/i];
