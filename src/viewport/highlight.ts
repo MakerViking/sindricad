@@ -39,6 +39,10 @@ export class Highlighter {
   // tint while the fillet/chamfer edge tool is active so you can SEE every edge.
   private edgeBase = EDGE_BASE.clone();
 
+  /** Something else wrote colours since the hover was last painted, so the
+   *  hovered entity may no longer look hovered. See setHover. */
+  private hoverStale = false;
+
   constructor(private view: ModelView) {}
 
   /** body id -> BodyMesh, built once on first use.
@@ -73,6 +77,7 @@ export class Highlighter {
    *  selection toggles until the set is replaced (each rebuild re-derives it
    *  from the latest diagnostics, so it clears naturally when fixed). */
   setErrorEdges(lines: EdgeRef[]) {
+    this.hoverStale = true;
     const next = new Set(lines);
     for (const e of this.errorEdges) {
       if (next.has(e)) continue;
@@ -116,12 +121,27 @@ export class Highlighter {
     }
   }
 
+  /** Hover exactly this entity (null for none). Runs on every pointer move, and
+   *  most moves stay on the same face: clearing and repainting it rewrote and
+   *  re-uploaded its colours twice per move for no change on screen. A selection
+   *  or base-colour repaint in between may have painted over the hover, so then
+   *  it is painted again. */
+  setHover(hit: { kind: "edge"; edge: EdgeRef } | { kind: "face"; faceId: number } | null) {
+    const edge = hit?.kind === "edge" ? hit.edge : null;
+    const face = hit?.kind === "face" ? hit.faceId : null;
+    if (this.hoverStale) this.clearHover();
+    this.hoverStale = false;
+    this.hoverEdge(edge);
+    this.hoverFace(face);
+  }
+
   clearHover() {
     this.hoverEdge(null);
     this.hoverFace(null);
   }
 
   toggleSelectEdge(line: EdgeRef) {
+    this.hoverStale = true;
     // membership always updates; the visible tint only changes when the edge
     // isn't in the error set (error paint has top precedence).
     if (this.selectedEdges.has(line)) {
@@ -134,6 +154,7 @@ export class Highlighter {
   }
 
   toggleSelectFace(faceId: number) {
+    this.hoverStale = true;
     if (this.selectedFaces.has(faceId)) {
       this.selectedFaces.delete(faceId);
       this.restoreFace(faceId);
@@ -154,6 +175,7 @@ export class Highlighter {
   }
 
   clearSelection() {
+    this.hoverStale = true;
     for (const e of this.selectedEdges) {
       if (!this.errorEdges.has(e)) paint(e, this.edgeBase);
     }
@@ -165,6 +187,7 @@ export class Highlighter {
   // --- whole-body selection (Bodies selection mode) ---------------------------
 
   toggleSelectBody(bodyId: string) {
+    this.hoverStale = true;
     if (this.selectedBodies.has(bodyId)) {
       this.selectedBodies.delete(bodyId);
       this.restoreBody(bodyId);
@@ -185,6 +208,7 @@ export class Highlighter {
   }
 
   clearBodySelection() {
+    this.hoverStale = true;
     for (const id of this.selectedBodies) this.restoreBody(id);
     this.selectedBodies.clear();
   }
@@ -286,6 +310,7 @@ export class Highlighter {
    *  body's own buffer (faceIds are globally unique, so the same faceId never
    *  reappears in two bodies — each body only ever repaints its own faces). */
   setBase(colorOf: (faceId: number) => THREE.Color, only?: Iterable<BodyMesh>) {
+    this.hoverStale = true;
     const cache = new Map<number, THREE.Color>();
     // `only` restricts the repaint to the bodies given. A progressive load paints
     // each chunk's bodies as they arrive; without the restriction every chunk

@@ -232,6 +232,7 @@ try {
   showGpuFatal(e, { store, geometry });
   throw e;
 }
+viewport.attachStore(store); // the ViewCube's redefined sides live on the document
 
 // crash-safety: periodic recovery snapshots + restore-on-launch prompt
 installAutosave(store);

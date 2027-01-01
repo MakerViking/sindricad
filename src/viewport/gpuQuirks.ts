@@ -50,7 +50,8 @@ export type CompatSwitch =
 export const COMPAT_SWITCHES: readonly CompatSwitch[] = ["shaderOffset", "plainDepth", "noStencil", "frontFaces"];
 const COMPAT_KEY = "sindri.gpu.compat";
 
-/** The switches the user turned on. */
+/** The switches the user turned on, as saved. The View menu shows these; what
+ *  draws follows activeCompat. */
 export function compatSwitches(): Set<CompatSwitch> {
   try {
     const raw = JSON.parse(localStorage.getItem(COMPAT_KEY) ?? "[]");
@@ -60,7 +61,17 @@ export function compatSwitches(): Set<CompatSwitch> {
   }
 }
 
+let atStart: ReadonlySet<CompatSwitch> | null = null;
+/** The switches this session runs with: the saved ones as they were at startup.
+ *  The context cannot change under a running app, and the menu says "from the
+ *  next start", so a switch flipped now must not reach the materials of the
+ *  next rebuild: bodies built before and after it would be drawn differently. */
+export function activeCompat(): ReadonlySet<CompatSwitch> {
+  return (atStart ??= compatSwitches());
+}
+
 export function setCompatSwitch(s: CompatSwitch, on: boolean): void {
+  activeCompat(); // fix this session's set before the saved one changes
   const cur = compatSwitches();
   if (on) cur.add(s);
   else cur.delete(s);
@@ -79,5 +90,5 @@ export function setAutoShaderOffset(on: boolean): void {
 
 /** Offset written by the shader in ortho as well, hardware offset off. */
 export function shaderOffsetEverywhere(): boolean {
-  return autoShaderOffset || compatSwitches().has("shaderOffset");
+  return autoShaderOffset || activeCompat().has("shaderOffset");
 }
