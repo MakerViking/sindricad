@@ -1413,7 +1413,7 @@ export class DocumentStore {
         : sel.by === "nearest" && !!sel.point && !!u.point && same(sel.point, u.point));
     // the selector an offer names: at `path` when nested, else field[index]
     const selAt = (f: Record<string, unknown> | undefined, u: SelectorUpgrade) => {
-      if (u.path) return u.path.reduce<unknown>((o, k) => (o as Record<string, unknown> | undefined)?.[k], f);
+      if (u.path) return u.path.reduce<unknown>((o, k) => (o as Record<string | number, unknown> | undefined)?.[k], f);
       const v = f?.[u.field];
       return u.index != null ? (v as unknown[] | undefined)?.[u.index] : v;
     };
@@ -1443,8 +1443,12 @@ export class DocumentStore {
             : { kind: u.kind, by: "match", fp: u.fp, ...(body ? { body } : {}) };
           if (u.path) {
             // copy every object on the way down: the delta wire protocol diffs by reference
-            const put = (o: unknown, keys: string[]): unknown =>
-              keys.length ? { ...(o as Record<string, unknown>), [keys[0]!]: put((o as Record<string, unknown>)[keys[0]!], keys.slice(1)) } : next;
+            const put = (o: unknown, [key, ...rest]: (string | number)[]): unknown => {
+              if (key === undefined) return next;
+              // a list stays a list: spread as an object it would be saved as one
+              if (Array.isArray(o)) return o.map((x, i) => (i === key ? put(x, rest) : x));
+              return { ...(o as Record<string, unknown>), [key]: put((o as Record<string, unknown>)[key], rest) };
+            };
             nf[u.field] = put(v, u.path.slice(1));
           } else if (u.index != null) {
             const arr = [...(v as unknown[])];

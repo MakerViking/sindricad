@@ -506,6 +506,7 @@
     },
     "reportHere": "click the bug button in the bottom-right corner so I get the log",
     "warning": {
+      "planeCornerUnsure": "An edge it takes a corner from moved or turned so far that I can't tell which of its ends that corner is, so the plane may go through the other end. Check it, and if it is wrong, delete it and make it again.",
       "planeStartUnsure": "Its edge moved or turned so far that I can't tell which end it starts at, so the plane may have moved to the other end. Check it, and if it is at the wrong end, delete it and make it again.",
       "regionRebound": "The sketch area this extrude was made from has changed shape, so it may now cover a different area than the one you picked. Check the result, or edit the extrude and pick the area again.",
       "splitMissed": "The plane does not pass through {body}, so I left it as it was."
@@ -865,8 +866,9 @@
         "made": "Plane made at 90°. Change its Angle, Flip direction or Offset in the inspector.",
         "noBody": "I can't tell which body that edge belongs to. Pick another edge.",
         "notStraight": "That curve isn't straight. Plane at Angle turns about a straight line: pick a line, a straight edge, or press X, Y or Z for an axis.",
-        "pickLine": "Plane at Angle: select a straight edge or sketch line to turn the plane about, or press X, Y or Z for an origin axis",
+        "pickLine": "Plane at Angle: select a straight edge or sketch line to turn the plane about, or a corner or sketch point to turn about the line between two points, or press X, Y or Z for an origin axis",
         "pickReference": "Plane at Angle: select the flat face, plane or sketch to measure the angle from (the line has to lie along it)",
+        "pickSecondPoint": "Plane at Angle: select the second corner or sketch point of the line to turn the plane about",
         "pierces": "That line doesn't lie along this face or plane, so there is no single angle to it. Pick one the line lies on or runs parallel to.",
         "reading": "Reading the edge…"
       },
@@ -875,6 +877,25 @@
         "notACurve": "That has no length to stand a plane across. Pick a line, arc, spline or edge.",
         "pickASide": "Pick one straight side of that shape, or a line, arc or spline.",
         "pickPath": "Plane Normal to Edge: select an edge or a sketch curve to stand the plane across"
+      },
+      "planePoint": {
+        "notAPoint": "That isn't a point. Pick a corner of a body, the end or centre of a sketch curve, or a sketch point.",
+        "samePoint": "That is the same place as a point you already picked. Pick another one."
+      },
+      "planeThreePoints": {
+        "inLine": "Those three points are in one line, so they don't say which plane. Pick a third point off that line.",
+        "made": "Plane made through the three points. Change its Offset in the inspector.",
+        "pick1": "Plane Through 3 Points: select the first corner or sketch point (the plane's origin)",
+        "pick2": "Plane Through 3 Points: select the second corner or sketch point",
+        "pick3": "Plane Through 3 Points: select the third corner or sketch point, off the line of the first two"
+      },
+      "planeTwoEdges": {
+        "made": "Plane made through the two edges. Change its Offset in the inspector.",
+        "notStraight": "That isn't straight. Pick a straight edge or a sketch line.",
+        "pickFirst": "Plane Through 2 Edges: select the first straight edge or sketch line",
+        "pickSecond": "Plane Through 2 Edges: select the second straight edge or sketch line, parallel to the first or meeting it",
+        "sameLine": "Those two are on the same line, so they don't say which plane. Pick an edge beside the first one.",
+        "skew": "No single plane goes through those two: they are not parallel, and they would not meet however long they were. Pick an edge parallel to the first, or one that meets it."
       },
       "mirror": {
         "title": "Mirror across plane"
@@ -1755,8 +1776,10 @@
       "insertPart": "Copies the visible bodies of another SindriCAD document into this one. Later changes to that file do not follow.",
       "join": "Makes two lines that meet end to end in a straight line one line again, for example after Break.",
       "midplane": "Creates a plane halfway between two parallel planes, faces or sketches. It moves when they do.",
-      "planeAngle": "Creates a plane through a line, at an angle to a face or plane (90° to start with). It moves when they do.",
+      "planeAngle": "Creates a plane through a line or two points, at an angle to a face or plane (90° to start with). It moves when they do.",
       "planeNormal": "Creates a plane square to an edge or sketch curve, at its start or anywhere along it. Draw a sweep profile on it.",
+      "planeThreePoints": "Creates a plane through three corners or sketch points. It moves when they do.",
+      "planeTwoEdges": "Creates a plane through two straight edges or sketch lines that are parallel or meet. It moves when they do.",
       "offsetPlane": "Creates the plane AND starts a sketch on it.",
       "project": "Brings edges of bodies and other sketches into this sketch, linked so they follow their source."
     },
@@ -2726,6 +2749,8 @@
     "midplane": "Midplane",
     "planeAngle": "Plane at Angle",
     "planeNormal": "Plane Normal to Edge",
+    "planeThreePoints": "Plane Through 3 Points",
+    "planeTwoEdges": "Plane Through 2 Edges",
     "midpoint": "Midpoint",
     "mirror": "Mirror",
     "move": "Move",

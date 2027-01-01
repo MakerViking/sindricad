@@ -605,14 +605,25 @@ export type MidplaneRef =
   | { planeId: string }
   | { sketch: string };
 
-/** The straight line a Plane at Angle turns about, as it was clicked, so it is
- *  followed: a sketch line by its sketch and entity id (a side of a rectangle,
- *  polygon or slot as `<shapeId>~<k>`, the ExtrudeRef form), a straight body
- *  edge by its by:"match" fingerprint with its body, or an origin axis. */
+/** A straight line a plane is made off, as it was clicked, so it is followed: a
+ *  sketch line by its sketch and entity id (a side of a rectangle, polygon or
+ *  slot as `<shapeId>~<k>`), or a straight body edge by its by:"match"
+ *  fingerprint with its body. */
+export type PlaneLine = Extract<ExtrudeRef, { kind: "sketchLine" | "edge" }>;
+
+/** A point a plane is made off, in ExtrudeRef's forms: a sketch point by its
+ *  sketch, entity and point index, or a body corner as one end of a body edge.
+ *  A corner's `end` counts along the `dir` of the fingerprint stored beside it;
+ *  a refresh of that fingerprint keeps `dir` running the same way, so the two
+ *  always go together. */
+export type PlanePoint = Extract<ExtrudeRef, { kind: "sketchPoint" | "vertex" }>;
+
+/** The straight line a Plane at Angle turns about: a line as it was clicked, an
+ *  origin axis, or the line from one picked point to another. */
 export type PlaneHinge =
-  | { kind: "sketchLine"; sketch: string; entity: string }
-  | { kind: "edge"; edge: Selector }
-  | { kind: "axis"; axis: Axis3 };
+  | PlaneLine
+  | { kind: "axis"; axis: Axis3 }
+  | { kind: "points"; points: [PlanePoint, PlanePoint] };
 
 /** The curve a Plane Normal to Edge stands square to: any sketch curve by its
  *  sketch and entity id (a side as `<shapeId>~<k>`), or a body edge by its
@@ -880,7 +891,13 @@ export type Feature =
   // it. Both are re-derived by the sidecar every rebuild like `between`, so
   // `plane` is again only the cache (an older build reads none of these), and
   // `offset` still shifts the result along its own normal. All absent on every
-  // datum saved before them; at most one of between / hinge / normalTo is set.
+  // datum saved before them.
+  //
+  // `throughPoints` makes it a PLANE THROUGH 3 POINTS and `throughLines` a PLANE
+  // THROUGH 2 EDGES (GH #64): re-derived every rebuild the same way. Which side
+  // such a plane faces is not in the points or lines, so the sidecar keeps it on
+  // the side `plane` faces. At most one of between / hinge / normalTo /
+  // throughPoints / throughLines is set.
   | {
       id: string;
       type: "datumPlane";
@@ -895,6 +912,8 @@ export type Feature =
       flip?: boolean;
       normalTo?: PlanePath;
       along?: Num;
+      throughPoints?: [PlanePoint, PlanePoint, PlanePoint];
+      throughLines?: [PlaneLine, PlaneLine];
     }
   // An imported body (STL/3MF/STEP/OBJ/GLB). The sewn/native solid is embedded as
   // a base64 BREP string so the document is self-contained and rebuilds
@@ -1617,8 +1636,8 @@ export interface RebuildResult {
 }
 
 /** A datum plane's cached `plane`, re-derived by the build: a plane on a body
- *  edge reads its cache as its side and its start, so the cache follows what
- *  the plane bound, the way a fingerprint refresh does. Written over `old` (the
+ *  edge, or through points or lines, reads its cache as its side and its start,
+ *  so the cache follows what the plane bound, the way a fingerprint refresh does. Written over `old` (the
  *  cache as built) only, no undo step. */
 export interface PlaneCacheRefresh {
   feature: string;
@@ -1647,10 +1666,11 @@ export interface RegionPointRefresh {
 
 export interface SelectorUpgrade {
   feature: string;
-  field: "face" | "faces" | "edges" | "upTo" | "pathEdges" | "hinge" | "normalTo";
+  field: "face" | "faces" | "edges" | "upTo" | "pathEdges" | "hinge" | "normalTo" | "throughPoints" | "throughLines";
   /** a selector nested inside `field` (a plane's `hinge.edge`, `normalTo.edge`):
-   *  the keys from the feature down to it, `field` first */
-  path?: string[];
+   *  the keys from the feature down to it, `field` first; a number is a place in
+   *  a list (`throughPoints`, 0, `edge`) */
+  path?: (string | number)[];
   index?: number;
   /** the pick the sidecar built from (a nearest upgrade only) */
   point?: [number, number, number];

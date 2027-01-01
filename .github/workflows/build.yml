@@ -248,6 +248,9 @@ jobs:
           # Plane at Angle and Plane Normal to Edge: the placement the sidecar
           # re-derives on every rebuild, checked to 1e-6 (Doug, GH #64).
           uv run python test_plane_angle_normal.py
+          # Planes through 3 points and through 2 edges, and a Plane at Angle about
+          # the line between two points: each follows, or is refused in words.
+          uv run python test_plane_points_lines.py
           # The edit-chain fuzz's own self-test (2 chains of 3 edits on a box, ~25 s):
           # a broken harness would report a clean product.
           uv run python tools/mesh_eval/test_chain_fuzz.py
@@ -1576,6 +1579,15 @@ jobs:
           SC_TOKEN: citoken
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/midplane_e2e.cjs
+
+      # GH #64: Plane Through 3 Points, Plane Through 2 Edges and a Plane at Angle
+      # about two points, from the ribbon with real clicks on a box's corners and
+      # edges; each follows when the box grows, and skew edges are refused.
+      - name: Planes through points and edges end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/plane_through_e2e.cjs
 
       # Field report 3ff3dc1b: a new primitive sits on the grid and its centre is
       # typed in the inspector; read back from the rebuilt model's box and the

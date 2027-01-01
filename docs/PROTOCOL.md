@@ -232,7 +232,8 @@ Reply `result` is one of:
   when it was last edited, and the sidecar re-derives the frame from the resolved face
   each rebuild. A datum's entry is its FINAL placement, with `offset` already applied.
   A datum re-derived from its references is in it too: a midplane (`between`), a plane
-  at an angle (`hinge`) and a plane normal to an edge (`normalTo`). Other features with
+  at an angle (`hinge`), a plane normal to an edge (`normalTo`), and one through three
+  points (`throughPoints`) or two edges (`throughLines`). Other features with
   no `face` are absent; a client with no entry must fall back to the document's cached
   plane. It is read off the datum registry at the END of the build, so it is complete on
   a checkpoint-resume too, and it rides on the reply of a build that made no body.
@@ -282,18 +283,25 @@ Reply `result` is one of:
   - **Plane cache** `{ feature, field: "plane", kind: "plane", refresh: true, old, to }`:
     a datum plane on a body edge (a Plane at Angle about an edge, a Plane Normal to
     Edge on one) reads its cached `plane` as its side and its start, so the cache
-    follows what the plane bound. `to` is the plane as built (for a normal plane, the
+    follows what the plane bound. So does one through points or lines, which reads it as
+    the side it faces. `to` is the plane as built (for a normal plane, the
     plane at its start, along 0). Replace `plane` with `to` only while it still equals
     `old`. Offered only when `to` differs from the cache, and on the same terms as an
     upgrade (no diagnostic of the plane's own, before the first red feature).
 
-  A pick nested inside a field (a datum plane's `hinge.edge` and `normalTo.edge`)
-  comes as an upgrade or a refresh with `path` as well, the keys from the feature
-  down to the selector (`["hinge", "edge"]`), and `field` is `path[0]`. A client
+  A pick nested inside a field (a datum plane's `hinge.edge` and `normalTo.edge`, or
+  the edges its points and lines name) comes as an upgrade or a refresh with `path` as
+  well, the keys from the feature down to the selector (`["hinge", "edge"]`), and
+  `field` is `path[0]`. A number in it is a place in a list
+  (`["throughPoints", 2, "edge"]`, `["hinge", "points", 0, "edge"]`): keep the list a
+  list. A body corner is `{kind: "vertex", edge, end}`, its `end` counted along the
+  `dir` of `edge.fp` (end 1 the further one), and its refresh keeps `dir` running the
+  way `old`'s does, so `end` stays right. A client
   that reads no `path` finds no selector at `field` and leaves the offer alone.
   Unlike a top-level refresh, a nested one is NOT offered while the plane has a
   diagnostic of its own (such as `planeStartUnsure`, a normal plane unsure which end
-  of its edge it starts at): the plane reads its edge's fingerprint `mid` together
+  of its edge it starts at, or `planeCornerUnsure`, a plane unsure which end of an edge
+  its corner is): the plane reads its edge's fingerprint `mid` together
   with its cache, so both are refreshed together or not at all. Nor while its pick
   bound a different kind of curve than it was saved on (an arc's fingerprint on a
   line, as when the fillet that made the arc is suppressed): its lossy note shows
@@ -301,8 +309,8 @@ Reply `result` is one of:
 
   `field` is one of `edges` (fillet, chamfer), `face` and `upTo` (press-pull), `upTo`
   (extrude), `face` (deleteFace), `faces` (shell, offsetFace, thicken, draft); `index`
-  is present when the field holds a list; `hinge` and `normalTo` (datumPlane, with
-  `path`), and `plane` (a plane cache). Sketch, datum-plane, split and Plane at Angle
+  is present when the field holds a list; `hinge`, `normalTo`, `throughPoints`
+  and `throughLines` (datumPlane, with `path`), and `plane` (a plane cache). Sketch, datum-plane, split and Plane at Angle
   reference (`angleFrom.face`) face anchors are never offered. **Before the first red feature:** a feature is offered only when
   it built with no error and comes before the first feature that failed in this build.
   An upgrade also needs the feature to have no diagnostic of its own (a lossy-match
