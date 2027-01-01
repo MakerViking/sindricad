@@ -104,6 +104,8 @@ REGION_REBOUND = "regionRebound"            # an extrude's region ids name a cel
 # Plane warning (advisory, amber):
 PLANE_START_UNSURE = "planeStartUnsure"     # a Plane Normal to Edge's edge moved or turned so far that either end could be its start
 PLANE_CORNER_UNSURE = "planeCornerUnsure"   # a plane through a body corner: that corner's edge moved or turned so far that either end could be it
+# Texture warning (amber, on the Texture): found after the build, when the body is meshed
+TEXTURE_FACE_LOST = "textureFaceLost"       # a face the texture was put on is not on the body any more; the texture is left off it
 # Fillet/chamfer error (the feature changed nothing, so it is red):
 UP_TO_LEVEL = "upToLevel"  # warning: an up-to target is already level with the face (kept as satisfied, rebuild only)
 BLEND_CORNER_TAKEN = "blendCornerTaken"  # an edge runs into a corner the earlier fillet/chamfer `feature_ref` already shaped
@@ -128,6 +130,7 @@ ALL = frozenset({
     SKETCH_PLANE_GONE, SKETCH_PLANE_LATER, SKETCH_PLANE_FAILED, SKETCH_NOT_BUILT,
     LOFT_HOLES_DIFFER, LOFT_TOO_MANY_HOLES,
     PLANE_START_UNSURE, PLANE_CORNER_UNSURE, KERNEL_NO_SHAPE, DRAFT_BROKEN,
+    TEXTURE_FACE_LOST,
 })
 
 # --- import result gate (import_gate.py) --------------------------------------

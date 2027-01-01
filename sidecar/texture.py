@@ -159,32 +159,69 @@ def _resolve_texture_faces(shape, sel, diag=None, feature_id=None):
     return list(seen.values())
 
 
-def resolve_body_textures(body, diag=None):
+# What a texture says when a face it was put on is not on the body any more and
+# the selector had nothing of its own to say. `engine.warning.textureFaceLost`
+# in en.json is the app's wording; this one is for a client that has no key.
+FACE_LOST_REASON = ("A face this texture was put on is no longer on the body, so I left "
+                    "the texture off it. Edit the texture and pick the face again.")
+
+
+def resolve_body_textures(body, diag=None, report=None):
     """Lazily resolve every texture spec on `body` against its FINAL shape. Returns
     [(spec, [Face, ...]), ...] — specs whose selector now matches zero faces (the
     targeted face was fully consumed downstream) are dropped, same best-effort
     behavior as every other selector-based feature, but they now SAY SO via a
     lossy diagnostic. Dropping silently means a narrowed selector loses the
     texture entirely: green timeline, no error, and a smooth STL that the user
-    only discovers after slicing it."""
+    only discovers after slicing it.
+
+    A selector that REFUSES (a `by:"nearest"` pick whose point a later feature
+    buried, or left equally close to two faces) is dropped the same way. This
+    runs after the build, at tessellation and export, where no feature is there
+    to take the error: the refusal used to leave this function and fail the
+    whole rebuild reply, so pulling a textured face outward broke the document.
+    The refusal's own diagnostic (its code and the point, which the timeline's
+    Re-pick reads) is the note.
+
+    Each selector of a texture is resolved on its own, so one face that is gone
+    does not take the texture off the faces that are still there.
+
+    `report`, when given, is filled per selector: `(feature_id, index)` ->
+    the notes of a selector that found NO face here, or [] for one that found
+    its faces. server._rebuild_job reads it across bodies: a Split hands every
+    piece the same specs, and a pick that lands on one piece is not lost."""
     specs = body.get("_textures") or []
     if not specs:
         return []
     shape = body.get("shape")
     if shape is None:
         return []
+    import errors
+    from builder import _face_fp
+    from geom_select import _push_diag, resolve_faces
+
     out = []
     for spec in specs:
-        faces = _resolve_texture_faces(
-            shape, spec.get("faces") or {"by": "all"}, diag, spec.get("feature_id")
-        )
-        if faces:
-            out.append((spec, faces))
-        else:
-            from geom_select import _push_diag
-
-            _push_diag(diag, spec.get("feature_id"), "face", 0, 0.0, True,
-                       "the textured face no longer resolves — re-pick the face")
+        fid = spec.get("feature_id")
+        sels = spec.get("faces") or {"by": "all"}
+        seen = {}
+        for i, sel in enumerate(sels if isinstance(sels, list) else [sels]):
+            said = []
+            try:
+                found = resolve_faces(shape, sel, diag=said, feature_id=fid)
+            except errors.GeomError:
+                found = []  # it refused, and `said` holds why when it told us
+            for face in found:
+                seen.setdefault(_face_fp(face), face)
+            if not found and not any(d.get("resolved") == 0 for d in said):
+                _push_diag(said, fid, "face", 0, 0.0, True, FACE_LOST_REASON,
+                           code=errors.TEXTURE_FACE_LOST)
+            if diag is not None:
+                diag.extend(said)
+            if report is not None and report.get((fid, i)) != []:
+                report[(fid, i)] = [] if found else said
+        if seen:
+            out.append((spec, list(seen.values())))
     return out
 
 
