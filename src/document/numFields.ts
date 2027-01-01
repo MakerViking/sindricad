@@ -192,6 +192,7 @@ export function unitKind(unit: ParamUnit | undefined): FieldKind {
 export const PATTERN_NUM_FIELDS: Record<SketchPattern["type"], [string, FieldKind][]> = {
   patternRect: [["countX", "count"], ["countY", "count"], ["spacingX", "length"], ["spacingY", "length"]],
   patternCircular: [["cx", "length"], ["cy", "length"], ["count", "count"], ["angle", "angle"]],
+  patternPath: [["count", "count"], ["spacing", "length"]],
   hexHoles: [["cx", "length"], ["cy", "length"], ["diameter", "length"], ["spacing", "length"], ["rings", "count"]],
   honeycomb: [["cx", "length"], ["cy", "length"], ["diameter", "length"], ["spacing", "length"], ["rings", "count"]],
   boltCircle: [["cx", "length"], ["cy", "length"], ["bcd", "length"], ["count", "count"], ["diameter", "length"]],

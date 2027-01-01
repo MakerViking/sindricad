@@ -8,6 +8,7 @@ import { dimPlaceOf } from "../types";
 import type { ResolvedEntity } from "./snap";
 import { resolveNum } from "./resolve";
 import { splineFlags, splineTangents } from "./spline";
+import { pathChain, pathNearest, pathPointAt, pathStations, pathTurn, sourceAnchor } from "./pathPattern";
 
 /** an entity translated by (dx,dy) as a fresh object — shared by pattern
  *  expansion (derived copies) and the select tool's whole-entity body drag */
@@ -160,6 +161,27 @@ export function expandPattern(
     const cx = N(pat.cx), cy = N(pat.cy);
     const srcs = sources(pat.sources);
     for (let k = 1; k < count; k++) for (const s of srcs) out.push(...rotated(s, cx, cy, k * step, did()));
+  } else if (pat.type === "patternPath") {
+    // Each copy is its source moved by the path's displacement from the place
+    // nearest the source to the copy's station, and turned (orient) by the
+    // change in the path's direction between the two.
+    const srcs = sources(pat.sources);
+    const chain = pathChain(pat.path, byId, new Set(pat.sources));
+    if (chain && srcs.length) {
+      const count = Math.max(1, Math.round(N(pat.count)));
+      const spacing = pat.spacing !== undefined ? N(pat.spacing) : 0;
+      const [ax, ay] = sourceAnchor(srcs);
+      const s0 = pathNearest(chain, ax, ay);
+      const p0 = pathPointAt(chain, s0);
+      for (const s of pathStations(chain, s0, count, pat.mode === "spacing" ? "spacing" : "fit", spacing)) {
+        const p = pathPointAt(chain, s);
+        for (const e of srcs) {
+          const id = did();
+          const moved = translated(e, p.x - p0.x, p.y - p0.y, id);
+          out.push(...(pat.orient ? rotated(moved, p.x, p.y, pathTurn(p0.ang, p.ang), id) : [moved]));
+        }
+      }
+    }
   } else if (pat.type === "boltCircle") {
     const count = Math.max(1, Math.round(N(pat.count)));
     const r = N(pat.bcd) / 2, rad = N(pat.diameter) / 2, cx = N(pat.cx), cy = N(pat.cy);

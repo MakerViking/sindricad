@@ -144,12 +144,19 @@ import { t } from "../i18n";
 // its next save, warns on open instead of losing them silently. One without is
 // saved as before.
 
+// v12 → v13: Pattern on Path (2027-01). A sketch may hold a `patternPath`
+// (types.ts). Nothing to migrate: an older file has none. A document holding
+// one is saved as v13 so that an older build, which does not know the type and
+// makes no copies for it in the sketch or the model, warns on open instead of
+// building the part without them silently. One without is saved as before.
+
 /** .sindri file-format version: the newest this build reads (bump when the
  *  on-disk shape changes incompatibly). A document is SAVED as the oldest
  *  version that holds what it uses: savedVersion. */
-export const FORMAT_VERSION = 12;
+export const FORMAT_VERSION = 13;
 
-/** The version a document is saved as: v12 when a body has an appearance
+/** The version a document is saved as: v13 when a sketch holds a Pattern on
+ *  Path (v12 → v13 above), v12 when a body has an appearance
  *  (v11 → v12 above), v11 when a spline has a tangent handle
  *  (v10 → v11 above), v10 when it holds a canvas (v9 → v10
  *  above), v9 when a sketch has a point lying on
@@ -159,6 +166,7 @@ export const FORMAT_VERSION = 12;
  *  when a sketch names a shape's corner, centre or side or holds a projected
  *  point (v5 → v6 above), else v5. */
 export function savedVersion(features: readonly Feature[], canvases = 0, appearances = 0): number {
+  if (features.some((f) => f.type === "sketch" && f.patterns?.some((p) => p.type === "patternPath"))) return 13;
   if (appearances > 0) return 12;
   if (features.some(usesSplineTangents)) return 11;
   if (canvases > 0) return 10;

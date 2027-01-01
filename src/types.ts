@@ -529,6 +529,12 @@ export type SketchPattern =
   | { id: string; type: "patternRect"; sources: string[]; countX: Num; countY: Num; spacingX: Num; spacingY: Num }
   // replicate the `sources` entities around a center (cx,cy) over `angle` degrees
   | { id: string; type: "patternCircular"; sources: string[]; cx: Num; cy: Num; count: Num; angle: Num }
+  // replicate the `sources` along a PATH: a chain of the sketch's curves named by
+  // entity id, the first id leading (its direction is the path's). `count`
+  // counts the source. mode "fit" (the default) spreads them evenly over the
+  // path, "spacing" puts one every `spacing` mm from the source. `orient` turns
+  // each copy with the path's tangent. Geometry in sketch/pathPattern.ts.
+  | { id: string; type: "patternPath"; sources: string[]; path: string[]; count: Num; mode?: "fit" | "spacing"; spacing?: Num; orient?: true }
   // prebuilt hole generators — self-contained, emit circles at computed positions
   | { id: string; type: "hexHoles"; cx: Num; cy: Num; diameter: Num; spacing: Num; rings: Num }
   // honeycomb: hexagon OUTLINES tiled in a hex grid (each cell is a 6-line hexagon)

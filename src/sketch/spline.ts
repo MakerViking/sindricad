@@ -85,8 +85,9 @@ function autoTangent(pts: readonly P[], closed: boolean, k: number): P {
 }
 
 /** The two end derivatives of span `i` when either end has a handle; null
- *  when neither does (the span stays plain Catmull-Rom). */
-function spanTangents(pts: readonly P[], closed: boolean, tans: readonly Tan[], i: number): [P, P] | null {
+ *  when neither does (the span stays plain Catmull-Rom). Pattern on Path walks
+ *  its path through this too (pathPattern.ts). */
+export function spanTangents(pts: readonly P[], closed: boolean, tans: readonly Tan[], i: number): [P, P] | null {
   const n = pts.length;
   const k1 = i, k2 = closed ? (i + 1) % n : i + 1;
   const a = tans[k1], b = tans[k2];

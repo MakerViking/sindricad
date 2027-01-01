@@ -217,6 +217,7 @@ export const SKETCH: Group[] = [
     items: [
       { action: "patternRect", label: t("tool.patternRect"), iconName: "patternRect" },
       { action: "patternCircular", label: t("ribbon.abbrev.patternCircular"), name: t("tool.patternCircular"), iconName: "patternCircular" },
+      { action: "patternPath", label: t("ribbon.abbrev.patternPath"), name: t("tool.patternPath"), iconName: "patternPath" },
       { action: "boltCircle", label: t("tool.boltCircle"), iconName: "boltCircle" },
       { action: "hexHoles", label: t("tool.hexHoles"), iconName: "hexHoles" },
       { action: "honeycomb", label: t("tool.honeycomb"), iconName: "honeycomb" },

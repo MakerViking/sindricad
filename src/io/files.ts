@@ -131,6 +131,10 @@ async function writeContainer(store: DocumentStore, path: string): Promise<strin
       names: new Intl.ListFormat(localeTag(), { type: "conjunction" }).format(names),
     }), { kind: "warning" });
   }
+  // what is saved here was built here: no notice about it at the next open
+  await import("./patternCopiesNotice")
+    .then(({ patternCopiesSaved }) => patternCopiesSaved(store.document, path))
+    .catch(() => {}); // never a failed save: at worst the notice shows once more
   return null;
 }
 
@@ -393,6 +397,10 @@ export async function openDocumentAtPath(
   // Imports an older importer made are OFFERED an update, never re-run: one
   // notice, nothing changes unless the user presses Update.
   if (geometry) void import("./importUpdate").then(({ offerImportUpdates }) => offerImportUpdates(store, geometry));
+  // Pattern copies of polygons, slots and text build since 2026-12: said once
+  // per file that has them (patternCopiesNotice.ts).
+  void Promise.all([import("./patternCopiesNotice"), import("../ui/toast")]).then(([{ notePatternCopies }, { toast }]) =>
+    notePatternCopies(store.document, path, (m) => toast(m, { kind: "info", timeout: 0 })));
   return "ok";
 }
 
