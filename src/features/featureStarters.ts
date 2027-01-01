@@ -38,7 +38,7 @@ import { moveSketchPlaneBlocker } from "../document/sketchPlaneEdits";
 import { resolveEntities, resolveNum } from "../sketch/resolve";
 import { entityPolyline } from "../sketch/region";
 import { t } from "../i18n";
-import { planeLabel } from "../ui/featureMeta";
+import { FEATURE_META, planeLabel } from "../ui/featureMeta";
 import { fieldText, getUnit } from "../ui/units";
 
 /** Said out loud whenever a plane is picked off a curved face. The plane itself
@@ -184,6 +184,16 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     noteCommitted(id);
     if (id) selectFeature(id);
     else refreshInspector();
+  };
+
+  /** Add a feature a starter makes outright, with no tool of its own to hand it
+   *  to (Shell, Mirror, Combine, Revolve...). It is the user's own commit like
+   *  any tool's: selected, and a failure stays on screen until dismissed. These
+   *  used to call store.addFeature alone, so a Shell too thick for its body
+   *  said so in a toast that went away on its own, with nothing selected. */
+  const commitNew = (feature: Feature) => {
+    store.addFeature(feature);
+    created(feature.id);
   };
 
   /** A create tool has just started, so the inspector stops offering whatever
@@ -449,7 +459,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
         const id = store.nextId();
         // `face` rides on the DATUM, not the sketch: the datum is what owns the
         // source plane here, and the sketch follows it by id.
-        store.addFeature({ id, type: "datumPlane", plane: spec, ...(face ? { face } : {}), offset: offsetAlong(def, src) } as Feature);
+        store.addFeature({ id, type: "datumPlane", plane: spec, ...(face ? { face } : {}), offset: offsetAlong(def, src) });
         sketch.enter(def, store, undefined, id);
       });
       clearSelectionForCreate();
@@ -465,9 +475,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       const src = new SketchPlane(spec);
       planeOffset.start(src, (def) => {
         if (!def) { refreshInspector(); return; }
-        const id = store.nextId();
-        store.addFeature({ id, type: "datumPlane", plane: spec, ...(face ? { face } : {}), offset: offsetAlong(def, src) } as Feature);
-        selectFeature(id);
+        commitNew({ id: store.nextId(), type: "datumPlane", plane: spec, ...(face ? { face } : {}), offset: offsetAlong(def, src) });
       });
       clearSelectionForCreate();
     }, CURVED_FACE_NOTE_PLANE);
@@ -525,9 +533,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
           second(a);
           return;
         }
-        const id = store.nextId();
-        store.addFeature({ id, type: "datumPlane", plane: mid, between: [a.ref, b.ref] });
-        selectFeature(id);
+        commitNew({ id: store.nextId(), type: "datumPlane", plane: mid, between: [a.ref, b.ref] });
       });
     pick(t("feature.starters.midplane.pickFirst"), second);
     clearSelectionForCreate();
@@ -671,9 +677,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     const make = (hinge: PlaneHinge, p: V3, d: V3, ref: MidplaneRef, n: V3): boolean => {
       const plane = planeAtAngle(p, d, n, 90);
       if (!plane) return false;
-      const id = store.nextId();
-      store.addFeature({ id, type: "datumPlane", plane, hinge, angleFrom: ref, angle: 90 });
-      selectFeature(id);
+      commitNew({ id: store.nextId(), type: "datumPlane", plane, hinge, angleFrom: ref, angle: 90 });
       setStatus(t("feature.starters.planeAngle.made"), "");
       return true;
     };
@@ -722,9 +726,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
         toast(t("feature.starters.planeNormal.notACurve"), { kind: "warning" });
         return;
       }
-      const id = store.nextId();
-      store.addFeature({ id, type: "datumPlane", plane, normalTo: path, along: 0 });
-      selectFeature(id);
+      commitNew({ id: store.nextId(), type: "datumPlane", plane, normalTo: path, along: 0 });
       setStatus(t("feature.starters.planeNormal.made"), "");
     };
     pickCurveInteractive(t("feature.starters.planeNormal.pickPath"), { straight: false, axes: false }, (c) => {
@@ -753,9 +755,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     const src = new SketchPlane(face);
     planeOffset.start(src, (def) => {
       if (!def) { refreshInspector(); return; }
-      const id = store.nextId();
-      store.addFeature({ id, type: "datumPlane", plane: face, ...(anchor ? { face: anchor } : {}), offset: offsetAlong(def, src) } as Feature);
-      selectFeature(id);
+      commitNew({ id: store.nextId(), type: "datumPlane", plane: face, ...(anchor ? { face: anchor } : {}), offset: offsetAlong(def, src) });
     });
     clearSelectionForCreate();
   }
@@ -939,7 +939,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     }
     viewport.setSelectedBodies([]); // consumed tools would dangle; clear the selection
     // joinTouchingOnly: a new Combine keeps every piece it joins (types.ts).
-    store.addFeature({ id: store.nextId(), type: "combine", operation: op, target, tools, joinTouchingOnly: true } as Feature);
+    commitNew({ id: store.nextId(), type: "combine", operation: op, target, tools, joinTouchingOnly: true });
   }
 
   /** Pick one body by name from the rebuild's body list (returns its id). Labels use
@@ -955,7 +955,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   function startSimplifyMesh() {
     if (busy()) return;
     if (needsBody(t("tool.simplifyMesh"))) return;
-    store.addFeature({ id: store.nextId(), type: "simplifyMesh", tolerance: 1 } as Feature);
+    commitNew({ id: store.nextId(), type: "simplifyMesh", tolerance: 1 });
   }
 
   // Clean Up: repair boolean rot on all bodies at this point in the timeline —
@@ -967,7 +967,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   function startCleanUp() {
     if (busy()) return;
     if (needsBody(t("tool.cleanUp"))) return;
-    store.addFeature({ id: store.nextId(), type: "cleanUp", fit: 2 } as Feature);
+    commitNew({ id: store.nextId(), type: "cleanUp", fit: 2 });
     setStatus(t("feature.starters.cleanUpAdded"), "");
   }
 
@@ -976,7 +976,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   function startScale() {
     if (busy()) return;
     if (needsBody(t("tool.scale"))) return;
-    store.addFeature({ id: store.nextId(), type: "scale", factor: 1 } as Feature);
+    commitNew({ id: store.nextId(), type: "scale", factor: 1 });
   }
 
   // Move: translate / rotate the selected bodies (or the active one), typed in
@@ -1019,11 +1019,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   // `planeId` (a construction plane's right-click entry) skips the chooser.
   async function startMirror(planeId?: string) {
     if (busy()) return;
-    const hasSolid = hasBody();
-    if (!hasSolid) {
-      setStatus(t("feature.starters.mirror.needsBody"), "");
-      return;
-    }
+    if (needsBody(t("tool.mirror"))) return;
     // Only the planes that exist where the mirror lands: it is inserted at the
     // rollback marker, and a suppressed plane is not built.
     const datums = store.document.features
@@ -1037,7 +1033,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       ...datums,
     ]);
     if (!plane) return;
-    store.addFeature({ id: store.nextId(), type: "mirror", plane } as Feature);
+    commitNew({ id: store.nextId(), type: "mirror", plane });
   }
 
   // Revolve/Loft boolean into the active body (New/Join/Cut) the same way extrude
@@ -1070,9 +1066,9 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     if (!axis) return;
     const operation = await chooseSolidOperation(t("feature.starters.revolve.opTitle"));
     if (!operation) return;
-    store.addFeature({
+    commitNew({
       id: store.nextId(), type: "revolve", sketch: wr.sketchId, axis, angle: 360, operation, joinTouchingOnly: true,
-    } as Feature);
+    });
   }
 
   // Loft: interactive Fusion-style tool — click profiles in order, the loft
@@ -1234,11 +1230,11 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     // direction in the Inspector undoes either guess, and a Cut that misses
     // says so.
     const flip = operation === "cut" ? behind && !ahead : ahead && !behind;
-    store.addFeature({
+    commitNew({
       id: store.nextId(), type: "sweep", profile: wr.sketchId, path: pathSketch.id,
       helixCircle: circle.id, pitch: size.pitch, turns: size.turns, ...(flip ? { flip: true } : {}), operation,
       joinTouchingOnly: true, // a new sweep joins only what it touches (types.ts)
-    } as Feature);
+    });
   }
 
   // Sweep: select a closed profile region, then pick a second (open) sketch as the
@@ -1270,10 +1266,10 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     // picker route below asks the operation and offers Join first.
     const pathEdges = viewport.selectedEdgeSelectors();
     if (pathEdges.length) {
-      store.addFeature({
-        id: store.nextId(), type: "sweep", profile: wr.sketchId, pathEdges, operation: "new", joinTouchingOnly: true,
-      } as Feature);
       viewport.clearSelection(); // consumed — leaving it lit would re-apply on the next run
+      commitNew({
+        id: store.nextId(), type: "sweep", profile: wr.sketchId, pathEdges, operation: "new", joinTouchingOnly: true,
+      });
       return;
     }
     const all = store.document.features.filter((f) => f.type === "sketch");
@@ -1322,9 +1318,9 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       if (!kind) return;
       if (kind === "helix") return startHelixSweep(wr, pathSketch, circles);
     }
-    store.addFeature({
+    commitNew({
       id: store.nextId(), type: "sweep", profile: wr.sketchId, path: pathId, operation: "new", joinTouchingOnly: true,
-    } as Feature);
+    });
   }
 
   // Primitive: drop a Box / Cylinder / Sphere body resting on the grid, the
@@ -1342,10 +1338,10 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     ]);
     if (!shape) return;
     const id = store.nextId();
-    const onGrid = { x: 0, y: 0, z: 10, onGrid: true };
-    if (shape === "box") store.addFeature({ id, type: "box", length: 20, width: 20, height: 20, ...onGrid } as Feature);
-    else if (shape === "cylinder") store.addFeature({ id, type: "cylinder", radius: 10, height: 20, ...onGrid } as Feature);
-    else store.addFeature({ id, type: "sphere", radius: 10, ...onGrid } as Feature);
+    const onGrid = { x: 0, y: 0, z: 10, onGrid: true as const };
+    if (shape === "box") commitNew({ id, type: "box", length: 20, width: 20, height: 20, ...onGrid });
+    else if (shape === "cylinder") commitNew({ id, type: "cylinder", radius: 10, height: 20, ...onGrid });
+    else commitNew({ id, type: "sphere", radius: 10, ...onGrid });
     if (!primitiveMoveHintShown) {
       primitiveMoveHintShown = true;
       toast(t("feature.starters.primitive.moveHint"), { kind: "info" });
@@ -1356,12 +1352,15 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   // on click (Esc cancels). Reused by Shell (open face) and Draft (taper face).
   // The click position rides along so a caller that opens an input next can put
   // it where the user just clicked.
+  // `tool` is the displayed name of whoever is asking, for the "needs a body"
+  // refusal: Draft with no body used to be told that SHELL needs one.
   function pickFaceInteractive(
+    tool: string,
     promptText: string,
     onPick: (sel: Selector, at: { x: number; y: number }, faceId: number) => void,
   ) {
     if (busy()) return;
-    if (needsBody(t("tool.shell"))) return;
+    if (needsBody(tool)) return;
     setPlanePick(true);
     viewport.suspendPicking = true;
     setPrompt(promptText);
@@ -1421,7 +1420,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       setStatus(t("feature.starters.repick.referenceChanged"), "");
       return;
     }
-    pickFaceInteractive(t("feature.starters.repick.pickFace"), (sel) => {
+    pickFaceInteractive(FEATURE_META[feature.type].label, t("feature.starters.repick.pickFace"), (sel) => {
       // Re-read the feature: the pick is async, and the doc may have moved under
       // us (undo, another edit). Re-locating also re-validates the site.
       const commit = (next: Selector) => {
@@ -1491,7 +1490,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       askShellThickness(faces, pre.faceIds, viewport.projectToScreen(pre.anchor));
       return;
     }
-    pickFaceInteractive(t("feature.starters.shell.pickFace"), (face, at, faceId) => {
+    pickFaceInteractive(t("tool.shell"), t("feature.starters.shell.pickFace"), (face, at, faceId) => {
       askShellThickness([face], [faceId], at);
     });
   }
@@ -1567,7 +1566,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
         }
         // one face keeps the single-selector form every older document uses
         const openings = faces.length === 1 ? faces[0]! : [...faces];
-        store.addFeature({ id: store.nextId(), type: "shell", thickness, faces: openings } as Feature);
+        commitNew({ id: store.nextId(), type: "shell", thickness, faces: openings });
       },
       close,
     );
@@ -1581,8 +1580,8 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   // Draft: pick a face to taper by 5° about the body's base (pull +Z; edit the
   // angle in the inspector).
   function startDraft() {
-    pickFaceInteractive(t("feature.starters.draft.pickFace"), (faces) => {
-      store.addFeature({ id: store.nextId(), type: "draft", faces, angle: 5, axis: "Z" } as Feature);
+    pickFaceInteractive(t("tool.draft"), t("feature.starters.draft.pickFace"), (faces) => {
+      commitNew({ id: store.nextId(), type: "draft", faces, angle: 5, axis: "Z" });
     });
   }
 
@@ -1644,11 +1643,11 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   function addBodyPattern(kind: "rect" | "circular") {
     const id = store.nextId();
     if (kind === "rect") {
-      store.addFeature({ id, type: "patternRect", countX: 3, countY: 1, spacingX: 30, spacingY: 30 } as Feature);
+      commitNew({ id, type: "patternRect", countX: 3, countY: 1, spacingX: 30, spacingY: 30 });
     } else {
-      store.addFeature({ id, type: "patternCircular", count: 4, angle: 360, axis: "Z" } as Feature);
+      commitNew({ id, type: "patternCircular", count: 4, angle: 360, axis: "Z" });
     }
-    selectFeature(id); // land in the inspector, where the counts and spacing are
+    // commitNew landed in the inspector, where the counts and spacing are
     focusInspector?.(); // ...with the first count selected, so typing replaces it
   }
 

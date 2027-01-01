@@ -253,6 +253,8 @@ describe("the starters: Combine, Revolve and Sweep", () => {
       overlay: { selectedRegions: () => [{ sketchId: "s1" }], regions: [{ sketchId: "s1" }] },
       toolBusy: () => false,
       setStatus() {},
+      noteCommitted() {},
+      selectFeature() {},
     };
     return { starters: createFeatureStarters(deps as never), written };
   }

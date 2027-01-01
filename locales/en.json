@@ -868,7 +868,6 @@
         "pickPath": "Plane Normal to Edge: select an edge or a sketch curve to stand the plane across"
       },
       "mirror": {
-        "needsBody": "Mirror: create a body first",
         "title": "Mirror across plane"
       },
       "move": {

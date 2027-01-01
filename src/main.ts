@@ -925,12 +925,17 @@ viewport.onHit = (hit) => {
 function deleteSelectedFace(): boolean {
   const fsel = viewport.selectedFacesForPressPull();
   if (!fsel) return false;
+  const id = store.nextId();
   store.addFeature({
-    id: store.nextId(),
+    id,
     type: "deleteFace",
     face: fsel.selectors.length === 1 ? fsel.selectors[0] : fsel.selectors,
     ...(fsel.bodyId ? { body: fsel.bodyId } : {}),
   } as Feature);
+  // The user's own commit, so a face that will not heal says so until it is
+  // dismissed. NOT selected while it works: a second Delete would then take
+  // this step back out instead of doing nothing.
+  noteCommitted(id);
   viewport.clearSelection();
   setStatus(t("status.deletingFace"), ""); // real outcome (healed, or an error) comes from the rebuild
   setPrompt(null);
@@ -1656,7 +1661,10 @@ store.onBuild((s) => {
         if (id === lastCommittedId) selectFeature(id);
       }
       prevErrorIds = ids;
-      lastCommittedId = null;
+      // Kept until a build that HAS the new feature lands: one already running
+      // when the user committed settles first, and clearing on that one let the
+      // commit's own failure time out after all.
+      if (lastCommittedId && !store.awaitsBuild(lastCommittedId)) lastCommittedId = null;
     }
   }
   syncDatumPlanes();

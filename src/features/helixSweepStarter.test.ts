@@ -84,6 +84,8 @@ function harness(opts: {
     toolBusy: () => false,
     hasBody: () => true,
     setStatus: (text: string) => status.push(text),
+    noteCommitted: () => {},
+    selectFeature: () => {},
     setPlanePick: (v: boolean) => busy.push(v),
   };
   return { starters: createFeatureStarters(deps as never), added, status, busy };

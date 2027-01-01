@@ -197,6 +197,18 @@ describe("doc.apply lands a batch as one labelled undo step", () => {
     expect(r.store.document.paramDefs!.lid).toBeUndefined();
   });
 
+  it("a combine joins like one made in the app: only what it touches", async () => {
+    const doc = humanDoc();
+    doc.features.push({ id: "f3", type: "box", length: 5, width: 5, height: 5 } as Feature);
+    const r = rig(doc);
+    await settle();
+    const res = await r.call("doc.apply", { label: "merge", ops: [
+      { op: "feature.add", feature: { type: "combine", operation: "join", target: "body1", tools: ["body2"] } },
+    ] });
+    expect(code(res), JSON.stringify(res)).toBe("ok");
+    expect(r.store.document.features.at(-1)).toMatchObject({ type: "combine", operation: "join", target: "body1", tools: ["body2"], joinTouchingOnly: true });
+  });
+
   it("is refused while edits are off or the user is busy, and nothing moves", async () => {
     for (const [opts, writes, want] of [[{}, false, "writesDisabled"], [{ busy: true }, true, "userBusy"]] as const) {
       const r = rig(humanDoc(), opts);
