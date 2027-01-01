@@ -10488,7 +10488,7 @@ _THROUGH_TOL = 1e-3
 _IN_LINE_TOL = 1e-4
 
 
-def _cached_side(f, ctx, n):
+def _cached_side(f, ctx, n, label):
     """Unit normal `n` of a plane through points or lines, turned to the side
     the cache faces.
 
@@ -10497,7 +10497,13 @@ def _cached_side(f, ctx, n):
     of the other two (or a line crossed the other) although the plane had not
     moved, and everything sketched on it with it. Against the cache it holds for
     any one edit that turns the plane less than 90 degrees; the cache is
-    refreshed after each (_plane_cache_refresh)."""
+    refreshed after each (_plane_cache_refresh).
+
+    The app always writes the cache. A document without it (written by hand or by
+    an agent) is REFUSED: either side would be a guess."""
+    if not f.get("plane"):
+        raise GeomError(f"{label}: it has no saved plane, so it doesn't say which side it "
+                        "faces. Delete this plane and make it again.", errors_mod.BAD_REQUEST)
     return n * -1.0 if n.dot(_plane_of(f["plane"], ctx.datums).z_dir) < -1e-9 else n
 
 
@@ -10519,7 +10525,7 @@ def _points_plane(f, ctx):
         raise ValueError(f"{label}: its three points are in one line now, or two of them "
                          "are at the same place, so they don't say which plane. Move one "
                          "of them, or delete this plane.")
-    x, z = _unit(b - a), _cached_side(f, ctx, _unit(n))
+    x, z = _unit(b - a), _cached_side(f, ctx, _unit(n), label)
     _plane_cache_refresh(f, _plane_spec(a, x, z))
     return Plane(origin=a, x_dir=x, z_dir=z)
 
@@ -10552,7 +10558,7 @@ def _lines_plane(f, ctx):
             raise ValueError(f"{label}: its two edges are on the same line now, so they don't "
                              "say which plane. Move one of them, or delete this plane.")
         n = _unit(d.cross(w))
-    z = _cached_side(f, ctx, n)
+    z = _cached_side(f, ctx, n, label)
     _plane_cache_refresh(f, _plane_spec(p, d, z))
     return Plane(origin=p, x_dir=d, z_dir=z)
 

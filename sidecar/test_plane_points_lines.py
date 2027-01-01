@@ -344,9 +344,15 @@ def test_unresolvable_references_are_coded_errors():
          "was deleted from its sketch", gone),
     ]:
         _refused(feats, words, code=code)
+    pts["entities"] += [{"id": i, "type": "line", "x1": 0, "y1": y, "x2": 10, "y2": y} for i, y in (("u", 20), ("v", 30))]
+    for f in (three(*good, _pt("p3")),
+              _through("throughLines", [{"kind": "sketchLine", "sketch": "s1", "entity": e} for e in "uv"])):
+        _one([pts, f])
+        del f["plane"]  # only a document the app did not write
+        _refused([pts, f], "has no saved plane", code="badRequest")
     _p, errors, _b, _pl = _build([three(*good, _pt("p3")), pts])
     assert "comes after it" in _mine(errors, "a1")[0]["message"], errors
-    print(PASS, "11 unresolvable references: an error on the plane, coded, no plane")
+    print(PASS, "13 unresolvable references: an error on the plane, coded, no plane")
 
 
 def test_every_edge_pick_is_refreshed_and_then_the_document_is_quiet():

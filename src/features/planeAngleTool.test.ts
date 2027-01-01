@@ -441,6 +441,41 @@ describe("Plane at Angle about two points", () => {
     expect(w.datums()[0]!.hinge).toEqual({ kind: "points", points: [ref("p2"), { kind: "vertex", edge: e.sel, end: 0 }] });
     expect(w.datums()[0]!.angleFrom).toEqual({ plane: "YZ" });
   });
+
+  // Every pixel of a line under 16 px lies within a point's 8 px reach of an
+  // end, so without this the tool could not take it as a line at all.
+  it("the middle of a line short on screen is the line; its ends, and a spot seen end on, are still points", async () => {
+    const doc = (x2: number): CadDocument => ({ parameters: {}, features: [
+      { id: "s1", type: "sketch", plane: "XY", entities: [{ id: "ln", type: "line", x1: 0, y1: 0, x2, y2: 0 }] },
+    ] });
+    const end: V = [0, 0, 0];
+    const on = (x: number) => ({ curve: { sketch: "s1", entity: "ln" }, point: { sketch: "s1", entity: "ln", point: 0, world: end }, at: { x, y: 1 } });
+    for (const [length, x, line] of [[10, 5, true], [15, 6, true], [10, 2, false], [10, -3, false], [15, 4, false], [4, 2, false]] as const) {
+      const w = world(doc(length));
+      w.starters.createPlaneAtAngle();
+      await w.click(on(x));
+      const label = `${length} px line clicked at ${x}`;
+      if (line) expect(w.datums()[0]?.hinge, label).toEqual({ kind: "sketchLine", sketch: "s1", entity: "ln" });
+      else expect([w.datums().length, prompts.at(-1)], label).toEqual([0, t("feature.starters.planeAngle.pickSecondPoint")]);
+    }
+  });
+
+  it("the middle of a short body edge is the edge, but a point that is not its end still wins there", async () => {
+    const e = bodyEdge([0, 0, 0], [10, 0, 0]);
+    const corner = { at: [0, 0, 0] as V, edge: e.edge };
+    const at = { x: 5, y: 0 };
+    const w = world(flat());
+    w.answerWith(() => ({ kind: "edge", by: "match", fp: e.fp } as Selector));
+    w.starters.createPlaneAtAngle();
+    await w.click({ edge: e.edge, corner, at });
+    expect(prompts.at(-1)).toBe(t("feature.starters.planeAngle.pickReference"));
+    await w.click({ base: "XY" });
+    expect(w.datums()[0]!.hinge?.kind).toBe("edge");
+    const w2 = world(flat());
+    w2.starters.createPlaneAtAngle();
+    await w2.click({ edge: e.edge, point: { sketch: "s1", entity: "p1", point: 0, world: [5, 1, 0] }, at });
+    expect(prompts.at(-1)).toBe(t("feature.starters.planeAngle.pickSecondPoint"));
+  });
 });
 
 describe("Plane Through 3 Points", () => {

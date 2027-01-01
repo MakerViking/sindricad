@@ -38,6 +38,7 @@ import { EDGE_HOVER } from "../viewport/colors3d";
 import { moveSketchPlaneBlocker } from "../document/sketchPlaneEdits";
 import { resolveEntities, resolveNum } from "../sketch/resolve";
 import { entityPolyline } from "../sketch/region";
+import { paramOnSeg } from "../sketch/geom2d";
 import { t } from "../i18n";
 import { planeLabel } from "../ui/featureMeta";
 import { fieldText, getUnit } from "../ui/units";
@@ -80,6 +81,10 @@ const SKETCH_CURVE_PX = 9;
 /** How near a corner or a sketch point the cursor has to be to pick it: what
  *  Extrude's start and end picks use (extrudeTool POINT_PX). */
 const POINT_PX = 8;
+/** The least length on screen at which a line's middle can be told from its
+ *  ends (onMiddleThird). Shorter than this, seen end on for one, it is a spot,
+ *  and the corner there is what a click means. */
+const SHORT_LINE_PX = 6;
 
 export interface FeatureStartersDeps {
   store: DocumentStore;
@@ -571,8 +576,10 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
    *  `points`: a sketch point or a body corner is a pick too ("also"), or the
    *  only one ("only"). A point wins over the curve it is on, the nearer of the
    *  two kinds wins, and none is taken through a body in front of it: Extrude's
-   *  order (extrudeTool.objectAt). `notStraight` replaces Plane at Angle's words
-   *  for a curve that is not a line. */
+   *  order (extrudeTool.objectAt). Except on the middle third of a straight line
+   *  whose end that point is: a line short on screen lies within reach of its
+   *  ends all along, and could not be picked at all. `notStraight` replaces
+   *  Plane at Angle's words for a curve that is not a line. */
   function pickCurveInteractive(
     promptText: string,
     opts: { straight: boolean; axes: boolean; points?: "also" | "only"; notStraight?: string },
@@ -601,16 +608,29 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       if (!vx || !edge) return null;
       return edge.body ? { kind: "corner", edge, at: v3(vx.point) } : t("feature.starters.planeAngle.noBody");
     };
-    const curveAt = (x: number, y: number): PickedCurve | string | null => {
+    /** Whether the cursor is on the middle third, as seen on screen, of the
+     *  straight line `c` that ends at point `p`. From 24 px up no point reaches
+     *  that far in (a third is POINT_PX), so only shorter lines are affected. */
+    const onMiddleThird = (c: PickedCurve, p: PickedPoint, x: number, y: number): boolean => {
+      const ends = c.kind === "sketch" ? c.points : c.kind === "edge" ? c.edge.points : [];
+      if (ends.length !== 2 || !ends.some((e) => samePlace(e as V3, p.at))) return false;
+      const [a, b] = ends.map((e) => project(new THREE.Vector3(...(e as V3)))) as [{ x: number; y: number }, { x: number; y: number }];
+      if (Math.hypot(b.x - a.x, b.y - a.y) < SHORT_LINE_PX) return false;
+      return Math.abs(paramOnSeg(a, b, { x, y }) - 0.5) <= 1 / 6;
+    };
+    const pickAt = (x: number, y: number): PickedCurve | string | null => {
       const hidden = viewport.behindSurfaceAt(x, y);
-      if (opts.points) {
-        const p = pointAt(x, y, hidden);
+      const p = opts.points ? pointAt(x, y, hidden) : null;
+      if (opts.points === "only") {
         if (p) return p;
-        if (opts.points === "only") {
-          const other = overlay.committedCurveAt(x, y, project, SKETCH_CURVE_PX, undefined, hidden) || viewport.pickEntity(x, y)?.kind === "edge";
-          return other ? t("feature.starters.planePoint.notAPoint") : null;
-        }
+        const other = overlay.committedCurveAt(x, y, project, SKETCH_CURVE_PX, undefined, hidden) || viewport.pickEntity(x, y)?.kind === "edge";
+        return other ? t("feature.starters.planePoint.notAPoint") : null;
       }
+      if (typeof p === "string") return p;
+      const c = curveAt(x, y, hidden);
+      return p && !(c && typeof c !== "string" && onMiddleThird(c, p, x, y)) ? p : c;
+    };
+    const curveAt = (x: number, y: number, hidden: (w: THREE.Vector3) => boolean): PickedCurve | string | null => {
       const c = overlay.committedCurveAt(x, y, project, SKETCH_CURVE_PX, undefined, hidden);
       const found = c ? overlay.sketchEntity(store.document, c.sketchId, c.entityId) : null;
       if (c && found) {
@@ -630,7 +650,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       return { kind: "edge", edge: hit.edge, selector: hit.selector };
     };
     const onMove = (e: PointerEvent) => {
-      const c = curveAt(e.clientX, e.clientY);
+      const c = pickAt(e.clientX, e.clientY);
       if (opts.points) {
         const lit = c && typeof c !== "string" && isPoint(c) ? new THREE.Vector3(...c.at) : null;
         overlay.setSnap(lit, "endpoint", viewport.camera);
@@ -653,7 +673,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     };
     const onDown = (e: PointerEvent) => {
       if (e.button !== 0) return;
-      const c = curveAt(e.clientX, e.clientY);
+      const c = pickAt(e.clientX, e.clientY);
       if (c === null) return; // empty space: the camera keeps the click
       if (typeof c === "string") {
         e.preventDefault();

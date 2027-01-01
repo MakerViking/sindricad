@@ -194,6 +194,37 @@ const onPlane = (pts, pl) => !!pl && Math.max(...pts.map((p) => off(p, pl))) < 1
   check(!(await page.evaluate(() => window.__sindri.toolBusy())), "Escape ends the tool");
   if (process.env.SC_SHOT) await page.screenshot({ path: process.env.SC_SHOT.replace(".png", "-end.png") });
 
+  // A line under 16 px is within a point's reach of its ends all along; its
+  // middle has to pick the line, and its ends still the corners.
+  console.log("\n=== Plane at Angle on an edge and a line that are short on screen ===");
+  await settle(() => page.evaluate((d) => window.__sindri.store.loadDocument(d), {
+    version: 7, paramDefs: {}, parameters: {},
+    features: [
+      { id: "b1", type: "box", length: 80, width: 80, height: 2 },
+      { id: "s1", type: "sketch", plane: "XY", entities: [{ id: "ln", type: "line", x1: X * 2.6, y1: Y, x2: X * 2.6, y2: Y * 1.12 }] },
+    ],
+  }));
+  await page.waitForTimeout(1500); // the camera comes to rest
+  const px = async (a, b) => { const [p, q] = [await pixel(a), await pixel(b)]; return p && q ? Math.hypot(p.x - q.x, p.y - q.y) : NaN; };
+  const C = [2 * X, 2 * Y];
+  const edgePx = await px([...C, -1], [...C, 1]), linePx = await px([X * 2.6, Y, 0], [X * 2.6, Y * 1.12, 0]);
+  check(edgePx >= 6 && edgePx < 16 && linePx >= 6 && linePx < 16, "both are 6 to 16 px long", JSON.stringify([edgePx, linePx]));
+  await ribbon("plane-angle");
+  const first = await prompt();
+  await click([...C, 0]);
+  const reference = await prompt();
+  await page.keyboard.press("Escape");
+  await ribbon("plane-angle");
+  await click([...C, 1]);
+  const second = await prompt();
+  await page.keyboard.press("Escape");
+  check(new Set([first, reference, second]).size === 3 && /second/.test(second) && !/second/.test(reference),
+    "the edge's middle picks the edge, its end the corner", JSON.stringify([reference, second]));
+  await ribbon("plane-angle");
+  await settle(() => click([X * 2.6, Y * 1.06, 0]));
+  m = await last();
+  check(m.f.hinge?.kind === "sketchLine" && m.f.hinge.entity === "ln" && !m.errors.length, "the line's middle picks the line", JSON.stringify(m.f));
+
   await browser.close();
   console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
   process.exit(fails ? 1 : 0);
