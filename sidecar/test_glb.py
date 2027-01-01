@@ -294,6 +294,44 @@ def test_glb_stays_unwelded_so_face_edges_stay_sharp():
     print(PASS, "glb keeps per-face vertices (24 on a cube), so its corners stay sharp")
 
 
+def test_textured_glb_is_wound_consistently():
+    """A viewer culls back faces (the material is single-sided), so a triangle
+    turned against its neighbours is a hole. Texturing leaves about one in ten
+    that way; STL and 3MF repaired them, GLB did not."""
+    import server
+    from tessellate import flipped_edge_count, weld_vertices
+
+    doc = {"parameters": {}, "features": [
+        {"id": "b1", "type": "box", "length": 20, "width": 20, "height": 10},
+        {"id": "tex", "type": "texture", "kind": "hex", "faces": {"by": "all"}, "depth": 0.6, "scale": 3.0},
+    ]}
+    _p, errors, bodies = builder.rebuild(doc)
+    assert not errors, errors
+    raw_p, raw_i, _f = server._export_mesh(bodies[0])
+    assert flipped_edge_count(weld_vertices(raw_p, raw_i)[1]) > 0, "nothing to repair, so this proves nothing"
+
+    p = os.path.join(tempfile.mkdtemp(), "tex.glb")
+    res = server._export_job(doc, "glb", p)
+    assert "error" not in res, res
+    gdoc, blob = _read_glb_raw(p)
+    prim = gdoc["meshes"][0]["primitives"][0]
+
+    def arr(i, dtype, width):
+        a = gdoc["accessors"][i]
+        off = gdoc["bufferViews"][a["bufferView"]]["byteOffset"]
+        return np.frombuffer(blob, dtype, count=a["count"] * width, offset=off)
+
+    pos, idx = arr(prim["attributes"]["POSITION"], "<f4", 3), arr(prim["indices"], "<u4", 1)
+    assert len(pos) == len(np.ravel(raw_p)) and len(idx) == len(np.ravel(raw_i)), "the mesh itself changed"
+    P = pos.reshape(-1, 3).astype(float)
+    _w, wt, _ = weld_vertices(np.round(P, 4), idx)
+    assert flipped_edge_count(wt) == 0, f"{flipped_edge_count(wt)} edges between opposite-wound triangles"
+    T = idx.astype(int).reshape(-1, 3)
+    vol = np.einsum("ij,ij->i", P[T[:, 0]], np.cross(P[T[:, 1]], P[T[:, 2]])).sum() / 6
+    assert vol > 3000, f"inside out: {vol}"
+    print(PASS, f"textured GLB is wound outward throughout ({len(T):,} triangles)")
+
+
 def test_appearance_writes_metal_and_glass_materials():
     """A body's appearance reaches the GLB: metal as metallic/roughness, glass as
     KHR_materials_transmission + ior (declared in extensionsUsed, or a strict
@@ -352,6 +390,7 @@ def main():
     test_one_material_per_body_with_its_palette_colour()
     test_textured_body_exports_its_displaced_mesh()
     test_export_job_routes_glb_and_threads_colours()
+    test_textured_glb_is_wound_consistently()
     test_appearance_writes_metal_and_glass_materials()
     test_bad_appearance_values_are_clamped_not_written()
     test_import_recovers_a_solid_not_a_surface_body()

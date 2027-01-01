@@ -1540,7 +1540,8 @@ def _export_job(document, fmt, path, body=None, separate=False,
     import re
     from builder import rebuild_cached
     from exporters import export
-    from tessellate import collapse_micro_edges, open_edge_count, orient_consistently, weld_vertices
+    from tessellate import (collapse_micro_edges, open_edge_count, orient_consistently,
+                            orient_unwelded, weld_vertices)
     import mesh_writers
 
     # rebuild_cached, not rebuild: export runs in the SAME long-lived worker as
@@ -1670,7 +1671,9 @@ def _export_job(document, fmt, path, body=None, separate=False,
             entries.append({
                 "name": b.get("name") or b["id"],
                 "positions": pos,
-                "indices": idx,
+                # Same winding repair as STL and 3MF: glTF viewers cull back
+                # faces, so a triangle turned the wrong way is a hole.
+                "indices": orient_unwelded(pos, idx),
                 "color": color or (_norm_color(entry.get("color")) if entry else None),
                 "look": look,
             })
