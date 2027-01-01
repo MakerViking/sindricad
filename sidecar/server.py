@@ -4017,7 +4017,9 @@ async def _dispatch(ws, loop, req, req_id, op):
         # A whole-document measure with checks on runs for minutes on a large
         # assembly while holding the dispatch lock. Without a progress frame that
         # is total silence, which reads as a hang.
-        async def _measuring(idx, *_m, _rid=req_id):
+        # `**_kw` takes the `stalled=` that _run_stall passes: without it every
+        # call raised TypeError, which _run_stall swallows, and no frame was sent.
+        async def _measuring(idx, *_m, _rid=req_id, **_kw):
             try:
                 await ws.send(json.dumps({
                     "id": _rid, "status": "measuring", "feature": idx,
@@ -4027,7 +4029,9 @@ async def _dispatch(ws, loop, req, req_id, op):
 
         res = await _run_stall(loop, _mass_properties_job, req["document"], ids,
                                bool(req.get("checks")), bool(req.get("prefix")),
-                               on_progress=_measuring)
+                               # The app has no "wait, or Stop?" for a measure,
+                               # so a wedged one is still reaped at the limit.
+                               on_progress=_measuring, ask_user=False)
         await ws.send(_reply_for(req_id, res))
 
     elif op == "query":

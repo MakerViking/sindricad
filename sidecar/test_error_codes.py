@@ -109,6 +109,56 @@ def test_every_import_check_code_is_worded():
     print(PASS, f"all {len(errors.IMPORT_CHECK)} import-gate codes have their en.json wording")
 
 
+def _protocol_doc():
+    here = os.path.dirname(os.path.abspath(__file__))
+    return open(os.path.join(here, "..", "docs", "PROTOCOL.md"), encoding="utf-8").read()
+
+
+def _documented_codes(doc):
+    """The codes in the first column of PROTOCOL.md's "Error codes" table."""
+    import re
+
+    section = doc.split("\n### Error codes\n", 1)[1].split("\n### ", 1)[0]
+    rows = [ln.split("|")[1] for ln in section.splitlines() if ln.startswith("| `")]
+    return {c for cell in rows for c in re.findall(r"`([A-Za-z]+)`", cell)}
+
+
+def _documented_ops(doc):
+    """The ops with a heading of their own (### `name`) in PROTOCOL.md's Ops."""
+    import re
+
+    section = doc.split("\n## Ops\n", 1)[1].split("\n## ", 1)[0]
+    return set(re.findall(r"^### `([A-Za-z]+)`$", section, re.M))
+
+
+def test_protocol_md_lists_every_code_and_op():
+    """docs/PROTOCOL.md is what a client author reads, and it fell ten codes and
+    three ops behind with nothing to say so. Both directions: a code or op that
+    exists is documented, and a documented one exists."""
+    import sys
+
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+    from harness_util import parse_server_ops
+
+    doc = _protocol_doc()
+    codes = _documented_codes(doc)
+    assert codes == errors.ALL, (
+        f"PROTOCOL.md's code table: missing {sorted(errors.ALL - codes)}, "
+        f"not in errors.ALL {sorted(codes - errors.ALL)}")
+    # the import gate's codes are a list under `import`, not rows of the table
+    unlisted = sorted(c for c in errors.IMPORT_CHECK if f"`{c}`" not in doc)
+    assert not unlisted, f"PROTOCOL.md does not name the import check codes {unlisted}"
+
+    # server.py dispatches import and reimport in one `op in (...)` branch;
+    # the scrape sees each through its own `op == "..."` test.
+    ops, headed = parse_server_ops(), _documented_ops(doc)
+    assert {"import", "reimport", "cancel", "wait"} <= ops, f"the op scrape is short: {sorted(ops)}"
+    assert headed == ops, (
+        f"PROTOCOL.md's op headings: missing {sorted(ops - headed)}, "
+        f"not in server.py {sorted(headed - ops)}")
+    print(PASS, f"PROTOCOL.md documents all {len(codes)} codes and {len(ops)} ops, and no others")
+
+
 def test_reply_for_forwards_the_code():
     import json
 
@@ -208,6 +258,7 @@ def main():
     test_geom_error_survives_a_pickle_round_trip()
     test_every_code_raised_in_the_tree_is_in_the_vocabulary()
     test_every_import_check_code_is_worded()
+    test_protocol_md_lists_every_code_and_op()
     test_reply_for_forwards_the_code()
     test_fatal_from_copies_the_whole_error()
     test_error_from_preserves_a_coded_exception()

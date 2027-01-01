@@ -16,8 +16,9 @@ missing falls back to English at runtime.
    line to `LOCALES` with the language's native name.
 4. Run `npm run i18n:check`. A key that is not in `en.json` fails; keys you
    have not translated yet only warn.
-5. Open a pull request. Add yourself to `CREDITS.md` under your language; the
-   About dialog reads that file.
+5. Open a pull request. To be credited, add your name under your language in
+   `CREDITS.md` at the top of the repo (create the file if it is not there yet).
+   The app does not show that list yet.
 
 To see the result: Edit → Settings… → Language, then restart.
 

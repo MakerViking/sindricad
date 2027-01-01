@@ -7,14 +7,17 @@
 # Output layout (default: src-tauri/sidecar-runtime/):
 #   sidecar-runtime/
 #     python/              a python-build-standalone interpreter, copied in whole
-#                          (relocatable by design) with the locked deps installed
+#                          (relocatable by design), nothing installed into it
+#     site-packages/       the locked deps, loaded via PYTHONPATH
 #     app/                 the sidecar *.py sources (server.py, builder.py, ...)
-# Launch:  <runtime>/python/bin/python3.12 <runtime>/app/server.py   (cwd=<runtime>/app)
+# Launch:  PYTHONPATH=<runtime>/site-packages <runtime>/python/bin/python3.12 \
+#            <runtime>/app/server.py   (cwd=<runtime>/app)
 #
 # Two things this gets right that a naive `uv pip install build123d` does not:
 #   1. LOCKED versions. The sidecar is a uv project (sidecar/pyproject.toml + uv.lock);
-#      the code is written against those exact pins (build123d 0.10.0, cadquery-ocp
-#      7.8.1.1.post1, ...). Installing latest breaks it. We install the exported lock.
+#      the code is tested against those exact pins (build123d, cadquery-ocp-novtk, ...;
+#      the versions are in the lock). Installing latest can break it. We install the
+#      exported lock.
 #   2. COPIED interpreter, not a symlink to uv's managed python, so the tree ships.
 #
 # VTK is removed (novtk): the sidecar's used surface never imports it (proven by the
@@ -39,7 +42,7 @@ cp -a "$PYROOT/." "$OUT/python/"
 PY="$OUT/python/bin/python3.12"
 
 # 2. install the EXACT locked deps (matches the tested dev venv) into a plain target
-#    dir. build123d 0.10.0 / cadquery-ocp 7.8.1.1.post1 / numpy / scipy / websockets.
+#    dir: build123d, cadquery-ocp-novtk, numpy, scipy, websockets and what they need.
 uv export --project "$SIDE" --frozen --no-dev --no-emit-project \
   --format requirements-txt -o "$OUT/requirements.txt"
 uv pip install --python "$PY" --target "$OUT/site-packages" -r "$OUT/requirements.txt"

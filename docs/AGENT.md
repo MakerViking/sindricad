@@ -62,11 +62,11 @@ With the app closed the shim lists the five read tools.
 | `sindri_schema` | the operations, the selector vocabulary, and the traps. Call it first. |
 | `build_status` | rebuild in flight, errors, features that act on nothing, body count, `generation`, `revision`, and `userBusy` (what the user has open); `waitFor` blocks up to 45 s |
 | `doc_read` | features, parameters, bodies; `detail:"full"` adds each feature's fields, what `feature.set` takes on it, what drives each dimension, and which agent made it |
-| `sketch_read` | one sketch: frame, entities, constraints, degrees of freedom (read only) |
+| `sketch_read` | one sketch: frame, entities, constraints, closed areas, degrees of freedom, in the shapes `sketch.create` and `sketch.edit` take |
 | `geom_measure` | exact kernel volume, area, centre of mass, bbox, entity counts |
 | `geom_query` | which faces or edges match a description, as references to pass on verbatim |
 | `view_show` | selects and frames references on the user's screen; changes nothing |
-| `doc_apply` | a batch of ops (`param.set/delete/rename`, `feature.add/set/rename/move/delete`), one undo step |
+| `doc_apply` | a batch of ops (`param.set/delete/rename`, `sketch.create/edit`, `feature.add/set/rename/move/delete`), one undo step |
 | `doc_undo`, `doc_redo` | free across the agent's own steps, asked across the user's |
 | `approval_wait` | waits up to 45 s for the user's answer to an `approvalRequired` |
 | `doc_save` | saves to the document's current file only; always asked |
@@ -265,9 +265,10 @@ the shim needs nothing. With no such folder it stays off and says why on stderr.
 
 ## Not done yet
 
-- Sketches, extrudes and the other sketch-based features cannot be authored by
-  an agent (W2), and a construction plane made from a face is placed where the
-  face is, not tied to it (the face-following resolver needs a picked point).
+- An agent can make and change sketches, and extrude, revolve and combine from
+  them. It cannot add a loft, a sweep, text, a thread, a texture or an import:
+  the feature types `feature.add` takes are `AGENT_FEATURE` in
+  `src/agent/schema.ts`, and anything else answers `unsupportedFeature`.
 - Suppressing a feature is not exposed: suppression lives outside the document
   and outside undo, so it could not be one undo step with the rest.
 - Body ids are positional, so an insert or delete before other features can

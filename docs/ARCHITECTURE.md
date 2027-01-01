@@ -22,7 +22,7 @@ TypeScript frontend running in that shell's webview, and a Python geometry sidec
                        ▼
 ┌─ Geometry sidecar (Python + build123d + OCCT) ─────────────────┐
 │  • rebuild(document) -> mesh + per-triangle faceIds + edges       │
-│  • export(document, format, path) -> STEP / STL / 3MF              │
+│  • export(document, format, path) -> STEP / STL / 3MF / GLB        │
 │  • selector resolution (topological-naming mitigation)             │
 └──────────────────────────────────────────────────────────────────┘
 ```
