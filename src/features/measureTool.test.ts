@@ -35,6 +35,10 @@ const tri = (a: V3, b: V3, c: V3) =>
   new THREE.Triangle(new THREE.Vector3(...a), new THREE.Vector3(...b), new THREE.Vector3(...c));
 const quad = (x0: number, y0: number, x1: number, y1: number, z: number) =>
   [tri([x0, y0, z], [x1, y0, z], [x1, y1, z]), tri([x0, y0, z], [x1, y1, z], [x0, y1, z])];
+const sides = (x0: number, y0: number, x1: number, y1: number, z: number): V3[][] => {
+  const p: V3[] = [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]];
+  return p.map((q, i) => [q, p[(i + 1) % 4]!]);
+};
 const disc = (r: number, z: number) => {
   const p = ring(0, 0, r, z);
   return p.slice(1).map((q, i) => tri([0, 0, z], p[i]!, q));
@@ -48,7 +52,7 @@ function harness(faces: Record<number, THREE.Triangle[]>, edges: V3[][] = []) {
   const asked: { kind: string; body: string; sel: Selector }[] = [];
   const replies: ((r: QueryResult[]) => void)[] = [];
   const store = {
-    rebuildDue: false,
+    screenIsCurrent: true,
     buildEpoch: 1,
     queryReferences: (items: typeof asked) => {
       asked.push(...items);
@@ -141,13 +145,13 @@ describe("one pick", () => {
     expect(row("Centers")).toMatch(/^≈ /);
   });
 
-  it("drops an answer about a model that has since been rebuilt, and does not ask while one is due", async () => {
+  it("drops an answer about a model that has since been rebuilt, and does not ask while the screen shows another model", async () => {
     const h = harness({}, [ring(0, 0, 5, 0)]);
     h.edge(0);
     h.store.buildEpoch = 2;
     await h.answer(0, circle(0, 5));
     expect(row("Length")).toBe("≈ 31.326 mm");
-    h.store.rebuildDue = true;
+    h.store.screenIsCurrent = false;
     h.edge(0);
     expect(h.asked).toHaveLength(1);
   });
@@ -176,7 +180,7 @@ describe("two picks", () => {
 
   it("sideways, a straight-sided face is exact and a round one is not", async () => {
     const faces = { 1: disc(5, 0), 2: quad(20, -5, 30, 5, 0), 3: quad(40, -5, 50, 5, 0) };
-    const rim = [ring(0, 0, 5, 0)];
+    const rim = [ring(0, 0, 5, 0), ...sides(20, -5, 30, 5, 0), ...sides(40, -5, 50, 5, 0)];
     const straight = harness(faces, rim);
     straight.face(2);
     straight.face(3);
@@ -191,5 +195,23 @@ describe("two picks", () => {
     await round.answer(0, flat([0, 0, 0], 25 * Math.PI));
     await round.answer(1, flat([25, 0, 0], 100));
     expect(row("Distance")).toMatch(/^≈ /);
+  });
+
+  it("a curved side the viewer does not draw still keeps the distance approximate", async () => {
+    // the disc's rim is a hidden coplanar seam: no edge line stands for it
+    const h = harness({ 1: disc(5, 0), 2: quad(20, -5, 30, 5, 0) }, sides(20, -5, 30, 5, 0));
+    h.face(1);
+    h.face(2);
+    await h.answer(0, flat([0, 0, 0], 25 * Math.PI));
+    await h.answer(1, flat([25, 0, 0], 100));
+    expect(row("Distance")).toBe("≈ 15 mm");
+  });
+
+  it("two faces that meet at a corner are 0 apart for certain, round edge or not", () => {
+    const wall = [tri([5, 0, 0], [5, 0, 10], [5, 9, 0])];
+    const h = harness({ 1: disc(5, 0), 2: wall });
+    h.face(1);
+    h.face(2);
+    expect(row("Distance")).toBe("0 mm");
   });
 });

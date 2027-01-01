@@ -62,7 +62,7 @@ export class MeasureTool {
 
   constructor(
     private viewport: Viewport,
-    private store: Pick<DocumentStore, "queryReferences" | "rebuildDue" | "buildEpoch">,
+    private store: Pick<DocumentStore, "queryReferences" | "screenIsCurrent" | "buildEpoch">,
   ) {
     this.boundDown = (e) => this.onDown(e);
     this.boundMove = (e) => this.onMove(e);
@@ -111,8 +111,10 @@ export class MeasureTool {
    *  on, a refused or implausible lookup, no sidecar) leaves the "≈" readout. */
   private refine(probe: Probe) {
     if (probe.kind === "point" || isStraightEdge(probe)) return; // exact already
-    // the document is ahead of what is on screen: its answer is not about this pick
-    if (this.store.rebuildDue) return;
+    // The sidecar answers about the document. While the screen shows another
+    // model (a build pending, cancelled or failed), that is not this pick, and
+    // asking would also run the very rebuild the user cancelled.
+    if (!this.store.screenIsCurrent) return;
     let body: string | null | undefined;
     let sel: Selector | undefined;
     if (probe.kind === "face") {
@@ -260,9 +262,12 @@ export class MeasureTool {
 
   /** Is the tessellated shortest distance the true one? Yes between shapes the
    *  triangles reproduce exactly, and across the gap between a flat face and
-   *  something level with it, where the outline plays no part. */
+   *  something level with it, where the outline plays no part. Touching at a
+   *  corner both meshes have is a true zero too: mesh corners lie on the shape. */
   private distanceIsExact(a: Probe, b: Probe, near: Near): boolean {
     if (this.isFaceted(a) && this.isFaceted(b)) return true;
+    const tol = 1e-5 + 1e-6 * near.pa.length(); // mesh vertices are 32-bit floats
+    if (near.d < tol && [a, b].every((p) => this.soupOf(p).pts.some((q) => q.distanceTo(near.pa) < tol))) return true;
     const gap = near.pb.clone().sub(near.pa);
     return near.d > 1e-6 && (spansFlatGap(a, b, gap) || spansFlatGap(b, a, gap));
   }
@@ -272,22 +277,19 @@ export class MeasureTool {
   private isFaceted(p: Probe): boolean {
     if (p.kind === "point") return true;
     if (p.kind === "edge") return isStraightEdge(p);
-    const n = planeNormal(p);
-    if (!n || !p.fp) return false;
-    const c = new THREE.Vector3(...p.fp.centroid);
-    const tol = 1e-3 + 1e-6 * c.length(); // mesh vertices are 32-bit floats
+    if (!planeNormal(p)) return false;
+    // Proved from the outline of the triangles: every stretch of it has to run
+    // along a straight edge. Looking for curved edges instead would miss one the
+    // viewer does not draw (a seam between two coplanar faces).
     const body = this.viewport.faceIdToBodyId(p.faceId);
-    // A curved edge bounds this face when it runs in its plane and ends on its
-    // vertices (a B-rep vertex is always a vertex of the mesh too).
-    const v = new THREE.Vector3();
-    const inPlane = this.viewport.visibleEdgeLines().filter((e) =>
-      e.body === body && e.points.length > 2 && e.points.every((q) => Math.abs(v.set(...q).sub(c).dot(n)) < tol));
-    if (!inPlane.length) return true;
-    const corners = this.viewport.faceTriangles(p.faceId).flatMap((t) => [t.a, t.b, t.c]);
-    return !inPlane.some((e) => {
-      const end = new THREE.Vector3(...e.points[0]!);
-      return corners.some((q) => q.distanceTo(end) < tol);
-    });
+    const straight = this.viewport.visibleEdgeLines()
+      .filter((e) => e.body === body && e.points.length === 2)
+      .map((e) => new THREE.Line3(new THREE.Vector3(...e.points[0]!), new THREE.Vector3(...e.points[1]!)));
+    const q = new THREE.Vector3();
+    const on = (l: THREE.Line3, v: THREE.Vector3) =>
+      l.closestPointToPoint(v, true, q).distanceTo(v) < 1e-3 + 1e-6 * v.length(); // mesh vertices are 32-bit floats
+    return outline(this.viewport.faceTriangles(p.faceId))
+      .every(([u, v]) => straight.some((l) => on(l, u) && on(l, v)));
   }
 
   private highlight() {
@@ -394,6 +396,19 @@ function isStraightEdge(p: Probe): boolean {
 /** Are this probe's own numbers the true ones, rather than the triangles'? */
 function isExact(p: Probe): boolean {
   return p.kind === "point" || isStraightEdge(p) || !!p.fp;
+}
+
+/** The sides of a face's triangles that no second triangle shares. */
+function outline(tris: THREE.Triangle[]): [THREE.Vector3, THREE.Vector3][] {
+  const open = new Map<string, [THREE.Vector3, THREE.Vector3]>();
+  const at = (v: THREE.Vector3) => `${v.x},${v.y},${v.z}`;
+  for (const t of tris) {
+    for (const [u, v] of [[t.a, t.b], [t.b, t.c], [t.c, t.a]] as const) {
+      const key = [at(u), at(v)].sort().join(" ");
+      if (!open.delete(key)) open.set(key, [u, v]);
+    }
+  }
+  return [...open.values()];
 }
 
 /** Unit normal of a face the kernel says is flat, else null. */
