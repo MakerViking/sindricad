@@ -648,6 +648,93 @@ def test_second_thread_on_an_already_threaded_hole_refuses_naming_the_first():
           f"({msg[:70]}...), body volume unchanged ({single_shape.volume:.4f} mm3)")
 
 
+def _twice_threaded_hole():
+    """The off-centre M6x1 hole of the test above, as (document without any
+    Thread, first Thread, second Thread on the same hole)."""
+    rec = thread_standards.lookup("M6x1")
+    doc, body = _offset_hole_body(rec["majorDiameter"], 25.0)
+    sel = _cylindrical_face_selector(body, body["id"])
+    return doc, _thread_feature(sel, "M6x1", id="th1"), _thread_feature(sel, "M6x1", id="th2")
+
+
+def _refusal_of(errors, feature_id="th2"):
+    hit = [e["message"] for e in errors if e.get("feature_id") == feature_id]
+    return hit[0] if hit else None
+
+
+def test_a_second_thread_is_refused_after_a_disk_resume_as_on_a_cold_build():
+    """What refuses the second Thread is a registry beside the shape
+    (`body["_threads"]`), and the disk checkpoint did not save it. A build that
+    resumed from disk past the first Thread (a reopened document, a respawned
+    worker) therefore cut the second one into the first, out of phase, where a
+    cold build of the very same document refuses (audit 2026-12-11).
+
+    The two builds must agree: same refusal, same body."""
+    import shutil
+    import tempfile
+
+    import builder
+    import geomstore
+
+    doc, th1, th2 = _twice_threaded_hole()
+    one = dict(doc, features=doc["features"] + [th1])
+    two = dict(doc, features=doc["features"] + [th1, th2])
+    _part, cold_err, cold = rebuild(two)
+    cold_msg = _refusal_of(cold_err)
+    assert cold_msg and "already has a thread" in cold_msg, cold_err
+
+    tmp = tempfile.mkdtemp(prefix="sindri_thread_ckpt_")
+    orig_store, orig_cache = builder._disk_store, builder._CACHE
+    try:
+        store = geomstore.Store(root=tmp)
+        builder._disk_store = lambda: store
+        # the session that made the first thread leaves its checkpoints behind
+        keys = builder._chain_keys_scoped(one, builder._feature_sigs(one["features"]))
+        _p, errors, _b = rebuild(one, persist={"store": store, "keys": keys, "mod": {},
+                                               "acc_ms": 0.0, "budget_ms": 0.0})
+        assert not errors, errors
+        hit = builder._restore_from_disk(store, keys)
+        assert hit is not None and hit[0] == len(one["features"]), \
+            "no checkpoint after the first thread: this test would prove nothing"
+        # a fresh worker (empty RAM cache) then builds the second one from disk
+        builder._CACHE = {"feature_sigs": [], "snaps": [], "global_sig": None}
+        _p, warm_err, warm = builder.rebuild_cached(two)
+    finally:
+        builder._disk_store, builder._CACHE = orig_store, orig_cache
+        shutil.rmtree(tmp, ignore_errors=True)
+    assert _refusal_of(warm_err) == cold_msg, \
+        f"a disk-resumed build let the second thread through: {warm_err}"
+    rel = warm[0]["shape"].volume / cold[0]["shape"].volume - 1
+    assert rel == 0.0, f"the resumed body differs from the cold one by {rel:+.2e}"
+    print(f"{PASS} a second thread is refused after a disk resume, as on a cold build")
+
+
+def test_a_second_thread_is_refused_after_a_join_onto_the_body():
+    """A Join-mode extrude replaces the body it joins with a new one, which
+    used to start without the Thread registry: a boss added anywhere on the
+    part after the first Thread let a second one be cut into the same hole."""
+    doc, th1, th2 = _twice_threaded_hole()
+    boss = [
+        {"id": "bs", "type": "sketch",
+         "plane": {"origin": [0, 0, 25.0], "normal": [0, 0, 1], "xdir": [1, 0, 0]},
+         "entities": [{"type": "circle", "id": "bc", "radius": 3, "x": -50, "y": 6}]},
+        {"id": "be", "type": "extrude", "sketch": "bs", "distance": 5, "operation": "join"},
+    ]
+    _p, err1, bodies1 = rebuild(dict(doc, features=doc["features"] + [th1] + boss))
+    assert not err1, err1
+    joined = bodies1[0]
+    assert joined["id"] == "body2", "the join should have made a new body"
+    # the second thread names the body as it is after the join
+    th2 = dict(th2, face=dict(th2["face"], body=joined["id"]))
+    _p, err2, bodies2 = rebuild(dict(doc, features=doc["features"] + [th1] + boss + [th2]))
+    msg = _refusal_of(err2)
+    assert msg and "already has a thread" in msg and "th1" in msg, \
+        f"a second thread after a join was not refused: {err2}"
+    rel = bodies2[0]["shape"].volume / joined["shape"].volume - 1
+    assert rel == 0.0, f"the refused second thread changed the body by {rel:+.2e}"
+    print(f"{PASS} a second thread is refused after a join onto the body")
+
+
 def test_an_old_single_thread_document_rebuilds_unchanged_after_the_conflict_fix():
     """The conflict check this fix adds must never fire on a normal
     single-Thread document — only a SECOND Thread sharing an already-
@@ -731,6 +818,8 @@ if __name__ == "__main__":
     test_a_4_92mm_hole_still_matches_the_tap_drilled_path_unchanged()
     test_a_hole_between_both_diameters_refuses_naming_both()
     test_second_thread_on_an_already_threaded_hole_refuses_naming_the_first()
+    test_a_second_thread_is_refused_after_a_disk_resume_as_on_a_cold_build()
+    test_a_second_thread_is_refused_after_a_join_onto_the_body()
     test_an_old_single_thread_document_rebuilds_unchanged_after_the_conflict_fix()
     test_a_thread_on_a_body_an_earlier_feature_left_invalid_still_cuts()
     test_a_thread_that_breaks_a_valid_body_is_still_refused()

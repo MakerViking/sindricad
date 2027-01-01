@@ -14234,7 +14234,9 @@ def _thread_axis_conflict(body, centre0, axis, v0, v1, tol_pos):
     this one, or None — `body["_threads"]` is the registry `_handle_thread`
     appends to below, one record per successful cut: `{feature_id, centre,
     axis, t0, t1}`, `t0`/`t1` being that cut's own v0/v1 (so `centre + axis *
-    t` reproduces its ends) in ITS OWN axis frame.
+    t` reproduces its ends) in ITS OWN axis frame. `centre` and `axis` are
+    plain [x, y, z] lists, not Vectors: the registry is written to the disk
+    checkpoint as JSON (`_save_checkpoint`), and a float survives that exactly.
 
     Checked by LINE, not by face: a re-picked `by:"match"` selector on an
     already-threaded hole lands on whatever leftover scrap of the original
@@ -14253,7 +14255,7 @@ def _thread_axis_conflict(body, centre0, axis, v0, v1, tol_pos):
     p0 = centre0 + axis * v0
     p1 = centre0 + axis * v1
     for rec in body.get("_threads") or ():
-        r_centre, r_axis = rec["centre"], rec["axis"]
+        r_centre, r_axis = Vector(*rec["centre"]), Vector(*rec["axis"])
         if abs(abs(axis.dot(r_axis)) - 1.0) > 1e-6:
             continue  # not even parallel — a different hole
         off = centre0 - r_centre
@@ -14477,7 +14479,9 @@ def _handle_thread(f, ctx):
     # through the shared reference (same rule _handle_texture follows for
     # "_textures").
     body["_threads"] = (body.get("_threads") or []) + [
-        {"feature_id": f.get("id"), "centre": centre0, "axis": axis, "t0": v0, "t1": v1}
+        {"feature_id": f.get("id"),
+         "centre": [centre0.X, centre0.Y, centre0.Z], "axis": [axis.X, axis.Y, axis.Z],
+         "t0": float(v0), "t1": float(v1)}
     ]
 
 
@@ -17291,6 +17295,7 @@ def _save_checkpoint(persist, i, bodies, datums, errors, counter_n, diagnostics=
         manifest, fps, owners = [], [], {}
         textures = {}
         face_slots = {}
+        threads = {}
         for b in bodies:
             # One tick per body, at the top so every path through the loop
             # counts (the shapeless `continue` below included). Serialising a
@@ -17361,6 +17366,14 @@ def _save_checkpoint(persist, i, bodies, datums, errors, counter_n, diagnostics=
             # JSON as pairs like `_owners` above.
             if b.get("_faceSlots"):
                 face_slots[b["id"]] = [[list(k), v] for k, v in b["_faceSlots"].items()]
+            # The Thread registry is NOT in the shape either: it is what lets
+            # _thread_axis_conflict refuse a second Thread on a hole that
+            # already has one. Left out, a resume past the first Thread (a
+            # reopened document, a respawned worker) cut the second one into
+            # it, out of phase, where a cold build refuses. Fourth key this
+            # loop forgot. Plain JSON already (see _thread_axis_conflict).
+            if b.get("_threads"):
+                threads[b["id"]] = b["_threads"]
         state = json.dumps({
             "datums": datums,
             "errors": errors,
@@ -17374,6 +17387,7 @@ def _save_checkpoint(persist, i, bodies, datums, errors, counter_n, diagnostics=
             "owners": owners,
             "textures": textures,
             "faceSlots": face_slots,
+            "threads": threads,
             "fps": fps,
         })
         store.save_checkpoint(keys[i], i, manifest, state, persist["acc_ms"])
@@ -17448,6 +17462,9 @@ def _restore_from_disk(store, chain_keys):
             fslots = state.get("faceSlots", {}).get(ent["body_id"])
             if fslots:
                 body["_faceSlots"] = {tuple(k): v for k, v in fslots}
+            thr = state.get("threads", {}).get(ent["body_id"])
+            if thr:
+                body["_threads"] = thr
             # same rule for the assembly-tree node: absent on every body that did
             # not come from a manifest-bound import, and on every checkpoint
             # written before this existed
@@ -20078,6 +20095,76 @@ _JOIN_LOST_MATERIAL = (
 )
 
 
+# Face selectors that name ONE face each. The others ("all", "normal") are
+# filters over whatever body they are run on.
+_ONE_FACE_SELECTORS = frozenset(("nearest", "match"))
+
+
+def _texture_names_its_faces(spec):
+    """True when every face this texture covers was picked one by one. A
+    whole-body texture (`faces` absent) or a filter is not: run on a body
+    joined from several, it would take in the faces of the others."""
+    sels = spec.get("faces") or {"by": "all"}
+    sels = sels if isinstance(sels, list) else [sels]
+    return bool(sels) and all(
+        isinstance(s, dict) and s.get("by") in _ONE_FACE_SELECTORS for s in sels)
+
+
+def _texture_lands_on(shape, spec):
+    """True when the texture's faces still resolve on `shape`: a throwaway
+    resolve, like `_handle_texture`'s own. The real one happens later, at
+    tessellation, with no feature to blame for a refusal (a pick the join
+    buried would fail the whole rebuild there), so a texture that does not
+    resolve on the joined body is not handed to it."""
+    import geom_select as _gs
+
+    sink, _gs.UPGRADE_SINK = _gs.UPGRADE_SINK, None  # not this feature's pick
+    try:
+        return bool(texture._resolve_texture_faces(shape, spec.get("faces") or {"by": "all"}))
+    except Exception:
+        return False
+    finally:
+        _gs.UPGRADE_SINK = sink
+
+
+def _state_into_join(joined, sources, only=None):
+    """Hand `joined`, the body a Join made, the state that lives beside the
+    shape of the bodies that went into it (`sources`), as Split and Separate
+    hand it to each piece. Rebinds, never mutates: a snapshot may hold the
+    lists (see `_handle_texture`).
+
+    - Face colours are keyed by face: the faces the join did not touch keep
+      their keys.
+    - The Thread registry is a list of axis lines with a span. The joined body
+      holds every one of those holes and shafts, so a second Thread on one is
+      still refused (`_thread_axis_conflict`). Dropped, it was cut into the
+      first, out of phase.
+    - A texture follows when it still resolves on the joined body
+      (`_texture_lands_on`). One that names its faces goes with them. A
+      whole-body texture follows only when its body is the ONLY one joined
+      (`only`): the body is then the same body with material added, and the
+      texture covers what was added like it does after any other feature. With
+      several bodies it would spread over bodies that were never textured, so
+      it is dropped, which is what every texture did here before.
+
+    `joined` may be one of the bodies itself (a Combine's target, whose own
+    state stays as it is): `sources` are then the others."""
+    slots, threads, textures = {}, [], []
+    for b in sources:
+        slots.update(b.get("_faceSlots") or {})
+        threads.extend(b.get("_threads") or ())
+        for spec in b.get("_textures") or ():
+            if ((b is only or _texture_names_its_faces(spec))
+                    and _texture_lands_on(joined["shape"], spec)):
+                textures.append(spec)
+    if slots:
+        joined["_faceSlots"] = {**(joined.get("_faceSlots") or {}), **slots}
+    if threads:
+        joined["_threads"] = (joined.get("_threads") or []) + threads
+    if textures:
+        joined["_textures"] = (joined.get("_textures") or []) + textures
+
+
 def _boolean_into_bodies(bodies, solid, op, new_body, hidden=frozenset(), **kw):
     """`_boolean_on_bodies`, with every body it may read on a private copy.
 
@@ -20275,23 +20362,20 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
         # walls, coincident skins, visible seams at every contact); unify right
         # here so a join yields ONE true solid. Fast no-op on clean results
         # (single right-side-out solid), hard-gated otherwise.
-        # Face colours (a flat text's glyphs, painted faces) are keyed by face
-        # and travel into the joined body, as they do through Split and
-        # Separate: the faces the join did not touch keep their keys. They used
-        # to be dropped here, so a join anywhere on a body uncoloured its text.
-        slots = {}
-        for b in hits:
-            slots.update(b.get("_faceSlots") or {})
+        # The state beside the shape (face colours, textures, the Thread
+        # registry) travels into the joined body, as it does through Split and
+        # Separate. It used to be dropped here, so a join anywhere on a body
+        # uncoloured its text, took its texture off and let a second Thread be
+        # cut into a threaded hole.
+        only = hits[0] if len(hits) == 1 else None
         if touching_only:
             joined = new_body(_unify_body(merged, drop_debris=False), name)
-            if slots:
-                joined["_faceSlots"] = slots
+            _state_into_join(joined, hits, only)
             _keep_join_pieces(diag, feature_id, joined, parts, any(b.get("_intact") for b in hits))
             return
         left_out = []
         joined = new_body(_unify_body(merged, dropped=left_out), name)
-        if slots:
-            joined["_faceSlots"] = slots
+        _state_into_join(joined, hits, only)
         # The prism is new geometry, so every solid of it is the user's. A hit
         # body can go whole: its box overlapping the prism's is enough to be
         # fused in, touching it is not.
@@ -22084,6 +22168,11 @@ def _do_combine(f, bodies, find_body, diag=None):
         left_out = []
         target["shape"] = _unify_body(shape, dropped=left_out) if op == "join" else shape
         _join_left_out_diag(diag, f.get("id"), target, pieces, left_out)
+    # The target keeps its own state, being the same dict. What lived beside
+    # the TOOLS' shapes went with the tools: text colour on a tool body and the
+    # Thread registry of a hole in one were lost by joining them in.
+    if op == "join":
+        _state_into_join(target, tools)
 
     if not f.get("keepTools"):
         consumed = {t["id"] for t in tools}

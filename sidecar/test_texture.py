@@ -426,6 +426,106 @@ def test_texture_targets_bound_body_not_active_in_multibody():
     print(PASS, "texture honors bound `body` over active-body fallback (multi-body)")
 
 
+def _tex(fid, faces=None, body="body1"):
+    f = {"id": fid, "type": "texture", "kind": "knurl", "depth": 0.4, "scale": 2.0, "body": body}
+    if faces is not None:
+        f["faces"] = faces
+    return f
+
+
+def _sketch_at_z(fid, z, w, h, x=0, y=0):
+    return {"id": fid, "type": "sketch",
+            "plane": {"origin": [0, 0, z], "normal": [0, 0, 1], "xdir": [1, 0, 0]},
+            "entities": [{"type": "rectangle", "width": w, "height": h, "x": x, "y": y}]}
+
+
+def _textured_face_centres(body):
+    return sorted((s["feature_id"], round(f.center().X, 3), round(f.center().Y, 3),
+                   round(f.center().Z, 3))
+                  for s, faces in texture.resolve_body_textures(body) for f in faces)
+
+
+def test_a_texture_follows_its_body_through_a_join():
+    """A Join-mode extrude, revolve, loft, sweep or thicken replaces the body it
+    joins with a new one, and that new body used to start with no textures: a
+    boss added anywhere on a textured body took the texture off it, in the
+    viewport and in the exported mesh, with nothing said (audit 2026-12-11).
+    The texture's own feature stayed green on the timeline.
+
+    Measured on the mesh, not on the dict: the joined body must tessellate with
+    the pattern on the face that was picked."""
+    side = {"kind": "face", "by": "nearest", "point": [10, 0, 2.5]}  # the +X wall
+    boss = [_sketch_at_z("bs", 5, 4, 4), {"id": "be", "type": "extrude", "sketch": "bs",
+                                          "distance": 4, "operation": "join"}]
+    base = _box(1, 20, 20, 5)[1]
+
+    part, errors, bodies = rebuild({"parameters": {}, "features": base + [_tex("tex", side)] + boss})
+    assert not errors, errors
+    assert len(bodies) == 1, [b["id"] for b in bodies]
+    b = bodies[0]
+    assert abs(b["shape"].volume - (20 * 20 * 5 + 4 * 4 * 4)) < 1e-6, "the boss did not join"
+    assert _textured_face_centres(b) == [("tex", 10.0, 0.0, 2.5)], \
+        f"the texture did not follow its face through the join: {_textured_face_centres(b)}"
+    plain = len(tessellate(b["shape"], 0.1)[1])
+    textured = len(tessellate(b["shape"], 0.1, textures=texture.resolve_body_textures(b))[1])
+    assert textured > plain * 10, f"the joined body meshes smooth ({plain} -> {textured} indices)"
+
+    # A whole-body texture covers the body it is on, and after a join onto that
+    # one body it still is that body: the boss is textured with it, as material
+    # added by any other feature is.
+    part, errors, bodies = rebuild({"parameters": {}, "features": base + [_tex("tex")] + boss})
+    assert not errors, errors
+    b = bodies[0]
+    got = texture.resolve_body_textures(b)
+    assert got and len(got[0][1]) == len(b["shape"].faces()) == 11, \
+        "a whole-body texture did not follow its body through a join"
+    print(PASS, f"a texture follows its body through a join ({plain} -> {textured} indices)")
+
+
+def test_a_join_of_two_bodies_keeps_picked_textures_and_drops_whole_body_ones():
+    """Two bodies bridged by one Join become one body. A texture on a face that
+    was picked goes with that face. A whole-body texture, or one on a filter
+    (every face looking up), is dropped as every texture was before: run on the
+    joined body it would cover the other body too, which nobody textured."""
+    a, b2 = _box(1, 20, 20, 5)[1], _box(2, 20, 20, 5, x=30)[1]
+    bridge = _box(3, 30, 4, 5, x=15, op="join")[1]  # overlaps both
+    wall = {"kind": "face", "by": "nearest", "point": [-10, 0, 2.5]}  # A's far wall
+    feats = a + b2 + [
+        _tex("whole"), _tex("picked", wall),
+        _tex("up", {"kind": "face", "by": "normal", "dir": [0, 0, 1]}, body="body2"),
+    ] + bridge
+    part, errors, bodies = rebuild({"parameters": {}, "features": feats})
+    assert not errors, errors
+    assert len(bodies) == 1, f"the bridge should join both bodies: {[x['id'] for x in bodies]}"
+    joined = bodies[0]
+    assert [s["feature_id"] for s in joined.get("_textures") or []] == ["picked"], \
+        [s["feature_id"] for s in joined.get("_textures") or []]
+    assert _textured_face_centres(joined) == [("picked", -10.0, 0.0, 2.5)], \
+        _textured_face_centres(joined)
+    print(PASS, "a join of two bodies keeps a picked texture and drops whole-body ones")
+
+
+def test_a_join_over_a_textured_face_drops_the_texture_and_still_builds():
+    """The texture's pick is re-resolved at tessellation, where a refusal has no
+    feature to land on and fails the whole rebuild reply. A join that covers
+    the textured face buries its pick, so that texture must not be handed to
+    the joined body: the body builds and meshes, smooth, as it did before."""
+    top = {"kind": "face", "by": "nearest", "point": [0, 0, 5]}
+    slab = [_sketch_at_z("ss", 5, 30, 30), {"id": "se", "type": "extrude", "sketch": "ss",
+                                            "distance": 4, "operation": "join"}]
+    part, errors, bodies = rebuild({"parameters": {}, "features":
+                                    _box(1, 20, 20, 5)[1] + [_tex("tex", top)] + slab})
+    assert not errors, errors
+    assert len(bodies) == 1
+    b = bodies[0]
+    assert not b.get("_textures"), f"a buried texture was carried: {b.get('_textures')}"
+    server._MESH_CACHE.pop(b["id"], None)
+    ent = server._body_payload(b, 0.1, server._viewport_profile(1))  # used to be safe; stays so
+    assert ent["payload"]["positions"], "the joined body did not mesh"
+    server._MESH_CACHE.pop(b["id"], None)
+    print(PASS, "a join that buries a textured face drops the texture and still builds")
+
+
 def test_faceted_profile_is_piecewise_planar():
     """The hard-surface claim, measured. A faceted profile puts ALL its curvature
     at the creases and none in between (median 2nd difference exactly 0); the
@@ -983,6 +1083,9 @@ def main():
     test_image_texture_refuses_formats_the_picker_does_not_offer()
     test_texture_selector_survives_downstream_fillet()
     test_texture_targets_bound_body_not_active_in_multibody()
+    test_a_texture_follows_its_body_through_a_join()
+    test_a_join_of_two_bodies_keeps_picked_textures_and_drops_whole_body_ones()
+    test_a_join_over_a_textured_face_drops_the_texture_and_still_builds()
     test_missing_image_is_feature_error_not_crash()
     test_faceted_profile_is_piecewise_planar()
     test_knurl_facet_is_min_of_grooves_not_bilinear_product()
