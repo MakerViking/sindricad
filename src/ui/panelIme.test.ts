@@ -170,7 +170,7 @@ describe("Measure tool while an IME is composing", () => {
       hoverEntity: () => {},
       camera: new THREE.PerspectiveCamera(),
     } as unknown as Viewport;
-    const tool = new MeasureTool(viewport);
+    const tool = new MeasureTool(viewport, { queryReferences: () => null, screenIsCurrent: true, buildEpoch: 0 });
     let done = 0;
     tool.start(() => done++);
     return { tool, done: () => done };

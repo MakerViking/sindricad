@@ -547,6 +547,15 @@ export class DocumentStore {
   get rebuildDue(): boolean {
     return this.rebuilding || this.rebuildTimer !== null;
   }
+  /** The model on screen is the saved document's own build. False while one is
+   *  due, after one that was cancelled or failed outright (the screen keeps the
+   *  model from before it, and nothing is scheduled to catch up), and under a
+   *  live preview. Until then a sidecar answer about the document is not an
+   *  answer about what the user sees. */
+  get screenIsCurrent(): boolean {
+    return this.lastBuildLanded && !this.rebuildDue && !this.hasPreview;
+  }
+  private lastBuildLanded = false;
   get buildEpoch(): number {
     return this.epoch;
   }
@@ -3330,6 +3339,7 @@ export class DocumentStore {
   private emitBuildStarted() {
     // A new rebuild invalidates any stream still in flight for the old one.
     this.epoch++;
+    this.lastBuildLanded = false;
     this.build = {
       ...this.build, building: true,
       progress: null, meshed: null, meshTotal: null, stalled: null, streamed: null, streamTotal: null,
@@ -3362,6 +3372,7 @@ export class DocumentStore {
   }
 
   private settledBuild(reply: RebuildReply, generation: number): RebuildState {
+    this.lastBuildLanded = reply.ok;
     const done = {
       building: false, progress: null, meshed: null, meshTotal: null, stalled: null,
       streamed: null, streamTotal: null, cancelled: false, generation,
