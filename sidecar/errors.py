@@ -56,6 +56,12 @@ SPLIT_DAMAGED_ALL_MORE = "splitDamagedAllMore"  # same, `count` bodies with dama
 SPLIT_FAILED = "splitFailed"                # the kernel failed on {body}; nothing was changed
 SPLIT_NO_PLANE = "splitNoPlane"              # the plane it cuts along is not there at this point in the timeline
 MIRROR_NO_PLANE = "mirrorNoPlane"            # the plane a body Mirror reflects across is not there at this point in the timeline
+SKETCH_PLANE_GONE = "sketchPlaneGone"        # the construction plane a sketch sits on is not in the document sent (deleted, suppressed, rolled back)
+SKETCH_PLANE_LATER = "sketchPlaneLater"      # ...it comes after the sketch in the timeline
+SKETCH_PLANE_FAILED = "sketchPlaneFailed"    # ...it is there and did not build
+SKETCH_NOT_BUILT = "sketchNotBuilt"          # an extrude, revolve, sweep or loft uses sketch `feature_ref`, which did not build
+LOFT_HOLES_DIFFER = "loftHolesDiffer"        # the areas of a loft have different numbers of holes
+LOFT_TOO_MANY_HOLES = "loftTooManyHoles"     # the areas of a loft have the same number of holes, more than one
 SPLIT_FACE_GONE = "splitFaceGone"           # the face its plane is anchored to belongs to a body not there
 SPLIT_CRASHED = "splitCrashed"              # the worker died while a split was cutting
 FEATURE_CRASHED = "featureCrashed"          # the worker died building this feature; the build was rerun without it
@@ -118,6 +124,8 @@ ALL = frozenset({
     SEPARATE_DROPPED_SURFACES, SEPARATE_DROPPED_FACES, CUT_ONLY_HIDDEN, CUT_LOST_PROJECTION,
     JOIN_ONLY_HIDDEN, JOIN_PIECES_LEFT_OUT, JOIN_PIECES_APART, INSERT_NOTHING_BUILT, INSERT_NO_BODIES,
     BLEND_CORNER_TAKEN, BLEND_EDGE_NOT_TWO_FACES, MIRROR_NO_PLANE, UP_TO_LEVEL, REGION_REBOUND,
+    SKETCH_PLANE_GONE, SKETCH_PLANE_LATER, SKETCH_PLANE_FAILED, SKETCH_NOT_BUILT,
+    LOFT_HOLES_DIFFER, LOFT_TOO_MANY_HOLES,
     PLANE_START_UNSURE, KERNEL_NO_SHAPE, DRAFT_BROKEN,
 })
 

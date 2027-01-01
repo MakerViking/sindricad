@@ -28,7 +28,7 @@ import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, fieldRan
 import { p2lSideFlipped, paramStep, paramSteps, refreshStep, refreshSteps } from "./projectionWalk";
 import { applyPointCarry, type PointCarry } from "./pointCarry";
 import { sketchLabel } from "./sketchLabel";
-import { copySketch, moveSketchPlane, ownDatumOf, type SketchPlaneMove, type SketchTarget } from "./sketchPlaneEdits";
+import { copySketch, deleteKeepingSketches, moveSketchPlane, ownDatumOf, type SketchPlaneMove, type SketchTarget } from "./sketchPlaneEdits";
 import { t } from "../i18n";
 import { sanitizeCanvases, type CanvasPatch } from "./canvas";
 
@@ -2584,9 +2584,8 @@ export class DocumentStore {
     const idx = this.doc.features.findIndex((f) => f.id === id);
     if (this.rollback !== null && idx >= 0 && idx < this.rollback) this.rollback -= 1;
     this.suppressed.delete(id);
-    this.mutate((d) => {
-      d.features = d.features.filter((f) => f.id !== id);
-    }, true);
+    const planes = this.buildState.result?.planes;
+    this.mutate((d) => void deleteKeepingSketches(d, id, planes), true);
   }
 
   // --- timeline: rollback marker, suppress, reorder ---

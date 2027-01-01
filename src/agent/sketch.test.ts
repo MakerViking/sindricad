@@ -579,6 +579,24 @@ describe("a sketch deleted and redrawn in one call", () => {
   }));
   const circle = [{ type: "circle", as: "c", center: [0, 0], radius: 3 }];
 
+  it("deleting a plane leaves the sketch on it where it was, no longer linked", async () => {
+    const r = rig(empty());
+    await settle();
+    const made = await r.call("doc.apply", { label: "x", ops: [
+      { op: "feature.add", as: "d", feature: { type: "datumPlane", from: "XY", offset: 12 } },
+      { op: "sketch.create", as: "s", on: { datum: "d" }, entities: circle },
+    ] });
+    expect(code(made), JSON.stringify(made)).toBe("ok");
+    const [d, s] = r.store.document.features as [Feature, Extract<Feature, { type: "sketch" }>];
+    expect(s.planeId).toBe(d.id);
+    expect(code(await r.call("doc.apply", { label: "y", ops: [{ op: "feature.delete", id: d.id }] }))).toBe("ok");
+    const [after, ...rest] = r.store.document.features as Extract<Feature, { type: "sketch" }>[];
+    expect(rest).toEqual([]);
+    expect(after!.id).toBe(s.id);
+    expect("planeId" in after!).toBe(false);
+    expect(after!.plane).toMatchObject({ origin: [0, 0, 12] });
+  });
+
   it("reports the redrawn sketch's diagnostic, and gives it an id of its own", async () => {
     const r = rig(empty(), amber);
     await settle();

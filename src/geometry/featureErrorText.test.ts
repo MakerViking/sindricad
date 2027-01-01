@@ -193,6 +193,22 @@ describe("featureErrorText on a blend into an earlier blend's corner", () => {
   });
 });
 
+// Field report fcf47e8d: a loft on a sketch that had failed said the sketch had
+// no closed area. It names the sketch that failed now, as the Browser lists it.
+describe("featureErrorText on a feature whose sketch did not build", () => {
+  const e = { message: "the sketch this loft depends on (f5) did not build", code: "sketchNotBuilt", feature_id: "f9", feature_ref: "f5" };
+  const two = (name?: string) => [{ id: "f1", type: "sketch" }, { id: "f2", type: "datumPlane" }, { id: "f5", type: "sketch", ...(name ? { name } : {}) }];
+
+  it("names the sketch by its Browser row, or the name it was given", () => {
+    expect(featureErrorText(e, BODIES, two())).toBe("This is made from Sketch2, which did not build. Fix that sketch first.");
+    expect(featureErrorText(e, BODIES, two("Top $&"))).toContain("made from Top $&, which");
+  });
+
+  it("names no id when the sketch is not in the document", () => {
+    expect(featureErrorText(e, BODIES, [])).toContain("made from a sketch, which did not build");
+  });
+});
+
 // Audit 2026-12-11: a draft that comes back broken is refused. The sidecar's
 // prose says "Draft at 30° came back broken..."; the translated sentence that
 // replaces it must name the angle too, which rides beside the code as `angle`.

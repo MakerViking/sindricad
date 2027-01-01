@@ -77,7 +77,7 @@ const DOC: CadDocument = { version: 5, parameters: {}, features: [] };
 describe("a face-anchored sketch round-trips through enter -> snapshot -> enter", () => {
   let doc: CadDocument;
   beforeEach(() => {
-    doc = { ...DOC, features: [] };
+    doc = { ...DOC, features: [{ id: "dp1", type: "datumPlane", plane: "XY", offset: 5 }] };
   });
 
   it("keeps `face` and `planeId` the first time the sketch is committed", () => {
@@ -103,7 +103,7 @@ describe("a face-anchored sketch round-trips through enter -> snapshot -> enter"
       });
       return s.snapshotFeature() as Extract<Feature, { type: "sketch" }>;
     })();
-    doc.features = [{ ...first, id: "s1" }];
+    doc.features = [...doc.features, { ...first, id: "s1" }];
 
     const { s, store } = makeSketch(doc);
     s.enter(PLANE, store, "s1"); // editFeature's call shape: id only
@@ -111,6 +111,20 @@ describe("a face-anchored sketch round-trips through enter -> snapshot -> enter"
     expect(again.id).toBe("s1");
     expect(again.face).toEqual(FACE);
     expect(again.planeId).toBe("dp1");
+  });
+
+  it("drops a link to a plane that was deleted, and stays where it is drawn (fcf47e8d)", () => {
+    // The engine refuses such a sketch and sends the user here: open, Finish.
+    const plane = { origin: [0, 0, 12.7], normal: [0, 0, 1], xdir: [1, 0, 0] } as const;
+    doc.features = [{
+      id: "s1", type: "sketch", plane: structuredClone(plane), planeId: "gone",
+      entities: [{ type: "circle", id: "c1", x: 0, y: 0, radius: 3 }],
+    } as unknown as Feature];
+    const { s, store } = makeSketch(doc);
+    s.enter(structuredClone(plane) as never, store, "s1");
+    const f = s.snapshotFeature() as Extract<Feature, { type: "sketch" }>;
+    expect("planeId" in f).toBe(false);
+    expect(f.plane).toEqual(plane);
   });
 
   it("writes no `face` key at all for a sketch on a base plane", () => {

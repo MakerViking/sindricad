@@ -906,11 +906,15 @@ export class SketchMode {
     // survived only until the next edit. Carry it across from the committed
     // feature. If that list ever grows past `name`, this is where it belongs.
     const committed = this.editingId ? this.sourceSketch(this.editingId) : null;
+    // A link to a plane that was deleted (in an older version, or from the
+    // Browser while this sketch is open) goes: the sketch stays where it is
+    // drawn, which is what the engine's `sketchPlaneGone` sends the user here for.
+    const onPlane = this.planeId && this.store.document.features.some((f) => f.id === this.planeId);
     return {
       id: this.editingId ?? this.store.nextId(),
       type: "sketch",
       plane: this.plane.serialize(),
-      ...(this.planeId ? { planeId: this.planeId } : {}),
+      ...(onPlane ? { planeId: this.planeId! } : {}),
       ...(this.faceAnchor ? { face: this.faceAnchor } : {}),
       ...(committed?.name ? { name: committed.name } : {}),
       entities: this.entities
