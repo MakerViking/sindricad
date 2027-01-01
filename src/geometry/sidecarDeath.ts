@@ -58,3 +58,34 @@ export function sidecarDeathMessage(p: SidecarDeathPayload | null | undefined): 
       return t("engine.death.crash", { detail });
   }
 }
+
+/** Tell `onDeath` about a dead engine once, however the news arrives.
+ *
+ *  The event alone was not enough: a sidecar that cannot be launched fails before
+ *  this page has a listener, and the user was left at "connecting to sidecar…"
+ *  for good. So listen FIRST, then ask the shell what it already knows; a death in
+ *  between arrives both ways and is reported once. `tokenError` is the last resort:
+ *  the shell knows of nothing wrong, yet could not hand over the token without
+ *  which the engine refuses every connection. */
+export async function watchSidecarDeath(d: {
+  listen: (fn: (p: SidecarDeathPayload) => void) => Promise<unknown>;
+  status: () => Promise<SidecarDeathPayload | null>;
+  tokenError: () => Promise<string | null>;
+  onDeath: (p: SidecarDeathPayload) => void;
+}): Promise<void> {
+  let told = false;
+  const tell = (p: SidecarDeathPayload) => {
+    if (told) return;
+    told = true;
+    d.onDeath(p);
+  };
+  // Each source is independent: one failing must not silence the others.
+  await d.listen(tell).catch((e) => console.error("[geometry] cannot listen for sidecar:died:", e));
+  const known = await d.status().catch((e) => {
+    console.error("[geometry] sidecar_status failed:", e);
+    return null;
+  });
+  if (known) tell(known);
+  const cause = await d.tokenError();
+  if (cause !== null) tell({ kind: "startup_failure", cause });
+}

@@ -6,7 +6,7 @@ import { openLanguageSettings } from "./ui/languageSettings";
 import { Viewport } from "./viewport/viewport";
 import type { StandardView } from "./viewport/cameras";
 import { Geometry } from "./geometry/client";
-import { ENGINE_DOWN, sidecarDeathMessage, type SidecarDeathPayload } from "./geometry/sidecarDeath";
+import { ENGINE_DOWN, sidecarDeathMessage, watchSidecarDeath, type SidecarDeathPayload } from "./geometry/sidecarDeath";
 import { AGENT_WRITES_AVAILABLE, agentState, answer, installAgentBridge, type BridgeDeps } from "./agent/bridge";
 import { tauriAuditSink } from "./agent/audit";
 import { AgentChips } from "./ui/agentChips";
@@ -136,7 +136,9 @@ const geometry = import.meta.env.VITE_GEOM === "rust" ? new TauriGeometry() : ne
 // app's own behaviour is unchanged.
 const geometryReady = geometry.init(); // per-launch sidecar auth token + socket
 // Rust's sidecar supervisor (src-tauri/src/sidecar.rs) emits this if the Python
-// geometry process crashes after launch. There's no auto-respawn (the per-launch
+// geometry process crashes after launch, and remembers it for `sidecar_status`,
+// which covers an engine that was gone before this page could listen (it could not
+// be launched at all). There's no auto-respawn (the per-launch
 // auth token would need to rotate live), so tell the user before they keep
 // working on top of a dead backend. Guarded to Tauri only — plain `vite` dev
 // (no Tauri host) has nothing to emit this and listen() would just reject.
@@ -161,7 +163,7 @@ const geometryReady = geometry.init(); // per-launch sidecar auth token + socket
 let engineDown = false;
 if ("__TAURI_INTERNALS__" in window) {
   watchGlRenderer(); // GH #17: the renderer WebKit really draws with (diagnostics/glRenderer.ts)
-  void listen<SidecarDeathPayload>("sidecar:died", (e) => {
+  const onDeath = (death: SidecarDeathPayload) => {
     engineDown = true;
     // haltReconnect emits a status change, which is what repaints the status
     // line through the subscriber further down — this listener deliberately
@@ -169,7 +171,7 @@ if ("__TAURI_INTERNALS__" in window) {
     // evaluation stopped early (the no-WebGL2 path throws ~300 lines above the
     // helpers) and setStatus's breadcrumb state would still be in its TDZ.
     if (geometry instanceof Geometry) geometry.haltReconnect(ENGINE_DOWN);
-    toast(sidecarDeathMessage(e.payload), {
+    toast(sidecarDeathMessage(death), {
       kind: "error",
       timeout: 0, // sticky: this ends the session's modelling, it must not scroll away
       action: {
@@ -178,13 +180,22 @@ if ("__TAURI_INTERNALS__" in window) {
         // "Try again" is a re-dial that will usually fail, and clearing the flag
         // put the status line back to "connecting to sidecar…" for the rest of
         // the session — the exact lie this change removes, and unrecoverable
-        // because the supervisor emits `sidecar:died` only once. It is cleared
+        // because a death is reported only once. It is cleared
         // below, by an actual connection.
         onClick: () => {
           if (geometry instanceof Geometry) geometry.resumeReconnect();
         },
       },
     });
+  };
+  void watchSidecarDeath({
+    listen: (fn) => listen<SidecarDeathPayload>("sidecar:died", (e) => fn(e.payload)),
+    status: () => invoke<SidecarDeathPayload | null>("sidecar_status"),
+    tokenError: async () => {
+      await geometryReady;
+      return geometry instanceof Geometry ? geometry.tokenError : null;
+    },
+    onDeath,
   });
 }
 // Start on a blank canvas. It used to open a built-in example bracket, which
