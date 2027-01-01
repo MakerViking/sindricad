@@ -15,11 +15,10 @@ import { resolveRealEntities } from "../sketch/resolve";
 import { selOwners } from "../sketch/selection";
 import { dimRowLabel, rowSign, sketchDimRows, type SketchDimRow } from "../sketch/dimRows";
 import { isNumericLiteral } from "../params/parse";
-import { FEATURE_NUM_FIELDS as NUM_FIELDS, fieldRangeError, hasUpToTarget, isAnglePlane, isHelixSweep, unitKind } from "../document/numFields";
+import { FEATURE_NUM_FIELDS as NUM_FIELDS, fieldRangeError, hasUpToTarget, isAnglePlane, isHelixSweep, refusesWrite, unitKind } from "../document/numFields";
 import type { FieldKind } from "../document/numFields";
 import { icon } from "./icons";
 import { t, setText, setTitle } from "../i18n";
-import { isLegacySplit } from "../features/splitState";
 import { featureErrorMessages } from "../geometry/featureErrorText";
 
 /** Whether selecting this feature type actually opens an editor (numeric fields
@@ -708,7 +707,7 @@ export class Inspector {
     if (lock) return lock;
     if (isPlainNumber(raw)) {
       const value = parseField(raw, kind)!;
-      if (value === 0 && this.isOldSplitOffset(target)) return null;
+      if (refusesWrite(this.store.document, target, value)) return null; // the cut is there already
       const range = fieldRangeError(this.store.document, target, value);
       if (range) return range;
       this.store.setTargetValue(target, value, kind);
@@ -744,18 +743,6 @@ export class Inspector {
       const expr = isPlainNumber(raw) ? String(parseField(raw, kind)) : (fieldExpr(raw, kind) ?? raw);
       return this.store.setParamExpr(name, expr);
     }, locked);
-  }
-
-  /** An offset of 0 typed into a split saved before the Split Body panel.
-   *  Such a split has no `offset` key (the field shows blank), and the key's
-   *  absence is what makes the sidecar rebuild it the old way
-   *  (splitState.isLegacySplit): written, `offset: 0` moved the cut nowhere and
-   *  still re-ordered its pieces, so a later removeBody deleted a different
-   *  piece. The Split Body panel refuses the same no-op edit (editedSplit). */
-  private isOldSplitOffset(target: ParamTarget): boolean {
-    if (target.kind !== "feature" || target.field !== "offset") return false;
-    const f = this.store.document.features.find((x) => x.id === target.feature);
-    return f?.type === "split" && isLegacySplit(f);
   }
 }
 

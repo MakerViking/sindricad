@@ -407,6 +407,7 @@ describe("consent: the user's work needs their approval", () => {
     expect(code(await r.call("approval.wait", { id }))).toBe("approvalUnknown");
     expect(r.audit.map((a) => [a.tool, a.code, a.approval])).toEqual([
       ["doc.apply", "approvalRequired", "required"],
+      ["doc.apply", "ok", "allowed"], // the run itself
       ["approval.wait", "ok", "allowed"],
       ["approval.wait", "approvalUnknown", undefined],
     ]);
@@ -1167,5 +1168,148 @@ describe("a build that does not offer agent edits (AGENT_WRITES_AVAILABLE false)
   it("the shipped flag is what main.ts hands the bridge and the Settings dialog", async () => {
     const { AGENT_WRITES_AVAILABLE } = await import("./bridge");
     expect(AGENT_WRITES_AVAILABLE, "decision 15: the W2 bar held, so this build offers agent edits (the Settings switch still starts off)").toBe(true);
+  });
+});
+
+describe("a split saved before the Split Body panel", () => {
+  // no `offset` key: its absence is what keeps the sidecar cutting it the old
+  // way, whose piece order every later body id depends on
+  const oldSplit = (): CadDocument => ({
+    parameters: {},
+    paramDefs: { gap: { expr: "0", value: 0, unit: "mm" } },
+    features: [
+      { id: "f1", type: "box", length: 40, width: 30, height: 20 },
+      { id: "f2", type: "split", keep: "both", plane: "XY", body: "body1" },
+    ] as Feature[],
+  });
+  const grant = (r: Rig) => void (agentState(r.deps).sessions.touch("test", true).grant = true);
+
+  it("offset 0 is nothing to do, as a number or as text, and writes no key", async () => {
+    const r = rig(oldSplit());
+    await settle();
+    grant(r);
+    const before = snapshot(r.store);
+    for (const offset of [0, "0"]) {
+      expect(code(await r.call("doc.apply", { label: "x", ops: [{ op: "feature.set", id: "f2", fields: { offset } }] }))).toBe("nothingToDo");
+    }
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
+  it("an expression that comes to 0 is refused, and says why", async () => {
+    const r = rig(oldSplit());
+    await settle();
+    grant(r);
+    const before = snapshot(r.store);
+    for (const offset of ["gap", "5 - 5", "lift = gap"]) {
+      const res = await r.call("doc.apply", { label: "x", ops: [{ op: "feature.set", id: "f2", fields: { offset } }] });
+      expect(code(res)).toBe("badRequest");
+      if (!res.ok) expect(res.error.message).toContain("re-order its pieces");
+    }
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
+  it("a real offset is written", async () => {
+    const r = rig(oldSplit());
+    await settle();
+    grant(r);
+    expect(code(await r.call("doc.apply", { label: "x", ops: [{ op: "feature.set", id: "f2", fields: { offset: 3 } }] }))).toBe("ok");
+    expect(r.store.document.features[1]).toMatchObject({ offset: 3 });
+  });
+});
+
+describe("a batch that breaks the model and cannot be taken back", () => {
+  it("is refused as revertBlocked, not answered ok", async () => {
+    const r = rig(humanDoc(), { errors: (d) => d.features.some((f) => f.type === "sphere") ? [{ feature_id: "f2", message: "fillet failed" } as FeatureError] : [] });
+    await settle();
+    r.hold = true;
+    const pending = r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "sphere", radius: 3 } }] });
+    await settle(200);
+    r.store.addFeature({ id: "f9", type: "box", length: 1, width: 1, height: 1 } as Feature); // the user, meanwhile
+    r.hold = false;
+    r.release();
+    const res = await pending;
+    expect(code(res)).toBe("revertBlocked");
+    if (!res.ok) expect(res.error.details).toMatchObject({ newFeatureErrors: [{ feature_id: "f2" }], created: [{ type: "sphere" }] });
+    expect(r.store.document.features.map((f) => f.type), "the user's edit is untouched").toEqual(["box", "fillet", "sphere", "box"]);
+  });
+});
+
+describe("references belong to the document they were handed out on", () => {
+  const fillet = { label: "x", ops: [{ op: "feature.add", feature: { type: "fillet", radius: 1, edges: [{ body: "body1", sel: { kind: "edge", by: "match", fp: FP_EDGE } }] } }] };
+
+  it("another document opened: the old ones are refused", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await issue(r);
+    agentState(r.deps).documentReplaced();
+    expect(code(await r.call("doc.apply", fillet))).toBe("unknownReference");
+  });
+
+  it("a query still out when it was opened hands out nothing", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const asked = issue(r);
+    agentState(r.deps).documentReplaced();
+    await asked;
+    expect(agentState(r.deps).issued.size).toBe(0);
+  });
+
+  it("view_show judges the fingerprint inside ofFace and tangentChain too", async () => {
+    const r = rig(humanDoc());
+    r.deps.view = { show: () => ({ faces: 0, edges: 1 }) };
+    await settle();
+    const show = (sel: Record<string, unknown>) => r.call("view.show", { refs: [{ body: "body1", sel: { kind: "edge", ...sel } }] });
+    for (const sel of [{ by: "ofFace", face: FP_TOP }, { by: "tangentChain", seed: FP_EDGE }]) expect(code(await show(sel))).toBe("unknownReference");
+    await issue(r);
+    for (const sel of [{ by: "ofFace", face: FP_TOP }, { by: "tangentChain", seed: FP_EDGE }]) expect(code(await show(sel))).not.toBe("unknownReference");
+  });
+});
+
+describe("the audit says what ran", () => {
+  const radius = (n: number) => ({ label: "x", ops: [{ op: "feature.set", id: "f2", fields: { radius: n } }] });
+  const brief = (a: AuditRecord[]) => a.map((x) => [x.tool, x.code, x.approval, x.ops?.join(), x.ids?.join()]);
+
+  it("an approved batch is logged when it runs, with its ops and ids, collected or not", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await r.call("doc.apply", radius(3));
+    await agentState(r.deps).approvals.decide(agentState(r.deps).approvals.pending()[0]!.id, "allow");
+    expect(brief(r.audit)).toEqual([
+      ["doc.apply", "approvalRequired", "required", "feature.set", "f2"],
+      ["doc.apply", "ok", "allowed", "feature.set", "f2"],
+    ]);
+  });
+
+  it("an approved batch that was taken back was still allowed; a grant says so on every call it covers", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const res = await r.call("doc.apply", radius(30));
+    const id = (res as { error: { details: { approvalId: string } } }).error.details.approvalId;
+    await agentState(r.deps).approvals.decide(id, "session");
+    await r.call("approval.wait", { id });
+    await r.call("doc.apply", radius(3));
+    expect(brief(r.audit).slice(1)).toEqual([
+      ["doc.apply", "reverted", "allowedForSession", "feature.set", "f2"],
+      ["approval.wait", "reverted", "allowedForSession", undefined, undefined],
+      ["doc.apply", "ok", "allowedForSession", "feature.set", "f2"],
+    ]);
+  });
+
+  it("a write that throws is logged", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    r.store.transact = async () => { throw new Error("boom"); };
+    await expect(r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "sphere", radius: 3 } }] })).rejects.toThrow("boom");
+    expect(brief(r.audit)).toEqual([["doc.apply", "toolThrew", undefined, "feature.add:sphere", expect.any(String)]]);
+  });
+});
+
+describe("undo onto a model with an error", () => {
+  it("is partial, and lists the error", async () => {
+    const r = rig(humanDoc(), { errors: () => [{ feature_id: "f2", message: "fillet failed" } as FeatureError] });
+    await settle();
+    await r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "sphere", radius: 3 } }] });
+    const res = await r.call("doc.undo");
+    expect((res as { result: { build: unknown } }).result.build).toMatchObject({ state: "partial", bodies: 1, featureErrors: [{ feature_id: "f2" }] });
   });
 });

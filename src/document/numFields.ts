@@ -8,6 +8,7 @@ import type { CadDocument, Feature, ParamTarget, ParamUnit, SketchEntity, Sketch
 import { isDimConstraint } from "../sketch/id";
 import { rebindPolygonSides } from "../sketch/entityDims";
 import { resolveRealEntities } from "../sketch/resolve";
+import { isLegacySplit } from "../features/splitState";
 import { applyPointCarry, polygonSidesCarry } from "./pointCarry";
 import { t } from "../i18n";
 
@@ -74,6 +75,20 @@ export function fieldRangeError(doc: CadDocument, target: ParamTarget, value: nu
   const f = doc.features.find((x) => x.id === target.feature);
   if (!f || !isNormalPlane(f)) return null;
   return value >= 0 && value <= 1 ? null : t("inspector.field.alongRange");
+}
+
+/** Why writing `value` into `target` must be skipped, or null to go ahead: an
+ *  offset of 0 on a split saved before the Split Body panel. Such a split has
+ *  no `offset` key, and the key's absence is what makes the sidecar rebuild it
+ *  the old way (splitState.isLegacySplit). Written, `offset: 0` moves the cut
+ *  nowhere and still re-orders its pieces, so every later feature that names a
+ *  body by id acts on another piece. The Split Body panel refuses the same
+ *  no-op edit (editedSplit). Every route that writes a field asks this: the
+ *  Inspector, the store's setters and an agent's feature.set. */
+export function refusesWrite(doc: CadDocument, target: ParamTarget, value: number): string | null {
+  if (target.kind !== "feature" || target.field !== "offset" || value !== 0) return null;
+  const f = doc.features.find((x) => x.id === target.feature);
+  return f?.type === "split" && isLegacySplit(f) ? t("inspector.field.oldSplitZero") : null;
 }
 
 /** A sweep whose path is a helix around a circle (`helixCircle`). Its pitch and

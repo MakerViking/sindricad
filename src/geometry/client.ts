@@ -30,6 +30,12 @@ type RawReply<T> =
   // between a quiet dismissal and an error banner.
   | { id: string; ok: false; cancelled?: boolean; error: WireError };
 
+/** What a failure carries besides its message, only what is there. */
+const errorTags = (e: WireError | undefined): Pick<WireError, "code" | "feature_id"> => ({
+  ...(e?.code !== undefined ? { code: e.code } : {}),
+  ...(e?.feature_id !== undefined ? { feature_id: e.feature_id } : {}),
+});
+
 type Pending = (msg: RawReply<unknown>) => void;
 type StatusListener = (connected: boolean) => void;
 
@@ -224,6 +230,10 @@ export interface GeometryBackend {
     // the user stopped it — distinct from a failure, so the caller can stay
     // silent instead of reporting their own action back to them as an error
     cancelled?: boolean;
+    // why it failed, and the feature to blame when one is: an agent branches
+    // on them
+    code?: GeomErrorCode;
+    feature_id?: string;
     // Two kinds, told apart by io/exportReport.ts. An entry WITH a feature_id
     // is a feature that FAILED during the export rebuild: its geometry is
     // absent from the written files (export-what-built, never silently). One
@@ -269,7 +279,7 @@ export interface GeometryBackend {
     doc: CadDocument,
     opts?: { bodies?: string[]; checks?: boolean },
     onStarted?: (id: string) => void,
-  ): Promise<{ ok: boolean; result?: MassPropertiesResult; message?: string }>;
+  ): Promise<{ ok: boolean; result?: MassPropertiesResult; message?: string; code?: GeomErrorCode; feature_id?: string }>;
   /** The agent bridge's view of the same `query` op: any item shape the sidecar
    *  accepts (`sel`, `where`, `limit`), the reply passed through whole and a
    *  refusal's error CODE kept. OPTIONAL for the same reason as `query`. `doc`
@@ -1242,7 +1252,7 @@ export class Geometry implements GeometryBackend {
       appearance?: Record<string, ExportLook>;
     } = {},
     onStarted?: (id: string) => void,
-  ): Promise<{ ok: boolean; path?: string; paths?: string[]; message?: string; cancelled?: boolean; warnings?: FeatureError[] }> {
+  ): Promise<{ ok: boolean; path?: string; paths?: string[]; message?: string; cancelled?: boolean; code?: GeomErrorCode; feature_id?: string; warnings?: FeatureError[] }> {
     const msg = await this.call<{ path?: string; paths?: string[]; warnings?: FeatureError[] }>(
       "export",
       {
@@ -1263,7 +1273,7 @@ export class Geometry implements GeometryBackend {
       };
     }
     if (msg.cancelled) return { ok: false, cancelled: true, message: t("engine.error.exportCancelled") };
-    return { ok: false, message: msg.error?.message };
+    return { ok: false, message: msg.error?.message, ...errorTags(msg.error) };
   }
 
   async exportProject(
@@ -1453,7 +1463,7 @@ export class Geometry implements GeometryBackend {
     doc: CadDocument,
     opts?: { bodies?: string[]; checks?: boolean },
     onStarted?: (id: string) => void,
-  ): Promise<{ ok: boolean; result?: MassPropertiesResult; message?: string }> {
+  ): Promise<{ ok: boolean; result?: MassPropertiesResult; message?: string; code?: GeomErrorCode; feature_id?: string }> {
     const msg = await this.call<MassPropertiesResult>(
       "massProperties",
       {
@@ -1463,7 +1473,7 @@ export class Geometry implements GeometryBackend {
       },
       onStarted,
     );
-    return msg.ok ? { ok: true, result: msg.result } : { ok: false, message: msg.error?.message };
+    return msg.ok ? { ok: true, result: msg.result } : { ok: false, message: msg.error?.message, ...errorTags(msg.error) };
   }
 
   /** The agent bridge's query: generic items (`sel`, `where`, `limit`), and the

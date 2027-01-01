@@ -13,7 +13,7 @@
 import type { CadDocument, Feature, ParamTarget, Selector } from "../types";
 import * as params from "../params/engine";
 import { extractRefs, isNumericLiteral } from "../params/parse";
-import { FEATURE_NUM_FIELDS, INT_FIELDS, releaseFromGrid, writeTarget, type FieldKind } from "../document/numFields";
+import { FEATURE_NUM_FIELDS, INT_FIELDS, refusesWrite, releaseFromGrid, writeTarget, type FieldKind } from "../document/numFields";
 import { deleteKeepingSketches } from "../document/sketchPlaneEdits";
 import { planeFromFace } from "../sketch/plane";
 import { featureAt, featureWords, nextIdIn, noteParamRename, ownsFeature, paramConsent, withMoves, type OpContext } from "./context";
@@ -113,7 +113,9 @@ function setDimension(draft: CadDocument, f: Feature, field: string, kind: Field
       return { via: bound, theirs, moves };
     }
     const was = (f as unknown as Record<string, unknown>)[field];
-    if (was === n) return false;
+    // 0 on an old split is where its cut already is: nothing to change, and
+    // writing it would re-order the pieces
+    if (was === n || refusesWrite(draft, target, n)) return false;
     releaseFromGrid(draft, target);
     writeTarget(draft, target, n);
     return { via: null, theirs: false, moves: [] };
@@ -133,6 +135,12 @@ function setDimension(draft: CadDocument, f: Feature, field: string, kind: Field
   const c = params.classifyExprInput(draft, raw as string, kind, bound);
   if (!c.ok) refuse("badExpression", `${path}: ${c.error}`, { at: at(op, path) });
   if (c.ok) checkPositive(f.type, field, c.value, op, path);
+  if (c.ok && refusesWrite(draft, target, c.value)) {
+    refuse("badRequest", `${path}: this split was saved by an older version, and an offset that evaluates to 0 would leave the cut where it is but re-order its pieces under every later feature that names a body by id`, {
+      at: at(op, path),
+      fix: "leave the offset alone, or give it a value other than 0",
+    });
+  }
   if (c.ok && !c.name && bound && params.defsOf(draft)[bound]!.expr === c.expr) return false;
   releaseFromGrid(draft, target);
   if (c.ok && c.name && bound) noteParamRename(ctx, bound, c.name);
