@@ -189,7 +189,8 @@ Keeping every sticky fact plus 20 ordinary crumbs was not enough either: the ser
 stores only the LAST 20 entries it is sent, so a full trail still pushed every fact
 out. Now `trim_breadcrumbs()` sends at most 20 entries: the facts (bounded at 24)
 packed several to a line, then as many of the latest ordinary crumbs as fit, never
-fewer than 10 when there are that many. The discriminator is `crumb()`'s `"HH:MM:SS "` prefix, which
+fewer than 10 when there are that many. The HID interface list is placed last among
+the facts, so it is cut first. The discriminator is `crumb()`'s `"HH:MM:SS "` prefix, which
 sticky facts never carry — a **contract documented in both files**. Three Rust
 tests pin it, including that a sticky fact survives 60 subsequent crumbs.
 

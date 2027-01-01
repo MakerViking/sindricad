@@ -501,6 +501,8 @@ if ("__TAURI_INTERNALS__" in window) {
     const PER_LINE = 3;
     const MAX_LINES = 8;
     const shown = Math.min(seen.length, PER_LINE * MAX_LINES);
+    // The three spaces mark the list: tinkeratlas.rs (HID_LIST_PREFIX) cuts these
+    // lines before any other fact when a report runs out of room.
     for (let i = 0; i < shown; i += PER_LINE) {
       stickyFact(`[spacemouse]   ${seen.slice(i, i + PER_LINE).join(" | ")}`);
     }

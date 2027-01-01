@@ -104,18 +104,26 @@ fn write_account(app: &AppHandle, account: &Account) -> TResult<()> {
 
 // --- helpers --------------------------------------------------------------------
 
+/// The connection gets its own, shorter limit. Without one, a network that
+/// swallows the connection runs into the total and looks like a slow server.
 fn http(timeout: Duration) -> TResult<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(timeout)
+        .connect_timeout((timeout * 4 / 5).min(Duration::from_secs(20)))
         .build()
         .map_err(|e| TaError::new(TaErrCode::Protocol, e.to_string()))
 }
 
 /// A request that never got an answer. Running out of time is its own code: an
 /// upload can time out on a working connection, and "check your connection"
-/// sends the user after the wrong problem.
+/// sends the user after the wrong problem. A connection that never opened is
+/// unreachable however it failed, and nothing was sent.
 fn send_failed(e: reqwest::Error) -> TaError {
-    let code = if e.is_timeout() { TaErrCode::TimedOut } else { TaErrCode::Unreachable };
+    let code = if e.is_timeout() && !e.is_connect() {
+        TaErrCode::TimedOut
+    } else {
+        TaErrCode::Unreachable
+    };
     TaError::new(code, e.to_string())
 }
 
@@ -830,6 +838,20 @@ const MAX_CRUMB_LEN: usize = 300;
 const MIN_TAIL_CRUMBS: usize = 10;
 const MAX_STICKY_CRUMBS: usize = 24;
 const FACT_SEPARATOR: &str = " | ";
+/// How `src/main.ts` starts each line of the HID interface list. The list is
+/// long and does not pack, so it is the first of the facts to be cut.
+const HID_LIST_PREFIX: &str = "[spacemouse]   ";
+
+/// A version the server's scrub leaves alone. It takes ten or more digits
+/// joined by dots for a phone number, which is every WebView2 version
+/// ("131.0.2903.112") and some Linux ones ("41.20241112.0"). Those get
+/// underscores for dots.
+fn phone_proof(version: &str) -> String {
+    if version.chars().filter(char::is_ascii_digit).count() < 10 {
+        return version.to_string();
+    }
+    version.replace('.', "_")
+}
 
 /// True iff a crumb carries `crumb()`'s "HH:MM:SS " prefix.
 fn is_timestamped(s: &str) -> bool {
@@ -847,7 +869,9 @@ fn is_timestamped(s: &str) -> bool {
 }
 
 /// Trim the trail to what the server stores: the "sticky" facts first, several
-/// to a line, then as many of the LATEST ordinary crumbs as still fit.
+/// to a line, then as many of the LATEST ordinary crumbs as still fit. The HID
+/// list goes last among the facts, so that on a machine with many interfaces it
+/// is cut before a late fact such as a lost 3D context.
 ///
 /// Sending every fact plus 20 crumbs looked generous and delivered nothing: the
 /// server keeps the last 20 of the list, so a session with a full trail arrived
@@ -861,9 +885,11 @@ fn is_timestamped(s: &str) -> bool {
 fn trim_breadcrumbs(crumbs: &[String]) -> Vec<String> {
     let (rest, sticky): (Vec<&String>, Vec<&String>) =
         crumbs.iter().partition(|b| is_timestamped(b));
+    let (hid_list, facts): (Vec<&String>, Vec<&String>) =
+        sticky.into_iter().partition(|b| b.starts_with(HID_LIST_PREFIX));
     let width = |s: &str| s.encode_utf16().count();
     let mut lines: Vec<String> = Vec::new();
-    for fact in sticky.into_iter().take(MAX_STICKY_CRUMBS) {
+    for fact in facts.into_iter().chain(hid_list).take(MAX_STICKY_CRUMBS) {
         match lines.last_mut() {
             Some(line) if width(line) + FACT_SEPARATOR.len() + width(fact) <= MAX_CRUMB_LEN => {
                 line.push_str(FACT_SEPARATOR);
@@ -949,12 +975,14 @@ fn build_report_body(
     let locale = locale.map(|l| l.chars().take(16).collect::<String>());
     let category = category.map(|c| c.chars().take(16).collect::<String>());
     // The server stores none of these four fields, so they also ride as the
-    // first fact of the trail, which it does store.
+    // first fact of the trail, which it does store. `os_version` is empty outside
+    // Linux, and the line then has no "os".
+    let (os_shown, webview_shown) = (phone_proof(os_version), phone_proof(webview_version));
     let about = [
         ("category", category.as_deref()),
         ("locale", locale.as_deref()),
-        ("os", Some(os_version)),
-        ("webview", Some(webview_version)),
+        ("os", Some(os_shown.as_str())),
+        ("webview", Some(webview_shown.as_str())),
     ]
     .iter()
     .filter_map(|(name, v)| v.filter(|v| !v.is_empty()).map(|v| format!("{name}: {v}")))
@@ -1182,6 +1210,56 @@ mod tests {
         };
         assert_eq!(ask(silent_port), TaErrCode::TimedOut);
         assert_eq!(ask(closed_port), TaErrCode::Unreachable);
+    }
+
+    // The connector's limit covers the TLS handshake too, so a listener that
+    // never answers one stands in for a network that swallows the connection.
+    #[test]
+    fn a_connection_that_never_opens_is_unreachable_not_timed_out() {
+        let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let err = tauri::async_runtime::block_on(async move {
+            let client = http(Duration::from_secs(1)).unwrap();
+            client.get(format!("https://127.0.0.1:{port}/")).send().await.expect_err("no handshake")
+        });
+        assert!(err.is_timeout(), "{err:?}");
+        assert_eq!(send_failed(err).code, TaErrCode::Unreachable);
+    }
+
+    #[test]
+    fn long_versions_do_not_look_like_phone_numbers_to_the_server() {
+        let first = |os: &str, webview: &str| {
+            let body = build_report_body("crash", "0.1.334", os, webview, true, None, &[], None, None, None).unwrap();
+            // the structured field keeps the real spelling
+            assert_eq!(body["webview_version"], webview);
+            body["breadcrumbs"][0].as_str().unwrap().to_string()
+        };
+        assert_eq!(first("", "131.0.2903.112"), "[report] webview: 131_0_2903_112");
+        assert_eq!(
+            first("Fedora Linux 41.20241112.0 (Silverblue)", "2.46.5"),
+            "[report] os: Fedora Linux 41_20241112_0 (Silverblue), webview: 2.46.5"
+        );
+        assert_eq!(first("Ubuntu 24.04.1 LTS", "2.52.6"), "[report] os: Ubuntu 24.04.1 LTS, webview: 2.52.6");
+    }
+
+    #[test]
+    fn a_long_hid_list_does_not_push_out_a_late_fact() {
+        let mut crumbs: Vec<String> =
+            (0..14).map(|i| format!("[gpu] fact {i} {}", "x".repeat(60))).collect();
+        crumbs.push("[spacemouse] picked nothing — of 26 HID interfaces:".into());
+        crumbs.extend((0..8).map(|i| format!("{HID_LIST_PREFIX}{i} {}", "h".repeat(150))));
+        crumbs.push(format!("{HID_LIST_PREFIX}+2 more"));
+        crumbs.push("[gpu] the 3D context was lost at least once".into());
+        crumbs.extend((0..20).map(|i| format!("00:00:{i:02} [info] x")));
+        let sent = trim_breadcrumbs(&crumbs);
+        assert_eq!(sent.len(), MAX_CRUMBS);
+        let all = sent.join("\n");
+        assert!(all.contains("context was lost"), "{all}");
+        assert!(all.contains("[gpu] fact 13") && all.contains("picked nothing"), "{all}");
+        assert!(all.contains(&format!("{HID_LIST_PREFIX}0 ")), "the list still uses the room left: {all}");
+        assert!(sent[MAX_CRUMBS - 1].starts_with("00:00:19"));
+        // the prefix is main.ts's, and only works while the two agree
+        assert!(include_str!("../../src/main.ts").contains(&format!("stickyFact(`{HID_LIST_PREFIX}${{")));
     }
 
     #[test]
