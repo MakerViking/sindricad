@@ -14,7 +14,7 @@ import { exportReport } from "../io/exportReport";
 import { visibleModel } from "../io/files";
 import { openExternal } from "../ui/welcome";
 import { openSignInDialog } from "./account";
-import { currentAccount, taStagingPath, taPublish, asTaError } from "./client";
+import { currentAccount, taStagingPath, taPublish, asTaError, taReason } from "./client";
 
 const isTauri = () => "__TAURI_INTERNALS__" in window;
 
@@ -92,8 +92,11 @@ export async function publishToTinkerAtlas(
       });
     } else if (ta?.code === "Unreachable") {
       toast(t("tinkeratlas.error.unreachable"), { kind: "error" });
+    } else if (ta?.code === "TimedOut") {
+      // the upload may have gone through with only the answer lost
+      toast(t("tinkeratlas.publish.timedOut"), { kind: "error" });
     } else {
-      toast(t("tinkeratlas.publish.failed", { reason: ta?.message ?? String(e) }), { kind: "error" });
+      toast(t("tinkeratlas.publish.failed", { reason: taReason(e) }), { kind: "error" });
     }
   }
 }
@@ -150,8 +153,10 @@ function publishForm(defaultTitle: string): Promise<PublishMeta | null> {
 
     const submit = () => {
       const titleText = title.value.trim();
-      if (titleText.length < 3) {
-        err.textContent = t("tinkeratlas.publish.titleTooShort");
+      // Counted the way title_length_ok in tinkeratlas.rs does. The upper bound
+      // matters because maxLength does not apply to a prefilled value.
+      if ([...titleText].length < 3 || titleText.length > 200) {
+        err.textContent = t("tinkeratlas.error.titleLength");
         title.focus();
         return;
       }

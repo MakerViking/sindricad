@@ -30,6 +30,12 @@ pub enum TaErrCode {
     Rejected,
     Protocol,
     Config,
+    /// The request (or the wait for the browser sign-in) ran out of time.
+    TimedOut,
+    /// HTTP 429.
+    RateLimited,
+    TitleLength,
+    DocumentTooLarge,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -105,8 +111,49 @@ fn http(timeout: Duration) -> TResult<reqwest::Client> {
         .map_err(|e| TaError::new(TaErrCode::Protocol, e.to_string()))
 }
 
-fn unreachable(e: reqwest::Error) -> TaError {
-    TaError::new(TaErrCode::Unreachable, e.to_string())
+/// A request that never got an answer. Running out of time is its own code: an
+/// upload can time out on a working connection, and "check your connection"
+/// sends the user after the wrong problem.
+fn send_failed(e: reqwest::Error) -> TaError {
+    let code = if e.is_timeout() { TaErrCode::TimedOut } else { TaErrCode::Unreachable };
+    TaError::new(code, e.to_string())
+}
+
+/// What the user is told about a refused request: the server's own one-line
+/// `error` when it sent one ("Model file exceeds maximum for stl (100MB)"),
+/// else the bare status. Never the raw body, which from a proxy is a page of
+/// HTML.
+fn rejection(status: reqwest::StatusCode, body: &str) -> TaError {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return TaError::new(TaErrCode::RateLimited, "too many requests");
+    }
+    let reason = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error")?.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty() && s.chars().count() <= 200 && !s.chars().any(char::is_control));
+    TaError::new(TaErrCode::Rejected, reason.unwrap_or_else(|| format!("HTTP {}", status.as_u16())))
+}
+
+/// `rejection` for a live response, with the start of the body written to
+/// sidecar.log, the file a bug report attaches.
+async fn refused(app: &AppHandle, what: &str, resp: reqwest::Response) -> TaError {
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let start: String =
+        body.chars().take(500).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let line = format!("[tinkeratlas] {what} refused: HTTP {status}: {start}");
+    match app.try_state::<crate::sidecar::Sidecar>() {
+        Some(sidecar) => sidecar.log_line(&line),
+        None => println!("{line}"),
+    }
+    rejection(status, &body)
+}
+
+/// 3 to 200 characters, counted as both checks on the server count them: the
+/// publish route in UTF-16 units, the models_3d CHECK in code points. Bytes are
+/// neither, and refused an 80-character Japanese title.
+fn title_length_ok(title: &str) -> bool {
+    title.chars().count() >= 3 && title.encode_utf16().count() <= 200
 }
 
 /// A pasted token must be a single printable ASCII word (the real ones are
@@ -155,14 +202,13 @@ async fn validate_and_store(app: &AppHandle, token: String) -> TResult<TaUser> {
         .bearer_auth(&token)
         .send()
         .await
-        .map_err(unreachable)?;
+        .map_err(send_failed)?;
     let status = resp.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return Err(TaError::new(TaErrCode::Unauthorized, "token was not accepted"));
     }
     if !status.is_success() {
-        let msg = resp.text().await.unwrap_or_default();
-        return Err(TaError::new(TaErrCode::Rejected, format!("{status}: {msg}")));
+        return Err(refused(app, "sign-in", resp).await);
     }
     #[derive(Deserialize)]
     struct MeResponse {
@@ -273,10 +319,10 @@ pub async fn ta_browser_sign_in(app: AppHandle, signup: bool) -> TResult<TaUser>
     let token = loop {
         let remaining = deadline
             .checked_duration_since(tokio::time::Instant::now())
-            .ok_or_else(|| TaError::new(TaErrCode::Rejected, "sign-in timed out — try again"))?;
+            .ok_or_else(|| TaError::new(TaErrCode::TimedOut, "sign-in timed out"))?;
         let (mut sock, _) = tokio::time::timeout(remaining, listener.accept())
             .await
-            .map_err(|_| TaError::new(TaErrCode::Rejected, "sign-in timed out — try again"))?
+            .map_err(|_| TaError::new(TaErrCode::TimedOut, "sign-in timed out"))?
             .map_err(|e| TaError::new(TaErrCode::Config, e.to_string()))?;
 
         let mut buf = [0u8; 4096];
@@ -391,9 +437,8 @@ pub async fn ta_publish(
         .ok_or_else(|| TaError::new(TaErrCode::Unauthorized, "not signed in to TinkerAtlas"))?;
 
     let title = title.trim().to_string();
-    if title.len() < 3 || title.len() > 200 {
-        // mirrors the models_3d CHECK constraint on the server
-        return Err(TaError::new(TaErrCode::Config, "title must be 3–200 characters"));
+    if !title_length_ok(&title) {
+        return Err(TaError::new(TaErrCode::TitleLength, "title must be 3 to 200 characters"));
     }
 
     let dir = publish_dir(&app)?
@@ -452,7 +497,7 @@ pub async fn ta_publish(
         .multipart(form)
         .send()
         .await
-        .map_err(unreachable)?;
+        .map_err(send_failed)?;
 
     let status = resp.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -460,8 +505,7 @@ pub async fn ta_publish(
         return Err(TaError::new(TaErrCode::Unauthorized, "sign-in expired or was revoked"));
     }
     if !status.is_success() {
-        let msg = resp.text().await.unwrap_or_default();
-        return Err(TaError::new(TaErrCode::Rejected, format!("{status}: {msg}")));
+        return Err(refused(&app, "publish", resp).await);
     }
 
     #[derive(Deserialize)]
@@ -777,8 +821,15 @@ pub struct BugReportResult {
     pub deduplicated: bool,
 }
 
-const MAX_TAIL_CRUMBS: usize = 20;
+/// The server keeps the LAST 20 breadcrumbs and the first 300 characters of
+/// each (MAX_BREADCRUMBS, MAX_BREADCRUMB_LEN in TinkerAtlas'
+/// app/api/desktop/bug-report/route.ts), and silently drops the rest.
+const MAX_CRUMBS: usize = 20;
+const MAX_CRUMB_LEN: usize = 300;
+/// How much of the ordinary trail the facts can never displace.
+const MIN_TAIL_CRUMBS: usize = 10;
 const MAX_STICKY_CRUMBS: usize = 24;
+const FACT_SEPARATOR: &str = " | ";
 
 /// True iff a crumb carries `crumb()`'s "HH:MM:SS " prefix.
 fn is_timestamped(s: &str) -> bool {
@@ -795,29 +846,36 @@ fn is_timestamped(s: &str) -> bool {
         && b[8] == b' '
 }
 
-/// Trim the trail for upload: keep the LAST 20 ordinary crumbs, but never at the
-/// cost of the leading "sticky" facts.
+/// Trim the trail to what the server stores: the "sticky" facts first, several
+/// to a line, then as many of the LATEST ordinary crumbs as still fit.
 ///
-/// This used to be a plain `.rev().take(20).rev()`. The frontend deliberately
-/// holds one-off startup captures (the HID device inventory) OUTSIDE its 20-slot
-/// ring and PREPENDS them, so that dropped exactly those the moment the user did
-/// anything — i.e. in every session busy enough to be worth reporting. It cost
-/// the privacy exposure of collecting the inventory while delivering none of its
-/// diagnostic value.
+/// Sending every fact plus 20 crumbs looked generous and delivered nothing: the
+/// server keeps the last 20 of the list, so a session with a full trail arrived
+/// without one fact (no GPU, no mesh size, no locale). Every report read from
+/// 0.1.317 and 0.1.332 was in that state.
 ///
 /// CONTRACT with `src/diagnostics/breadcrumbs.ts`: `crumb()` always prefixes
-/// "HH:MM:SS ", `stickyFact()` never does. That timestamp is the discriminator —
-/// keep the two in step, since a sticky fact that gained a timestamp would
+/// "HH:MM:SS ", `stickyFact()` never does. That timestamp is the discriminator,
+/// so keep the two in step: a sticky fact that gained a timestamp would
 /// silently become droppable again.
 fn trim_breadcrumbs(crumbs: &[String]) -> Vec<String> {
     let (rest, sticky): (Vec<&String>, Vec<&String>) =
         crumbs.iter().partition(|b| is_timestamped(b));
-    sticky
-        .into_iter()
-        .take(MAX_STICKY_CRUMBS)
-        .chain(rest.into_iter().rev().take(MAX_TAIL_CRUMBS).rev())
-        .cloned()
-        .collect()
+    let width = |s: &str| s.encode_utf16().count();
+    let mut lines: Vec<String> = Vec::new();
+    for fact in sticky.into_iter().take(MAX_STICKY_CRUMBS) {
+        match lines.last_mut() {
+            Some(line) if width(line) + FACT_SEPARATOR.len() + width(fact) <= MAX_CRUMB_LEN => {
+                line.push_str(FACT_SEPARATOR);
+                line.push_str(fact);
+            }
+            _ => lines.push(fact.clone()),
+        }
+    }
+    lines.truncate(MAX_CRUMBS - rest.len().min(MIN_TAIL_CRUMBS));
+    let tail = rest.len().min(MAX_CRUMBS - lines.len());
+    lines.extend(rest[rest.len() - tail..].iter().map(|c| c.to_string()));
+    lines
 }
 
 /// The shell's own facts, ahead of the frontend's trail: on Linux the `[gpu]`
@@ -888,16 +946,32 @@ fn build_report_body(
     let fingerprint = fnv1a64_hex(&format!("{app_version}|{first_line}"));
 
     let log_tail = log_tail.map(|t| redact_user_paths(&t));
-    let breadcrumbs: Vec<String> = trim_breadcrumbs(breadcrumbs)
-        .into_iter()
-        .map(|b| redact_user_paths(&b))
-        .collect();
+    let locale = locale.map(|l| l.chars().take(16).collect::<String>());
+    let category = category.map(|c| c.chars().take(16).collect::<String>());
+    // The server stores none of these four fields, so they also ride as the
+    // first fact of the trail, which it does store.
+    let about = [
+        ("category", category.as_deref()),
+        ("locale", locale.as_deref()),
+        ("os", Some(os_version)),
+        ("webview", Some(webview_version)),
+    ]
+    .iter()
+    .filter_map(|(name, v)| v.filter(|v| !v.is_empty()).map(|v| format!("{name}: {v}")))
+    .collect::<Vec<_>>()
+    .join(", ");
+    let about = (!about.is_empty()).then(|| format!("[report] {about}"));
+    // Redacted one by one BEFORE they are joined: a path at the end of one fact
+    // must not take the start of the next with it.
+    let breadcrumbs: Vec<String> =
+        about.iter().chain(breadcrumbs).map(|b| redact_user_paths(b)).collect();
+    let breadcrumbs = trim_breadcrumbs(&breadcrumbs);
 
     let document_value: Option<serde_json::Value> = match document_json {
         Some(s) if s.len() > MAX_DOCUMENT_BYTES => {
             return Err(TaError::new(
-                TaErrCode::Config,
-                "document too large to attach — send the report without it",
+                TaErrCode::DocumentTooLarge,
+                "document too large to attach",
             ));
         }
         Some(s) => {
@@ -923,11 +997,10 @@ fn build_report_body(
         "breadcrumbs": breadcrumbs,
         "fingerprint": fingerprint,
         "document_json": document_value,
-        "locale": locale.map(|l| l.chars().take(16).collect::<String>()),
-        "category": category.map(|c| c.chars().take(16).collect::<String>()),
+        "locale": locale,
+        "category": category,
     }))
 }
-
 
 #[tauri::command]
 pub async fn ta_bug_report(
@@ -975,20 +1048,16 @@ pub async fn ta_bug_report(
     let resp = req
         .send()
         .await
-        .map_err(|e| TaError::new(TaErrCode::Unreachable, e.to_string()))?;
-    let status = resp.status();
-    if status.as_u16() == 429 {
-        return Err(TaError::new(
-            TaErrCode::Rejected,
-            "too many reports from this connection — try again later",
-        ));
-    }
-    if !status.is_success() {
-        let msg = resp.text().await.unwrap_or_default();
-        return Err(TaError::new(
-            TaErrCode::Rejected,
-            format!("server rejected the report (HTTP {status}): {msg}"),
-        ));
+        .map_err(send_failed)?;
+    if !resp.status().is_success() {
+        let too_large = resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE;
+        let err = refused(&app, "bug report", resp).await;
+        // the document is the one part of a report that can be this big
+        return Err(if too_large && document_json.is_some() {
+            TaError::new(TaErrCode::DocumentTooLarge, err.message)
+        } else {
+            err
+        });
     }
     let v: serde_json::Value = resp
         .json()
@@ -1018,13 +1087,101 @@ mod tests {
             crumbs.push(format!("12:34:56 [info] noise {i}"));
         }
         let out = trim_breadcrumbs(&crumbs);
-        assert!(out.iter().any(|c| c.contains("26 HID interfaces")),
-                "sticky fact was dropped: {out:?}");
-        assert!(out[0].starts_with("[spacemouse]"), "sticky facts must lead");
-        // ...and the ordinary tail is still the most RECENT 20, not the oldest.
-        assert!(out.iter().any(|c| c.contains("noise 59")));
-        assert!(!out.iter().any(|c| c.contains("noise 0")));
-        assert_eq!(out.len(), 2 + 20);
+        assert!(out[0].starts_with("[spacemouse] picked nothing"), "sticky facts must lead: {out:?}");
+        assert!(out[0].contains("046d:c626"), "facts share a line: {out:?}");
+        // ...and the rest is the most RECENT of the ordinary trail.
+        assert!(out.last().unwrap().contains("noise 59"));
+        assert!(!out.iter().any(|c| c.contains("noise 40")));
+        assert_eq!(out.len(), MAX_CRUMBS);
+    }
+
+    /// What the server stores of the list it is sent: `.slice(-20)`, then the
+    /// first 300 characters of each.
+    fn stored_by_server(sent: &[String]) -> Vec<String> {
+        sent[sent.len().saturating_sub(20)..].iter().map(|c| c.chars().take(300).collect()).collect()
+    }
+
+    // Field reports from 0.1.317 and 0.1.332 held 20 timestamped crumbs and not
+    // one fact: 20 + facts were sent and the server kept the last 20.
+    #[test]
+    fn what_the_server_stores_still_has_the_facts() {
+        let mut crumbs: Vec<String> = (0..9).map(|i| format!("[fact{i}] {}", "x".repeat(70))).collect();
+        crumbs.extend((0..20).map(|i| format!("12:34:56 [info] noise {i}")));
+        let body = build_report_body(
+            "slow", "0.1.334", "CachyOS", "2.52.6", true, None, &crumbs, None, Some("de"), Some("other"),
+        )
+        .expect("the report builds");
+        let sent: Vec<String> = serde_json::from_value(body["breadcrumbs"].clone()).unwrap();
+        let stored = stored_by_server(&sent);
+        assert!(
+            stored[0].starts_with("[report] category: other, locale: de, os: CachyOS, webview: 2.52.6"),
+            "{stored:?}"
+        );
+        for i in 0..9 {
+            let fact = format!("[fact{i}] {}", "x".repeat(70));
+            assert!(stored.iter().any(|c| c.contains(&fact)), "fact {i} lost: {stored:?}");
+        }
+        assert!(stored.last().unwrap().ends_with("noise 19"));
+        assert_eq!(body["category"], "other");
+        assert_eq!(body["locale"], "de");
+    }
+
+    #[test]
+    fn long_facts_cannot_push_out_the_trail() {
+        let mut crumbs: Vec<String> = (0..24).map(|i| format!("[fact{i}] {}", "x".repeat(280))).collect();
+        crumbs.extend((0..20).map(|i| format!("12:34:56 [info] noise {i}")));
+        let out = trim_breadcrumbs(&crumbs);
+        assert_eq!(out.len(), MAX_CRUMBS);
+        assert_eq!(out.iter().filter(|c| is_timestamped(c)).count(), MIN_TAIL_CRUMBS);
+    }
+
+    #[test]
+    fn a_refusal_shows_the_servers_reason_and_never_its_raw_body() {
+        use reqwest::StatusCode;
+        let big = rejection(StatusCode::BAD_REQUEST, r#"{"error":"Model file exceeds maximum for stl (100MB)"}"#);
+        assert_eq!((big.code, big.message.as_str()), (TaErrCode::Rejected, "Model file exceeds maximum for stl (100MB)"));
+        let html = rejection(StatusCode::BAD_GATEWAY, "<html>\n<body>502 Bad Gateway</body></html>");
+        assert_eq!((html.code, html.message.as_str()), (TaErrCode::Rejected, "HTTP 502"));
+        let busy = rejection(StatusCode::TOO_MANY_REQUESTS, r#"{"error":"Too many bug reports."}"#);
+        assert_eq!(busy.code, TaErrCode::RateLimited);
+    }
+
+    #[test]
+    fn title_length_counts_characters_not_bytes() {
+        assert!(title_length_ok(&"歯".repeat(80)), "240 bytes, 80 characters");
+        assert!(!title_length_ok("歯車"), "6 bytes, 2 characters");
+        assert!(title_length_ok("abc") && title_length_ok(&"a".repeat(200)));
+        assert!(!title_length_ok(&"a".repeat(201)));
+        // over the server's UTF-16 limit, under 200 code points
+        assert!(!title_length_ok(&"🔧".repeat(101)));
+    }
+
+    #[test]
+    fn an_oversized_document_has_its_own_code() {
+        let doc = format!("\"{}\"", "a".repeat(MAX_DOCUMENT_BYTES));
+        let err = build_report_body("crash", "0.1.334", "", "", true, None, &[], Some(&doc), None, None).unwrap_err();
+        assert_eq!(err.code, TaErrCode::DocumentTooLarge);
+    }
+
+    // A server that accepts the connection and never answers, and a port nobody
+    // listens on, are two different things to tell the user.
+    #[test]
+    fn a_timeout_is_not_reported_as_unreachable() {
+        let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+        let closed_port = {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let ask = |port: u16| {
+            tauri::async_runtime::block_on(async move {
+                let client = http(Duration::from_millis(300)).unwrap();
+                let sent = client.get(format!("http://127.0.0.1:{port}/")).send().await;
+                send_failed(sent.expect_err("nothing answers")).code
+            })
+        };
+        assert_eq!(ask(silent_port), TaErrCode::TimedOut);
+        assert_eq!(ask(closed_port), TaErrCode::Unreachable);
     }
 
     #[test]
@@ -1036,7 +1193,8 @@ mod tests {
     #[test]
     fn sticky_facts_are_themselves_bounded() {
         let crumbs: Vec<String> = (0..100).map(|i| format!("[sticky] fact {i}")).collect();
-        assert_eq!(trim_breadcrumbs(&crumbs).len(), MAX_STICKY_CRUMBS);
+        let sent = trim_breadcrumbs(&crumbs).join(FACT_SEPARATOR);
+        assert!(sent.contains("fact 23") && !sent.contains("fact 24"), "{sent}");
     }
     use super::*;
 
@@ -1246,11 +1404,15 @@ mod tests {
         )
         .expect("the report builds");
         let sent: Vec<&str> = body["breadcrumbs"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
-        assert!(sent[0].starts_with("[gpu] Nvidia driver detected"), "{sent:?}");
-        assert!(sent[1].contains("WEBKIT_DISABLE_DMABUF_RENDERER=1 (set by SindriCAD)"), "{sent:?}");
-        assert!(sent[2].ends_with("read back: never (every frame is painted on the CPU)"), "{sent:?}");
-        assert_eq!(sent[3], "[gpu] Apple GPU", "the frontend's own sticky facts follow");
-        assert_eq!(sent.len(), 4 + 20, "and the timestamped tail is still trimmed");
+        let facts = sent[..sent.len() - 1].join("\n");
+        let at = |needle: &str| facts.find(needle).unwrap_or_else(|| panic!("{needle} missing: {sent:?}"));
+        assert!(at("[gpu] Nvidia driver detected") < at("WEBKIT_DISABLE_DMABUF_RENDERER=1 (set by SindriCAD)"));
+        assert!(
+            at("read back: never (every frame is painted on the CPU)") < at("[gpu] Apple GPU"),
+            "the frontend's own sticky facts follow: {sent:?}"
+        );
+        assert!(sent.last().unwrap().ends_with("noise 59"));
+        assert_eq!(sent.len(), MAX_CRUMBS);
         assert!(!serde_json::to_string(&body).unwrap().contains("alice"));
     }
 
@@ -1272,7 +1434,7 @@ mod tests {
         }
         assert!(body["title"].as_str().unwrap().contains("[REDACTED]"));
         assert_eq!(
-            body["breadcrumbs"][0],
+            body["breadcrumbs"][1],
             "12:00:00 [error] can't read texture image '/media/[REDACTED]/K/logo.png'"
         );
         assert_eq!(body["document_json"]["features"][0]["source"], r"C:\Users\[REDACTED]\Desktop\part.step");

@@ -13,9 +13,9 @@ import { esc } from "./escape";
 import { toast } from "./toast";
 import { pushModal, popModal } from "./choice";
 import { appVersion } from "./updates";
-import { breadcrumbs, stickyFact } from "../diagnostics/breadcrumbs";
+import { breadcrumbs } from "../diagnostics/breadcrumbs";
 import { getLocale, hoveredKey, t } from "../i18n";
-import { taBugReport, asTaError } from "../tinkeratlas/client";
+import { taBugReport, taReason } from "../tinkeratlas/client";
 import type { Viewport } from "../viewport/viewport";
 import type { SketchMode } from "../sketch/sketchMode";
 import type { Feature } from "../types";
@@ -68,11 +68,6 @@ export function createBugReporter(deps: {
       `${ents} entities, ${cons} constraints`;
   }
 
-  // The active locale rides in the report's metadata AND as a sticky fact, so
-  // it survives into the database even if the server ignores the field. Plain
-  // English on purpose: breadcrumbs are for the triager, not the user.
-  stickyFact(`locale: ${getLocale()}`);
-
   const btn = document.createElement("button");
   btn.className = "bug-report-btn";
   btn.title = t("bug.button");
@@ -88,7 +83,8 @@ export function createBugReporter(deps: {
     const connected = geometry.connected;
     // Scene stats FIRST: they answer the questions a performance report always
     // raises (how many triangles, how big the canvas, what frame rate), and
-    // leading the list keeps them inside the server's breadcrumb cap.
+    // leading the list keeps them when trim_breadcrumbs (tinkeratlas.rs) cuts
+    // it down to what the server stores.
     const crumbs = [...(viewport?.sceneStats() ?? []), ...breadcrumbs()];
     // Captured BEFORE the dialog opens, because opening it moves the pointer
     // onto the dialog's own translated elements.
@@ -144,7 +140,12 @@ export function createBugReporter(deps: {
     });
     desc.focus();
 
+    let closed = false;
     const close = () => {
+      // Cancel and Escape work while a report is being sent, and the send closes
+      // the dialog again when it lands: pop the modal once.
+      if (closed) return;
+      closed = true;
       backdrop.remove();
       window.removeEventListener("keydown", onKey, true);
       popModal();
@@ -184,50 +185,60 @@ export function createBugReporter(deps: {
       if (e.target === backdrop && pressedOnBackdrop) close();
     });
 
-    (card.querySelector(".bug-send") as HTMLButtonElement).addEventListener("click", async () => {
+    const sendBtn = card.querySelector(".bug-send") as HTMLButtonElement;
+    sendBtn.addEventListener("click", async () => {
       let description = desc.value.trim();
       if (!description) {
         desc.focus();
         return;
       }
+      const typed = desc.value;
+      const kind = category();
       // A translation report names the string in the description too, so it is
       // searchable even where the structured fields are not stored.
-      if (category() === "translation") {
+      if (kind === "translation") {
         const key = keyInput.value.trim();
         description = `[translation] locale=${getLocale()}${key ? ` key=${key}` : ""}\n${description}`;
       }
-      const live = sketch?.snapshotFeature() ?? null;
-      const sketchCrumb = openSketchCrumb(live);
-      // prepended, not appended: the server caps the breadcrumb list, and the
-      // same reasoning that puts scene stats first applies here. Used by the
-      // clipboard fallback too, so an offline report keeps the context.
-      const crumbList = sketchCrumb ? [sketchCrumb, ...crumbs] : crumbs;
-      const payload = {
-        description,
-        appVersion: version,
-        sidecarConnected: connected,
-        includeLog: logCb.checked,
-        breadcrumbs: crumbList,
-        locale: getLocale(),
-        category: category(),
-        ...(docCb.checked ? { documentJson: documentWithOpenSketch(live) } : {}),
-      };
-      if (!isTauri()) {
-        await copyFallback(description, version, connected, crumbList);
-        close();
-        return;
-      }
+      let crumbList = crumbs;
+      const copy = () => copyFallback(description, version, connected, crumbList, kind);
+      sendBtn.disabled = true;
       try {
+        // Inside the try: this reads the sketch and the document, and a report
+        // about a broken one must still reach the clipboard when that throws.
+        const live = sketch?.snapshotFeature() ?? null;
+        const sketchCrumb = openSketchCrumb(live);
+        // prepended, not appended: the crumb list is capped, and the same
+        // reasoning that puts scene stats first applies here. Used by the
+        // clipboard fallback too, so an offline report keeps the context.
+        if (sketchCrumb) crumbList = [sketchCrumb, ...crumbs];
+        const payload = {
+          description,
+          appVersion: version,
+          sidecarConnected: connected,
+          includeLog: logCb.checked,
+          breadcrumbs: crumbList,
+          locale: getLocale(),
+          category: kind,
+          ...(docCb.checked ? { documentJson: documentWithOpenSketch(live) } : {}),
+        };
+        if (!isTauri()) {
+          await copy();
+          close();
+          return;
+        }
         const res = await taBugReport(payload);
-        draft = ""; // sent, so there is nothing left to restore
+        // sent, so there is nothing left to restore, unless the dialog was
+        // closed and a different report started while this one was on its way
+        if (draft === typed) draft = "";
         close();
         toast(t(res.deduplicated ? "bug.sentDuplicate" : "bug.sent"), { kind: "info" });
       } catch (e) {
         // ANY failure (unreachable, rejected, endpoint missing): never lose
         // the report — offer the clipboard path.
-        const te = asTaError(e);
-        const copied = await copyFallback(description, version, connected, crumbList);
-        toast(t("bug.failed", { reason: te ? `: ${te.message}` : "" }) + (copied ? t("bug.copied") : ""), {
+        sendBtn.disabled = false;
+        const copied = await copy();
+        toast(t("bug.failed", { reason: `: ${taReason(e)}` }) + (copied ? t("bug.copied") : ""), {
           kind: "error",
           timeout: 10000,
         });
@@ -240,6 +251,7 @@ export function createBugReporter(deps: {
     version: string,
     connected: boolean,
     crumbs: string[],
+    category: string,
   ): Promise<boolean> {
     // i18n-ignore-start the clipboard fallback IS the bug report; every line of
     // it stays English so support can grep a report filed in any language.
@@ -248,6 +260,7 @@ export function createBugReporter(deps: {
       `version: ${version} · ${navigator.userAgent.slice(0, 80)}`,
       `geometry engine connected: ${connected}`,
       `locale: ${getLocale()}`,
+      `category: ${category}`,
       ``,
       description,
       ``,
