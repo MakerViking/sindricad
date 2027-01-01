@@ -53,6 +53,7 @@ function harness(opts: {
   const added: Record<string, unknown>[] = [];
   const status: string[] = [];
   const busy: boolean[] = [];
+  const events: string[] = [];
   const features = [
     { id: "thr", type: "sketch", plane: "XZ", entities: [] },
     { id: "hx", type: "sketch", plane: TOP_FACE, entities: opts.pathEntities },
@@ -60,7 +61,7 @@ function harness(opts: {
   const deps = {
     store: {
       nextId: () => "f9",
-      addFeature: (f: Record<string, unknown>) => added.push(f),
+      addFeature: (f: Record<string, unknown>) => { added.push(f); events.push(`add ${f.id}`); },
       document: { features, parameters: {} },
       buildState: { result: { bodies: [{ id: "body1", name: "Body1" }] } },
     },
@@ -84,9 +85,11 @@ function harness(opts: {
     toolBusy: () => false,
     hasBody: () => true,
     setStatus: (text: string) => status.push(text),
+    noteCommitted: (id: string | null) => events.push(`note ${id}`),
+    selectFeature: (id: string | null) => events.push(`select ${id}`),
     setPlanePick: (v: boolean) => busy.push(v),
   };
-  return { starters: createFeatureStarters(deps as never), added, status, busy };
+  return { starters: createFeatureStarters(deps as never), added, status, busy, events };
 }
 
 /** The open pitch/turns box: its inputs in order, read off the real DimInput. */
@@ -139,6 +142,7 @@ describe("Sweep around a helix", () => {
       pitch: 1, turns: 14, flip: true, operation: "cut", joinTouchingOnly: true,
     }]);
     expect(h.busy, "the busy flag the box held was never released").toEqual([true, false]);
+    expect(h.events, "not committed as the user's own, so its failure would time out").toEqual(["add f9", "note f9", "select f9"]);
   });
 
   it("still cuts down into the part from a profile drawn ON its top face", async () => {

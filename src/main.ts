@@ -81,6 +81,7 @@ import { ThreadTool } from "./features/threadTool";
 import { SplitTool } from "./features/splitTool";
 import { diagBodyName, diagnosticText, splitWarningsToShow, toastsWarnings } from "./features/splitWarnings";
 import { createFeatureStarters, TOOL_BUSY_MESSAGE } from "./features/featureStarters";
+import { OwnCommit } from "./features/ownCommit";
 import { repairableDiagFor } from "./features/repickReference";
 import { planeOf, activeDatumPlanes, datumPlaneDef as datumPlaneDefOf } from "./document/planeOf";
 import { createContextMenus } from "./ui/contextMenus";
@@ -939,12 +940,17 @@ viewport.onHit = (hit) => {
 function deleteSelectedFace(): boolean {
   const fsel = viewport.selectedFacesForPressPull();
   if (!fsel) return false;
+  const id = store.nextId();
   store.addFeature({
-    id: store.nextId(),
+    id,
     type: "deleteFace",
     face: fsel.selectors.length === 1 ? fsel.selectors[0] : fsel.selectors,
     ...(fsel.bodyId ? { body: fsel.bodyId } : {}),
   } as Feature);
+  // The user's own commit, so a face that will not heal says so until it is
+  // dismissed. NOT selected while it works: a second Delete would then take
+  // this step back out instead of doing nothing.
+  noteCommitted(id);
   viewport.clearSelection();
   setStatus(t("status.deletingFace"), ""); // real outcome (healed, or an error) comes from the rebuild
   setPrompt(null);
@@ -1490,6 +1496,9 @@ const failureToasts = new Map<string, () => void>();
 store.onReplace(() => {
   for (const dismiss of failureToasts.values()) dismiss();
   failureToasts.clear();
+  // Ids restart with each document, so the selection would otherwise move to
+  // whatever feature of the new one has the same id, and Delete would take it.
+  selectFeature(null);
 });
 // a sketch copy's parameter bindings belong to the document it was copied from
 store.onReplace(() => noteDocumentReplaced());
@@ -1507,9 +1516,9 @@ let prevSplitWarnings = new Set<string>();
 // Failed fillet/chamfer edges (midpoints per feature id) — survives sidecar
 // cache-hit rebuilds that re-emit the error without its diagnostics.
 const failedEdgeMids = new Map<string, [number, number, number][]>();
-let lastCommittedId: string | null = null;
+const ownCommit = new OwnCommit(store);
 function noteCommitted(id: string | null) {
-  if (id) lastCommittedId = id;
+  ownCommit.note(id);
 }
 // Breadcrumb state for setStatus, which lives down in the helpers. It has to be
 // declared UP HERE: setStatus is a hoisted function declaration, so the
@@ -1662,15 +1671,15 @@ store.onBuild((s) => {
             action,
             // sticky (0) only for the user's own commit; the rest get toastTimeout's
             // reading time. See failureToasts.
-            ...(id === lastCommittedId ? { timeout: 0 } : {}),
+            ...(ownCommit.is(id) ? { timeout: 0 } : {}),
             // Show leaves the message up; a repick starts the tool that settles it
             keepOnAction: !repairable?.at,
           }),
         );
-        if (id === lastCommittedId) selectFeature(id);
+        if (ownCommit.is(id)) selectFeature(id);
       }
       prevErrorIds = ids;
-      lastCommittedId = null;
+      ownCommit.settled();
     }
   }
   syncDatumPlanes();

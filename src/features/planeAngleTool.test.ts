@@ -83,6 +83,7 @@ interface Under {
 function world(doc: CadDocument) {
   const store = new DocumentStore(stubBackend(), doc);
   const selected: (string | null)[] = [];
+  const noted: (string | null)[] = [];
   let under: Under = {};
   let busy = false;
   const queries: unknown[] = [];
@@ -140,7 +141,7 @@ function world(doc: CadDocument) {
     setStatus: () => {},
     selectFeature: (id: string | null) => { selected.push(id); },
     refreshInspector: () => {},
-    noteCommitted: () => {},
+    noteCommitted: (id: string | null) => { noted.push(id); },
     isSketchConsumed: () => false,
     getSelectedFeature: () => null,
     setPlanePick: (v: boolean) => { busy = v; },
@@ -165,7 +166,7 @@ function world(doc: CadDocument) {
   };
   const datums = () => store.document.features.filter((f): f is Datum => f.type === "datumPlane");
   return {
-    store, selected, starters, click, key, datums, queries,
+    store, selected, noted, starters, click, key, datums, queries,
     waiting: () => canvasDown.length,
     busy: () => busy,
     answerWith: (fn: ((sel: Selector) => Selector) | null) => { answer = fn; },
@@ -236,6 +237,7 @@ describe("Plane at Angle", () => {
     expect(distToPlane([40, -20, 10], c)).toBeLessThan(1e-9);
     expect(c.xdir).toEqual([0, 1, 0]);
     expect(w.selected.at(-1), "the new plane is not what got selected").toBe(p.id);
+    expect(w.noted, "not noted as the user's own commit").toEqual([p.id]);
     expect(w.waiting(), "a pick is still armed after the plane was made").toBe(0);
     expect(w.busy(), "the tools are still locked after the plane was made").toBe(false);
   });
@@ -352,6 +354,7 @@ describe("Plane Normal to Edge", () => {
     // Y is the path sketch's normal (+Z): X = Y x normal
     expect(c.xdir[2]).toBeCloseTo(0, 9);
     expect(w.selected.at(-1)).toBe(p.id);
+    expect(w.noted, "not noted as the user's own commit").toEqual([p.id]);
   });
 
   it("a body edge: stored by fingerprint, starting at the end the fingerprint puts first", async () => {
