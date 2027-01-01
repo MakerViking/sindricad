@@ -735,6 +735,59 @@ def test_a_second_thread_is_refused_after_a_join_onto_the_body():
     print(f"{PASS} a second thread is refused after a join onto the body")
 
 
+def test_a_hole_drilled_where_a_join_filled_a_threaded_one_can_be_threaded():
+    """The Thread registry follows a body through a Join, but not a thread the
+    join left nothing of. Fill a threaded hole with a Join, drill a new hole on
+    the same axis, and the new hole must take a Thread: carried blindly, the
+    old record refused it as "this hole already has a thread", naming a thread
+    whose hole was gone.
+
+    CONTROL: a join that only caps the hole leaves the thread inside the part,
+    and a second Thread on it is still refused."""
+    H = 25.0
+    rec = thread_standards.lookup("M6x1")
+    doc, th1, th2 = _twice_threaded_hole()
+    at_top = {"origin": [0, 0, H], "normal": [0, 0, 1], "xdir": [1, 0, 0]}
+    fill = [
+        {"id": "fs", "type": "sketch", "plane": "XY",
+         "entities": [{"type": "circle", "id": "fc", "radius": 5, "x": -30, "y": 20}]},
+        {"id": "fe", "type": "extrude", "sketch": "fs", "distance": H, "operation": "join"},
+    ]
+    drill = [
+        {"id": "rs", "type": "sketch", "plane": at_top,
+         "entities": [{"type": "circle", "id": "rc", "radius": rec["majorDiameter"] / 2,
+                       "x": -30, "y": 20}]},
+        {"id": "re", "type": "extrude", "sketch": "rs", "distance": -(H * 2.86), "operation": "cut"},
+    ]
+    feats = doc["features"] + [th1] + fill
+    _p, errors, bodies = rebuild(dict(doc, features=feats))
+    assert not errors, errors
+    assert abs(bodies[0]["shape"].volume - 60 * 40 * H) < 1e-6, "the join did not fill the hole"
+    _p, errors, bodies = rebuild(dict(doc, features=feats + drill))
+    assert not errors, errors
+    drilled = bodies[0]
+    th3 = _thread_feature(_cylindrical_face_selector(drilled, drilled["id"]), "M6x1", id="th3")
+    _p, errors, bodies = rebuild(dict(doc, features=feats + drill + [th3]))
+    assert not errors, f"the new hole was refused its thread: {errors}"
+    _p, _e, once = rebuild(dict(doc, features=doc["features"] + [th1]))
+    rel = bodies[0]["shape"].volume / once[0]["shape"].volume - 1
+    assert abs(rel) < 1e-9, f"the new hole's thread is not the thread of the first: {rel:+.2e}"
+
+    cap = [
+        {"id": "ls", "type": "sketch", "plane": at_top,
+         "entities": [{"type": "circle", "id": "lc", "radius": 5, "x": -30, "y": 20}]},
+        {"id": "le", "type": "extrude", "sketch": "ls", "distance": 2, "operation": "join"},
+    ]
+    _p, errors, capped = rebuild(dict(doc, features=doc["features"] + [th1] + cap))
+    assert not errors, errors
+    assert capped[0]["id"] != "body1", "the cap should have joined into a new body"
+    again = dict(th2, face=dict(th2["face"], body=capped[0]["id"]))
+    _p, errors, _b = rebuild(dict(doc, features=doc["features"] + [th1] + cap + [again]))
+    msg = _refusal_of(errors)
+    assert msg and "already has a thread" in msg, f"a capped threaded hole took a second thread: {errors}"
+    print(f"{PASS} a hole drilled where a join filled a threaded one can be threaded; a capped one cannot twice")
+
+
 def test_an_old_single_thread_document_rebuilds_unchanged_after_the_conflict_fix():
     """The conflict check this fix adds must never fire on a normal
     single-Thread document — only a SECOND Thread sharing an already-
@@ -820,6 +873,7 @@ if __name__ == "__main__":
     test_second_thread_on_an_already_threaded_hole_refuses_naming_the_first()
     test_a_second_thread_is_refused_after_a_disk_resume_as_on_a_cold_build()
     test_a_second_thread_is_refused_after_a_join_onto_the_body()
+    test_a_hole_drilled_where_a_join_filled_a_threaded_one_can_be_threaded()
     test_an_old_single_thread_document_rebuilds_unchanged_after_the_conflict_fix()
     test_a_thread_on_a_body_an_earlier_feature_left_invalid_still_cuts()
     test_a_thread_that_breaks_a_valid_body_is_still_refused()

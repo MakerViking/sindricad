@@ -14237,6 +14237,7 @@ def _thread_axis_conflict(body, centre0, axis, v0, v1, tol_pos):
     t` reproduces its ends) in ITS OWN axis frame. `centre` and `axis` are
     plain [x, y, z] lists, not Vectors: the registry is written to the disk
     checkpoint as JSON (`_save_checkpoint`), and a float survives that exactly.
+    `r` and `run` are not read here (see `_thread_still_in`).
 
     Checked by LINE, not by face: a re-picked `by:"match"` selector on an
     already-threaded hole lands on whatever leftover scrap of the original
@@ -14481,7 +14482,12 @@ def _handle_thread(f, ctx):
     body["_threads"] = (body.get("_threads") or []) + [
         {"feature_id": f.get("id"),
          "centre": [centre0.X, centre0.Y, centre0.Z], "axis": [axis.X, axis.Y, axis.Z],
-         "t0": float(v0), "t1": float(v1)}
+         "t0": float(v0), "t1": float(v1),
+         # how far the cut reaches from the axis (a Print fit widens it by
+         # its clearance over the flank's cosine, under 2x) and past each end
+         # (the run-out): what _thread_still_in needs to tell whether a Join
+         # left anything of it
+         "r": float(max(major_r, face_r) + 2.0 * clearance), "run": float(pitch)}
     ]
 
 
@@ -20110,21 +20116,48 @@ def _texture_names_its_faces(spec):
         isinstance(s, dict) and s.get("by") in _ONE_FACE_SELECTORS for s in sels)
 
 
-def _texture_lands_on(shape, spec):
-    """True when the texture's faces still resolve on `shape`: a throwaway
-    resolve, like `_handle_texture`'s own. The real one happens later, at
-    tessellation, with no feature to blame for a refusal (a pick the join
-    buried would fail the whole rebuild there), so a texture that does not
-    resolve on the joined body is not handed to it."""
-    import geom_select as _gs
+def _thread_still_in(shape, rec):
+    """False only when `shape` has NO face left where the Thread `rec` was cut:
+    none whose every corner lies within the thread's reach of its axis (`r`)
+    and between its two ends (`t0`..`t1`, plus the run-out at each).
 
-    sink, _gs.UPGRADE_SINK = _gs.UPGRADE_SINK, None  # not this feature's pick
+    A Join can fill a threaded hole, or bury a threaded shaft. The record of
+    that thread then names a hole that is not there, and a hole drilled on the
+    same axis afterwards could not be threaded: it was refused as "already has
+    a thread". Filled, nothing of the old thread is on the body's surface, so
+    no face is found here and the record is left behind.
+
+    Anything found keeps the record, so a hole that was only plugged part of
+    the way, or capped, still refuses a second Thread. So does anything this
+    cannot read: a refusal that should not be is the safe side of this, a
+    thread cut into another one is not."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_VERTEX
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
     try:
-        return bool(texture._resolve_texture_faces(shape, spec.get("faces") or {"by": "all"}))
-    except Exception:
+        reach = float(rec["r"]) * 1.1 + 0.1
+        run = 1.5 * float(rec["run"]) + 0.1
+        (cx, cy, cz), (ax, ay, az) = rec["centre"], rec["axis"]
+        lo, hi = sorted((rec["t0"], rec["t1"]))
+        lo, hi, reach2 = lo - run, hi + run, reach * reach
+        faces = TopExp_Explorer(shape.wrapped, TopAbs_FACE)
+        while faces.More():
+            corners = TopExp_Explorer(faces.Current(), TopAbs_VERTEX)
+            faces.Next()
+            inside = corners.More()  # a face with no corner is no thread face
+            while inside and corners.More():
+                p = BRep_Tool.Pnt_s(TopoDS.Vertex_s(corners.Current()))
+                corners.Next()
+                dx, dy, dz = p.X() - cx, p.Y() - cy, p.Z() - cz
+                t = dx * ax + dy * ay + dz * az
+                inside = lo <= t <= hi and dx * dx + dy * dy + dz * dz - t * t <= reach2
+            if inside:
+                return True
         return False
-    finally:
-        _gs.UPGRADE_SINK = sink
+    except Exception:
+        return True
 
 
 def _state_into_join(joined, sources, only=None):
@@ -20136,12 +20169,15 @@ def _state_into_join(joined, sources, only=None):
     - Face colours are keyed by face: the faces the join did not touch keep
       their keys.
     - The Thread registry is a list of axis lines with a span. The joined body
-      holds every one of those holes and shafts, so a second Thread on one is
-      still refused (`_thread_axis_conflict`). Dropped, it was cut into the
-      first, out of phase.
-    - A texture follows when it still resolves on the joined body
-      (`_texture_lands_on`). One that names its faces goes with them. A
-      whole-body texture follows only when its body is the ONLY one joined
+      holds those holes and shafts, so a second Thread on one is still refused
+      (`_thread_axis_conflict`). Dropped, it was cut into the first, out of
+      phase. A thread the join left nothing of (a filled hole) is not carried
+      (`_thread_still_in`).
+    - A texture that names its faces goes with them. Whether its faces are
+      still there is not asked here: like after any other feature, that is
+      found when the body is meshed (`texture.resolve_body_textures`), which
+      leaves the texture off a face that is gone and says so on the Texture.
+      A whole-body texture follows only when its body is the ONLY one joined
       (`only`): the body is then the same body with material added, and the
       texture covers what was added like it does after any other feature. With
       several bodies it would spread over bodies that were never textured, so
@@ -20152,11 +20188,10 @@ def _state_into_join(joined, sources, only=None):
     slots, threads, textures = {}, [], []
     for b in sources:
         slots.update(b.get("_faceSlots") or {})
-        threads.extend(b.get("_threads") or ())
-        for spec in b.get("_textures") or ():
-            if ((b is only or _texture_names_its_faces(spec))
-                    and _texture_lands_on(joined["shape"], spec)):
-                textures.append(spec)
+        threads.extend(rec for rec in b.get("_threads") or ()
+                       if _thread_still_in(joined["shape"], rec))
+        textures.extend(spec for spec in b.get("_textures") or ()
+                        if b is only or _texture_names_its_faces(spec))
     if slots:
         joined["_faceSlots"] = {**(joined.get("_faceSlots") or {}), **slots}
     if threads:

@@ -1038,9 +1038,16 @@ def _body_payload(b, tolerance, profile):
                 payload = pickle.loads(rawp)  # trusted local cache, worker-only
         except Exception:
             payload = None
+    # Which of this body's texture picks found their faces, and what the others
+    # had to say (resolve_body_textures' `report`). Kept on the cache entry so
+    # _rebuild_job can say it on every reply, not only the one that meshed.
+    tex_report = {}
+    if payload is not None and b.get("_textures"):
+        # the mesh came off the disk, so nothing resolved the picks: ask once
+        resolve_body_textures(b, report=tex_report)
     if payload is None:
         t0 = time.monotonic()
-        textures = resolve_body_textures(b) if b.get("_textures") else None
+        textures = resolve_body_textures(b, report=tex_report) if b.get("_textures") else None
         norm_chunks = [] if textures else None
         pos, idx, fids = tessellate(sh, tolerance, angular_tolerance=ang_tol,
                                     textures=textures,
@@ -1100,7 +1107,8 @@ def _body_payload(b, tolerance, profile):
     # unchanged body — walking the merged compound was neither.
     ent = {"shape": sh, "requested": requested, "tolerance": tolerance,
            "profile": profile, "bbox": payload.get("bbox"),
-           "etag": _uuid.uuid4().hex, "payload": payload, "texture_key": texture_key}
+           "etag": _uuid.uuid4().hex, "payload": payload, "texture_key": texture_key,
+           "texture_report": tex_report}
     _MESH_CACHE[bid] = ent
     if on_feature_tick is not None:
         try:
@@ -1190,6 +1198,26 @@ def _apply_doc_ops(payload, state=None):
     return updated
 
 
+def _lost_texture_notes(reports):
+    """The notes to show for texture picks that found no face, from every
+    body's `texture_report` (texture.resolve_body_textures).
+
+    A texture is resolved after the build, on each body that carries it, so a
+    pick a later feature buried has no feature error to land in: the texture is
+    left off and this note is all that says so (amber on the Texture, with
+    Re-pick when the note carries the point). A pick that found its face on ANY
+    body is not lost: Split and Separate hand every piece the same textures,
+    and the pieces that do not hold the face have nothing to report."""
+    landed = {key for rep in reports for key, notes in rep.items() if not notes}
+    out = []
+    for rep in reports:
+        for key, notes in rep.items():
+            if key in landed:
+                continue
+            out.extend(n for n in notes if n not in out)
+    return out
+
+
 def _rebuild_job(document, tolerance, known=None):
     """Worker: rebuild the document and tessellate. Returns a result dict; a
     feature failure comes back INSIDE the result as "featureError" (with the
@@ -1240,6 +1268,7 @@ def _rebuild_job(document, tolerance, known=None):
     live_ids = set()
     out = []
     body_boxes = []
+    tex_reports = []
     t0 = time.monotonic()
     # One profile for the whole document: a big assembly is meshed coarser so its
     # reply fits the frame cap (see _VIEWPORT_SIZE_TIERS). Computed once, outside
@@ -1258,6 +1287,8 @@ def _rebuild_job(document, tolerance, known=None):
             continue
         live_ids.add(b["id"])
         ent = _body_payload(b, tolerance, profile)
+        if ent.get("texture_report"):
+            tex_reports.append(ent["texture_report"])
         n_meshed += 1
         _set_mesh_progress(n_meshed, n_to_mesh)
         body_boxes.append(ent.get("bbox"))
@@ -1309,6 +1340,9 @@ def _rebuild_job(document, tolerance, known=None):
     # chips on a model that built clean. The marked entries stay in `diag` itself,
     # which the worker's RAM snapshots index by count.
     shown = [d for d in diag if not (isinstance(d, dict) and d.get("refreshed"))]
+    # Not appended to `diag` itself, for the reason above: these were found
+    # while meshing, after the build, and belong to no snapshot.
+    shown += _lost_texture_notes(tex_reports)
     if shown:  # only attach when a selector resolved with low confidence
         result["diagnostics"] = shown
     if planes:  # only when the document has a face-anchored sketch / datum plane
