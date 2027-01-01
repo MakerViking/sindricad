@@ -468,12 +468,27 @@ def _degenerate_face_borders(shape, e2f=None):
 
     Kept apart, the face is the only one in its merge group and OCCT leaves
     its outline alone. The price is a seam the merge would have removed, on
-    those faces only, and no face of the body moves.
+    those faces only, and no face of the body moves. That is every face that
+    holds a cone's apex or a sphere's pole, wherever the seam runs: a cone
+    split at z = 1 and joined back has 3 faces where it had 2, and a sphere
+    with a notch cut and refilled has 2 where it had 1. Volumes are the same.
 
-    Nearly every body has none, and that is settled without a Python loop:
-    OCCT counts the edges that are NOT degenerated (BRepTools.Map3DEdges), and
-    a count equal to the number of edges ends it (one or two passes in C++;
-    a call per edge from Python was 12 ms on a 1,527-face plate)."""
+    Not narrowed to the faces whose frames differ, though that is the only
+    case OCCT's source skips the degenerated edge in (TransformPCurves) and a
+    cone or sphere split and rejoined in one frame did merge without a crash.
+    Tried, on 90 documents: it brought back what the merge did before on a
+    sphere split twice, joined back once and joined to a pin across the second
+    split: an invalid body of volume -4234.97, no error, where keeping every
+    such face apart gives 2199.0122 (2199.0121 by hand;
+    test_degenerate_edge_merge pins it).
+
+    Most bodies have none, and that is settled without a Python loop: OCCT
+    counts the edges that are NOT degenerated (BRepTools.Map3DEdges), and a
+    count equal to the number of edges ends it (one or two passes in C++; a
+    call per edge from Python was 12 ms on a 1,527-face plate). A body with
+    filleted corners does have them (8 on a box with every edge filleted, one
+    per corner patch) and pays the loop; nothing merges across a corner patch
+    anyway."""
     from OCP.BRep import BRep_Tool
     from OCP.BRepTools import BRepTools
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
@@ -6855,6 +6870,48 @@ def _drop_debris(shape, debug=False, dropped=None):
         return shape
 
 
+def _merge_fuse_splits(raw):
+    """The fused TopoDS `raw` with the coplanar splits the fuse left merged
+    away, or `raw` itself when the merge gives nothing. Cosmetic: the caller
+    validates what comes back.
+
+    This was `BRepAlgoAPI_Fuse.SimplifyResult()`, which is the same
+    UnifySameDomain with two things wrong for `_unify_body`:
+
+      - nothing kept a face with a degenerated edge out of the merge
+        (`_degenerate_face_borders`). Two half cones sharing an apex, joined,
+        and then a Join of a pin that does not touch them: the worker died
+        here, one step after the join that field report 97bdf89d's fix made
+        build. A body still carrying a chamfer's null edge died the same way.
+      - it ran on the fuse result itself, and a solid the fuse did not touch
+        comes through it as the very faces and edges of the body that went in.
+        A half cone mirrored to a whole one and joined to a pin 20 mm away:
+        the merge rewrote the cone's faces in place and came out invalid,
+        `_unify_body` refused it and returned "the original, unchanged", which
+        by then was an invalid body of 68.07 mm3 where 146.61 went in, with no
+        error on the feature. UnifySameDomain's safe input mode does not
+        prevent it (measured: the same damage with it on), so the merge works
+        on a copy, as every boolean tidy-up does (`_tidy_and_check`). The copy
+        takes the faces' triangulations and memos along, so a face the merge
+        left alone is neither re-meshed nor fingerprinted again."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+
+    try:
+        copier = BRepBuilderAPI_Copy(raw, True, True)
+        work = copier.Shape()
+        up = ShapeUpgrade_UnifySameDomain(work, True, True, True)
+        up.AllowInternalEdges(False)
+        _keep_degenerate_faces_apart(up, work)
+        up.Build()
+        out = up.Shape()
+        if out is None or out.IsNull():
+            return raw
+        return _carry_face_memos(raw, copier, out)
+    except Exception:
+        return raw
+
+
 def _unify_body(shape, debug=False, dropped=None, drop_debris=True):
     """Fuse a body's glued/overlapping constituent solids into unified material.
 
@@ -6866,8 +6923,8 @@ def _unify_body(shape, debug=False, dropped=None, drop_debris=True):
     point classification. All of that lives BETWEEN solids, so the per-solid
     _refacet_clean is structurally unable to see it. Repair (measured on the
     DDR document — proving-ground/membrane/): right inside-out solids with
-    ShapeFix_Solid, then ONE N-ary fuse of all constituents + SimplifyResult
-    (merges the coplanar splits the fuse leaves). Genuinely-disjoint pieces
+    ShapeFix_Solid, then ONE N-ary fuse of all constituents + a face merge
+    (`_merge_fuse_splits`: the coplanar splits the fuse leaves). Genuinely-disjoint pieces
     stay separate solids — fuse never merges non-touching or zero-measure
     (vertex/edge) contact, so grouped split bodies and separate physical
     pieces keep their identity. Best-effort, hard-validated: any doubt → the
@@ -6925,13 +6982,10 @@ def _unify_body(shape, debug=False, dropped=None, drop_debris=True):
             op.Build()
             if not op.IsDone():
                 return shape
-            try:
-                op.SimplifyResult()  # cosmetic: merge coplanar fuse splits
-            except Exception:
-                pass
             merged = op.Shape()
             if merged.IsNull():
                 return shape
+            merged = _merge_fuse_splits(merged)  # cosmetic
 
         cleaned = _wrap_topods(merged)
         if cleaned is None:

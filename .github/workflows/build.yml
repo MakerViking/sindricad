@@ -221,7 +221,9 @@ jobs:
           uv run python test_native_tidy_valid.py
           # TA 97bdf89d: a chamfer left a null edge on a tip face and every
           # later boolean on the body killed the worker in the face merge;
-          # two half cones sharing an apex did the same on a Join.
+          # two half cones sharing an apex did the same on a Join. So did the
+          # merge after a Join that leaves two solids, which also handed back
+          # a mirrored cone invalid with half its volume gone.
           uv run python test_degenerate_edge_merge.py
           # An edit never writes into the body it reads (a refused Press/Pull
           # raised a body's tolerance to 0.28 mm in every cached snapshot),
