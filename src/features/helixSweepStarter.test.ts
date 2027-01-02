@@ -78,7 +78,7 @@ function harness(opts: {
         sketchId: "thr",
         interior3D: new THREE.Vector3(...opts.profileAt),
         plane: new SketchPlane("XZ"),
-        region: { loop: (opts.corners ?? []).map(([x, y]) => new THREE.Vector2(x, y)) },
+        region: { loop: (opts.corners ?? []).map(([x, y]) => new THREE.Vector2(x, y)), entityIds: ["tri"] },
       }],
       regions: [],
     },
@@ -139,6 +139,8 @@ describe("Sweep around a helix", () => {
     expect(asked[0]!.options[0]!.value, "a profile in the part's material should default to Cut").toBe("cut");
     expect(h.added).toEqual([{
       id: "f9", type: "sweep", profile: "thr", path: "hx", helixCircle: "c1",
+      // the selected profile area, stored as an Extrude stores it
+      regions: [[2.7, 0, 9.7]], regionEntities: [["tri"]], regionHoleEntities: [[]],
       pitch: 1, turns: 14, flip: true, operation: "cut", joinTouchingOnly: true,
     }]);
     expect(h.busy, "the busy flag the box held was never released").toEqual([true, false]);
@@ -167,6 +169,7 @@ describe("Sweep around a helix", () => {
     expect(asked[0]!.options[0]!.value).toBe("new");
     expect(h.added).toEqual([{
       id: "f9", type: "sweep", profile: "thr", path: "hx", helixCircle: "c1",
+      regions: [[20, 0, 0.5]], regionEntities: [["tri"]], regionHoleEntities: [[]],
       pitch: 2.5, turns: 6.5, operation: "new", joinTouchingOnly: true,
     }]);
   });
@@ -253,8 +256,11 @@ describe("Sweep around a helix", () => {
 
     expect(asked[0]!.title).toBe(t("feature.starters.sweep.pathOrHelix"));
     expect(asked[0]!.options.map((o) => o.value)).toEqual(["path", "helix"]);
-    expect(h.added, "the plain sweep along the line, exactly as before").toEqual([
-      { id: "f9", type: "sweep", profile: "thr", path: "hx", operation: "new", joinTouchingOnly: true },
+    expect(h.added, "the plain sweep along the line, of the selected area").toEqual([
+      {
+        id: "f9", type: "sweep", profile: "thr", path: "hx", operation: "new", joinTouchingOnly: true,
+        regions: [[20, 0, 0.5]], regionEntities: [["tri"]], regionHoleEntities: [[]],
+      },
     ]);
   });
 

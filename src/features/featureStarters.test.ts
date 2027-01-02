@@ -211,6 +211,10 @@ function harness(world: World) {
       visibleEdgeLines: () => [],
       selectOnlyEdge: () => {},
       getSelectedBodies: () => [] as string[],
+      // no face selected either, so the whole-body tools fall to the newest
+      // body (what the selection does to them is toolTargets.test.ts)
+      getSelectedFaceIds: () => [] as number[],
+      faceIdToBodyId: () => null,
       setSelectedBodies: () => {},
       pickFaceForPressPull: () => null,
     },

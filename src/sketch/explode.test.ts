@@ -745,6 +745,33 @@ describe("an extrude built on a shape keeps its area when the shape becomes line
     expect((doc.store.document.features[0] as { entities: ResolvedEntity[] }).entities).toEqual([RECT(), CUT()]);
   });
 
+  it("a revolve and a sweep made from that area are re-pointed with the extrude", async () => {
+    // They store their picked areas in the extrude's three fields, so the same
+    // explode would leave them naming the bottom half by the kept id.
+    const areas = { regions: [[30, 40, 0]], regionEntities: [["R", "cut"]], regionHoleEntities: [[]] };
+    const doc = onDocument([RECT(), CUT()], areas as unknown as Partial<Extrude>, [], [
+      { id: "r1", type: "revolve", sketch: "f1", axis: "X", angle: 360, ...structuredClone(areas) },
+      { id: "w1", type: "sweep", profile: "f1", path: "f9", operation: "new", ...structuredClone(areas) },
+      // on another sketch: not this edit's to touch
+      { id: "r2", type: "revolve", sketch: "f9", axis: "X", angle: 360, ...structuredClone(areas) },
+    ] as unknown as Feature[]);
+    rightClick(doc, 30, 0).find((i) => i.label === t("sketch.menu.explode"))!.onClick!();
+    await doc.settle();
+    doc.finish();
+    const after = areasOf(doc);
+    const e1 = doc.e1();
+    expect(e1.regionEntities, "precondition: the extrude was re-pointed").not.toEqual([["R", "cut"]]);
+    const get = (id: string) => doc.store.document.features.find((f) => f.id === id) as unknown as Extrude;
+    for (const id of ["r1", "w1"]) {
+      const f = get(id);
+      expect(f.regionEntities, id).toEqual(e1.regionEntities);
+      expect(f.regions, id).toEqual(e1.regions);
+      const named = regionsByEntities(after, f.regionEntities![0]!, f.regionHoleEntities![0]);
+      expect(named.map((r) => pointInRegion(at(30, 40), r)), `${id} still names the top half`).toEqual([true]);
+    }
+    expect(get("r2").regionEntities).toEqual([["R", "cut"]]);
+  });
+
   it("an extrude on a rectangle stacked on the exploded one stays on it in the build too", async () => {
     // Where two curves share an edge, the sidecar names that edge after BOTH
     // and the app after one, so the app alone would see nothing wrong here:

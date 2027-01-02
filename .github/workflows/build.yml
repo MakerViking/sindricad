@@ -126,6 +126,11 @@ jobs:
           uv run python test_projected.py
           uv run python test_val_guard.py
           uv run python test_body_binding.py
+          # Revolve and Sweep build from the sketch areas that were picked (a
+          # ring sweeps a tube, not a rod), and Mirror, Pattern, Scale and
+          # Simplify Mesh work on the body they name, not the newest one.
+          # Features with neither field build as they always did.
+          uv run python test_tool_targets.py
           uv run python test_shell_unchanged.py
           # A Shell that hands back no solid (or a broken one) is an error, not
           # a green chip on a body that is not there.

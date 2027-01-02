@@ -99,8 +99,8 @@ JOIN_ONLY_HIDDEN = "joinOnlyHidden"         # a Join added a new body instead of
 # Join warning (a Combine join, or a join-mode extrude/revolve/sweep/loft/thicken):
 JOIN_PIECES_LEFT_OUT = "joinPiecesLeftOut"  # `count` pieces going into the join do not touch {body} and were left out (the debris rule)
 JOIN_PIECES_APART = "joinPiecesApart"  # `count` pieces of a `joinTouchingOnly` join do not touch the rest of {body} and stay in it as pieces of their own
-# Extrude warning (advisory, amber):
-REGION_REBOUND = "regionRebound"            # an extrude's region ids name a cell that does not hold its stored point (advisory)
+# Extrude, revolve and sweep warning (advisory, amber):
+REGION_REBOUND = "regionRebound"            # a feature's region ids name a cell that does not hold its stored point (advisory)
 # Plane warning (advisory, amber):
 PLANE_START_UNSURE = "planeStartUnsure"     # a Plane Normal to Edge's edge moved or turned so far that either end could be its start
 PLANE_CORNER_UNSURE = "planeCornerUnsure"   # a plane through a body corner: that corner's edge moved or turned so far that either end could be it

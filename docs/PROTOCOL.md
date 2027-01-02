@@ -76,7 +76,7 @@ and on `ResolveDiag` entries.
 | `fontUnusable` | the font of a text has no outlines to make geometry from (a colour or bitmap font) |
 | `cleanUpFitted` | warning (`ResolveDiag` with a `reason`): Clean Up turned flat faces of a body into curved ones. Right for a faceted import, wrong for a part that was meant to have flats |
 | `upToLevel` | warning (`ResolveDiag`): a Press/Pull's "up to" target is already level with the face, so it moved nothing. Has a `reason` the first time; once the app has stamped the feature as seen it comes with `acknowledged: true` and no `reason` |
-| `regionRebound` | warning (`ResolveDiag` with a `reason`): the sketch area an extrude was made from changed shape, so the point stored with it is outside the area its entity ids name; the extrude may cover another area than the one picked |
+| `regionRebound` | warning (`ResolveDiag` with a `reason`): the sketch area an extrude, revolve or sweep was made from changed shape, so the point stored with it is outside the area its entity ids name; the feature may cover another area than the one picked |
 | `planeStartUnsure` | warning (`ResolveDiag` with a `reason`): the edge of a Plane Normal to Edge moved or turned so far that either end could be its start; the plane is built at the likelier one |
 | `planeCornerUnsure` | warning (`ResolveDiag` with a `reason`): the edge behind a body corner that a plane goes through moved or turned so far that either of its ends could be that corner; the plane is built at the likelier one |
 | `splitMissed` | a split's plane does not pass through `{body}`; on a split over several bodies also a per-body `ResolveDiag` for each body it left as it was: a warning with a `reason` when the user picked the bodies, a record with no `reason` on an `allVisible` cut or an old "Cut all bodies" (`bodies`, no `offset`, no `face`) |
@@ -275,14 +275,14 @@ Reply `result` is one of:
     the selector is still `by:"match"` on a fingerprint equal to `old` (compare the
     values, not the key order).
   - **Region point** `{ feature, field, index?, kind: "region", refresh: true, old, to }`:
-    an extrude's stored area point (`field` `regions`, with `index`, or the legacy
-    `region`) lay outside the cell its `regionEntities` named, and those ids alone named
+    the stored area point of an extrude, a revolve or a sweep (`field` `regions`, with
+    `index`, or an extrude's legacy `region`) lay outside the cell its `regionEntities` named, and those ids alone named
     exactly one cell. `to` is a point inside that cell now. Replace the point with `to`
     only while it still equals `old` exactly. Its `regionRebound` note is left out of
     `diagnostics` in the reply that offers it. Not offered when the ids name several
     cells or none (the point still decides there, and the note shows), nor on or after
     the first red feature. A warm checkpoint that holds such a note is resumed before
-    the extrude, so a reopened document is offered it too.
+    that feature, so a reopened document is offered it too.
   - **Plane cache** `{ feature, field: "plane", kind: "plane", refresh: true, old, to }`:
     a datum plane on a body edge (a Plane at Angle about an edge, a Plane Normal to
     Edge on one) reads its cached `plane` as its side and its start, so the cache

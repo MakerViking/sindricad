@@ -509,7 +509,7 @@
     "warning": {
       "planeCornerUnsure": "An edge it takes a corner from moved or turned so far that I can't tell which of its ends that corner is, so the plane may go through the other end. Check it, and if it is wrong, delete it and make it again.",
       "planeStartUnsure": "Its edge moved or turned so far that I can't tell which end it starts at, so the plane may have moved to the other end. Check it, and if it is at the wrong end, delete it and make it again.",
-      "regionRebound": "The sketch area this extrude was made from has changed shape, so it may now cover a different area than the one you picked. Check the result, or edit the extrude and pick the area again.",
+      "regionRebound": "The sketch area this was made from has changed shape, so it may now cover a different area than the one you picked. Check the result. To pick the area again, edit an extrude, or delete a revolve or sweep and make it again.",
       "splitMissed": "The plane does not pass through {body}, so I left it as it was.",
       "textureFaceLost": "A face this texture was put on is no longer on the body, so I left the texture off it. Edit the texture and pick the face again."
     },
@@ -925,6 +925,7 @@
         "sphereHint": "r",
         "title": "Create primitive"
       },
+      "profileOneSketch": "{tool} is made from the areas of one sketch, so I left out the areas selected in other sketches.",
       "repick": {
         "featureGone": "That feature is gone, so there is nothing to re-pick",
         "otherBody": "That face is on another body. Pick a face of the body this step changes",
@@ -970,7 +971,8 @@
         "pickPathOrEdges": "What should the profile sweep along?",
         "sketchLabel": "Sketch {n}"
       },
-      "toolBusy": "Finish or cancel the current tool first (Esc)"
+      "toolBusy": "Finish or cancel the current tool first (Esc)",
+      "whichBody": "{tool}: several bodies are selected. Which one?"
     },
     "text": {
       "across": "Across",
@@ -1405,7 +1407,24 @@
     },
     "lockedDuringTool": "Finish or cancel the current tool (Esc) to change these values.",
     "noFields": "No editable values on this feature.",
+    "onBody": {
+      "label": "Body",
+      "newest": "Newest body",
+      "newestTitle": "No body was selected when this was made, so it works on the newest body at this point in the timeline. To use another body, delete it, select that body and make it again.",
+      "picked": "Selected body",
+      "pickedTitle": "The body that was selected when this was made."
+    },
     "parametersTitle": "Parameters",
+    "profile": {
+      "areas": {
+        "one": "{count} picked area",
+        "other": "{count} picked areas"
+      },
+      "areasTitle": "Made from the sketch areas that were selected, with their holes. To use other areas, delete it, select them and make it again.",
+      "label": "Profile",
+      "whole": "Whole sketch",
+      "wholeTitle": "No area was picked for this, so it takes every closed area of its sketch, with the holes filled. To use one area, delete it, select that area and make it again."
+    },
     "ref": {
       "edge": "Edge",
       "sketchLine": "Sketch line",

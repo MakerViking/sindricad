@@ -632,6 +632,19 @@ export type PlanePath =
   | { kind: "sketchCurve"; sketch: string; entity: string }
   | { kind: "edge"; edge: Selector };
 
+/** The sketch areas a feature is made from, the way an Extrude stores them (its
+ *  own three fields, documented on it below) and a Revolve and a Sweep store
+ *  them too: one entry per picked area, the three lists in step. `regions` is a
+ *  world point inside each area, `regionEntities` the sketch entities bounding
+ *  its outer loop and `regionHoleEntities` those bounding each of its holes.
+ *  The ids are what survive the sketch being edited; the point breaks a tie
+ *  between areas the ids cannot tell apart. Read through document/profileAreas. */
+export interface ProfileAreas {
+  regions: [number, number, number][];
+  regionEntities: string[][];
+  regionHoleEntities: string[][][];
+}
+
 export type Feature =
   // `planeId` (optional) is a by-id reference to a datumPlane feature, and takes
   // precedence over `plane` on rebuild. It follows the `split` precedent rather
@@ -814,7 +827,14 @@ export type Feature =
   // `plane`: a base plane, or a datumPlane feature id (GH #64), resolved where
   // the mirror runs so it follows the plane. A datum not built by then makes the
   // mirror fail with mirrorNoPlane.
-  | { id: string; type: "mirror"; plane: Plane3 | string }
+  //
+  // `body` (on Mirror here, and on the body patterns, Scale and Simplify Mesh
+  // below): the body the tool works on, stamped from the body selected when it
+  // was made. Absent = the newest body at that point in the timeline, which is
+  // all these tools could reach before the field existed, so every older
+  // document builds exactly as it did. A named body that is gone by then is an
+  // error in the sidecar (`_own_body`), never a quiet fall back to the newest.
+  | { id: string; type: "mirror"; plane: Plane3 | string; body?: string }
   // `operation` is threaded through the same New/Join/Cut/Intersect boolean as
   // extrude (`_boolean_into_bodies`); absent = legacy feature, defaults to "new"
   // in the builder (old behavior was a silent overwrite of the active body's
@@ -827,7 +847,15 @@ export type Feature =
   // _captured_hidden): these four used to read the live eye states, which made
   // what an old cut removed depend on cache history (field report 05f53ee7). The
   // store stamps the field when one is made, and stamps [] on load.
-  | { id: string; type: "revolve"; sketch: string; axis: Axis3; angle: Num; operation?: "new" | "join" | "cut" | "intersect"; hiddenBodies?: string[]; joinTouchingOnly?: boolean }
+  //
+  // `regions` / `regionEntities` / `regionHoleEntities` on revolve and sweep:
+  // the sketch areas the feature is made from, stored exactly as an extrude
+  // stores them (see `ProfileAreas`) and resolved by the same sidecar resolver
+  // (`_picked_profile_faces`), so a ring keeps its hole and the other profiles
+  // of the sketch stay out. Absent = the WHOLE sketch, every profile with its
+  // holes filled, which is what both built before they stored areas: every
+  // older revolve and sweep rebuilds exactly as it did.
+  | ({ id: string; type: "revolve"; sketch: string; axis: Axis3; angle: Num; operation?: "new" | "join" | "cut" | "intersect"; hiddenBodies?: string[]; joinTouchingOnly?: boolean } & Partial<ProfileAreas>)
   // Loft blends through 2+ profiles in order. `profiles` (Fusion flow) lofts the
   // SELECTED profile regions across sketches — each carries its sketch id + a 3D
   // interior anchor (a ring keeps its hole → a tube). `sketches` is the legacy
@@ -853,7 +881,10 @@ export type Feature =
   // so a thread cut from the face its profile sits on has no ledge at either
   // end. Both flags are omitted when false, and every field here is absent on a
   // sweep that is not a helix, so older sweeps rebuild exactly as they did.
-  | {
+  //
+  // `regions` and its two companions name the areas of the `profile` sketch
+  // that are swept (see revolve above). Absent = the whole profile sketch.
+  | ({
       id: string;
       type: "sweep";
       profile: string;
@@ -867,7 +898,7 @@ export type Feature =
       operation: "new" | "join" | "cut";
       hiddenBodies?: string[];
       joinTouchingOnly?: boolean;
-    }
+    } & Partial<ProfileAreas>)
   // A persistent construction/datum plane in the timeline. Carries no geometry;
   // sketches and splits reference it by id (resolved to its PlaneSpec on rebuild).
   // `plane` is the source reference and `offset` shifts along its normal (mm), so
@@ -1112,14 +1143,17 @@ export type Feature =
       bevel?: Num;
       bevelStyle?: "auto" | "chamfer" | "fillet" | "taper";
     }
-  // Replicate the active body on a grid / around an axis (copies are unioned).
-  | { id: string; type: "patternRect"; countX: Num; countY: Num; spacingX: Num; spacingY: Num }
-  | { id: string; type: "patternCircular"; count: Num; angle: Num; axis: Axis3 }
+  // Replicate a body on a grid / around an axis (copies are unioned): `body`,
+  // or the active body without one (see mirror).
+  | { id: string; type: "patternRect"; countX: Num; countY: Num; spacingX: Num; spacingY: Num; body?: string }
+  | { id: string; type: "patternCircular"; count: Num; angle: Num; axis: Axis3; body?: string }
   // Merge near-coplanar facets of an imported mesh (angular tolerance, degrees):
   // recovers planar faces / reduces facet count. Coarsens curved regions.
-  | { id: string; type: "simplifyMesh"; tolerance: Num }
-  // Scale the active body uniformly about the origin (factor; 1 = unchanged).
-  | { id: string; type: "scale"; factor: Num }
+  // `body`, or the active body without one (see mirror).
+  | { id: string; type: "simplifyMesh"; tolerance: Num; body?: string }
+  // Scale `body` (the active body without one, see mirror) uniformly about the
+  // origin (factor; 1 = unchanged).
+  | { id: string; type: "scale"; factor: Num; body?: string }
   // Move the active body — or the bodies listed in `bodies` (multi-select) —:
   // translate (dx,dy,dz mm) + rotate (rx,ry,rz degrees, three.js Euler "XYZ" =
   // build123d Rot). The rotation turns about `pivot` [x,y,z] mm when it is set:
@@ -1648,7 +1682,7 @@ export interface PlaneCacheRefresh {
   to: PlaneDef;
 }
 
-/** An extrude's stored region point that the build replaced: the area was named
+/** The stored region point of an extrude, a revolve or a sweep that the build replaced: the area was named
  *  by its sketch entities alone (one cell), so the point was only a stale
  *  tie-break, and `to` is that cell's interior now. Written over `old` (the point
  *  as built) only, no undo step, so the regionRebound note shows on at most one

@@ -11103,6 +11103,85 @@ def _normal_plane(f, ctx):
     return Plane(origin=p, x_dir=_unit(y.cross(t)), z_dir=t)
 
 
+def _region_points(f):
+    """The interior points of the sketch areas feature `f` was made from: its
+    `regions`, or the legacy single `region`. Falsy for a feature that takes
+    the whole sketch."""
+    pts = f.get("regions")
+    if not pts and f.get("region"):
+        pts = [f["region"]]
+    return pts
+
+
+def _picked_profile_faces(f, entry, ctx):
+    """The sketch areas feature `f` was made from, as faces of sketch `entry`,
+    holes included: one per entry of `regions`. None for a feature that names
+    no area, which takes the whole sketch.
+
+    ONE resolver for every feature that stores picked areas (Extrude, Revolve,
+    Sweep), so they read `regions` / `regionEntities` / `regionHoleEntities`
+    the same way and say the same things about a reference that went stale.
+    Revolve and Sweep read no area at all before this was shared: they took
+    every profile of the sketch and filled the holes of the one clicked."""
+    pts = _region_points(f)
+    if not pts:
+        return None
+    # precompute cell bboxes ONCE (region picking is per-point)
+    cells = [(fc, fc.bounding_box()) for fc in entry.get("faces") or []]
+    if not cells:
+        raise ValueError("no profile found under the selected area")
+    # Entity ids recorded when each area was picked. They outlive the point:
+    # see _region_anchor_from_entities and field report a20cca53. Absent on
+    # every document written before this existed, which is why the point stays
+    # the fallback rather than being replaced.
+    ents = f.get("regionEntities") or []
+    # Each area's HOLE loops, parallel to `ents`. Without them the anchor is
+    # derived from the outer loop alone, which rebuilds a SOLID face whose
+    # centre sits inside the hole — field report 19314fdc, "extrude the shell
+    # wall ... the result is never the shell, but the inside loop extrusion".
+    hole_ents = f.get("regionHoleEntities") or []
+    sel = []
+    for i, p in enumerate(pts):
+        # `_region_face_from_entities`, never the raw anchor: the check that
+        # the rebuilt profile IS the cell the anchor landed in lives inside it,
+        # and a caller that skips it inherits field 19314fdc. The stored point
+        # goes in too — it is the tie-break when the ids name several cells,
+        # and it is only ever consulted there among the cells the ids permit.
+        rf = (
+            _region_face_from_entities(
+                entry, cells, ents[i],
+                hole_ents[i] if i < len(hole_ents) else None,
+                Vector(*p), ctx.diagnostics, f.get("id"),
+                refresh_key=p,
+            )
+            if i < len(ents)
+            else None
+        )
+        if rf is None:
+            rf = _region_face_at(
+                cells, Vector(*p), ctx.diagnostics, f.get("id"),
+            )
+        if rf is not None:
+            sel.append(rf)
+    if not sel:
+        raise ValueError("no profile found under the selected area")
+    return sel
+
+
+def _picked_profile(f, entry, ctx):
+    """What a Revolve or Sweep is made from: the areas it names, joined into
+    one profile the way an Extrude joins them, or the whole sketch (`entry`'s
+    own compound, exactly as before) when it names none. Absent on every
+    revolve and sweep saved before they stored areas."""
+    faces = _picked_profile_faces(f, entry, ctx)
+    if faces is None:
+        return entry["sketch"]
+    target = faces[0]
+    for s in faces[1:]:
+        target = target + s
+    return target
+
+
 def _handle_extrude(f, ctx):
     # A missing sketch is almost always an UPSTREAM failure, not a broken
     # reference: the sketch feature raised (bad profile, non-planar wires) and so
@@ -11150,48 +11229,9 @@ def _handle_extrude(f, ctx):
     start_off = ctx.val(f.get("startOffset") or 0)
     # region points (one per selected area) pick + combine specific
     # profiles; a ring (annulus) keeps its hole, several areas union.
-    pts = f.get("regions")
-    if not pts and f.get("region"):
-        pts = [f["region"]]
+    pts = _region_points(f)
     if pts:
-        # precompute cell bboxes ONCE (region picking is per-point)
-        cells = [(fc, fc.bounding_box()) for fc in entry["faces"]]
-        # Entity ids recorded when each area was picked. They outlive the point:
-        # see _region_anchor_from_entities and field report a20cca53. Absent on
-        # every document written before this existed, which is why the point stays
-        # the fallback rather than being replaced.
-        ents = f.get("regionEntities") or []
-        # Each area's HOLE loops, parallel to `ents`. Without them the anchor is
-        # derived from the outer loop alone, which rebuilds a SOLID face whose
-        # centre sits inside the hole — field report 19314fdc, "extrude the shell
-        # wall ... the result is never the shell, but the inside loop extrusion".
-        hole_ents = f.get("regionHoleEntities") or []
-        sel = []
-        for i, p in enumerate(pts):
-            # `_region_face_from_entities`, never the raw anchor: the check that
-            # the rebuilt profile IS the cell the anchor landed in lives inside it,
-            # and a caller that skips it inherits field 19314fdc. The stored point
-            # goes in too — it is the tie-break when the ids name several cells,
-            # and it is only ever consulted there among the cells the ids permit.
-            rf = (
-                _region_face_from_entities(
-                    entry, cells, ents[i],
-                    hole_ents[i] if i < len(hole_ents) else None,
-                    Vector(*p), ctx.diagnostics, f.get("id"),
-                    refresh_key=p,
-                )
-                if i < len(ents)
-                else None
-            )
-            if rf is None:
-                rf = _region_face_at(
-                    cells, Vector(*p), ctx.diagnostics, f.get("id"),
-                )
-            if rf is not None:
-                sel.append(rf)
-        if not sel:
-            raise ValueError("no profile found under the selected area")
-        prof_faces = sel
+        prof_faces = _picked_profile_faces(f, entry, ctx)
     else:
         # whole sketch: every cell it built. The plain path still extrudes `sk`
         # itself (unchanged behaviour); the face list is what the up-to and
@@ -13567,8 +13607,30 @@ _PATTERN_BROKEN = (
 )
 
 
+def _own_body(f, ctx, label):
+    """The body a whole-body tool (Mirror, Pattern, Scale, Simplify Mesh) works
+    on: the one it names in `body`, which the tool stamps from the body that was
+    selected when it was made, else the active (newest) body.
+
+    Without `body` these could only ever reach the newest body, whatever was
+    selected, and said nothing about it. Absent on every such feature saved
+    before the field existed, which keeps the active body and so rebuilds
+    exactly as it did. A named body that is not there any more is refused in
+    words: falling back to the newest one would change a body nobody picked."""
+    bid = f.get("body")
+    if not bid:
+        return ctx.require_active(label)
+    act = ctx.find_body(bid)
+    if act is None:
+        raise ValueError(
+            f"{label}: the body it was made on no longer exists at this point in "
+            f"the timeline. Delete it and make it again on the body you want.")
+    _refuse_scan(act, label)
+    return act
+
+
 def _handle_mirror(f, ctx):
-    act = ctx.require_active("Mirror")
+    act = _own_body(f, ctx, "Mirror")
     ref = f.get("plane")
     # A datum that is not registered HERE: it comes later in the timeline, it is
     # suppressed, or it failed to build. _plane_of's own "unknown plane
@@ -13599,12 +13661,15 @@ def _handle_mirror(f, ctx):
 
 def _handle_revolve(f, ctx):
     entry = _require_sketch(ctx, f.get("sketch"), "revolve")
-    sk = entry["sketch"]
     angle = ctx.val(f.get("angle", 360))
     # A zero-degree revolve swept nothing yet still produced a body, so the
     # timeline showed a healthy feature that had done nothing at all.
     if angle == 0:
         raise ValueError("Revolve: angle must not be 0 — nothing would be swept")
+    # The areas it was made from (`regions`, stored and resolved as an
+    # Extrude's are), holes and all; the whole sketch for a revolve that names
+    # none, as every revolve saved before it stored them.
+    sk = _picked_profile(f, entry, ctx)
     try:
         solid = revolve(sk, axis=AXES[f.get("axis", "Z")], revolution_arc=angle)
     except Exception as ex:
@@ -14507,9 +14572,12 @@ def _sweep_path(f, ctx):
 
 
 def _handle_sweep(f, ctx):
-    prof = _require_sketch(ctx, f.get("profile"), "sweep")["sketch"]
-    if prof is None:
+    entry = _require_sketch(ctx, f.get("profile"), "sweep")
+    if entry["sketch"] is None:
         raise ValueError("sweep profile has no closed section")
+    # The areas it was made from (`regions`, as on an Extrude): a ring keeps
+    # its hole and sweeps a tube. The whole sketch for a sweep that names none.
+    prof = _picked_profile(f, entry, ctx)
     # A helix winds around a circle in the `path` sketch instead of following
     # its curves. Its own sweep mode and its own path; every other sweep is
     # built exactly as before.
@@ -15925,7 +15993,7 @@ def _handle_texture(f, ctx):
 
 
 def _handle_pattern_rect(f, ctx):
-    act = ctx.require_active("Pattern")
+    act = _own_body(f, ctx, "Pattern")
     cx, cy = ctx.val(f["countX"]), ctx.val(f["countY"])
     # A count of 0 used to return the original body with no error at all, so the
     # pattern silently did nothing and the timeline showed a healthy feature.
@@ -15936,7 +16004,7 @@ def _handle_pattern_rect(f, ctx):
 
 
 def _handle_pattern_circular(f, ctx):
-    act = ctx.require_active("Pattern")
+    act = _own_body(f, ctx, "Pattern")
     n = ctx.val(f["count"])
     _require_positive("Pattern", count=n)
     act["shape"] = _pattern_circular(
@@ -15945,12 +16013,12 @@ def _handle_pattern_circular(f, ctx):
 
 
 def _handle_simplify_mesh(f, ctx):
-    act = ctx.require_active("Simplify Mesh")
+    act = _own_body(f, ctx, "Simplify Mesh")
     act["shape"] = _simplify_mesh(act["shape"], ctx.val(f.get("tolerance", 1)))
 
 
 def _handle_scale(f, ctx):
-    act = ctx.require_active("Scale")
+    act = _own_body(f, ctx, "Scale")
     factor = ctx.val(f.get("factor", 1))
     # A factor of 0 collapses the solid to a point; OCCT reports that as
     # Standard_ConstructionError. Negative factors DO work (mirror through the
@@ -18086,12 +18154,16 @@ def _first_unrefreshed_lossy(features, snap, upto, roll):
     return None
 
 
+# The features that store picked sketch areas (`_picked_profile_faces`).
+_AREA_FEATURES = frozenset(("extrude", "revolve", "sweep"))
+
+
 def _has_refreshable(f):
     """A feature whose saved reference a build can refresh: a `by:"match"` pick,
-    or an extrude's region point (its regionRebound note replays from a
-    checkpoint just like a lossy-match note)."""
+    or the region point of an extrude, revolve or sweep (its regionRebound note
+    replays from a checkpoint just like a lossy-match note)."""
     return _has_pick(f, "match") or (
-        f.get("type") == "extrude" and bool(f.get("regions") or f.get("region"))
+        f.get("type") in _AREA_FEATURES and bool(f.get("regions") or f.get("region"))
         and bool(f.get("regionEntities")))
 
 
@@ -18182,7 +18254,7 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
                 if len(rec) > 3 and rec[3] is not None:
                     u["body"] = rec[3]
                 out.append(u)
-        if f.get("type") == "extrude":
+        if f.get("type") in _AREA_FEATURES:
             out.extend(_region_point_refreshes(f, sink))
         if f.get("type") in _NESTED_UPGRADE_PATHS:
             out.extend(_nested_upgrades(f, sink, held))
@@ -18260,8 +18332,8 @@ def _fp_running_like(fp, old):
 
 
 def _region_point_refreshes(f, sink):
-    """Region-point refreshes the build recorded for extrude `f`
-    (_offer_region_point_refresh): {feature, field, index?, kind: "region",
+    """Region-point refreshes the build recorded for `f`, an extrude, a revolve
+    or a sweep (_offer_region_point_refresh): {feature, field, index?, kind: "region",
     refresh: True, old, to}. `old` is the point as built, so the store writes
     `to` only over that same point. Their regionRebound notes are marked
     `refreshed` and the reply leaves them out, like a refreshed lossy match."""
@@ -30282,8 +30354,8 @@ def _piece_forgives(ce, P, entry, curved):
 def _note_region_rebound(face, point, diag, feature_id, entry=None, refresh_key=None):
     """Amber when the entity ids named a cell that does not hold the stored point.
 
-    The ids win over the point (field a20cca53), so the extrude covers the cell
-    the ids name; but a point that is NOT in that cell means the sketch changed
+    The ids win over the point (field a20cca53), so the feature (an extrude, a
+    revolve or a sweep) covers the cell the ids name; but a point that is NOT in that cell means the sketch changed
     shape under the reference, and the area covered may no longer be the one
     picked. That used to be silent (widen-timeline). It also fires on a
     legitimate move of the sketch, which is right for a warning. Which cell is
@@ -30320,9 +30392,10 @@ def _note_region_rebound(face, point, diag, feature_id, entry=None, refresh_key=
         "resolved": 0,
         "confidence": 0.0,
         "lossy": False,
-        "reason": ("The sketch area this extrude was made from has changed shape, so "
-                   "it may now cover a different area than the one you picked. "
-                   "Check the result, or edit the extrude and pick the area again."),
+        "reason": ("The sketch area this was made from has changed shape, so it may "
+                   "now cover a different area than the one you picked. Check the "
+                   "result. To pick the area again, edit an extrude, or delete a "
+                   "revolve or sweep and make it again."),
         "at": [round(float(stored.X), 6), round(float(stored.Y), 6), round(float(stored.Z), 6)],
     }
     diag.append(note)

@@ -251,7 +251,10 @@ describe("the starters: Combine, Revolve and Sweep", () => {
         visibleEdgeLines: () => [],
         clearSelection() {},
       },
-      overlay: { selectedRegions: () => [{ sketchId: "s1" }], regions: [{ sketchId: "s1" }] },
+      overlay: {
+        selectedRegions: () => [{ sketchId: "s1", interior3D: { x: 0, y: 0, z: 0 }, region: { entityIds: ["r"] } }],
+        regions: [{ sketchId: "s1" }],
+      },
       toolBusy: () => false,
       setStatus() {},
       noteCommitted: (id: string | null) => events.push(`note ${id}`),

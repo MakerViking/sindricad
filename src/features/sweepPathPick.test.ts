@@ -482,6 +482,11 @@ describe("Sweep path picker (the Fillet edge picker, sweep kind)", () => {
 
 // --- the Sweep button -----------------------------------------------------------
 
+// The one area selected before Sweep is pressed, and what every sweep made
+// from it stores (the area's point and the curves around it, as an Extrude's).
+const PICKED = { interior3D: { x: 1, y: 2, z: 0 }, region: { entityIds: ["c1"], holeEntityIds: [["c2"]] } };
+const AREAS = { regions: [[1, 2, 0]], regionEntities: [["c1"]], regionHoleEntities: [[["c2"]]] };
+
 function starter(opts: { sketches: string[]; edges: boolean; preselected?: Selector[] }) {
   const added: Feature[] = [];
   const started: unknown[][] = [];
@@ -498,7 +503,7 @@ function starter(opts: { sketches: string[]; edges: boolean; preselected?: Selec
       visibleEdgeLines: () => (opts.edges ? [{ id: "e0", body: "body1", points: [[0, 0, 0], [1, 0, 0]] }] : []),
       clearSelection() {},
     },
-    overlay: { selectedRegions: () => [{ sketchId: opts.sketches[0] }], regions: [] },
+    overlay: { selectedRegions: () => [{ sketchId: opts.sketches[0], ...PICKED }], regions: [] },
     edgeFeature: { start: (...a: unknown[]) => started.push(a) },
     toolBusy: () => false,
     hasBody: () => true,
@@ -528,14 +533,14 @@ describe("the Sweep button offers body edges for the path", () => {
     expect(s.added).toEqual([]);
     expect(s.started.length).toBe(1);
     expect(s.started[0]![0]).toBe("sweep");
-    expect(s.started[0]![2], "edges of a body default to Join").toEqual({ type: "sweep", profile: "prof", operation: "join", joinTouchingOnly: true });
+    expect(s.started[0]![2], "edges of a body default to Join").toEqual({ type: "sweep", profile: "prof", ...AREAS, operation: "join", joinTouchingOnly: true });
   });
 
   it("Enter on the question (the first option) builds the same sketch-path sweep as before", async () => {
     const s = starter({ sketches: ["prof", "path"], edges: true });
     await s.starters.startSweep();
     expect(s.started).toEqual([]);
-    expect(s.added).toEqual([{ id: "f9", type: "sweep", profile: "prof", path: "path", operation: "new", joinTouchingOnly: true }]);
+    expect(s.added).toEqual([{ id: "f9", type: "sweep", profile: "prof", ...AREAS, path: "path", operation: "new", joinTouchingOnly: true }]);
   });
 
   it("with no other sketch, goes straight to picking edges instead of refusing", async () => {
@@ -552,7 +557,7 @@ describe("the Sweep button offers body edges for the path", () => {
     await s.starters.startSweep();
     expect(asked).toEqual([]);
     expect(s.started).toEqual([]);
-    expect(s.added, "no question asked, so the New Body it always made").toEqual([{ id: "f9", type: "sweep", profile: "prof", pathEdges: pre, operation: "new", joinTouchingOnly: true }]);
+    expect(s.added, "no question asked, so the New Body it always made").toEqual([{ id: "f9", type: "sweep", profile: "prof", ...AREAS, pathEdges: pre, operation: "new", joinTouchingOnly: true }]);
   });
 
   it("with no body edges on screen nothing changes: one sketch is used, none refuses", async () => {

@@ -215,6 +215,13 @@ function needBodies(ids: unknown, ctx: OpContext, op: number, path: string): str
   return list;
 }
 
+/** The `body` a mirror or a body pattern is made on, as the field to spread
+ *  into it: the named body, or nothing (the sidecar then takes the active
+ *  body, as these features always did). */
+function onBody(id: unknown, ctx: OpContext, op: number, path: string): { body?: string } {
+  return id === undefined ? {} : { body: needBodies(id, ctx, op, path)[0]! };
+}
+
 // --- feature.add ----------------------------------------------------------
 
 /** Body ids are POSITIONAL (body1, body2... in the order the timeline makes
@@ -309,12 +316,12 @@ function translate(draft: CadDocument, id: string, a: AgentFeature, ctx: OpConte
       if (!["XY", "XZ", "YZ"].includes(plane) && !before.some((f) => f.id === (ctx.aliases.get(plane) ?? plane) && f.type === "datumPlane")) {
         refuse("unknownPlane", `${base}.plane: ${JSON.stringify(plane)} is not XY, XZ, YZ or a construction plane before this point in the timeline`, { at: { op, path: `${base}.plane` } });
       }
-      return { f: { id, type: "mirror", plane: ctx.aliases.get(plane) ?? plane }, pending };
+      return { f: { id, type: "mirror", plane: ctx.aliases.get(plane) ?? plane, ...onBody(a.body, ctx, op, `${base}.body`) }, pending };
     }
     case "patternRect":
-      return { f: { id, type: "patternRect", countX: num("countX")!, countY: num("countY")!, spacingX: num("spacingX")!, spacingY: num("spacingY")! }, pending };
+      return { f: { id, type: "patternRect", countX: num("countX")!, countY: num("countY")!, spacingX: num("spacingX")!, spacingY: num("spacingY")!, ...onBody(a.body, ctx, op, `${base}.body`) }, pending };
     case "patternCircular":
-      return { f: { id, type: "patternCircular", count: num("count")!, angle: num("angle", 360)!, axis: a.axis as "X" | "Y" | "Z" }, pending };
+      return { f: { id, type: "patternCircular", count: num("count")!, angle: num("angle", 360)!, axis: a.axis as "X" | "Y" | "Z", ...onBody(a.body, ctx, op, `${base}.body`) }, pending };
     case "extrude": {
       const sk = sketchBefore(draft, a.sketch, ctx, op, `${base}.sketch`, at0);
       const areas = resolveProfiles(draft, sk, a.profiles as "all" | AgentProfile[], ctx, op, `${base}.profiles`);
@@ -353,10 +360,17 @@ function translate(draft: CadDocument, id: string, a: AgentFeature, ctx: OpConte
     }
     case "revolve": {
       const sk = sketchBefore(draft, a.sketch, ctx, op, `${base}.sketch`, at0);
-      resolveProfiles(draft, sk, "all", ctx, op, `${base}.sketch`); // refuses a sketch with nothing closed
+      // Named areas are stored as an extrude's are (a ring keeps its hole).
+      // Without `profiles` nothing is stored and the sidecar takes the whole
+      // sketch, as every revolve did before it could name areas; the call
+      // still refuses a sketch with nothing closed.
+      const all = resolveProfiles(draft, sk, "all", ctx, op, `${base}.sketch`);
+      const areas = a.profiles === undefined ? {}
+        : a.profiles === "all" ? all
+          : resolveProfiles(draft, sk, a.profiles as AgentProfile[], ctx, op, `${base}.profiles`);
       return {
         f: {
-          id, type: "revolve", sketch: sk.id, axis: a.axis as "X", angle: num("angle", 360)!, operation: (a.operation as "new") ?? "new",
+          id, type: "revolve", sketch: sk.id, ...areas, axis: a.axis as "X", angle: num("angle", 360)!, operation: (a.operation as "new") ?? "new",
           hiddenBodies: leftAlone(a.excludeBodies, ctx, op, `${base}.excludeBodies`),
           joinTouchingOnly: true,
         },
