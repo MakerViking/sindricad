@@ -43,6 +43,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.parse
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -705,10 +706,14 @@ def _export_mesh(b, tol=None):
 # "Aux" is not exotic in mechanical CAD ("auxiliary bracket"), and the failure
 # is an opaque OS error at write time on one platform only.
 _WINDOWS_RESERVED = {
-    "con", "prn", "aux", "nul",
-    *(f"com{i}" for i in range(1, 10)),
-    *(f"lpt{i}" for i in range(1, 10)),
+    "con", "prn", "aux", "nul", "conin$", "conout$",
+    *(f"com{i}" for i in "123456789\u00b9\u00b2\u00b3"),
+    *(f"lpt{i}" for i in "123456789\u00b9\u00b2\u00b3"),
 }
+
+# What a file name may not hold on Windows, macOS or Linux. Everything else is
+# kept, spaces and brackets included, so "Hinge pin (2)" is exported as it reads.
+_UNSAFE_IN_NAME = re.compile(r'[<>:"/\\|?*]+')
 
 # Filesystems cap a name in BYTES, not characters: ext4 and APFS both stop at
 # 255 bytes. `\w` is Unicode-aware, so a CJK or emoji body name survives
@@ -722,17 +727,37 @@ def _safe_part_filename(label, fallback):
     Refuses nothing and raises nothing: every input yields SOME usable name, so
     an awkwardly-named body can never block an export of the others.
     """
-    name = re.sub(r"[^\w.-]+", "_", str(label)).strip("_")
-    if not name or set(name) <= {"."}:  # empty or dot-only → no dotfiles
+    # clean() takes out control and bidi characters and lone surrogates. No
+    # leading dot (a hidden file), no trailing dot or space (Windows drops them).
+    name = _UNSAFE_IN_NAME.sub("_", untrusted.clean("" if label is None else label)).strip("_. ")
+    if not name:
         name = str(fallback)
     # Byte budget, trimmed on a CHARACTER boundary so the result stays valid
     # UTF-8 — truncating the bytes directly can split a multi-byte codepoint.
     while len(name.encode("utf-8")) > _MAX_NAME_BYTES and len(name) > 1:
         name = name[:-1]
-    name = name.rstrip("_.") or str(fallback)
-    if name.split(".")[0].lower() in _WINDOWS_RESERVED:
-        name = f"{name}_"
+    name = name.rstrip("_. ") or str(fallback)
+    if name.split(".")[0].rstrip().lower() in _WINDOWS_RESERVED:
+        name = f"_{name}"  # in front: "con.x_" would still be read as "con"
     return name
+
+
+def _name_key(name):
+    """Equal for two names a file system may take for one: Windows and macOS
+    ignore case, and macOS also ignores how an accent is composed."""
+    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", name).casefold())
+
+
+def _named(bodies, *name_maps):
+    """`bodies` under the names the user gave them. Copies, because these are the
+    rebuild cache's own dicts. The names are document text and may come from
+    anyone's file, so they are cleaned, and anything that is not text is ignored."""
+    names = {}
+    for m in name_maps:
+        if isinstance(m, dict):
+            names.update({k: untrusted.clean(v, untrusted.MAX_SUBJECT)
+                          for k, v in m.items() if isinstance(v, str)})
+    return [{**b, "name": names[b["id"]]} if names.get(b["id"]) else b for b in bodies]
 
 
 def _budget_refusal(ntri):
@@ -1626,10 +1651,10 @@ def _compute_all_job(payload, tolerance):
 
 
 def _export_job(document, fmt, path, body=None, separate=False,
-                palette=None, body_colors=None, appearance=None):
+                palette=None, body_colors=None, appearance=None, body_names=None):
     """Worker: rebuild + export. Default exports the merged part to `path`; `body`
     (a body id) exports just that body; `separate` writes EACH body to its own
-    '<base>-<name>.<ext>'. Returns {"path"} (+ {"paths"} for separate) or {"error"}.
+    '<base>/<name>.<ext>'. Returns {"path"} (+ {"paths"} for separate) or {"error"}.
 
     Textured bodies can't go through build123d's BRep-native exporters.export()
     (texture is mesh-only, applied at tessellation time — see texture.py), so an
@@ -1642,7 +1667,9 @@ def _export_job(document, fmt, path, body=None, separate=False,
     import re
     from builder import rebuild_cached
     from exporters import export
-    from tessellate import collapse_micro_edges, open_edge_count, orient_consistently, weld_vertices
+    from tessellate import (collapse_micro_edges, open_edge_count, orient_consistently,
+                            orient_unwelded, weld_vertices)
+    import export_tree
     import mesh_writers
 
     # rebuild_cached, not rebuild: export runs in the SAME long-lived worker as
@@ -1667,6 +1694,9 @@ def _export_job(document, fmt, path, body=None, separate=False,
         live = _visible(document, live)
         if not live:
             return {"error": {"message": _ALL_HIDDEN}}
+    # Part files, STEP products and GLB nodes all carry the name on screen. The
+    # app sends the renames beside the document; a saved file has them inside.
+    live = _named(live, document.get("bodyNames"), body_names)
     solid_live = [b for b in live if not b.get("mesh")]
     warnings = [_err_entry(e) for e in errors]
     any_textured = any(b.get("_textures") for b in live)
@@ -1772,7 +1802,9 @@ def _export_job(document, fmt, path, body=None, separate=False,
             entries.append({
                 "name": b.get("name") or b["id"],
                 "positions": pos,
-                "indices": idx,
+                # Same winding repair as STL and 3MF: glTF viewers cull back
+                # faces, so a triangle turned the wrong way is a hole.
+                "indices": orient_unwelded(pos, idx),
                 "color": color or (_norm_color(entry.get("color")) if entry else None),
                 "look": look,
             })
@@ -1793,15 +1825,13 @@ def _export_job(document, fmt, path, body=None, separate=False,
             return _glb_export([b], p)
         if fmt in ("stl", "3mf"):
             return _mesh_export([b], p)  # textured or not: caps, cache, tolerance
-        return export(b["shape"], fmt, p)
+        # A tree of one: the same shape, labelled. Unlabelled, the product was
+        # called "COMPOUND" or "=>[0:1:1:2]".
+        return export(export_tree.build_export_tree({}, [b]), fmt, p)
 
     if separate:
         if not live:
             return {"error": {"message": "nothing to export — no bodies"}}
-        # Prefer the user's sidebar rename (display-only override carried on the
-        # document) over the positional default ("Body1"), so exported part files
-        # are named the way the user named the bodies.
-        names = document.get("bodyNames") or {}
         base, ext = os.path.splitext(path)
         # Into a DIRECTORY of our own, created with exist_ok=False.
         #
@@ -1824,12 +1854,11 @@ def _export_job(document, fmt, path, body=None, separate=False,
             return {"error": {"message": f"could not create {outdir}: {e}"}}
         written, used = [], set()
         for b in (solid_live if fmt == "step" else live):
-            label = names.get(b["id"]) or b["name"]
-            name = _safe_part_filename(label, b["id"])
+            name = _safe_part_filename(b["name"], b["id"])
             cand, i = name, 2
-            while cand.lower() in used:  # case-insensitive: Windows and macOS
+            while _name_key(cand) in used:
                 cand, i = f"{name}_{i}", i + 1
-            used.add(cand.lower())
+            used.add(_name_key(cand))
             written.append(_write_one_body(b, os.path.join(outdir, f"{cand}{ext}")))
         return _done({"path": outdir, "paths": written})
 
@@ -1871,8 +1900,6 @@ def _export_job(document, fmt, path, body=None, separate=False,
     # to supply the tree. Whole-document exports only: `body=` and `separate=True`
     # each write a single body, which has no tree.
     if fmt == "step" and body is None and not separate:
-        import export_tree
-
         tree = export_tree.build_export_tree(
             document, solid_live, root_name=os.path.splitext(os.path.basename(path))[0] or "Model"
         )
@@ -4195,7 +4222,7 @@ async def _dispatch(ws, loop, req, req_id, op):
         await _send_reply(ws, req_id, res, bool(req.get("binary")), bool(req.get("chunked")))
 
     elif op == "export":
-        res = await _run_stall(loop, _export_job, _with_known_crashes(req["document"]), req["format"], req["path"], req.get("body"), req.get("separate", False), req.get("palette") or [], req.get("bodyColors") or {}, req.get("appearance") or {}, stall=_export_stall_budget(req["document"]))
+        res = await _run_stall(loop, _export_job, _with_known_crashes(req["document"]), req["format"], req["path"], req.get("body"), req.get("separate", False), req.get("palette") or [], req.get("bodyColors") or {}, req.get("appearance") or {}, req.get("bodyNames") or {}, stall=_export_stall_budget(req["document"]))
         await ws.send(_reply_for(req_id, res))
 
     elif op == "exportProject":

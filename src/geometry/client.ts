@@ -216,6 +216,7 @@ export interface GeometryBackend {
       separate?: boolean;
       palette?: { name: string; color: string; material?: string }[];
       bodyColors?: Record<string, number>;
+      bodyNames?: Record<string, string>;
       appearance?: Record<string, ExportLook>;
     },
     // Same contract as importGeometry's: hands back the request id so a Cancel
@@ -1249,6 +1250,7 @@ export class Geometry implements GeometryBackend {
       separate?: boolean;
       palette?: { name: string; color: string; material?: string }[];
       bodyColors?: Record<string, number>;
+      bodyNames?: Record<string, string>;
       appearance?: Record<string, ExportLook>;
     } = {},
     onStarted?: (id: string) => void,
@@ -1260,6 +1262,8 @@ export class Geometry implements GeometryBackend {
         // GLB writes one material per body from these; the sidecar defaults both
         // to empty, so other formats are unaffected by sending them.
         palette: opts.palette, bodyColors: opts.bodyColors, appearance: opts.appearance,
+        // the names on screen: part files, STEP products and GLB nodes
+        bodyNames: opts.bodyNames,
       },
       onStarted,
     );

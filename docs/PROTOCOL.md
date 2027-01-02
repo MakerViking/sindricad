@@ -423,7 +423,8 @@ Rebuilds (from the warm in-worker cache, not a cold rebuild) and writes one file
 { "op": "export", "id": "...", "document": { /* CadDocument */ }, "format": "step" | "stl" | "3mf" | "glb",
   "path": "/abs/path/out.step", "body": "<bodyId>", "separate": false,
   "palette": [ /* as in exportProject */ ], "bodyColors": { "<bodyId>": 0 },
-  "appearance": { "<bodyId>": { "color": "#rrggbb", /* ... */ } } }
+  "appearance": { "<bodyId>": { "color": "#rrggbb", /* ... */ } },
+  "bodyNames": { "<bodyId>": "Lid" } }
 ```
 
 `body` (export just one body) and `separate` (write every body to its own file) are
@@ -432,7 +433,9 @@ optional. `separate` creates a folder named like `path` without its extension an
 overwrites. Bodies hidden in the document (`bodyVisibility[id] === false`) are left out
 unless `body` names one. `palette`, `bodyColors` and `appearance` are read only for `glb`,
 which keeps every body separate with its name and colour (`appearance` wins over the
-palette colour). Reply:
+palette colour). `bodyNames` is the names on screen: `separate` files, STEP products and GLB
+nodes use them, and a body without one keeps its built name. Names are untrusted text, so a
+file name drops what Windows, macOS or Linux refuses and two alike get `_2`, `_3`. Reply:
 
 ```jsonc
 { "path": "/abs/path/out.step" }                 // default / single-body

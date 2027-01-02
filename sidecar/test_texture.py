@@ -1178,6 +1178,22 @@ def test_orientation_is_restored_from_a_known_good_mesh():
     print(PASS, f"orientation restored from {int(sel.sum())} flipped triangles, +8000 mm3 again")
 
 
+def test_orientation_keeps_an_open_shell_facing_as_it_did():
+    """An open shell has no volume to tell its outside by. The walk starts at
+    triangle 0, so when THAT one was the wrong one it turned all the others."""
+    from build123d import Box
+
+    from tessellate import orient_consistently, weld_vertices
+
+    pos, idx, _f = weld_vertices(*tessellate(Box(20, 20, 20), 0.1))
+    good = np.asarray(idx, dtype=np.int64).reshape(-1, 3)[:-2]  # one side off
+    broken = good.copy()
+    broken[0] = broken[0][[0, 2, 1]]
+    _p, fixed = orient_consistently(pos, broken)
+    assert np.array_equal(np.asarray(fixed).reshape(-1, 3), good), "the open shell was turned inside out"
+    print(PASS, "one wrong triangle no longer turns an open shell")
+
+
 def test_orientation_leaves_positions_alone():
     """It reorders indices and nothing else — the shape cannot move."""
     from build123d import Box
@@ -1277,6 +1293,7 @@ def main():
     test_export_is_manifold_by_index_not_only_by_position()
     test_weld_never_fuses_two_touching_bodies()
     test_orientation_is_restored_from_a_known_good_mesh()
+    test_orientation_keeps_an_open_shell_facing_as_it_did()
     test_orientation_leaves_positions_alone()
     test_textured_export_has_no_disagreeing_neighbours()
     test_conform_leaves_a_clean_mesh_alone()

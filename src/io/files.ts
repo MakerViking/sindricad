@@ -9,7 +9,7 @@ import type { GeometryBackend } from "../geometry/client";
 import type { CadDocument, ExportFormat, Feature, FeatureError, ImportFormat, ImportReply, InsertReply } from "../types";
 import { displayBodyName, savedBuildDocument, savedPalette } from "../document/store";
 import { featureErrorText } from "../geometry/featureErrorText";
-import { clearRecovery } from "./recovery";
+import { clearMovedRecovery, clearRecovery } from "./recovery";
 import { noteRecent } from "./recentFiles";
 import { openInDefaultFolder, inDefaultFolder } from "./defaultFolder";
 import { exportLooks } from "../appearance/presets";
@@ -181,9 +181,12 @@ export async function saveDocumentAs(store: DocumentStore) {
         await reportError(t("file.error.save", { path, reason: err }));
         return;
       }
+      const from = store.filePath;
       store.markSaved(path);
       noteRecent(path);
       await clearRecovery(path); // awaited for the same reason as in Save
+      // the autosave has been writing under the OLD path until now
+      if (from !== path) await clearMovedRecovery(from);
     }
   } else {
     // Plain dev browser: no Tauri, so no container. Geometry lives in the
@@ -495,6 +498,18 @@ export async function exportModel(store: DocumentStore, geometry: GeometryBacken
   await runExport(store, geometry, path, extToFormat(path), opts);
 }
 
+/** A body name as a file name that Windows, macOS and Linux all take, or "" when
+ *  nothing of it is left. The sidecar's _safe_part_filename is the same rule for
+ *  the files it names itself (separate bodies). */
+export function safeFileStem(name: string): string {
+  let s = name.replace(/\s+/g, " ").replace(/\p{C}/gu, "").replace(/[\\/:*?"<>|]+/g, "_").replace(/^[_. ]+|[_. ]+$/g, "");
+  const bytes = new TextEncoder();
+  while (bytes.encode(s).length > 200) s = [...s].slice(0, -1).join(""); // file systems cap a name at 255 BYTES
+  s = s.replace(/[_. ]+$/, "");
+  const device = (s.split(".")[0] ?? "").trimEnd();
+  return /^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9\u00b9\u00b2\u00b3])$/i.test(device) ? `_${s}` : s;
+}
+
 /** Export ONE body straight to `fmt` (right-click a body ▸ Export ▸ STL…/3MF…):
  *  no which-bodies question, and the save dialog offers only that format, named
  *  after the body. */
@@ -515,7 +530,7 @@ export async function exportBody(
     await reportError(t("file.export.toolOpen"));
     return;
   }
-  const name = (store.bodyName(bodyId) ?? body.name).replace(/[\\/:*?"<>|]/g, "_").trim() || "part";
+  const name = safeFileStem(store.bodyName(bodyId) ?? body.name) || "part";
   const { save } = await import("@tauri-apps/plugin-dialog");
   let path = await save({
     filters: [{ name: fmt.toUpperCase(), extensions: [fmt] }],
@@ -552,6 +567,7 @@ async function runExport(
       ...opts,
       palette: store.colorPalette,
       bodyColors: store.bodyColorsMap(),
+      bodyNames: store.shownBodyNames(),
       appearance: exportLooks(store.bodyAppearances), // GLB only: how each body looks
     }, onStarted),
   );
@@ -602,6 +618,7 @@ export async function exportVisibleTo(
       ...opts,
       palette: store.colorPalette,
       bodyColors: store.bodyColorsMap(),
+      bodyNames: store.shownBodyNames(),
       appearance: exportLooks(store.bodyAppearances), // GLB only: how each body looks
     }, onStarted),
   );
@@ -681,7 +698,7 @@ export async function exportPrintProject(
     (onStarted) => geometry.exportProject!(visibleModel(store).document, path, {
       palette: store.colorPalette,
       bodyColors: store.bodyColorsMap(),
-      bodyNames: store.bodyNamesMap(),
+      bodyNames: store.shownBodyNames(),
       settings: { ...U1_PROJECT_SETTINGS, ...(opts.settings ?? {}) },
     }, onStarted),
   );

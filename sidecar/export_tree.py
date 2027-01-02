@@ -78,6 +78,8 @@ def build_export_tree(document, bodies, root_name="Model"):
         if f.get("type") == "import" and f.get("nodes"):
             trees[f.get("id")] = f["nodes"]
 
+    # `name` is already what the Browser shows: server._named put the user's
+    # renames on these bodies before handing them over.
     def display_name(b):
         return b.get("name") or b.get("id") or "Body"
 

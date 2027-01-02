@@ -487,6 +487,9 @@ def orient_consistently(positions, indices):
          leaves) and must face INTO it, or a slicer reads the cavity as a
          second solid and prints it full. So a shell inside an odd number of
          others is pointed inward.
+      An OPEN shell keeps the side most of its triangles already faced. Without
+      that, the walk's arbitrary first triangle decided, and one wrong one there
+      turned the whole shell.
     """
     import numpy as np
 
@@ -549,13 +552,18 @@ def orient_consistently(positions, indices):
                 stack.append(nb)
         ncomp += 1
 
-    out = T.copy()
-    out[flip] = out[flip][:, [0, 2, 1]]
-
     # Pass 2 — outward. Only for shells with no boundary: `counts == 1` marks a
     # one-sided edge, and a shell owning one is open.
     one_sided = heads[counts == 1]
     open_comps = set(comp[order[one_sided] // 3].tolist()) if len(one_sided) else set()
+    if open_comps:
+        turned = np.bincount(comp, weights=flip, minlength=ncomp)
+        total = np.bincount(comp, minlength=ncomp)
+        mostly = [i for i in open_comps if 2 * turned[i] > total[i]]
+        flip ^= np.isin(comp, mostly)
+
+    out = T.copy()
+    out[flip] = out[flip][:, [0, 2, 1]]
     a, b, c = P[out[:, 0]], P[out[:, 1]], P[out[:, 2]]
     vol6 = np.einsum("ij,ij->i", a, np.cross(b, c))
     per_comp = np.bincount(comp, weights=vol6, minlength=ncomp)
@@ -566,6 +574,25 @@ def orient_consistently(positions, indices):
         sel = np.isin(comp, inside_out)
         out[sel] = out[sel][:, [0, 2, 1]]
     return P.reshape(-1), out.reshape(-1)
+
+
+def orient_unwelded(positions, indices):
+    """`orient_consistently` for a mesh that must STAY unwelded (GLB: its normals
+    need each face's own vertices). The winding is decided on a welded copy,
+    prepared exactly as the STL and 3MF writers prepare theirs, and carried back
+    triangle by triangle. Returns new indices over the SAME positions.
+
+    Triangles the weld drops are zero-area (or thinner than MICRO_EDGE) and keep
+    the winding they had."""
+    import numpy as np
+
+    T = np.array(indices, dtype=np.int64).reshape(-1, 3)
+    wp, wt, ids = weld_vertices(positions, T, np.arange(len(T)))
+    wp, wt, ids = collapse_micro_edges(wp, wt, ids)
+    _p, turned = orient_consistently(wp, wt)
+    flipped = ids[(np.reshape(turned, (-1, 3)) != np.reshape(wt, (-1, 3))).any(axis=1)]
+    T[flipped] = T[flipped][:, [0, 2, 1]]
+    return T.reshape(-1)
 
 
 def weld_vertices(positions, indices, face_ids=None):

@@ -145,6 +145,47 @@ describe("Recover", () => {
   });
 });
 
+describe("Save As", () => {
+  /** A named, clean document in this session, as File > Open leaves it. */
+  async function opened() {
+    const store = await launch(null); // Esc: an earlier crash's snapshot, if any, stays
+    store.load(JSON.stringify({ parameters: {}, features: [] }));
+    store.markSaved(SOURCE);
+    return store;
+  }
+  const edit = (store: DocumentStore) => store.addFeature({ id: "f2", type: "box", length: 1, width: 1, height: 1 });
+
+  // First on purpose: no autosave of this session has written that slot yet.
+  it("keeps an earlier crash's snapshot the user put off, which is in neither file", async () => {
+    const store = await opened();
+    h.savePath = "/home/me/copy.sindri";
+    await saveDocumentAs(store);
+    expect([...h.slots.keys()]).toEqual([CRASHED]);
+  });
+
+  it("drops the snapshot the autosave kept under the old path", async () => {
+    h.slots.clear();
+    const store = await opened();
+    edit(store);
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect([...h.slots.keys()]).toEqual([CRASHED]);
+
+    h.savePath = "/home/me/elsewhere.sindri";
+    await saveDocumentAs(store);
+    expect(store.filePath).toBe(h.savePath);
+    expect([...h.slots.keys()]).toEqual([]);
+  });
+
+  it("keeps the old path's snapshot when the dialog is cancelled", async () => {
+    h.slots.clear();
+    const store = await opened();
+    edit(store);
+    await vi.advanceTimersByTimeAsync(31_000);
+    await saveDocumentAs(store);
+    expect([...h.slots.keys()]).toEqual([CRASHED]);
+  });
+});
+
 describe("the other answers are unchanged", () => {
   it("Discard clears the snapshot and loads nothing", async () => {
     const store = await launch("discard");
