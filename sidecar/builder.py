@@ -30894,16 +30894,18 @@ def _build_sketch(f, val, datums=None):
     # `cell_eids` stays index-parallel to `located_faces` all the way out: it is how
     # a stored region reference NAMES a cell (see _region_cells_by_entities), so a
     # face appended without a label must get an explicit None rather than be left
-    # short — a short list would silently relabel every later cell.
+    # short — a short list would silently relabel every later cell. `cell_pieces`
+    # (the same ownership edge by edge, `_cell_pieces`) is parallel in the same way.
     cut_at = {}  # entities cut at their OWN crossings, and where (`_note_region_recut`)
     no_profile = None  # why there is no whole-sketch profile, when it was refused
-    located_faces, cell_eids = _subdivide_faces(all_edges, plane, by_ent, cut_at=cut_at)
+    located_faces, cell_eids, cell_pieces = _subdivide_faces(all_edges, plane, by_ent, cut_at=cut_at)
     for tf in text_local:  # each glyph is separately region-selectable in mixed geometry
         for face in (plane * tf).faces():
             located_faces.append(face)
             # glyph contours never enter the arrangement (see the `text` branch
             # above), so there is no splitter history to attribute them from
             cell_eids.append(None)
+            cell_pieces.append(None)
 
     if faces:
         # Union the loop faces into the whole-sketch profile in ONE OCCT boolean
@@ -30929,6 +30931,7 @@ def _build_sketch(f, val, datums=None):
                 for face in (plane * fc).faces():
                     located_faces.append(face)
                     cell_eids.append(None)  # no arrangement ran: nothing to attribute
+                    cell_pieces.append(None)
     elif located_faces:
         # Crossing-only sketch (e.g. an "X", or free lines that only close by
         # crossing): no clean per-loop face, but the arrangement recovers the
@@ -30940,11 +30943,13 @@ def _build_sketch(f, val, datums=None):
     else:
         return {"sketch": None, "faces": [], "wire": path_wire,
                 "wireDropped": path_dropped, "wireGap": path_gap,
-                "edgesByEntity": by_ent, "plane": plane, "cellEntities": [], "pickSource": pick_src}
+                "edgesByEntity": by_ent, "plane": plane, "cellEntities": [], "cellPieces": [],
+                "pickSource": pick_src}
 
     return {"sketch": sk, "faces": located_faces, "wire": path_wire,
             "wireDropped": path_dropped, "wireGap": path_gap,
-            "edgesByEntity": by_ent, "plane": plane, "cellEntities": cell_eids, "pickSource": pick_src,
+            "edgesByEntity": by_ent, "plane": plane, "cellEntities": cell_eids,
+            "cellPieces": cell_pieces, "pickSource": pick_src,
             # where a curve of this sketch crosses ITSELF, located
             "selfCutAt": [plane.from_local_coords((x, y, 0.0)) for pts in cut_at.values() for x, y in pts],
             "profileRefused": no_profile}
@@ -31354,25 +31359,70 @@ def _region_anchor_from_entities(entry, eids, hole_eids=None):
 
 
 def _region_cells_by_entities(entry, cells, eids, hole_eids=None):
-    """The arrangement cells a stored region reference is ALLOWED to mean, by name.
+    """The arrangement cells a stored region reference is ALLOWED to mean, by name
+    (`_region_cells_tiered` without the tier and without the stored point).
 
-    This is the sidecar half of `regionsByEntities` in src/sketch/region.ts, and it
-    is deliberately the same two tiers in the same order:
+    Several results mean the ids genuinely cannot tell the cells apart — a line
+    splitting a square gives both halves the same set — and the caller breaks that
+    tie. NONE means the ids name nothing live, and the caller keeps its old
+    behaviour rather than guessing."""
+    return _region_cells_tiered(entry, cells, eids, hole_eids)[0]
 
-      EXACT — the cell's boundary entities are exactly the ones named. Unambiguous
-      whenever it hits, and it hits for every reference written by the current
-      tracer against an unchanged sketch. It survives the user MOVING the geometry
-      (field a20cca53), because moving a circle does not change which entities bound
-      a cell — only where they are.
+
+# How well a reference's ids name the cells `_region_cells_tiered` returns.
+REGION_HELD = "held"        # the cell its stored point is inside, every piece of it drawn by a named curve
+REGION_EXACT = "exact"      # the cell's label is the named curves and holes, and nothing else
+REGION_COVERED = "covered"  # the boundary holds every named curve, and others
+
+
+def _region_cells_tiered(entry, cells, eids, hole_eids=None, point=None):
+    """`(cells, tier)`: the arrangement cells a stored region reference is allowed
+    to mean, by name, and how well it names them (None with no cells).
+
+    This is the sidecar half of `regionsByEntities` in src/sketch/region.ts. The
+    tiers, in order:
+
+      HELD — the stored point is strictly inside a cell the ids FIT: each piece
+      of its outline is drawn by a named curve, each piece of its holes by a
+      named curve or a named hole, and its boundary holds every named curve.
+      Ids and point then say the same thing, and that one cell is the answer:
+      it is the area that was highlighted and clicked.
+
+      Fitting is wider than EXACT in one way only. An edge two shapes both draw
+      carries both names in the label (field d7659f36), while the frontend's
+      tracer writes ONE of them, the shape the sketch lists first
+      (src/sketch/region.ts traceLoops). Two rectangles side by side and a line
+      across the first: the part next to the shared side is stored as
+      {rect, line} and labelled {rect, rect2, line}, so the part on the other
+      side of the line, labelled exactly {rect, line}, was extruded instead, and
+      the stored point was then rewritten into it (round 0101, sketch0). And
+      where both cells ARE exact (two rectangles that share part of a side, the
+      second stored as {rect, rect2}), the anchor below rebuilt the first
+      rectangle alone and took it, against a point inside the second.
+
+      The POINT is what admits a cell that only fits, never its name alone.
+      Which owner the tracer kept depends on the order the sketch lists its
+      entities in and on what else it walks (a line that ends inside an area
+      is part of that area's name there, and is no piece of its outline here),
+      so a name worked out on this side is a guess at another program's
+      tie-breaks. Trusted alone it took the wrong area in silence and moved the
+      stored point into it. Without `point`, or with the point in no cell the
+      ids fit, the tiers are exactly the two below, as they always were.
+
+      EXACT — the cell's boundary entities are exactly the ones named. It
+      survives the user MOVING the geometry (field a20cca53), because moving a
+      circle does not change which entities bound a cell — only where they are.
 
       COVERED — the cell's boundary CONTAINS every named entity. Drawing a line
       across a saved profile re-traces it into pieces that each carry the new entity
-      too, so no cell has the saved set any more; the pieces still carry all of it.
-      Hole ids never narrow this tier, matching the frontend: the hole set is the
-      part most likely to have legitimately changed (or, for every document written
-      between 0.1.123 and the release that added `regionHoleEntities`, never to have
-      been recorded), and demanding it would push those references back onto the
-      stale point this exists to replace.
+      too, so no cell has the saved set any more; the reference still means one
+      of those pieces and must keep resolving.
+
+    `hole_eids` widens EXACT and never narrows it: a region's holes are part of the
+    cell's boundary, so they may appear in the label, but a reference is not
+    required to name them (0.1.123 to 0.1.144 wrote none; a hole may never have
+    been recorded), and demanding it would push those references back onto the
+    stale point this exists to replace.
 
     Several results mean the ids genuinely cannot tell the cells apart — a line
     splitting a square gives both halves the same set — and the caller breaks that
@@ -31382,14 +31432,60 @@ def _region_cells_by_entities(entry, cells, eids, hole_eids=None):
     Unlabelled cells (`None`) never match: see `_subdivide_faces`."""
     labels = entry.get("cellEntities") or []
     if not eids or len(labels) != len(cells):
-        return []
+        return [], None
     want = frozenset(eids)
     with_holes = want.union(*[frozenset(g) for g in (hole_eids or []) if g]) \
         if hole_eids else want
     covered = [(c, lbl) for c, lbl in zip(cells, labels)
                if lbl is not None and want <= lbl]
+    pieces = entry.get("cellPieces") or []
+    if point is not None and len(pieces) == len(cells):
+        for c, lbl, pcs in zip(cells, labels, pieces):
+            if lbl is None or pcs is None or not want <= lbl:
+                continue
+            if (all(g & want for g in pcs[0]) and all(g & with_holes for g in pcs[1])
+                    and _region_cell_holds(c, point)):
+                return [c], REGION_HELD
     exact = [c for c, lbl in covered if lbl <= with_holes]
-    return exact or [c for c, _lbl in covered]
+    if exact:
+        return exact, REGION_EXACT
+    return [c for c, _lbl in covered], (REGION_COVERED if covered else None)
+
+
+def _region_in_plane(face, point):
+    """`point` dropped onto `face`'s plane. A sketch on a face follows that
+    face, so a thicker plate leaves a stored point the move's distance BELOW its
+    unchanged cell (every boss on a plate went amber when the plate grew)."""
+    try:
+        n = face.normal_at()
+        return point - n * (point - face.center()).dot(n)
+    except Exception:
+        return point
+
+
+def _region_cell_holds(cell, point):
+    """Is `point` STRICTLY inside `cell`, a `(face, bbox)` pair: inside by the
+    kernel's test and not on an edge of it? A point on the line between two
+    areas is in neither (`_on_cell_edge`), and settles nothing."""
+    face, bb = cell
+    p = _region_in_plane(face, point)
+    if not (bb.min.X - 1e-6 <= p.X <= bb.max.X + 1e-6
+            and bb.min.Y - 1e-6 <= p.Y <= bb.max.Y + 1e-6
+            and bb.min.Z - 1e-6 <= p.Z <= bb.max.Z + 1e-6):
+        return False
+    return _face_contains(face, p) and not _on_cell_edge(face, p)
+
+
+def _region_cell_cut(entry, face, eids):
+    """Is `face`, a cell of `entry`, bounded on its OUTER loop by a curve that
+    `eids` does not name? Then it is only a piece of the area those ids were
+    picked on: a curve drawn since cuts across it. False when the cell's loops
+    could not be read (`cellPieces` None), so nothing is claimed without them."""
+    want = frozenset(eids or ())
+    for fc, pcs in zip(entry.get("faces") or [], entry.get("cellPieces") or []):
+        if fc is face:
+            return pcs is not None and any(not (g & want) for g in pcs[0])
+    return False
 
 
 def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
@@ -31401,10 +31497,11 @@ def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
     THIS is the function to call. Two mechanisms, in order of how much they can be
     trusted:
 
-    1. NAME the cell (`_region_cells_by_entities`). A reference records the
+    1. NAME the cell (`_region_cells_tiered`). A reference records the
        entities bounding the area the user clicked, and the arrangement knows which
        entities bound each cell, so one named cell needs no geometry at all. This is
        the answer for field 953a6c3f, where four picked areas collapsed to two.
+       A stored point inside a cell those entities fit settles it first (HELD).
 
     2. Only when the name is ambiguous or dead: REBUILD the profile from those
        entities and see which cell its interior point lands in
@@ -31428,15 +31525,52 @@ def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
     to fix this one. What separates them is that a hole is strictly INSIDE the
     profile, while a cell that is merely a piece of it shares the profile's outer
     boundary. So the cell must clear the profile's bounding box on every axis that
-    has room (the plane's normal has none) before a mismatch counts."""
-    cands = _region_cells_by_entities(entry, cells, eids, hole_eids)
+    has room (the plane's normal has none) before a mismatch counts.
+
+    Such a piece is still built, and it is said (`_note_region_cut`): a curve
+    drawn across an area after it was extruded leaves pieces, which piece is
+    meant cannot be told from the document, and the one the anchor or the stored
+    point falls in was taken in silence (round 0101, sketch5: a line across a
+    50 x 40 rectangle took 10000 mm3 to 8000). That holds whether the pieces
+    still carry every saved id (one rectangle, COVERED) or each lost one (the
+    same box drawn as four lines: the piece left of the new line no longer
+    touches the right-hand one, so no cell is named at all)."""
+    cands, tier = _region_cells_tiered(entry, cells, eids, hole_eids, point)
+    # No cell has the saved name: the answer below is the anchor's or the
+    # point's, and it may be a piece of the area that was picked.
+    unnamed = tier in (REGION_COVERED, None)
+
+    def settled(face, key=None):
+        """`face` is the answer: say so when it may not be the area picked."""
+        if unnamed and _region_cell_cut(entry, face, eids):
+            _note_region_cut(point, diag, feature_id)
+        else:
+            _note_region_rebound(face, point, diag, feature_id, entry, refresh_key=key)
+        return face
+
+    def by_point(pool, permitted):
+        """The stored point's own answer among `pool`, and a word where that
+        answer is a guess the point did not already own up to (`regionStale`,
+        `regionOnEdge`): a piece of the area picked, or, among the cells the
+        ids `permitted`, one the point is not even in. `_region_face_at` takes
+        the nearest cell without a word whenever the point is inside that
+        cell's bounding box, which for an L or a crescent is most of the
+        sketch around it."""
+        said = len(diag) if diag is not None else 0
+        rf = _region_face_at(pool, point, diag, feature_id)
+        if rf is None or diag is None or len(diag) != said:
+            return rf
+        if unnamed and _region_cell_cut(entry, rf, eids):
+            _note_region_cut(point, diag, feature_id)
+        elif permitted:
+            _note_region_rebound(rf, point, diag, feature_id, entry)
+        return rf
+
     if len(cands) == 1:
         # `refresh_key` (the stored point itself, from the document): the ids
         # settled this alone, so the point may follow (_offer_region_point_refresh).
         # Never on the anchor path below: there the point still has a say.
-        _note_region_rebound(cands[0][0], point, diag, feature_id, entry,
-                             refresh_key=refresh_key)
-        return cands[0][0]
+        return settled(cands[0][0], refresh_key)
     # Ambiguous (several cells carry the same ids) or dead (the sketch changed
     # under the reference). Either way the geometry decides from here, and when
     # the ids DID narrow the field it decides among those cells only.
@@ -31448,15 +31582,19 @@ def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
         # ids allow, which is what makes it safe here. It carries `diag` because
         # THIS is the point being resolved: a point nowhere near the cells its own
         # ids permit is stale, and the re-pick offer has to survive the narrowing.
-        # Otherwise say nothing, and the caller resolves the point against the
-        # whole sketch as it always has.
-        if cands and point is not None:
-            return _region_face_at(pool, point, diag, feature_id)
+        #
+        # With no cell permitted, the point is resolved against the whole
+        # sketch, here when every named curve is still in the sketch (so that
+        # a piece can be told, below) and by the caller when one is gone: the
+        # same call either way, as it always was.
+        by_ent = entry.get("edgesByEntity") or {}
+        if point is not None and (cands or (eids and all(by_ent.get(e) for e in eids))):
+            return by_point(pool, bool(cands))
         return None
     pt, area, bbox = anchor
     # No diagnostics on this attempt: `regionStale` is about the stored POINT, and
-    # if the anchor is not accepted the point is resolved by the caller and gets to
-    # speak for itself.
+    # if the anchor is not accepted the point is resolved below, or by the caller,
+    # and gets to speak for itself.
     rf = _region_face_at(pool, pt)
     if rf is None:
         return None
@@ -31464,12 +31602,21 @@ def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
     if off > REGION_AREA_TOL * max(rf.area, area) and _bbox_strictly_inside(
         _cell_bbox(cells, rf), bbox
     ):
-        return None  # the anchor is in a hole this document never named
-    _note_region_rebound(rf, point, diag, feature_id, entry)
-    return rf
+        # The anchor is in a hole this document never named, so the stored
+        # point is resolved against the whole sketch. Until round 0101 this
+        # returned None and the caller made that very call; it is made here
+        # so that a piece of the area can be told (an anchor also lands in a
+        # "hole" when the curve drawn across the area is a closed shape lying
+        # over part of it).
+        return by_point(cells, False) if point is not None else None
+    return settled(rf)
 
 
 REGION_REBOUND_EPS = 1e-6  # mm, float noise on a boundary-grazing point
+_REGION_REBOUND_REASON = (
+    "The sketch area this extrude was made from has changed shape, so "
+    "it may now cover a different area than the one you picked. "
+    "Check the result, or edit the extrude and pick the area again.")
 
 # The picker works on a POLYGON (src/sketch/region.ts entityPolyline and
 # slotOutline), the sidecar cell on the TRUE curve, so a stored point can lie
@@ -31774,14 +31921,8 @@ def _note_region_rebound(face, point, diag, feature_id, entry=None, refresh_key=
     if diag is None or point is None or face is None:
         return
     stored = point
-    # Measured in the sketch plane: a sketch on a face follows that face, so a
-    # thicker plate leaves the stored point the move's distance BELOW its
-    # unchanged cell (every boss on a plate went amber when the plate grew).
-    try:
-        n = face.normal_at()
-        point = point - n * (point - face.center()).dot(n)
-    except Exception:
-        point = stored
+    # Measured in the sketch plane (`_region_in_plane`).
+    point = _region_in_plane(face, point)
     if _face_contains(face, point):
         return
     try:
@@ -31802,9 +31943,7 @@ def _note_region_rebound(face, point, diag, feature_id, entry=None, refresh_key=
         "resolved": 0,
         "confidence": 0.0,
         "lossy": False,
-        "reason": ("The sketch area this extrude was made from has changed shape, so "
-                   "it may now cover a different area than the one you picked. "
-                   "Check the result, or edit the extrude and pick the area again."),
+        "reason": _REGION_REBOUND_REASON,
         "at": [round(float(stored.X), 6), round(float(stored.Y), 6), round(float(stored.Z), 6)],
     }
     diag.append(note)
@@ -31868,6 +32007,26 @@ def _note_region_recut(entry, face, point, diag, feature_id):
         "reason": ("A curve in this sketch crosses itself, and each loop it makes is "
                    "an area of its own. This feature may not cover the area it was "
                    "made for. Check the result, or edit it and pick the areas again."),
+    })
+
+
+def _note_region_cut(point, diag, feature_id):
+    """Amber when the cell an extrude covers is only a PIECE of the area its ids
+    were picked on: a curve the reference never named now bounds it
+    (`_region_cell_cut`), so the sketch changed shape under the reference and
+    the pieces cannot be told apart by name. Which piece is built is not
+    touched here. The same note as `_note_region_rebound`, for the same reason,
+    and never with a point refresh: a fresher point would not name the area."""
+    if diag is None or point is None:
+        return
+    diag.append({
+        "feature_id": feature_id,
+        "kind": errors_mod.REGION_REBOUND,
+        "code": errors_mod.REGION_REBOUND,
+        "resolved": 0,
+        "confidence": 0.0,
+        "lossy": False,
+        "reason": _REGION_REBOUND_REASON,
         "at": [round(float(point.X), 6), round(float(point.Y), 6), round(float(point.Z), 6)],
     })
 
@@ -32220,15 +32379,39 @@ def _region_face_at(cells, P, diag=None, feature_id=None):
     what fixes that; this only stops the no-containing-cell case being silent."""
     if not cells:
         return None
-    best = None
+    best, holders = None, 0
     for fc, bb in cells:
         if not (bb.min.X - 1e-6 <= P.X <= bb.max.X + 1e-6
                 and bb.min.Y - 1e-6 <= P.Y <= bb.max.Y + 1e-6
                 and bb.min.Z - 1e-6 <= P.Z <= bb.max.Z + 1e-6):
             continue
-        if _face_contains(fc, P) and (best is None or fc.area < best.area):
-            best = fc
+        if _face_contains(fc, P):
+            holders += 1
+            if best is None or fc.area < best.area:
+                best = fc
     if best is not None:
+        if holders > 1 and diag is not None and _on_cell_edge(best, P):
+            # Cells of one arrangement do not overlap, so two that both hold P
+            # hold it on the line between them, and "the smallest" is then a
+            # coin toss the user never made. It stays the answer, as it always
+            # was, and it is said. Round 0101, sketch1: the frontend stored an
+            # L-shaped area by its own reflex corner (0, 0), which three cells
+            # share, and the 20 x 20 quarter was extruded for the 1200 mm2 L with
+            # no word. A glyph lying over a plate holds P too, but inside itself,
+            # not on its edge, and says nothing.
+            diag.append({
+                "feature_id": feature_id,
+                "kind": errors_mod.REGION_ON_EDGE,
+                "code": errors_mod.REGION_ON_EDGE,
+                "resolved": 0,
+                "confidence": 0.0,
+                "lossy": False,
+                "reason": ("The spot this sketch area was picked at is on the line between "
+                           "two areas, so I can't tell which of them was meant and this step "
+                           "may use the wrong one. Check the result, or edit the step and "
+                           "pick the area again."),
+                "at": [round(float(P.X), 6), round(float(P.Y), 6), round(float(P.Z), 6)],
+            })
         return best
     near = min((fc for fc, _ in cells), key=lambda fc: (fc.center() - P).length)
     if diag is not None:
@@ -32370,6 +32553,23 @@ def _arrangement_sound(res):
         return True
 
 
+# How near a cell's own edge a point must be to count as ON it: the kernel's
+# inside test takes a point within 1e-6 of a face as inside it, and a stored
+# point is rounded no finer than that.
+REGION_EDGE_TOL = 1e-5
+
+
+def _on_cell_edge(face, p):
+    """Is `p` on the boundary of `face` (within REGION_EDGE_TOL)? Never raises:
+    it only feeds a warning."""
+    try:
+        from OCP.gp import gp_Pnt
+        g = gp_Pnt(float(p.X), float(p.Y), float(p.Z))
+        return any(_edge_projector(ed)(g) <= REGION_EDGE_TOL for ed in face.edges())
+    except Exception:
+        return False
+
+
 def _subdivide_faces(edges, plane, by_ent=None, cut_at=None):
     """Planar arrangement of all sketch edges into minimal faces, located onto the
     sketch plane. This is what lets a curve CROSSING a profile carve it into
@@ -32380,17 +32580,18 @@ def _subdivide_faces(edges, plane, by_ent=None, cut_at=None):
     then keep only the ENCLOSED cells (those not touching the cover boundary). Real
     curved edges are preserved (smooth extrude) and faces with holes come out
     natively, so `_region_face_at` needs no change. Mirrors the frontend arrangement
-    in src/sketch/region.ts (planarize + traceLoops). Returns ([], []) on
+    in src/sketch/region.ts (planarize + traceLoops). Returns ([], [], []) on
     empty/failure so the caller falls back to per-loop faces — this is a 2D edge
     split, unlike the reverted 3D UnifySameDomain, and stays well under ~30 ms even
     for dense grids.
 
-    Returns `(cells, labels)`. `labels[i]` is the frozenset of SKETCH ENTITY ids
-    bounding cell i — the cell's identity, and the thing a stored region reference
-    actually names (`_region_cells_by_entities`). It comes from the splitter's own
-    history (`Modified()` per tool edge), so it is exact rather than a geometric
-    guess. `by_ent` is `{entity id: [its local edges]}`; without it every label is
-    None and the caller loses only the identity tier.
+    Returns `(cells, labels, pieces)`. `labels[i]` is the frozenset of SKETCH ENTITY
+    ids bounding cell i, every owner of every edge, holes included: the cell's
+    identity, and the thing a stored region reference names
+    (`_region_cells_tiered`). It comes from the splitter's own history
+    (`Modified()` per tool edge), so it is exact rather than a geometric guess.
+    `by_ent` is `{entity id: [its local edges]}`; without it every label is None
+    and the caller loses only the identity tiers.
 
     A label is None whenever ANY boundary edge of the cell could not be attributed.
     A partial set is worse than no set: it is a SUBSET of the true one, and the
@@ -32400,9 +32601,15 @@ def _subdivide_faces(edges, plane, by_ent=None, cut_at=None):
     `plane=None` leaves the cells in the sketch's own frame, with no location.
     `cut_at`, a dict, receives `{entity id: [(x, y), ...]}` for every entity
     that was cut at its OWN crossings: where, in the sketch's frame (see
-    `_note_region_recut`)."""
+    `_note_region_recut`).
+
+    `pieces[i]` is the same ownership kept PER EDGE and per loop (`_cell_pieces`),
+    or None where it cannot be worked out. The label cannot say whether a curve
+    draws the cell's outline or only a hole in it, nor whether it draws an edge
+    alone or shares it with another shape, and both questions decide what a
+    reference can mean (`_region_cells_tiered`, `_region_cell_cut`)."""
     if not edges:
-        return [], []
+        return [], [], []
     try:
         from OCP.BOPAlgo import BOPAlgo_Splitter
         from OCP.TopoDS import TopoDS
@@ -32470,7 +32677,7 @@ def _subdivide_faces(edges, plane, by_ent=None, cut_at=None):
                 sp, cut_into = arrange(mid)
             else:
                 if not _arrangement_sound(sp.Shape()):
-                    return [], []
+                    return [], [], []
         res = sp.Shape()
         if cut_at is not None and cut_into:
             from OCP.BRep import BRep_Tool
@@ -32555,7 +32762,7 @@ def _subdivide_faces(edges, plane, by_ent=None, cut_at=None):
                     return True
             return False
 
-        cells, labels = [], []
+        cells, labels, pieces = [], [], []
         exp = TopExp_Explorer(res, TopAbs_FACE)
         while exp.More():
             fc = Face(TopoDS.Face_s(exp.Current()))
@@ -32570,6 +32777,11 @@ def _subdivide_faces(edges, plane, by_ent=None, cut_at=None):
                 # clean cell gives 9, is_valid False). A cell without such a
                 # wire comes back as the same object, untouched.
                 fc = _clean_section(fc)
+                # Its loops AFTER cleaning (they are the real ones: a loose
+                # line end is no piece of an outline) and before locating, like
+                # the label. Never for a cell with no label: nothing can match
+                # it anyway.
+                pcs = _cell_pieces(fc, eid_of) if lbl is not None else None
                 if plane is None:
                     placed = fc.faces()
                 elif cut_into:
@@ -32579,10 +32791,55 @@ def _subdivide_faces(edges, plane, by_ent=None, cut_at=None):
                 for face in placed:
                     cells.append(face)
                     labels.append(lbl)
+                    pieces.append(pcs)
             exp.Next()
-        return cells, labels
+        return cells, labels, pieces
     except Exception:
-        return [], []
+        return [], [], []
+
+
+def _cell_pieces(face, eid_of):
+    """`(outer, holes)` for one arrangement cell, unlocated, or None: every owner
+    of each edge of the cell's OUTER loop, one frozenset per edge, and the same
+    for the edges of its other loops (the holes).
+
+    An edge two shapes both draw has both as owners. The frontend's tracer
+    (src/sketch/region.ts traceLoops) names such an edge by ONE of them, so a
+    cell fits a stored reference when each of its edges has SOME owner the
+    reference names, not when all of them are named.
+
+    `eid_of` is `_subdivide_faces`'s piece -> owners map. None when an edge has
+    no known owner, for the reason a label is None there: part of a boundary
+    claims to be a different cell."""
+    from OCP.BRepTools import BRepTools
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_WIRE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS, TopoDS_Iterator
+
+    try:
+        fw = face.wrapped
+        outer_wire = BRepTools.OuterWire_s(fw)
+        if outer_wire.IsNull():
+            return None
+        outer, holes = [], []
+        it = TopoDS_Iterator(fw)
+        while it.More():
+            if it.Value().ShapeType() == TopAbs_WIRE:
+                wire = TopoDS.Wire_s(it.Value())
+                into = outer if wire.IsSame(outer_wire) else holes
+                ex = TopExp_Explorer(wire, TopAbs_EDGE)
+                while ex.More():
+                    owners = eid_of.get(ex.Current().TShape())
+                    if not owners:
+                        return None
+                    into.append(frozenset(owners))
+                    ex.Next()
+            it.Next()
+        if not outer:
+            return None
+        return tuple(outer), tuple(holes)
+    except Exception:
+        return None
 
 
 def _baked_onto(plane, face):
@@ -32646,7 +32903,7 @@ def _faces_from_edges(edges):
         # `None` for the plane: these go into the whole-sketch fuse, and the
         # kernel's boolean loses a lobe that carries ANY location, even the
         # identity one `Plane.XY *` leaves (see `_subdivide_faces`).
-        cells, _labels = _subdivide_faces(list(w.edges()), None)
+        cells, _labels, _pieces = _subdivide_faces(list(w.edges()), None)
         # ... and only those: a spline drawn out and back over itself leaves
         # the arrangement one cell with no area, which is not a profile.
         cells = [c for c in cells if c.area > _SECTION_MIN_AREA]
