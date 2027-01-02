@@ -105,6 +105,7 @@ const domElement = {
 
 const viewportStub = {
   suspendPicking: false,
+  camera: new THREE.Camera(),
   domElement,
   tiltOffAxis() {},
   addToScene() {},

@@ -651,7 +651,9 @@ export class SketchDimensions {
         // and a bound one keeps the binding it already has. Typing counts even
         // when it lands back on the same text: "50" typed over a 49.99999 that
         // reads "50" means 50.
-        const unedited = !fx && pristine && raw === prefilled;
+        // A saved formula counts too: read again as typed text, a saved "1/2 in"
+        // would change value, and so would a saved "2*3" in inches.
+        const unedited = pristine && raw === prefilled;
         if (unedited && label.expr !== undefined) {
           revert();
           return;

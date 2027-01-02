@@ -291,3 +291,95 @@ export function isNumericLiteral(src: string): boolean {
     return false;
   }
 }
+
+/** `src` with every `1/2 in` spelled so the engine reads it as half an inch.
+ *
+ *  The grammar binds a unit to the number before it, so `1/2 in` is 1/(2 in), a
+ *  reciprocal length: 0.0197 mm, stored without a word. Nobody types that. The
+ *  grammar itself cannot change, because documents already hold expressions and
+ *  each has to keep the value it was saved with. So what a user or an agent
+ *  TYPES is rewritten before it is stored: `1/2 in` becomes `(1/2)*1 in`, also
+ *  inside a longer expression (`wall + 1/2 in`, `1/2 in + 3/4 in`).
+ *
+ *  Only a product or quotient of plain numbers (brackets and functions of plain
+ *  numbers included) with the unit right after it is touched. It may multiply
+ *  something else: `wall*1/2 in` is `1/2 in * wall`. `1 in / 2 in` is a ratio,
+ *  and `wall/2 in` divides a parameter: both stay as the engine reads them.
+ *  A leading `name=` is kept. Text that does not tokenize comes back as it is,
+ *  for the engine to refuse. */
+export function spellUnitFractions(src: string): string {
+  const named = /^\s*[A-Za-z_][A-Za-z0-9_]*\s*=/.exec(src)?.[0];
+  if (named) return named + spellUnitFractions(src.slice(named.length));
+  let toks: Token[];
+  try {
+    toks = tokenize(src);
+  } catch {
+    return src;
+  }
+  const isOp = (k: number, ops: string): boolean => {
+    const tok = toks[k];
+    return tok?.kind === "op" && ops.includes(tok.op);
+  };
+  /** the index after the operand starting at `k`, or -1 when it is not plain numbers */
+  const operand = (k: number): number => {
+    const tok = toks[k];
+    if (tok?.kind === "num") return k + 1;
+    if (tok?.kind === "ident") {
+      if (tok.name in CONSTANTS) return k + 1;
+      return tok.name in FUNCTIONS && isOp(k + 1, "(") ? operand(k + 1) : -1;
+    }
+    if (!isOp(k, "(")) return -1;
+    let depth = 0;
+    for (let j = k; j < toks.length; j++) {
+      const inner = toks[j]!;
+      if (inner.kind === "ident" && !(inner.name in FUNCTIONS) && !(inner.name in CONSTANTS)) return -1;
+      if (isOp(j, "(")) depth++;
+      else if (isOp(j, ")") && --depth === 0) return j + 1;
+    }
+    return -1;
+  };
+  /** the index after any signs at `k`: `1/-2` is a fraction too */
+  const unsigned = (k: number): number => {
+    while (isOp(k, "-")) k++;
+    return k;
+  };
+  let out = "";
+  let last = 0;
+  for (let i = 0; i < toks.length; i++) {
+    // a run begins a term (at the start, or after a bracket, `;`, `+` or `-`), or
+    // multiplies what the run before it could not take in (a parameter, `1 in`)
+    if (i > 0 && !isOp(i - 1, "(;+-*")) continue;
+    let sign = i - 1;
+    while (isOp(sign, "-")) sign--;
+    if (sign < i - 1 && isOp(sign, "/^")) continue; // a sign inside a term
+    let end = operand(i);
+    let from = i; // where the last operand starts
+    let by = i - 1; // the operator before it
+    while (end > 0 && isOp(end, "*/^")) {
+      const start = unsigned(end + 1);
+      const next = operand(start);
+      if (next < 0) break;
+      by = end;
+      from = start;
+      end = next;
+    }
+    const unit = toks[end];
+    if (end < 0 || unit?.kind !== "ident" || !(unit.name in UNITS)) continue;
+    // `3 in` and `1/2*3 in` already read as meant; a bracket takes no unit at all
+    if (toks[from]!.kind === "num" && !isOp(by, "/^")) continue;
+    const start = toks[i]!.start;
+    out += `${src.slice(last, start)}(${src.slice(start, toks[end - 1]!.end)})*1 ${unit.name}`;
+    last = unit.end;
+    i = end;
+  }
+  return out + src.slice(last);
+}
+
+/** What to type to get the fraction a STORED expression shows, when the engine
+ *  reads it another way (it was saved before typed text was spelled out), or null.
+ *  Such a value is kept, and retyping the same text is no edit, so the places
+ *  that show it have to say so. */
+export function oldFractionReading(stored: string): string | null {
+  const spelled = spellUnitFractions(stored);
+  return spelled === stored ? null : spelled;
+}

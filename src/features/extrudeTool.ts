@@ -34,7 +34,7 @@ import { distToSeg, paramOnSeg } from "../sketch/geom2d";
 import type { SketchPlane } from "../sketch/plane";
 import type { ResolvedEntity } from "../sketch/snap";
 import { REGION_MODEL } from "../sketch/region";
-import { lastClickAt, regionKey, regionUnderCursor, type LastClick } from "../sketch/regionUnderCursor";
+import { lastClickAt, ProfilePrompt, regionKey, regionUnderCursor, type LastClick } from "../sketch/regionUnderCursor";
 import { DimInput, type TypedRead } from "../sketch/dimInput";
 import { round } from "../ui/units";
 import { setPrompt } from "../ui/prompt";
@@ -382,6 +382,7 @@ export class ExtrudeTool {
   private sentPreview = "";
   private offBuild: (() => void) | null = null;
 
+  private profilePrompt: ProfilePrompt;
   private boundMove: (e: PointerEvent) => void;
   private boundDown: (e: PointerEvent) => void;
   private boundUp: (e: PointerEvent) => void;
@@ -393,6 +394,7 @@ export class ExtrudeTool {
     private overlay: SketchOverlay,
     private store: DocumentStore,
   ) {
+    this.profilePrompt = new ProfilePrompt(overlay, viewport, (wr) => this.isForeign(wr) || this.selected.some((s) => regionKey(s) === regionKey(wr)));
     this.boundMove = (e) => this.onMove(e);
     this.boundDown = (e) => this.onDown(e);
     this.boundUp = (e) => this.onUp(e);
@@ -441,7 +443,7 @@ export class ExtrudeTool {
     if (this.selected.length) {
       this.beginDrag();
     } else {
-      setPrompt(t(this.fromFace ? "feature.extrude.fromFacePrompt" : "feature.extrude.pickPrompt"));
+      this.profilePrompt.ask(t(this.fromFace ? "feature.extrude.fromFacePrompt" : "feature.extrude.pickPrompt"));
     }
   }
 
@@ -600,7 +602,7 @@ export class ExtrudeTool {
       // beneath it. Telling that user their sketch changed is a guess presented
       // as a fact, and it sent them looking for an edit they never made.
       const changed = unresolved.some((ref) => ref.entityIds?.length);
-      setPrompt(t(changed ? "feature.extrude.edit.notFound" : "feature.extrude.edit.cannotShow", { count: saved.length }));
+      this.profilePrompt.ask(t(changed ? "feature.extrude.edit.notFound" : "feature.extrude.edit.cannotShow", { count: saved.length }), true);
     }
     return true;
   }
@@ -625,16 +627,20 @@ export class ExtrudeTool {
    *  out loud, because silently ignoring it is the affordance bug and silently
    *  taking it is the geometry bug. */
   private refusesForeignRegion(r: WorldRegion): boolean {
-    if (!this.editId || this.forcedSketchId === null) return false;
-    if (r.sketchId === this.forcedSketchId) return false;
-    setPrompt(t("feature.extrude.edit.foreignRegion"));
+    if (!this.isForeign(r)) return false;
+    this.profilePrompt.answer(t("feature.extrude.edit.foreignRegion"));
     return true;
+  }
+
+  private isForeign(r: WorldRegion): boolean {
+    return !!this.editId && this.forcedSketchId !== null && r.sketchId !== this.forcedSketchId;
   }
 
   private onMove(e: PointerEvent) {
     if (this.phase === "pick") {
       const r = this.regionUnder(e.clientX, e.clientY);
       this.overlay.setHoverRegion(r);
+      this.profilePrompt.moved(r, e.buttons);
       this.viewport.domElement.style.cursor = r ? "pointer" : "default";
       return;
     }
@@ -915,7 +921,7 @@ export class ExtrudeTool {
     if (e.button !== 0) return;
     if (this.phase === "pick") {
       const r = this.regionUnder(e.clientX, e.clientY);
-      if (!r) return;
+      if (!r) return this.profilePrompt.missed(e.clientX, e.clientY);
       if (this.refusesForeignRegion(r)) return;
       e.preventDefault();
       const additive = e.ctrlKey || e.metaKey || e.shiftKey;
@@ -936,7 +942,11 @@ export class ExtrudeTool {
       if (!additive && this.selected.length) this.beginDrag();
       // AFTER beginDrag, which sets a prompt of its own: announcing the drop
       // first would put it on screen for one statement and then replace it.
-      if (dropped) setPrompt(t("feature.extrude.edit.droppedNewSet", { count: dropped }));
+      const news = dropped ? t("feature.extrude.edit.droppedNewSet", { count: dropped }) : null;
+      if (this.phase !== "pick") {
+        if (news) setPrompt(news);
+      } else if (news) this.profilePrompt.ask(news, true);
+      else this.profilePrompt.again(this.selected.length > 0);
     } else {
       e.preventDefault();
       // T-mode: this click names the surface to extrude UP TO. Consume EVERY
@@ -989,11 +999,8 @@ export class ExtrudeTool {
           // when a profile is picked (beginDrag).
           this.dim.hide();
           this.panel.hide();
-          setPrompt(
-            dropped
-              ? t("feature.extrude.edit.droppedThenPick", { count: dropped })
-              : t("feature.extrude.pickPrompt"),
-          );
+          if (dropped) this.profilePrompt.ask(t("feature.extrude.edit.droppedThenPick", { count: dropped }), true);
+          else this.profilePrompt.ask(t("feature.extrude.pickPrompt"));
           return;
         }
         this.updatePreview();

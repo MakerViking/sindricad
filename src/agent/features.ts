@@ -12,7 +12,7 @@
 
 import type { BodyPick, CadDocument, Feature, ParamTarget, Selector } from "../types";
 import * as params from "../params/engine";
-import { extractRefs, isNumericLiteral } from "../params/parse";
+import { extractRefs, isNumericLiteral, oldFractionReading, spellUnitFractions } from "../params/parse";
 import { FEATURE_NUM_FIELDS, INT_FIELDS, refusesWrite, releaseFromGrid, writeTarget, type FieldKind } from "../document/numFields";
 import { deleteKeepingSketches } from "../document/sketchPlaneEdits";
 import { bodyPick } from "../document/bodyLineage";
@@ -20,6 +20,7 @@ import { planeFromFace } from "../sketch/plane";
 import { featureAt, featureWords, nextIdIn, noteParamRename, ownsFeature, paramConsent, withMoves, type OpContext } from "./context";
 import { resolveProfiles, type AgentProfile } from "./profiles";
 import { toSelector, type AgentRef } from "./refs";
+import { savedReadingNote } from "./params";
 import { refuse } from "./result";
 import { t } from "../i18n";
 
@@ -133,7 +134,13 @@ function setDimension(draft: CadDocument, f: Feature, field: string, kind: Field
       details: { parameter: bound, expr: params.defsOf(draft)[bound]!.expr },
     });
   }
-  const c = params.classifyExprInput(draft, raw as string, kind, bound);
+  // the text already there keeps its saved reading (parse.spellUnitFractions)
+  if (bound && params.defsOf(draft)[bound]!.expr === raw) {
+    const spelled = oldFractionReading(raw as string);
+    if (spelled) ctx.notes.push(savedReadingNote(bound, params.defsOf(draft)[bound]!.value, spelled));
+    return false;
+  }
+  const c = params.classifyExprInput(draft, spellUnitFractions(raw as string), kind, bound);
   if (!c.ok) refuse("badExpression", `${path}: ${c.error}`, { at: at(op, path) });
   if (c.ok) checkPositive(f.type, field, c.value, op, path);
   if (c.ok && refusesWrite(draft, target, c.value)) {

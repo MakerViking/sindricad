@@ -386,6 +386,9 @@ export function toggleShortcutHUD() {
     // The Print button is the one thing in here that is not "close": let its
     // press through so the click lands, and the click closes the HUD itself.
     if (e.type === "pointerdown" && (e.target as Element | null)?.closest?.(".shortcut-hud-print")) return;
+    // ...and a press on the list's own scrollbar is scrolling it, not closing it.
+    if (e.type === "pointerdown" && e.target === card
+      && (e as PointerEvent).clientX >= card.getBoundingClientRect().left + card.clientLeft + card.clientWidth) return;
     e.preventDefault();
     e.stopPropagation();
     dismiss();

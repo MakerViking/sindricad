@@ -12,6 +12,7 @@ Run: uv run python test_loft_refusals.py
 """
 
 import copy
+import json
 import os
 import sys
 
@@ -19,6 +20,7 @@ os.environ.setdefault("SINDRI_DISK_CACHE", "0")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import builder  # noqa: E402
+import server  # noqa: E402
 
 PASS = "  ok"
 
@@ -67,6 +69,39 @@ def test_a_plane_that_is_later_or_broken_is_told_apart():
     print(PASS, "a plane later in the timeline, one that failed, and one that is fine")
 
 
+def test_a_sketch_that_is_gone_or_later_is_told_apart_from_one_that_failed():
+    """Deleting a sketch said "did not build. Fix that sketch first" about a
+    sketch that was not there, with its internal id in it."""
+    users = {
+        "extrude": {"id": "U", "type": "extrude", "sketch": "s1", "distance": 2, "operation": "new"},
+        "revolve": {"id": "U", "type": "revolve", "sketch": "s1", "axis": "X", "angle": 90},
+        "loft": _loft("s1", 0, "s2", 5) | {"id": "U"},
+        "sweep": {"id": "U", "type": "sweep", "profile": "s1", "path": "s2", "operation": "new"},
+    }
+    for op, user in users.items():
+        rest = [_sketch("s2", 5)]
+        broken = _sketch("s1", 0, planeId="nope")
+        for code, feats in (("sketchGone", [*rest, user]), ("sketchLater", [*rest, user, _sketch("s1", 0)]),
+                            ("sketchNotBuilt", [*rest, broken, user])):
+            e = _build(feats)[0]["U"]
+            assert e["code"] == code and e["feature_ref"] == "s1", (op, code, e)
+            assert "s1" not in e["message"] and e["message"].endswith("."), (op, e)
+            assert ("did not build" in e["message"]) == (code == "sketchNotBuilt"), (op, e)
+    print(PASS, "a sketch that is gone, one that comes later and one that failed each say so")
+
+
+def test_the_reply_names_the_sketch_when_nothing_built_at_all():
+    """With no body left the whole rebuild is an error reply, and that reply
+    dropped `feature_ref`: a suppressed sketch then read as a deleted one."""
+    user = {"id": "U", "type": "extrude", "sketch": "s1", "distance": 2, "operation": "new"}
+    res = server._rebuild_job({"parameters": {}, "features": [user]}, 0.1)
+    reply = json.loads(server._reply_for("r1", res))
+    assert reply["ok"] is False, reply
+    e = reply["error"]
+    assert (e["code"], e["feature_id"], e["feature_ref"]) == ("sketchGone", "U", "s1"), e
+    print(PASS, "an error reply carries the sketch its error is about")
+
+
 def test_a_sketch_with_no_closed_area_still_says_so():
     line = {"id": "s2", "type": "sketch", "plane": _at(10),
             "entities": [{"id": "l", "type": "line", "x1": 0, "y1": 0, "x2": 5, "y2": 0}]}
@@ -90,6 +125,8 @@ def test_holes_that_do_not_pair_up_are_named():
 if __name__ == "__main__":
     test_a_loft_on_a_failed_sketch_blames_that_sketch()
     test_a_plane_that_is_later_or_broken_is_told_apart()
+    test_a_sketch_that_is_gone_or_later_is_told_apart_from_one_that_failed()
+    test_the_reply_names_the_sketch_when_nothing_built_at_all()
     test_a_sketch_with_no_closed_area_still_says_so()
     test_holes_that_do_not_pair_up_are_named()
     print("loft refusals: all passed")

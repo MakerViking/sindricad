@@ -130,6 +130,8 @@ function harness(document_: CadDocument) {
   };
   const viewport = {
     suspendPicking: false,
+    camera: new THREE.Camera(),
+    behindSurfaceAt: () => () => false,
     pointInSolid: () => false,
     addToScene() {},
     removeFromScene() {},

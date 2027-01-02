@@ -125,6 +125,8 @@ export class Timeline {
   lockReason: () => string | null = () => null;
   /** Says a refusal from lockReason to the user. */
   onLocked: ((why: string) => void) | null = null;
+  /** Delete from a chip's menu. main.ts asks first about a sketch in use. */
+  onDelete: (id: string) => void = (id) => this.store.removeFeature(id);
   private selectedId: string | null = null;
   private dragId: string | null = null; // node being reordered
   private lastCount = -1; // feature count at last render (append → follow)
@@ -540,7 +542,7 @@ export class Timeline {
       { label: t("timeline.rollToHere"), onClick: () => this.whenUnlocked(() => this.store.setRollback(i)) },
       { label: t("timeline.rollPastHere"), onClick: () => this.whenUnlocked(() => this.store.setRollback(i + 1)) },
       { separator: true, label: "" },
-      { label: t("common.delete"), danger: true, onClick: () => this.whenUnlocked(() => this.store.removeFeature(id)) },
+      { label: t("common.delete"), danger: true, onClick: () => this.whenUnlocked(() => this.onDelete(id)) },
     ]);
   }
 }

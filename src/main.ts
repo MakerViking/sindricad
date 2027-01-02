@@ -52,6 +52,7 @@ import { openSignInDialog, signOutFlow } from "./tinkeratlas/account";
 import { publishToTinkerAtlas } from "./tinkeratlas/publish";
 import { currentAccount } from "./tinkeratlas/client";
 import { Menubar, dismissContextMenu } from "./ui/menu";
+import { confirmDeleteFeature } from "./ui/deleteFeature";
 import { choose, isChoiceOpen, openModalName, type ChoiceOption } from "./ui/choice";
 import { toast, warningToast } from "./ui/toast";
 import { StallNotice, wireImportStallNotice } from "./ui/stallNotice";
@@ -733,10 +734,7 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
         onClick: () => {
           if (refuseHistoryChange()) return;
           if (deleteSelectedFace()) return;
-          if (selectedFeature) {
-            store.removeFeature(selectedFeature);
-            selectFeature(null);
-          }
+          if (selectedFeature) void deleteFeature(selectedFeature);
         },
       },
       {
@@ -885,6 +883,7 @@ store.onDocChange(() => {
 });
 store.onMeta(() => {
   docnameEl.textContent = (store.dirty ? "● " : "") + store.fileName;
+  docnameEl.title = store.fileName; // a long name is cut short in the bar
   docnameEl.classList.toggle("dirty", store.dirty);
 });
 
@@ -1058,6 +1057,16 @@ function refuseHistoryChange(): boolean {
   if (why) setStatus(why, "");
   return why !== null;
 }
+/** Every Delete of a feature the user presses: a sketch other features are made
+ *  from is asked about first, by name (ui/deleteFeature.ts). */
+async function deleteFeature(id: string): Promise<void> {
+  if (!(await confirmDeleteFeature(store, id))) return;
+  // the question was on screen for a while: the document may have moved on
+  if (!store.document.features.some((f) => f.id === id) || refuseHistoryChange()) return;
+  store.removeFeature(id);
+  if (selectedFeature === id) selectFeature(null);
+}
+timeline.onDelete = (id) => void deleteFeature(id);
 timeline.lockReason = tree.lockReason = historyLock;
 timeline.onLocked = tree.onLocked = (why) => setStatus(why, "");
 
@@ -1371,7 +1380,7 @@ tree.onSplitWithPlane = (id) => {
 // or remove them; body names are display-only overrides; deleting a body appends
 // a removeBody feature (see store). All paths re-emit and re-render the tree.
 tree.onRenameSketch = (id, name) => store.updateFeature(id, { name } as Partial<Feature>);
-tree.onDeleteSketch = (id) => store.removeFeature(id);
+tree.onDeleteSketch = (id) => void deleteFeature(id);
 tree.onRenamePlane = (id, name) => store.updateFeature(id, { name } as Partial<Feature>);
 tree.onDeletePlane = (id) => store.removeFeature(id);
 tree.onRenameBody = (id, name) => store.setBodyName(id, name);
@@ -2567,10 +2576,7 @@ window.addEventListener("keydown", (e) => {
   if (e.key !== "Delete" && e.key !== "Backspace") return;
   if (toolBusy()) { setStatus(TOOL_BUSY_MESSAGE, ""); return; }
   if (deleteSelectedFace()) return;
-  if (selectedFeature) {
-    store.removeFeature(selectedFeature);
-    selectFeature(null);
-  }
+  if (selectedFeature) void deleteFeature(selectedFeature);
 });
 
 // F5 and Ctrl/Cmd+R are the BROWSER's reload, and this is a webview. Reloading

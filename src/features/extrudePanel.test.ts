@@ -72,6 +72,7 @@ function harness(opts: { saved?: Record<string, unknown>; hasSolid?: boolean } =
     suspendPicking: false,
     addToScene: (o: THREE.Object3D) => scene.add(o),
     removeFromScene: (o: THREE.Object3D) => scene.remove(o),
+    camera: new THREE.Camera(),
     projectToScreen: () => ({ x: 400, y: 300 }),
     tiltOffAxis: () => true,
     pointInSolid: () => false,

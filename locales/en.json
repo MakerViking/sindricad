@@ -454,7 +454,10 @@
         "one": "I left out {count} loose surface of {body}: it has no thickness, so it did not become a body. If part of the shape existed only as that surface, it is now open or missing.",
         "other": "I left out {count} loose surfaces of {body}: they have no thickness, so they did not become bodies. If part of the shape existed only as those surfaces, it is now open or missing."
       },
+      "sketchGone": "The sketch this is made from was deleted. If you deleted it just now, Undo brings it back. Otherwise delete this feature and make it again from another sketch.",
+      "sketchLater": "This is made from {feature}, which comes after it in the timeline. Move {feature} in front of it.",
       "sketchNotBuilt": "This is made from {feature}, which did not build. Fix that sketch first.",
+      "sketchOff": "This is made from {feature}, which is suppressed or rolled back. Turn it back on, or delete this feature too.",
       "sketchPlaneFailed": "The plane this sketch sits on did not build. Fix that plane first.",
       "sketchPlaneGone": "The plane this sketch sits on is gone. If you deleted it, open this sketch and press Finish to keep it where it is drawn. If it is suppressed or rolled back, turn it back on.",
       "sketchPlaneLater": "The plane this sketch sits on comes after it in the timeline. Move the plane in front of this sketch.",
@@ -791,6 +794,8 @@
       },
       "pickPrompt": "Click a face to Press/Pull · a sketch profile to Extrude · an edge to Fillet"
     },
+    "profileHidden": "The sketch profile is behind a body, so it can't be clicked from here. Orbit around to it, or hide the body in the Browser, then click it · Esc to cancel",
+    "profileHiddenToo": "The area you clicked is behind a body. Orbit around to it, or hide the body in the Browser · {prompt}",
     "repickFace": "Re-pick face",
     "rollingBack": "Rolling back to edit… (later features are hidden while editing)",
     "section": {
@@ -1723,7 +1728,7 @@
       "name": "Name",
       "value": "Value"
     },
-    "hint": "Expressions are in mm / degrees; suffixes mm cm in deg rad allowed · in an expression the decimal separator is always \".\" and arguments are separated by \";\", even though other fields accept a comma · Esc to close",
+    "hint": "Expressions are in mm / degrees; suffixes mm cm in deg rad allowed, and 1/2 in is half an inch · in an expression the decimal separator is always \".\" and arguments are separated by \";\", even though other fields accept a comma · Esc to close",
     "issue": {
       "circular": "circular reference",
       "invalid": "invalid expression",
@@ -1736,6 +1741,7 @@
       "invalid": "names are letters, digits and _ (not starting with a digit)",
       "reserved": "\"{name}\" is a reserved name"
     },
+    "oldReading": "{name} was saved when I read {expr} another way, so it keeps its value of {value}. To get the fraction you see, type {spelled}",
     "placeholder": {
       "expression": "expression",
       "name": "name"
@@ -2695,7 +2701,20 @@
     "stepForward": "Step one feature forward",
     "stopOperation": "Stop the running operation",
     "suppress": "Suppress",
-    "unsuppress": "Unsuppress"
+    "unsuppress": "Unsuppress",
+    "deleteSketch": {
+      "confirm": "Delete sketch",
+      "hint": "Undo brings it back",
+      "more": {
+        "one": "{count} more",
+        "other": "{count} more"
+      },
+      "question": {
+        "one": "{users} is made from {name} or follows it. Without {name} it will fail or stop updating. Delete {name} anyway?",
+        "other": "{users} are made from {name} or follow it. Without {name} they will fail or stop updating. Delete {name} anyway?"
+      }
+    },
+    "featureStep": "{name} (step {index})"
   },
   "tinkeratlas": {
     "error": {

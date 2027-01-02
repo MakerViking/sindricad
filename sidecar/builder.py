@@ -10609,7 +10609,7 @@ def _bad_sketch_plane(plane_id, f, ctx):
     file from before it did."""
     feats = list(ctx.features or ())
     ids = [g.get("id") for g in feats]
-    here = ids.index(f.get("id")) if f.get("id") in ids else len(feats)
+    here = _feature_place(f, ids)
     at = next((i for i, gid in enumerate(ids) if gid == plane_id), None)
     if at is None:
         return GeomError(
@@ -11503,7 +11503,7 @@ def _handle_extrude(f, ctx):
     # 'f1'`, which the generic handler surfaced as "extrude failed (KeyError)" —
     # burying the real cause behind an internal error and making the user chase
     # the wrong feature. Name the sketch instead and say it didn't build.
-    entry = _require_sketch(ctx, f.get("sketch"), "extrude")
+    entry = _require_sketch(f, ctx, f.get("sketch"), "extrude")
     sk = entry["sketch"]
     if sk is None:
         # A sketch whose whole profile was REFUSED (`_self_cut_profile`) still
@@ -13672,7 +13672,7 @@ def _bad_start_plane(plane_id, f, ctx, label):
     STARTS from."""
     feats = list(ctx.features or ())
     ids = [g.get("id") for g in feats]
-    here = ids.index(f.get("id")) if f.get("id") in ids else len(feats)
+    here = _feature_place(f, ids)
     at = next((i for i, gid in enumerate(ids) if gid == plane_id), None)
     if at is None:
         msg = f"{label}: the plane it starts from was deleted. Pick a new start."
@@ -14097,7 +14097,7 @@ def _handle_mirror(f, ctx):
 
 
 def _handle_revolve(f, ctx):
-    entry = _require_sketch(ctx, f.get("sketch"), "revolve")
+    entry = _require_sketch(f, ctx, f.get("sketch"), "revolve")
     angle = ctx.val(f.get("angle", 360))
     # A zero-degree revolve swept nothing yet still produced a body, so the
     # timeline showed a healthy feature that had done nothing at all.
@@ -14229,7 +14229,7 @@ def _handle_loft(f, ctx):
         for pr in profs:
             # A sketch that failed is not a sketch with no closed area: saying so
             # sent the user to a profile that was fine (field report fcf47e8d).
-            entry = _require_sketch(ctx, pr["sketch"], "loft")
+            entry = _require_sketch(f, ctx, pr["sketch"], "loft")
             if not entry.get("faces"):
                 raise ValueError("a loft profile's sketch has no closed area")
             cells = [(fc, fc.bounding_box()) for fc in entry["faces"]]
@@ -14240,7 +14240,7 @@ def _handle_loft(f, ctx):
                 _note_region_recut(entry, rf, Vector(*pr["region"]), ctx.diagnostics, f.get("id"))
             sections.append(rf)
     else:
-        sections = [_require_sketch(ctx, s, "loft")["sketch"] for s in f.get("sketches", [])]
+        sections = [_require_sketch(f, ctx, s, "loft")["sketch"] for s in f.get("sketches", [])]
         sections = [s for s in sections if s is not None]
     if len(sections) < 2:
         raise ValueError("loft needs at least two profiles")
@@ -14843,7 +14843,7 @@ def _helix_circle(f, ctx):
     the built sketch: a construction circle is the natural thing to draw for a
     helix and the built sketch drops construction geometry. A projected circle
     (the edge of a bore, say) works the same way."""
-    entry = _require_sketch(ctx, f.get("path"), "sweep")
+    entry = _require_sketch(f, ctx, f.get("path"), "sweep")
     sketch_f = next((x for x in ctx.features or () if x.get("id") == f.get("path")), {})
     ent = next((e for e in sketch_f.get("entities", ()) if e.get("id") == f["helixCircle"]), None)
     curve = (ent or {}).get("curve") or {}
@@ -15046,7 +15046,7 @@ def _sweep_path(f, ctx):
         pieces_label = "the selected edges are"
         find_it = ""
     else:
-        path_sketch = _require_sketch(ctx, f.get("path"), "sweep")
+        path_sketch = _require_sketch(f, ctx, f.get("path"), "sweep")
         path = path_sketch.get("wire")
         if path is None:
             raise ValueError("sweep path sketch has no curve to follow")
@@ -15078,7 +15078,7 @@ def _sweep_path(f, ctx):
 
 
 def _handle_sweep(f, ctx):
-    entry = _require_sketch(ctx, f.get("profile"), "sweep")
+    entry = _require_sketch(f, ctx, f.get("profile"), "sweep")
     if entry["sketch"] is None and not (entry.get("profileRefused") and entry.get("faces") and _region_points(f)):
         # (a sketch whose whole outline was refused still has its areas)
         raise ValueError(entry.get("profileRefused") or "sweep profile has no closed section")
@@ -15788,11 +15788,20 @@ def _require_positive(op, **dims):
             raise ValueError(f"{op}: {name} must be greater than 0 (got {v:g})")
 
 
-def _require_sketch(ctx, sid, op):
-    """Fetch a sketch entry, or explain WHICH upstream sketch failed.
+def _feature_place(f, ids):
+    """Where feature `f` stands in the document's list of ids: its end when it is
+    not in it (a caller building one feature on its own)."""
+    return ids.index(f.get("id")) if f.get("id") in ids else len(ids)
 
-    A missing sketch is almost always an UPSTREAM failure, not a broken
-    reference: the sketch feature raised (bad profile, zero-radius circle,
+
+def _require_sketch(f, ctx, sid, op):
+    """Fetch a sketch entry, or explain WHICH upstream sketch is missing and why.
+
+    Three reasons, told apart as _bad_sketch_plane does for a plane. Not in the
+    document sent: it was deleted, suppressed or rolled back (the app leaves the
+    last two out, and its own sentence says which). In it, but after this
+    feature. Or an UPSTREAM failure: the sketch feature raised (bad profile,
+    zero-radius circle,
     non-planar wires) and so never registered. Indexing `ctx.sketches` raw turned
     that into `KeyError: 'f1'`, which the generic handler surfaced as
     "<op> failed (KeyError)" — burying the real cause behind an internal error
@@ -15802,12 +15811,23 @@ def _require_sketch(ctx, sid, op):
     loft, sweep); each had its own raw lookup. Route every sketch fetch here.
     """
     entry = ctx.sketches.get(sid)
-    if entry is None:
+    if entry is not None:
+        return entry
+    ids = [g.get("id") for g in (ctx.features or ())]
+    if sid not in ids:
         raise GeomError(
-            f"the sketch this {op} depends on ({sid}) did not build. "
-            "Fix that sketch first",
-            errors_mod.SKETCH_NOT_BUILT, feature_ref=sid)
-    return entry
+            f"The sketch this {op} is made from is not in the document: it was "
+            "deleted, or it is suppressed or rolled back. Bring it back, or delete "
+            f"this {op} too.",
+            errors_mod.SKETCH_GONE, feature_ref=sid)
+    if sid not in ids[:_feature_place(f, ids)]:
+        raise GeomError(
+            f"The sketch this {op} is made from comes after it in the timeline. "
+            "Move the sketch in front of it.",
+            errors_mod.SKETCH_LATER, feature_ref=sid)
+    raise GeomError(
+        f"The sketch this {op} is made from did not build. Fix that sketch first.",
+        errors_mod.SKETCH_NOT_BUILT, feature_ref=sid)
 
 
 def _placed(f, ctx, shape):

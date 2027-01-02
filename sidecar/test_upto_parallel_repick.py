@@ -11,8 +11,8 @@
     distances in front of the user. The message now says plainly that two
     faces are equally close; the numbers stay in the diagnostic payload
     (`candidates`, `candidateFps` with `dist`) for tools and agents.
-(3) The parallel, "Join added no material" and "the sketch this ... depends on
-    ... did not build" messages carry no em-dash.
+(3) The parallel, "Join added no material" and "The sketch this ... is made from
+    is not in the document" messages carry no em-dash.
 
 Entered through the server rebuild (server._rebuild_job), the reply the app
 reads. Oracles: the feature that is red, its code, its `at`, the body volume
@@ -172,14 +172,14 @@ def test_join_and_sketch_refusals_have_no_em_dash():
     e = _err(reply, "ex")
     assert e is not None and "added no material" in e["message"], reply.get("featureErrors")
     assert EM_DASH not in e["message"], e["message"]
-    # the sketch an extrude depends on did not build (it is not in the document)
+    # the sketch an extrude is made from is not in the document
     ex2 = {"id": "ex2", "type": "extrude", "sketch": "nope", "regions": [[0, 0, 0]],
            "distance": 2, "operation": "new"}
     reply = _reply([BOX1, ex2])
     e = _err(reply, "ex2")
-    assert e is not None and "did not build" in e["message"], reply.get("featureErrors")
+    assert e is not None and "not in the document" in e["message"], reply.get("featureErrors")
     assert EM_DASH not in e["message"], e["message"]
-    print(PASS, "'Join added no material' and 'the sketch ... did not build' have no em-dash")
+    print(PASS, "'Join added no material' and 'the sketch ... is not in the document' have no em-dash")
 
 
 def test_lossy_reasons_have_no_em_dash():

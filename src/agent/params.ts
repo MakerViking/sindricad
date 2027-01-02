@@ -9,6 +9,7 @@
 
 import type { CadDocument, ParamDef } from "../types";
 import * as params from "../params/engine";
+import { oldFractionReading, spellUnitFractions } from "../params/parse";
 import { unitKind } from "../document/numFields";
 import { noteParamRename, paramConsent, withMoves, type OpContext } from "./context";
 import { refuse } from "./result";
@@ -19,18 +20,29 @@ export type ParamOp =
   | { op: "param.delete"; name: string }
   | { op: "param.rename"; from: string; to: string };
 
+/** Said when an agent sends back text that was saved with the old reading of a
+ *  fraction: the op is no change, and the value is not what the text looks like. */
+export function savedReadingNote(name: string, value: number, spelled: string): string {
+  return `${name} keeps its saved value ${value}, which is not the fraction its text looks like: in saved text a unit binds to the number before it, and sending the same text changes nothing. For that fraction, send ${spelled}`;
+}
+
 export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpContext): void {
   const defs = params.defsOf(draft);
   switch (o.op) {
     case "param.set": {
-      const expr = String(o.expr).trim();
+      const typed = String(o.expr).trim();
       const def = defs[o.name];
+      // text that is already there keeps its saved reading; new text is read
+      // the way the Parameters dialog reads it
+      const expr = def?.expr === typed ? typed : spellUnitFractions(typed);
       if (def) {
         if (o.unit && o.unit !== def.unit) {
           refuse("badRequest", `parameter ${o.name} is in ${def.unit}; its unit cannot change`, { at: { op: i, path: `ops[${i}].unit` } });
         }
         const sameComment = o.comment === undefined || o.comment === (def.comment ?? "");
         if (def.expr === expr && sameComment) {
+          const spelled = oldFractionReading(expr);
+          if (spelled) ctx.notes.push(savedReadingNote(o.name, def.value, spelled));
           ctx.noops.push(i);
           return;
         }
