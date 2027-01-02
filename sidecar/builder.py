@@ -11113,7 +11113,11 @@ def _handle_extrude(f, ctx):
     entry = _require_sketch(ctx, f.get("sketch"), "extrude")
     sk = entry["sketch"]
     if sk is None:
-        raise ValueError("sketch has no closed profile to extrude")
+        # A sketch whose whole profile was REFUSED (`_self_cut_profile`) still
+        # has its areas, and an extrude of picked areas never reads `sk`.
+        refused = entry.get("profileRefused")
+        if not (refused and entry.get("faces") and (f.get("regions") or f.get("region"))):
+            raise ValueError(refused or "sketch has no closed profile to extrude")
     # `upTo` / `upToPlane` / `upToOffset` — the SAME vocabulary press/pull uses,
     # through the same helper, so the two operations cannot drift apart on any of
     # the refusals it enforces. `sel_shape` is None because an extrude has no body
@@ -11166,6 +11170,9 @@ def _handle_extrude(f, ctx):
         # centre sits inside the hole — field report 19314fdc, "extrude the shell
         # wall ... the result is never the shell, but the inside loop extrusion".
         hole_ents = f.get("regionHoleEntities") or []
+        # a reference from before self-crossing curves were cut, in a sketch
+        # that has one (see `_note_region_recut`)
+        recut = bool(entry.get("selfCutAt")) and _regions_predate_self_cut(f)
         sel = []
         for i, p in enumerate(pts):
             # `_region_face_from_entities`, never the raw anchor: the check that
@@ -11189,6 +11196,8 @@ def _handle_extrude(f, ctx):
                 )
             if rf is not None:
                 sel.append(rf)
+                if recut:
+                    _note_region_recut(entry, rf, Vector(*p), ctx.diagnostics, f.get("id"))
         if not sel:
             raise ValueError("no profile found under the selected area")
         prof_faces = sel
@@ -11241,6 +11250,10 @@ def _handle_extrude(f, ctx):
         target = prof_faces[0]
         for s in prof_faces[1:]:
             target = target + s
+        if len(prof_faces) > 1 and entry.get("selfCutAt"):
+            # areas that share pieces of a self-crossing spline: the fuse
+            # can go wrong quietly, so it is checked (`_self_cut_join`)
+            target = _self_cut_join(prof_faces, target)
     else:
         target = sk  # whole sketch, unmoved — the original path, byte for byte
     if up_any:
@@ -13681,6 +13694,8 @@ def _handle_loft(f, ctx):
             rf = _region_face_at(cells, Vector(*pr["region"]), ctx.diagnostics, f.get("id"))
             if rf is None:
                 raise ValueError("no profile found under a selected loft area")
+            if entry.get("selfCutAt") and _regions_predate_self_cut(f):
+                _note_region_recut(entry, rf, Vector(*pr["region"]), ctx.diagnostics, f.get("id"))
             sections.append(rf)
     else:
         sections = [_require_sketch(ctx, s, "loft")["sketch"] for s in f.get("sketches", [])]
@@ -29626,7 +29641,9 @@ def _build_sketch(f, val, datums=None):
     # a stored region reference NAMES a cell (see _region_cells_by_entities), so a
     # face appended without a label must get an explicit None rather than be left
     # short — a short list would silently relabel every later cell.
-    located_faces, cell_eids = _subdivide_faces(all_edges, plane, by_ent)
+    cut_at = {}  # entities cut at their OWN crossings, and where (`_note_region_recut`)
+    no_profile = None  # why there is no whole-sketch profile, when it was refused
+    located_faces, cell_eids = _subdivide_faces(all_edges, plane, by_ent, cut_at=cut_at)
     for tf in text_local:  # each glyph is separately region-selectable in mixed geometry
         for face in (plane * tf).faces():
             located_faces.append(face)
@@ -29648,6 +29665,11 @@ def _build_sketch(f, val, datums=None):
         if _wrapped_or_none(sk) is None:
             sk = Compound(list(sk))
         sk = plane * sk  # locate the 2D sketch onto its plane
+        if cut_at and located_faces and not text_local:
+            # A spline cut at its own crossings is in this sketch, and the
+            # fuse above is not to be trusted with its lobes (see
+            # `_self_cut_profile`, which may also refuse: `sk` None).
+            sk, no_profile = _self_cut_profile(located_faces, faces, plane, sk)
         if not located_faces:  # fall back to per-loop faces (degenerate arrangement)
             for fc in faces:
                 for face in (plane * fc).faces():
@@ -29668,7 +29690,204 @@ def _build_sketch(f, val, datums=None):
 
     return {"sketch": sk, "faces": located_faces, "wire": path_wire,
             "wireDropped": path_dropped, "wireGap": path_gap,
-            "edgesByEntity": by_ent, "plane": plane, "cellEntities": cell_eids, "pickSource": pick_src}
+            "edgesByEntity": by_ent, "plane": plane, "cellEntities": cell_eids, "pickSource": pick_src,
+            # where a curve of this sketch crosses ITSELF, located
+            "selfCutAt": [plane.from_local_coords((x, y, 0.0)) for pts in cut_at.values() for x, y in pts],
+            "profileRefused": no_profile}
+
+
+# How far the whole-sketch profile of a sketch with a self-cut spline may sit
+# from the sum of the areas it is made of. The kernel reads the area of a face
+# bounded by long spline edges to about 1% (one 136 mm2 lobe measured 135.88
+# to 136.18 depending only on where its boundary was cut), and a profile that
+# has gone wrong is out by a whole area.
+def _exact_area(shape):
+    """The area of `shape`'s faces by the kernel's adaptive integration.
+
+    `.area` integrates at a fixed order, and on a face bounded by a spline
+    that is loose: MEASURED up to 1% off, and different for the same region
+    cut differently (one lobe 649.86 mm2 as a cell and 651.26 inside a fuse).
+    Asked for a precision instead, the cells of seven sketches and their
+    sound unions agreed to 4 parts in 1e11, and a union that had lost an
+    area was 1.8% off. About 0.1 ms a face."""
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    total = 0.0
+    for fc in shape.faces():
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(fc.wrapped, props, 1e-7)
+        total += props.Mass()
+    return total
+
+
+# Relative, on exact areas (`_exact_area`): 378 whole-sketch profiles of
+# self-cut sketches all passed it, so it costs nothing that builds right.
+_PROFILE_AREA_TOL = 1e-6
+
+_PROFILE_REFUSED = (
+    "A curve in this sketch crosses itself, and I could not work out one outline "
+    "for the whole sketch. Pick the areas you want instead, or move a point of "
+    "that curve a little."
+)
+
+
+def _self_cut_profile(cells, loops, plane, fused):
+    """`(profile, None)`, the whole-sketch profile of a sketch that holds a
+    spline cut at its own crossings, or `(None, why)` when no profile can be
+    trusted. `cells` are its located arrangement cells, `loops` its loop faces
+    in the sketch's own frame, `fused` the located union of `loops` that
+    `_build_sketch` makes for every sketch.
+
+    `fused` is the problem. It fuses each lobe of the spline with the sketch's
+    other faces, so the kernel intersects the lobes' long edges with them all
+    over again, and it can lose a crossing there exactly as the arrangement
+    can (`_arrangement_sound`), with nothing to show for it. MEASURED (review
+    of round 0101, a closed 7-point spline over a rectangle): `fused` was
+    valid, every face positive, 1433.6 mm2 where the sketch encloses 1520.2,
+    and the extrude of it an invalid solid with no error.
+
+    The arrangement has already made those cuts, and was checked. So the
+    profile is put together from its cells instead: the ones inside any loop,
+    which is the same set of points as the union of the loops, with no curve
+    left to intersect. Their areas add up to what the profile must measure,
+    which is the check neither route had: the cells' union is used when it
+    passes, `fused` when only it does, and when neither does the sketch has no
+    whole profile and says so. Its areas can still be picked one by one.
+
+    `(fused, None)` whenever the cells cannot be sorted (a cell with no
+    interior point the kernel agrees on): that is the answer from before."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+
+    try:
+        loop_faces = [(lf, lf.bounding_box()) for loop in loops for lf in loop.faces()]
+        inside = []
+        for c in cells:
+            if not c.area > _SECTION_MIN_AREA:
+                continue
+            p = c.center()
+            if not _face_contains(c, p):
+                # on a COPY: tessellating the cell would leave a triangulation
+                # on a face extrudes are built from (see _face_interior_point)
+                p = _face_interior_point(Face(BRepBuilderAPI_Copy(c.wrapped, True, False).Shape()))
+                if p is None or not _face_contains(c, p):
+                    return fused, None
+            q = plane.to_local_coords(p)
+            for lf, bb in loop_faces:
+                if (bb.min.X - 1e-6 <= q.X <= bb.max.X + 1e-6
+                        and bb.min.Y - 1e-6 <= q.Y <= bb.max.Y + 1e-6
+                        and _face_contains(lf, q)):
+                    inside.append(c)
+                    break
+        if not inside:
+            return fused, None
+        want = sum(_exact_area(c) for c in inside)
+    except Exception:
+        return fused, None
+
+    def fits(shape):
+        try:
+            return (shape is not None and bool(shape.is_valid)
+                    and all(fc.area > 0 for fc in shape.faces())
+                    and abs(_exact_area(shape) - want) <= _PROFILE_AREA_TOL * want)
+        except Exception:
+            return False
+
+    try:
+        union = inside[0].fuse(*inside[1:]) if len(inside) > 1 else inside[0]
+        if _wrapped_or_none(union) is None:
+            union = Compound(list(union))
+    except Exception:
+        union = None
+    if fits(union):
+        return union, None
+    if fits(fused):
+        return fused, None
+    return None, _PROFILE_REFUSED
+
+
+# Relative. Exact areas (`_exact_area`) of a sound union and of its parts
+# agreed to 4e-11 where measured; the smallest miss seen was 1e-3.
+_JOIN_AREA_TOL = 1e-6
+
+_JOIN_REFUSED = (
+    "A curve in this sketch crosses itself, and I could not join the areas you "
+    "picked into one outline. Extrude them one at a time, or move a point of "
+    "that curve a little."
+)
+
+
+def _self_cut_join(faces, joined):
+    """The union of the picked areas `faces` of a sketch that holds a spline
+    cut at its own crossings: `joined`, the one-after-another fuse every
+    extrude makes, when it checks out, else another fuse of the same faces
+    that does. Raises when none does.
+
+    Cells on either side of such a spline share its pieces, and a fuse
+    intersects those pieces all over again, with the same ways to go wrong
+    as the arrangement had (`_arrangement_sound`). MEASURED (review of round
+    0101, every area of a sketch picked at once, 321 sketches): two closed
+    splines crossing each other fused to an invalid profile whose extrude
+    measured 1e100 mm3 with no error, and an open spline with a loop over a
+    rectangle fused to 3534 mm2 where its three areas are 3600. Which fuse
+    goes wrong depends on the order: all at once and largest-first each got
+    one of those right and another wrong. So the result is checked against
+    what the areas themselves say (valid, no inside-out face, their exact
+    areas added up, a point of each inside it) and the next order is tried.
+
+    A sketch with no such spline never gets here, and `joined` is returned
+    untouched whenever it passes, so what built right builds the same."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+
+    distinct = []
+    for fc in faces:
+        c = fc.center()
+        if not any(abs(fc.area - o.area) <= 1e-9 * max(1.0, o.area) and (c - oc).length <= 1e-7
+                   for o, oc in distinct):
+            distinct.append((fc, c))
+    if len(distinct) < 2:
+        return joined
+    want = sum(_exact_area(fc) for fc, _c in distinct)
+    points = []
+    for fc, c in distinct:
+        if not _face_contains(fc, c):
+            # on a COPY, as in `_self_cut_profile`
+            c = _face_interior_point(Face(BRepBuilderAPI_Copy(fc.wrapped, True, False).Shape()))
+        if c is not None and _face_contains(fc, c):
+            points.append(c)
+
+    def fits(shape):
+        try:
+            parts = list(shape.faces())
+            if not parts or not all(bool(x.is_valid) and x.area > 0 for x in parts):
+                return False
+            if _wrapped_or_none(shape) is not None and not shape.is_valid:
+                return False
+            if abs(sum(_exact_area(x) for x in parts) - want) > _JOIN_AREA_TOL * want:
+                return False
+            return all(any(_face_contains(x, q) for x in parts) for q in points)
+        except Exception:
+            return False
+
+    def in_turn(order):
+        out = order[0]
+        for nxt in order[1:]:
+            out = out + nxt
+        return out
+
+    only = [fc for fc, _c in distinct]
+    if fits(joined):
+        return joined
+    for make in (lambda: only[0].fuse(*only[1:]),
+                 lambda: in_turn(sorted(only, key=lambda x: -x.area)),
+                 lambda: in_turn(sorted(only, key=lambda x: x.area))):
+        try:
+            other = make()
+        except Exception:
+            continue
+        if fits(other):
+            return other
+    raise ValueError(_JOIN_REFUSED)
 
 
 def _path_wire(edges, plane=None):
@@ -30339,6 +30558,66 @@ def _note_region_rebound(face, point, diag, feature_id, entry=None, refresh_key=
         _offer_region_point_refresh(face, refresh_key, note)
 
 
+# The area model a stored region reference was picked against, written by the
+# frontend as `regionModel` (REGION_MODEL in src/sketch/region.ts) on a feature
+# whose areas are bounded by a curve that crosses itself. 2 is round 0101's:
+# such a curve is cut at its own crossings and each loop is an area. Absent
+# means 1, which is every document before that and every reference that was
+# picked while the curve did not cross itself.
+REGION_MODEL_SELF_CUT = 2
+_SELF_CUT_AT_TOL = 1e-5  # mm, a cell corner IS a self-crossing
+
+
+def _regions_predate_self_cut(f):
+    try:
+        return int(f.get("regionModel") or 1) < REGION_MODEL_SELF_CUT
+    except (TypeError, ValueError):
+        return True
+
+
+def _note_region_recut(entry, face, point, diag, feature_id):
+    """Amber when `face`, the cell a region reference resolved to, has a corner
+    where a curve of its sketch crosses ITSELF, and the reference was not
+    picked against areas cut there (the caller checks `regionModel`).
+
+    Until round 0101 a spline that crossed itself was one uncut edge, in the
+    sketch and in the build, and the area on either side of it took the loop
+    along: a rectangle crossed by an open spline with a loop showed 545 mm2,
+    built 547, and was a sound solid. Cut at the crossing, the loop is an
+    area of its own and the same stored reference builds 473 mm2. Nothing
+    else about the reference changed (same ids, the point still inside its
+    cell), so no other note can see it, and a saved part got smaller without
+    a word (review of round 0101). The same happens to a reference picked
+    while the curve was simple, when the curve is later pulled into a loop.
+
+    A corner ON a self-crossing is the whole test. A cell the cut did not
+    touch has none and is the cell it always was; one it did touch has one,
+    because the cut put it there. Comparing areas with the uncut arrangement
+    would be the other way to ask, and the kernel reads the area of one
+    spline-bounded face up to 1% apart depending on how its boundary is cut."""
+    at = entry.get("selfCutAt") or ()
+    if diag is None or face is None or not at:
+        return
+    try:
+        corners = [Vector(v.X, v.Y, v.Z) for v in face.vertices()]
+    except Exception:
+        return
+    if not any((c - x).length <= _SELF_CUT_AT_TOL for c in corners for x in at):
+        return
+    diag.append({
+        "feature_id": feature_id,
+        "kind": errors_mod.REGION_RECUT,
+        "code": errors_mod.REGION_RECUT,
+        "resolved": 0,
+        "confidence": 0.0,
+        "lossy": False,
+        "reason": ("A curve in this sketch crosses itself, and each loop it makes is "
+                   "an area of its own. This feature may not cover the area it was "
+                   "made for. Check the result, or edit it and pick the areas again."),
+        "at": [round(float(point.X), 6), round(float(point.Y), 6), round(float(point.Z), 6)],
+    })
+
+
 def _offer_region_point_refresh(face, stored, note):
     """The ids alone named this cell (one cell, no geometry consulted), so the
     stored point is only a stale tie-break: offer the cell's interior point in
@@ -30729,7 +31008,115 @@ def _face_contains(face, p):
         return False
 
 
-def _subdivide_faces(edges, plane, by_ent=None):
+# Where the extra cut of a closed piece of a self-crossing spline goes, as a
+# fraction of the piece, in the order tried (see `_split_self_crossing` and
+# `_arrangement_sound`). The middle first: it is what every sketch measured in
+# round 0101 was built with.
+_SELF_CUT_MIDS = (0.5, 0.3, 0.7, 0.4, 0.6)
+
+
+# How close a vertex has to lie to the inside of an edge to count as ON it
+# (the kernel's own confusion distance), and how far from that edge's ends it
+# has to be to count as inside (`_uncut_crossing`).
+_UNCUT_ON = 1e-7
+_UNCUT_END_CLEAR = 1e-5
+
+
+def _uncut_crossing(res):
+    """Does a vertex of the splitter's result lie INSIDE one of its edges?
+
+    That is a crossing the splitter found and then cut on one edge only (see
+    `_arrangement_sound`): the vertex is there, and the other edge runs
+    straight through it. MEASURED on the two sketches that showed it: the
+    vertex sits 1e-14 to 6e-10 mm from the uncut edge, so the kernel's
+    confusion distance separates it from a near miss by orders of magnitude.
+    About 2 ms for a sketch of 15 areas; the boxes keep it from being every
+    vertex against every edge."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.Bnd import Bnd_Box
+    from OCP.Extrema import Extrema_ExtPC
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    vmap = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(res, TopAbs_VERTEX, vmap)
+    emap = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(res, TopAbs_EDGE, emap)
+    pieces = []
+    for i in range(1, emap.Extent() + 1):
+        e = TopoDS.Edge_s(emap.FindKey(i))
+        if BRep_Tool.Degenerated_s(e):
+            continue
+        ad = BRepAdaptor_Curve(e)
+        box = Bnd_Box()
+        BRepBndLib.Add_s(e, box)
+        box.Enlarge(_UNCUT_END_CLEAR)
+        pieces.append((ad, box, ad.Value(ad.FirstParameter()),
+                       ad.Value(ad.LastParameter())))
+    for i in range(1, vmap.Extent() + 1):
+        p = BRep_Tool.Pnt_s(TopoDS.Vertex_s(vmap.FindKey(i)))
+        for ad, box, a, b in pieces:
+            if (box.IsOut(p) or p.Distance(a) <= _UNCUT_END_CLEAR
+                    or p.Distance(b) <= _UNCUT_END_CLEAR):
+                continue
+            ext = Extrema_ExtPC(p, ad, 1e-10)
+            if not ext.IsDone():
+                continue
+            for k in range(1, ext.NbExt() + 1):
+                if ext.SquareDistance(k) <= _UNCUT_ON * _UNCUT_ON:
+                    return True
+    return False
+
+
+def _arrangement_sound(res):
+    """Did the splitter cut every crossing it found on both edges?
+
+    Only asked of an arrangement that holds a self-cut spline. The splitter
+    places a crossing on each of the two edges by projecting the new vertex
+    onto it, and on a long piece of a looping spline that projection can miss
+    on one edge: the line is cut at the crossing and the spline is not.
+    MEASURED on a closed 7-point spline over a rectangle (review of round
+    0101): the outline of the whole sketch came back as a cell of -1312 mm2,
+    one lobe was no cell at all, and two picks built a neighbouring area.
+    Cut the same loop 0.3 of the way along and the same sketch splits right.
+
+    Two signs of it are read. A face of negative area is the first. It is
+    not enough: on two closed splines crossing each other the same miss
+    fused two areas (241 and 160 mm2) into one of 402 with every face
+    positive, and at another cut position left a face that counted a
+    neighbour's 2.6 mm2 as a hole in itself. So the miss is also looked for
+    directly, as a vertex lying inside an edge (`_uncut_crossing`).
+
+    The faces adding up to the cover is no third sign: two areas fused into
+    one add up the same. (Measured with `.area` it is not even stable: 229
+    sound arrangements summed up to 2.8 parts in 1e4 off, see `_exact_area`.)
+    Counting vertices, edges and faces (Euler) is none either: it saw the
+    fused pair and not the other two."""
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+
+    exp = TopExp_Explorer(res, TopAbs_FACE)
+    while exp.More():
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(exp.Current(), props)
+        if props.Mass() < -_SECTION_MIN_AREA:
+            return False
+        exp.Next()
+    try:
+        return not _uncut_crossing(res)
+    except Exception:
+        # The look is an addition: without it the arrangement is judged as
+        # it was before, on its faces alone.
+        return True
+
+
+def _subdivide_faces(edges, plane, by_ent=None, cut_at=None):
     """Planar arrangement of all sketch edges into minimal faces, located onto the
     sketch plane. This is what lets a curve CROSSING a profile carve it into
     separately-selectable sub-areas (MCAD parity), and touching/overlapping loops
@@ -30754,7 +31141,12 @@ def _subdivide_faces(edges, plane, by_ent=None):
     A label is None whenever ANY boundary edge of the cell could not be attributed.
     A partial set is worse than no set: it is a SUBSET of the true one, and the
     matching tiers are subset relations, so it would silently claim to be a
-    different region."""
+    different region.
+
+    `plane=None` leaves the cells in the sketch's own frame, with no location.
+    `cut_at`, a dict, receives `{entity id: [(x, y), ...]}` for every entity
+    that was cut at its OWN crossings: where, in the sketch's frame (see
+    `_note_region_recut`)."""
     if not edges:
         return [], []
     try:
@@ -30775,31 +31167,70 @@ def _subdivide_faces(edges, plane, by_ent=None):
         w, h = spanx + 2 * pad, spany + 2 * pad
         cover = Pos(cx, cy) * Rectangle(w, h)
 
-        sp = BOPAlgo_Splitter()
-        args = TopTools_ListOfShape()
-        args.Append(cover.wrapped)
-        tools = TopTools_ListOfShape()
         # A spline that crosses ITSELF goes in as the pieces between its own
         # crossings: the splitter intersects each edge with the others and
-        # never with itself (see `_split_self_crossing`). `cut_into` keeps
-        # which pieces an edge became, for the attribution below. A failure
-        # here must cost that one edge its cut, not the sketch its areas.
-        cut_into = {}
+        # never with itself (see `_split_self_crossing`). A failure here must
+        # cost that one edge its cut, not the sketch its areas.
+        crossings = []
         for e in edges:
             try:
-                parts = _split_self_crossing(e)
+                crossings.append(_self_crossings(e))
             except Exception:
-                parts = None
-            if parts:
-                cut_into[e.wrapped.TShape()] = parts
-                for part in parts:
-                    tools.Append(part)
+                crossings.append(None)
+
+        def arrange(mid):
+            """Run the splitter with closed pieces cut `mid` of the way along.
+            `cut_into` keeps which pieces an edge became, for the attribution
+            below."""
+            sp = BOPAlgo_Splitter()
+            args = TopTools_ListOfShape()
+            args.Append(cover.wrapped)
+            tools = TopTools_ListOfShape()
+            cut_into = {}
+            for e, own in zip(edges, crossings):
+                try:
+                    parts = _split_self_crossing(e, mid, own) if own else None
+                except Exception:
+                    parts = None
+                if parts:
+                    cut_into[e.wrapped.TShape()] = parts
+                    for part in parts:
+                        tools.Append(part)
+                else:
+                    tools.Append(e.wrapped)
+            sp.SetArguments(args)
+            sp.SetTools(tools)
+            sp.Perform()
+            return sp, cut_into
+
+        sp, cut_into = arrange(_SELF_CUT_MIDS[0])
+        if cut_into:
+            # The cut pieces are where the splitter can lose a crossing
+            # (`_arrangement_sound`), and where the extra cut of a closed
+            # piece falls decides whether it does: move it and ask again.
+            # An arrangement that is unsound wherever the cut goes is not
+            # handed out as areas; the caller falls back to the loops.
+            for mid in _SELF_CUT_MIDS[1:]:
+                if _arrangement_sound(sp.Shape()):
+                    break
+                sp, cut_into = arrange(mid)
             else:
-                tools.Append(e.wrapped)
-        sp.SetArguments(args)
-        sp.SetTools(tools)
-        sp.Perform()
+                if not _arrangement_sound(sp.Shape()):
+                    return [], []
         res = sp.Shape()
+        if cut_at is not None and cut_into:
+            from OCP.BRep import BRep_Tool
+            where = {}
+            for e, own in zip(edges, crossings):
+                if own and e.wrapped.TShape() in cut_into:
+                    curve = BRep_Tool.Curve_s(e.wrapped, 0.0, 0.0)
+                    where[e.wrapped.TShape()] = [
+                        (curve.Value(u).X(), curve.Value(u).Y()) for u, _v in own]
+            for eid, own in (by_ent or {}).items():
+                for ed in own:
+                    wr = _wrapped_or_none(ed)
+                    if wr is not None and wr.TShape() in where:
+                        cut_at.setdefault(eid, []).extend(where[wr.TShape()])
 
         # Which entities each surviving edge PIECE came from. `Modified` is the
         # splitter's own record of what it cut an input edge into; an edge it did
@@ -30885,13 +31316,40 @@ def _subdivide_faces(edges, plane, by_ent=None):
                 # clean cell gives 9, is_valid False). A cell without such a
                 # wire comes back as the same object, untouched.
                 fc = _clean_section(fc)
-                for face in (plane * fc).faces():
+                if plane is None:
+                    placed = fc.faces()
+                elif cut_into:
+                    placed = [_baked_onto(plane, face) for face in fc.faces()]
+                else:
+                    placed = (plane * fc).faces()
+                for face in placed:
                     cells.append(face)
                     labels.append(lbl)
             exp.Next()
         return cells, labels
     except Exception:
         return [], []
+
+
+def _baked_onto(plane, face):
+    """`plane * face` with the move written INTO the geometry, so the face
+    that comes back carries no location.
+
+    For the cells of a sketch with a self-cut spline only. Two lobes of one
+    spline meet at its crossing, and fusing them (several areas picked in one
+    extrude, a sketch that is all crossings) rebuilds both. With a location on
+    the face the kernel decides which way each rebuilt edge runs by projecting
+    a point of it back onto the curve, and on a hairpin loop that projection
+    can land on the other leg: the edge comes back reversed and the lobe
+    inside out. MEASURED (review of round 0101, a closed 5-point spline with
+    one crossing): lobes of 136.1 and 66.8 mm2 fused to -1004.6 and 66.7,
+    `is_valid` False, on XY and on a tilted plane alike. Without a location
+    the kernel sees the same curve on both sides and never projects."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.TopoDS import TopoDS
+
+    moved = BRepBuilderAPI_Transform(face.wrapped, plane.location.wrapped.Transformation(), True)
+    return Face(TopoDS.Face_s(moved.Shape()))
 
 
 def _faces_from_edges(edges):
@@ -30931,17 +31389,35 @@ def _faces_from_edges(edges):
         if face is not None:
             out.append(face)
             continue
-        cells, _labels = _subdivide_faces(list(w.edges()), Plane.XY)
+        # `None` for the plane: these go into the whole-sketch fuse, and the
+        # kernel's boolean loses a lobe that carries ANY location, even the
+        # identity one `Plane.XY *` leaves (see `_subdivide_faces`).
+        cells, _labels = _subdivide_faces(list(w.edges()), None)
         # ... and only those: a spline drawn out and back over itself leaves
         # the arrangement one cell with no area, which is not a profile.
-        out.extend(c for c in cells if c.area > _SECTION_MIN_AREA)
+        cells = [c for c in cells if c.area > _SECTION_MIN_AREA]
+        # One case keeps the face it always had: loops joined at a corner that
+        # all wind the same way. That face IS the areas the wire encloses (its
+        # area is their sum), it built a sound solid, and a saved document may
+        # have picked a face of that solid, so it is not traded for two faces
+        # that cover the same ground. Wound opposite ways the same wire gives
+        # the difference of its lobes, and gets the cells like the rest.
+        whole = _loop_face(w, pinched_ok=True) if cells else None
+        if whole is not None and abs(whole.area - sum(c.area for c in cells)) \
+                <= REGION_AREA_TOL * whole.area:
+            out.append(whole)
+        else:
+            out.extend(cells)
     return out
 
 
-def _loop_face(w):
+def _loop_face(w, pinched_ok=False):
     """The face a closed wire bounds, or None when the wire is not one simple
     loop and so bounds no single face (see `_faces_from_edges`). `w` is in the
     sketch's own XY frame, like every edge this module assembles.
+    `pinched_ok` lets through a wire whose only fault is a corner it passes
+    twice (`_wire_pinched`), for the one caller that then checks the face
+    against the areas itself.
 
     It has to be decided BEFORE the face is made, and that is the other half
     of the bug. build123d's `Face(wire)` runs ShapeFix on the wire, and
@@ -30971,6 +31447,13 @@ def _loop_face(w):
       Area. Lines that run out and back along each other enclose nothing and
       cross nothing: a closed wire of area exactly 0 the kernel calls valid.
 
+      `_wire_pinched`, for a wire that passes through one of its own corners
+      twice: a figure 8 whose waist IS a corner. Nothing crosses and nothing
+      overlaps there, so the kernel's check passes it, and the face is the
+      SUM of the two lobes when they wind the same way and their DIFFERENCE
+      when they do not (200 and 50 mm2 lobes: a 150 mm2 profile, an invalid
+      whole-sketch extrude, and the small lobe's pick anchored in the big one).
+
     A wire that passes costs about a quarter more than its face alone did
     (0.11 ms on a hexagon against 0.44)."""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
@@ -30981,10 +31464,13 @@ def _loop_face(w):
     from OCP.gp import gp_Pln
 
     try:
-        for ed in w.edges():
+        eds = list(w.edges())
+        for ed in eds:
             # None is a curve lying on itself: no loop either
             if _self_crossings(ed) != []:
                 return None
+        if not pinched_ok and _wire_pinched(eds):
+            return None
         mk = BRepBuilderAPI_MakeFace(gp_Pln(), w.wrapped, True)
         if not mk.IsDone():
             return None
@@ -31001,6 +31487,44 @@ def _loop_face(w):
     return _face_from_wire(w)
 
 
+def _wire_pinched(eds, tol=1e-6):
+    """Does a closed chain of edges pass through one POINT more than once at
+    its corners? In a simple loop every corner is where exactly two edge ends
+    meet; four or more at one point is a waist, and the chain is two loops (or
+    more) joined there. `tol` is the document's own rounding, which is also
+    what `Wire.combine` joins ends by.
+
+    Ends, not the wire's vertices: whether two edges that meet share one
+    vertex or carry one each depends on how the wire was put together."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS_Vertex
+
+    ends = []
+    for ed in eds:
+        a, b = TopoDS_Vertex(), TopoDS_Vertex()
+        TopExp.Vertices_s(ed.wrapped, a, b, True)
+        if a.IsNull() or b.IsNull():
+            continue
+        pa, pb = BRep_Tool.Pnt_s(a), BRep_Tool.Pnt_s(b)
+        if pa.Distance(pb) <= tol:
+            continue  # a closed edge (a full circle, a closed spline): no corner
+        ends.append((pa.X(), pa.Y()))
+        ends.append((pb.X(), pb.Y()))
+    ends.sort()
+    n = len(ends)
+    for i in range(n):
+        x, y = ends[i]
+        met, j = 0, i + 1
+        while j < n and ends[j][0] - x <= tol:
+            if abs(ends[j][1] - y) <= tol:
+                met += 1
+                if met > 1:
+                    return True  # a third end at this point
+            j += 1
+    return False
+
+
 # --- a spline that crosses itself ---------------------------------------------
 # OCCT's boolean machinery never intersects an edge with ITSELF, so a spline
 # pulled into a loop went into the arrangement as one edge and came out as one
@@ -31009,13 +31533,21 @@ def _loop_face(w):
 # the 0.6 mm2 loop at the handle). `_subdivide_faces` now cuts such an edge at
 # its own crossings first, which is all the splitter needs.
 
-# Work allowed per arc of the curve before the search gives up. A spline that
-# does not cross itself costs about 2 visits per arc and one that does about 60
-# per crossing; the cap is for a curve lying ON itself (a spline drawn out and
-# back through the same points), where every piece of one pass overlaps a
-# piece of the other all the way down.
+# Work allowed before the search gives up. A spline that does not cross itself
+# costs about 2 visits per arc and one that does about 60 per crossing; the
+# cap is for a curve lying ON itself (a spline drawn out and back through the
+# same points), where every piece of one pass overlaps a piece of the other
+# all the way down and no crossing is ever found.
+#
+# So the allowance is per arc PLUS per crossing found, and never a flat cap:
+# a flat 4000 ran out on a scribble of 37 points with some 90 real crossings,
+# the edge then went into the arrangement uncut, and the sketch showed 88
+# areas that all built the same invalid solid (review of round 0101). Every
+# crossing found buys the work the next one costs, several times over, and a
+# curve on itself finds none and still stops where it did.
 _SELF_CROSS_VISITS_MIN = 4000
 _SELF_CROSS_VISITS_PER_ARC = 40
+_SELF_CROSS_VISITS_PER_CROSSING = 400
 
 
 def _fits_half_plane(dirs):
@@ -31086,7 +31618,8 @@ def _self_crossings(edge):
     `(u, v)`, u < v, the two curve parameters of each crossing. [] for an edge
     that does not cross itself and for one that cannot (a line, an arc, a
     circle). None when the search gave up (`_SELF_CROSS_VISITS_*`): the curve
-    lies on itself and has no crossings to cut at.
+    lies on itself and has no crossings to cut at. Many real crossings do not
+    make it give up, each one found extends the allowance.
 
     OCCT has a self-intersection of its own (Geom2dInt_GInter on one curve) and
     it is not usable: on 200 random sketch splines it missed crossings on 47,
@@ -31237,7 +31770,17 @@ def _self_crossings(edge):
     if closed:
         todo.append((pieces[n - 1], pieces[0], True))  # across the seam
     budget = max(_SELF_CROSS_VISITS_MIN, _SELF_CROSS_VISITS_PER_ARC * n)
+    paid = 0  # crossings the allowance has already grown by
+    # ... and no further than the curve can really have: its arcs cross one
+    # another a handful of times a pair at the very most. A curve lying on
+    # itself "finds" crossings too, wherever rounding tips two overlapping
+    # passes apart, and would buy itself work without end.
+    payable = max(16, n * n)
     while todo:
+        if paid < payable and len(found) > paid:
+            grown = min(len(found), payable)
+            budget += _SELF_CROSS_VISITS_PER_CROSSING * (grown - paid)
+            paid = grown
         budget -= 1
         if budget < 0:
             return None
@@ -31274,15 +31817,19 @@ def _self_crossings(edge):
     return sorted(found)
 
 
-def _split_self_crossing(edge):
+def _split_self_crossing(edge, mid=0.5, crossings=False):
     """The pieces a spline edge that crosses itself is cut into at its own
     crossings, as raw TopoDS edges on the SAME curve, or None for an edge that
     does not cross itself (nearly every edge there is: the caller keeps it).
+    `crossings` is `_self_crossings(edge)` when the caller already has it.
 
     A piece that starts and ends at one crossing is a closed loop, and is cut
-    once more in the middle: a closed edge is the one thing the splitter
-    would have to treat specially, and two open ones it does not."""
-    crossings = _self_crossings(edge)
+    once more, `mid` of the way along it: a closed edge is the one thing the
+    splitter would have to treat specially, and two open ones it does not.
+    Where that extra cut falls is free, and `_subdivide_faces` moves it when
+    the kernel trips over the first choice (`_SELF_CUT_MIDS`)."""
+    if crossings is False:
+        crossings = _self_crossings(edge)
     if not crossings:
         return None
     from OCP.BRep import BRep_Tool
@@ -31305,7 +31852,8 @@ def _split_self_crossing(edge):
     out = []
     for a, b in bounds:
         ends_meet = curve.Value(a).Distance(curve.Value(b)) <= 1e-7
-        for p0, p1 in ([(a, (a + b) / 2), ((a + b) / 2, b)] if ends_meet else [(a, b)]):
+        m = a + (b - a) * mid
+        for p0, p1 in ([(a, m), (m, b)] if ends_meet else [(a, b)]):
             mk = BRepBuilderAPI_MakeEdge(curve, p0, p1)
             if not mk.IsDone():
                 return None

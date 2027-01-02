@@ -7,7 +7,7 @@
 // crossings; sidecar/test_sketch_loops.py pins the other half.
 import { describe, it, expect } from "vitest";
 import type * as THREE from "three";
-import { detectRegions, entityPolyline, pointInRegion, segCross } from "./region";
+import { detectRegions, entityPolyline, pointInRegion, REGION_MODEL, segCross } from "./region";
 import { checkSketch } from "./check";
 import type { ResolvedEntity } from "./snap";
 
@@ -110,6 +110,34 @@ describe("a spline that crosses itself", () => {
     expect(regions).toHaveLength(3);
     const outer = regions.find((r) => r.entityIds.includes("r"))!;
     expect(outer.holes).toHaveLength(2);
+  });
+});
+
+describe("an area a self-crossing curve bounds is marked (Region.selfCut)", () => {
+  // A feature made from such an area writes `regionModel` (REGION_MODEL), so
+  // the sidecar can tell it from a reference saved before the curve was cut,
+  // which names a different area with the same ids. Any other feature keeps
+  // the bytes it always had, so the mark must not spread.
+  it("both lobes, and the area around them that has them as holes", () => {
+    const regions = detectRegions("sk", [rect("r", -25, 10, 60, 60), LOOPED]);
+    expect(regions).toHaveLength(3);
+    for (const r of regions) expect(r.selfCut).toBe(true);
+  });
+
+  it("but not an area of the same sketch that the curve does not bound", () => {
+    const regions = detectRegions("sk", [LOOPED, rect("far", 100, 0, 10, 10)]);
+    const far = regions.find((r) => r.entityIds.includes("far"))!;
+    expect("selfCut" in far).toBe(false);
+    expect(regions.filter((r) => r.selfCut)).toHaveLength(2);
+  });
+
+  it("and nothing in a sketch whose curves are simple", () => {
+    const simple = spline("s", [[0, 0], [20, 0], [20, 20], [0, 20]], true);
+    for (const r of detectRegions("sk", [simple, rect("r", 10, 10, 60, 60)])) expect("selfCut" in r).toBe(false);
+  });
+
+  it("REGION_MODEL is what builder.py reads as the cut model", () => {
+    expect(REGION_MODEL).toBe(2); // REGION_MODEL_SELF_CUT in sidecar/builder.py
   });
 });
 

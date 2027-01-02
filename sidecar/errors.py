@@ -101,6 +101,7 @@ JOIN_PIECES_LEFT_OUT = "joinPiecesLeftOut"  # `count` pieces going into the join
 JOIN_PIECES_APART = "joinPiecesApart"  # `count` pieces of a `joinTouchingOnly` join do not touch the rest of {body} and stay in it as pieces of their own
 # Extrude warning (advisory, amber):
 REGION_REBOUND = "regionRebound"            # an extrude's region ids name a cell that does not hold its stored point (advisory)
+REGION_RECUT = "regionRecut"                # a region reference resolved to a cell with a corner on a self-crossing it was not picked against (advisory)
 # Plane warning (advisory, amber):
 PLANE_START_UNSURE = "planeStartUnsure"     # a Plane Normal to Edge's edge moved or turned so far that either end could be its start
 PLANE_CORNER_UNSURE = "planeCornerUnsure"   # a plane through a body corner: that corner's edge moved or turned so far that either end could be it
@@ -127,7 +128,7 @@ ALL = frozenset({
     MERGE_DROPPED_SURFACES, MERGE_DAMAGED_LEFT_OUT, MERGE_SEPARATE_PIECES,
     SEPARATE_DROPPED_SURFACES, SEPARATE_DROPPED_FACES, CUT_ONLY_HIDDEN, CUT_LOST_PROJECTION,
     JOIN_ONLY_HIDDEN, JOIN_PIECES_LEFT_OUT, JOIN_PIECES_APART, INSERT_NOTHING_BUILT, INSERT_NO_BODIES,
-    BLEND_CORNER_TAKEN, BLEND_EDGE_NOT_TWO_FACES, MIRROR_NO_PLANE, UP_TO_LEVEL, REGION_REBOUND,
+    BLEND_CORNER_TAKEN, BLEND_EDGE_NOT_TWO_FACES, MIRROR_NO_PLANE, UP_TO_LEVEL, REGION_REBOUND, REGION_RECUT,
     SKETCH_PLANE_GONE, SKETCH_PLANE_LATER, SKETCH_PLANE_FAILED, SKETCH_NOT_BUILT,
     LOFT_HOLES_DIFFER, LOFT_TOO_MANY_HOLES,
     PLANE_START_UNSURE, PLANE_CORNER_UNSURE, KERNEL_NO_SHAPE, DRAFT_BROKEN,

@@ -12,6 +12,7 @@ import type { Viewport } from "../viewport/viewport";
 import type { SketchOverlay, WorldRegion } from "../sketch/overlay";
 import type { DocumentStore } from "../document/store";
 import type { Feature } from "../types";
+import { REGION_MODEL } from "../sketch/region";
 import { lastClickAt, regionKey, regionUnderCursor, type LastClick } from "../sketch/regionUnderCursor";
 import { setPrompt } from "../ui/prompt";
 import { t } from "../i18n";
@@ -20,6 +21,7 @@ interface Profile {
   sketch: string;
   region: [number, number, number]; // interior anchor (world), stable across rebuilds
   key: string; // sketch + anchor, for pick de-dup / toggle
+  selfCut: boolean; // bounded by a curve that crosses itself (Region.selfCut)
 }
 
 export class LoftTool {
@@ -64,7 +66,7 @@ export class LoftTool {
   private toProfile(wr: WorldRegion): Profile {
     const p = wr.interior3D;
     const region: [number, number, number] = [p.x, p.y, p.z];
-    return { sketch: wr.sketchId, region, key: `${wr.sketchId}|${p.x.toFixed(3)},${p.y.toFixed(3)},${p.z.toFixed(3)}` };
+    return { sketch: wr.sketchId, region, key: `${wr.sketchId}|${p.x.toFixed(3)},${p.y.toFixed(3)},${p.z.toFixed(3)}`, selfCut: wr.region?.selfCut === true };
   }
 
   private onMove(e: PointerEvent) {
@@ -110,6 +112,8 @@ export class LoftTool {
       type: "loft",
       operation: "new",
       profiles: this.profiles.map((p) => ({ sketch: p.sketch, region: p.region })),
+      // only when it matters, so any other loft keeps its exact bytes (types.ts)
+      ...(this.profiles.some((p) => p.selfCut) ? { regionModel: REGION_MODEL } : {}),
       joinTouchingOnly: true, // a new loft joins only what it touches (types.ts)
     } as Feature;
   }

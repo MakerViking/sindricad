@@ -378,6 +378,26 @@ describe("profiles and the extrude they feed", () => {
     expect(p0![0]).toBeLessThan(30);
     expect(Math.hypot(p1![0] - 10, p1![1] - 10)).toBeLessThan(3);
     expect(ex).toMatchObject({ sketch: sk.id, distance: 5, operation: "new", separateBodies: true, joinTouchingOnly: true, hiddenBodies: [] });
+    // no curve here crosses itself, so the feature does not grow a key (types.ts regionModel)
+    expect("regionModel" in ex).toBe(false);
+  });
+
+  it("an extrude of areas a self-crossing curve bounds says which area model it was picked against", async () => {
+    // Round 0101 cut such a curve at its own crossings: each loop is an area.
+    // A reference saved before that names a different area with the same ids,
+    // and `regionModel` is the only thing that tells the sidecar which it has
+    // (REGION_MODEL in region.ts, `_note_region_recut` in builder.py).
+    const looped: CadDocument = { parameters: {}, features: [{
+      id: "f1", type: "sketch", plane: "XY",
+      entities: [{ type: "spline", id: "s", asDrawn: true, closed: true, points: [{ x: -10, y: 10 }, { x: -40, y: 28 }, { x: -40, y: -8 }], tangents: [{ x: 30, y: -26 }, null, null] }],
+    } as Feature] };
+    const r = rig(looped);
+    await settle();
+    const res = await r.call("doc.apply", { label: "lobes", ops: [{ op: "feature.add", feature: { type: "extrude", sketch: "f1", profiles: "all", distance: 5 } }] });
+    expect(code(res), JSON.stringify(res)).toBe("ok");
+    const ex = r.store.document.features.find((f) => f.type === "extrude") as Extract<Feature, { type: "extrude" }>;
+    expect(ex.regions).toHaveLength(2); // the lobe and the small loop
+    expect(ex.regionModel).toBe(2);
   });
 
   it("an area that is not there refuses, listing the areas there are", async () => {

@@ -44,6 +44,7 @@ os.environ.setdefault("SINDRI_DISK_CACHE", "0")
 
 from build123d import Wire  # noqa: E402
 
+import builder  # noqa: E402
 from builder import (  # noqa: E402
     _build_sketch,
     _entity_edges,
@@ -52,6 +53,7 @@ from builder import (  # noqa: E402
     _make_val,
     _region_anchor_from_entities,
     _self_crossings,
+    _self_cut_profile,
     rebuild,
 )
 
@@ -265,17 +267,19 @@ def test_the_clicked_lobe_is_the_one_that_builds():
     # spline side reads up to 0.3% off here (3053.2 for the 3045.4 this lobe
     # is), which is its integration, not the shape. Where the solid IS says
     # which lobe it is: the curve crosses itself at x = -11.76.
-    # The reference the app stores for a click on the big area:
-    errors, bodies, diag = build([LOOPED], regions=[[-30, 10, 0]],
+    # The reference the app stores for a click on the big area (`regionModel`:
+    # picked against the cut areas, see test_a_reference_from_before_the_cut):
+    errors, bodies, diag = build([LOOPED], regions=[[-30, 10, 0]], regionModel=2,
                                  regionEntities=[["s"]], regionHoleEntities=[[]])
     assert not errors and not diag, (errors, diag)
     shape = bodies[0]["shape"]
     box = shape.bounding_box()
     assert shape.is_valid and abs(shape.volume - big * 5) < 1e-2 * big * 5, (shape.volume, big * 5)
     assert box.min.X < -43 and abs(box.max.X - (-11.756)) < 0.01, (box.min.X, box.max.X)
-    # a document from before `regionEntities` has only the point
+    # a document from before `regionEntities` has only the point: the same
+    # lobe, and a note, because the area it showed then took the loop along
     errors, bodies, diag = build([LOOPED], regions=[[-30, 10, 0]])
-    assert not errors and not diag, (errors, diag)
+    assert not errors and [d["kind"] for d in diag] == ["regionRecut"], (errors, diag)
     assert abs(bodies[0]["shape"].volume - big * 5) < 1e-2 * big * 5
     # and the whole sketch is both lobes, as solids, not one inside out
     errors, bodies, _diag = build([LOOPED])
@@ -324,6 +328,317 @@ def test_an_l_drawn_with_lines_is_a_profile():
     print(PASS, "two line-drawn rectangles from one corner: the whole L, 675 mm2")
 
 
+# --- the review of round 0101 --------------------------------------------------
+# Five things the first fix left, each found by a reviewer's random sketches
+# (synthetic: the numbers below are a seeded generator's, nobody's drawing).
+
+def test_many_crossings_are_all_found():
+    # The crossing search had a flat cap on its work, meant for a curve lying
+    # on itself, and a scribble with about 90 real crossings ran into it: the
+    # edge went in uncut, the sketch showed 88 areas and every one of them
+    # built the same invalid solid. A closed curve with k crossings encloses
+    # k + 1 areas, which is what the arrangement has to come back with.
+    import random
+
+    rnd = random.Random(7)
+    pts = [(round(rnd.uniform(-30, 30), 3), round(rnd.uniform(-30, 30), 3)) for _ in range(38)]
+    ent = spline(pts, True)
+    found = _self_crossings(_entity_edges(ent, VAL)[0])
+    assert found is not None and len(found) > 100, found and len(found)
+    entry = _build_sketch(sketch([ent]), VAL)
+    cells = [c.area for c in entry["faces"]]
+    assert len(cells) == len(found) + 1, (len(cells), len(found))
+    assert min(cells) > 0 and all(c.is_valid for c in entry["faces"])
+    whole = entry["sketch"]
+    assert whole.is_valid and abs(whole.area - sum(cells)) < 1e-2 * sum(cells), (whole.area, sum(cells))
+    print(PASS, "a scribble of 38 points: %d crossings, %d areas, one sound outline" % (len(found), len(cells)))
+
+
+def test_a_figure_8_through_a_corner():
+    # Two loops that meet at a CORNER cross nowhere and overlap nowhere, so
+    # the kernel's check passes the wire, and the face was the difference of
+    # the lobes: 200 and 50 mm2 gave a 150 mm2 profile and an invalid extrude.
+    big = [(0, 0), (10, 10), (20, 0), (10, -10)]
+    small = [(0, 0), (-5, 5), (-10, 0), (-5, -5)]
+    ring = lambda pts, tag: [line("%s%d" % (tag, k), *pts[k], *pts[(k + 1) % 4]) for k in range(4)]  # noqa: E731
+    opposite = ring(big, "a") + ring(small, "b")
+    wire, = Wire.combine(edges_of(opposite))
+    assert _loop_face(wire) is None
+    errors, bodies, _diag = build(opposite)
+    assert not errors, errors
+    shape = bodies[0]["shape"]
+    assert shape.is_valid and abs(shape.volume - 1250.0) < 1e-6, shape.volume
+    # the same thing traced as ONE projected outline: its two areas carry the
+    # same id, so the anchor decided, from a face that was not one loop, and
+    # the small area built the big one with a false "changed shape" note
+    poly = lambda b: [{"type": "projected", "id": "p", "curve": {  # noqa: E731
+        "kind": "poly", "pts": [list(q) for q in big + b + [(0, 0)]]}}]
+    for back in (small, small[:1] + small[:0:-1]):
+        errors, bodies, diag = build(poly(back), regions=[[-5, 0, 0]],
+                                     regionEntities=[["p"]], regionHoleEntities=[[]])
+        assert not errors and not diag, (errors, diag)
+        shape = bodies[0]["shape"]
+        assert abs(shape.volume - 250.0) < 1e-6 and shape.bounding_box().max.X < 1e-6, shape.volume
+    # GUARD: wound the SAME way the face was always the two lobes (250 mm2)
+    # and built a sound solid. That one keeps its face, and so its solid: a
+    # saved document may have picked the top of it.
+    same = ring(big, "a") + ring(small[:1] + small[:0:-1], "b")
+    errors, bodies, _diag = build(same)
+    shape = bodies[0]["shape"]
+    assert not errors and shape.is_valid and abs(shape.volume - 1250.0) < 1e-6
+    assert len(shape.solids()) == 1 and len(shape.faces()) == 10, (len(shape.solids()), len(shape.faces()))
+    print(PASS, "a figure 8 through a corner is its two lobes, picked and whole")
+
+
+# a closed spline with one crossing and a hairpin lobe
+HAIRPIN = spline([(-20.473953, 23.792234), (-13.500444, 18.937599), (-21.385662, 0.133076),
+                  (25.194469, -17.5006), (-14.22794, 0.360418)], True)
+
+
+def test_two_lobes_fuse_to_themselves():
+    # The lobes came back right (136.1 and 66.8 mm2) and FUSING them did not:
+    # -1004.6 and 66.7, `is_valid` False, so the whole sketch extruded inside
+    # out and both areas picked together built 74 mm2 (see `_baked_onto`).
+    for plane in ("XY", "XZ"):
+        entry = _build_sketch({"id": "f1", "type": "sketch", "plane": plane, "entities": [HAIRPIN]}, VAL)
+        cells = sorted(c.area for c in entry["faces"])
+        assert len(cells) == 2 and abs(cells[0] - 66.76) < 0.5 and abs(cells[1] - 136.14) < 0.5, cells
+        whole = entry["sketch"]
+        assert whole.is_valid and min(f.area for f in whole.faces()) > 0, [f.area for f in whole.faces()]
+        assert abs(whole.area - sum(cells)) < 1e-2 * sum(cells), (whole.area, cells)
+        # both areas in one extrude: the two located cells are fused
+        pts = [entry["plane"].from_local_coords(q) for q in ((-17.7411, 19.6758, 0), (-19.1204, 7.6348, 0))]
+        doc = {"parameters": {}, "features": [
+            {"id": "f1", "type": "sketch", "plane": plane, "entities": [HAIRPIN]},
+            {"id": "f2", "type": "extrude", "sketch": "f1", "distance": 5, "operation": "new", "regionModel": 2,
+             "regions": [[q.X, q.Y, q.Z] for q in pts], "regionEntities": [["s"], ["s"]],
+             "regionHoleEntities": [[], []]}]}
+        diag = []
+        _part, errors, bodies = rebuild(doc, diagnostics=diag)
+        assert not errors and not diag, (errors, diag)
+        shape = bodies[0]["shape"]
+        assert shape.is_valid and abs(shape.volume - sum(cells) * 5) < 1e-2 * sum(cells) * 5, (plane, shape.volume)
+    print(PASS, "two lobes of one spline fuse to the two lobes, on XY and on XZ")
+
+
+# a closed spline with two crossings over a rectangle
+OVER_RECT = [
+    spline([(-29.086338, -14.377881), (-15.833442, 14.63272), (26.681874, 14.769081), (-10.387716, 22.809888),
+            (-10.286776, -15.649935), (24.454104, 7.841763), (11.570578, 9.914174)], True),
+    {"type": "rectangle", "id": "r", "x": 6.794225, "y": 3.952364, "width": 35.725683, "height": 23.11642},
+]
+
+
+def test_a_lost_crossing_is_not_handed_out_as_areas():
+    # The splitter cut the rectangle's side where the spline crosses it and
+    # did NOT cut the spline (`_arrangement_sound`): the sketch's outline came
+    # back as a cell of -1312.6 mm2, one lobe was no cell at all, and the
+    # areas shown as 207.1 and 5.2 mm2 both built the 334.4 next to them.
+    entry = _build_sketch(sketch(OVER_RECT), VAL)
+    cells = sorted(c.area for c in entry["faces"])
+    assert len(cells) == 9 and cells[0] > 1.0, cells
+    assert all(c.is_valid for c in entry["faces"])
+    for point, shown in (((6.7746, 18.3546), 207.09), ((20.1804, 15.0932), 5.18), ((14.9206, 14.805), 329.41)):
+        errors, bodies, diag = build(OVER_RECT, regions=[[point[0], point[1], 0]], regionModel=2,
+                                     regionEntities=[["r", "s"]], regionHoleEntities=[[]])
+        assert not errors and not diag, (shown, errors, diag)
+        shape = bodies[0]["shape"]
+        assert shape.is_valid and abs(shape.volume / 5 - shown) < 0.05 * shown, (shown, shape.volume / 5)
+    # The whole sketch went wrong the same way in the fuse of its loops, and
+    # quietly: a valid 1433.6 mm2 profile whose extrude was an invalid solid.
+    # It encloses 1428.4: every cell but the 91.8 mm2 pocket that lies between
+    # the lobes and the rectangle, inside neither (`_self_cut_profile`).
+    want = sum(cells) - min(cells, key=lambda a: abs(a - 91.81))
+    whole = entry["sketch"]
+    assert whole.is_valid and abs(whole.area - want) < 1e-2 * want, (whole.area, want)
+    errors, bodies, _diag = build(OVER_RECT)
+    shape = bodies[0]["shape"]
+    assert not errors and shape.is_valid and abs(shape.volume / 5 - want) < 1e-2 * want, (errors, shape.volume / 5)
+    print(PASS, "a spline the splitter lost a crossing on: 9 areas, each builds, whole sketch %.1f mm2" % want)
+
+
+TWO_LOOPS = [
+    spline([(-2.019651, -22.889828), (23.619776, -18.044998), (28.687544, 26.17526), (-28.949733, -2.461751),
+            (19.193862, 28.086495), (-3.032942, -13.880566)], True),
+    spline([(19.213021, 0.524661), (23.21173, 12.200222), (-16.116984, 23.862342), (-0.831561, -28.509936),
+            (-29.784572, -0.498233), (-2.954382, -11.882938)], True, eid="u"),
+]
+
+
+def test_a_lost_crossing_with_every_face_positive():
+    # The same miss with no inside-out face to show for it: two closed
+    # splines that cross each other, and the areas shown as 241.1 and
+    # 160.3 mm2 were ONE cell of 401.9, so a click in either built both.
+    # Cut elsewhere, a second wrong answer had 14 cells, every one positive.
+    # The miss itself is what is looked for now (`_uncut_crossing`).
+    entry = _build_sketch(sketch(TWO_LOOPS), VAL)
+    cells = sorted(c.area for c in entry["faces"])
+    assert len(cells) == 15 and all(c.is_valid for c in entry["faces"]), cells
+    assert not any(abs(a - 401.9) < 1.0 for a in cells), cells
+    for point, shown in (((-10.8903, -15.8438), 241.12), ((-15.8891, -3.4971), 160.3),
+                         ((-27.8439, -1.6411), 1.232)):
+        errors, bodies, diag = build(TWO_LOOPS, regions=[[point[0], point[1], 0]], regionModel=2,
+                                     regionEntities=[["s", "u"]], regionHoleEntities=[[]])
+        assert not errors and not diag, (shown, errors, diag)
+        shape = bodies[0]["shape"]
+        assert shape.is_valid and abs(shape.volume / 5 - shown) < 0.06 * shown, (shown, shape.volume / 5)
+    # the look itself, on a result that has the miss and one that does not
+    from build123d import Line, Pos, Rectangle
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Compound
+
+    def lump(*shapes):
+        comp, bb = TopoDS_Compound(), BRep_Builder()
+        bb.MakeCompound(comp)
+        for sh in shapes:
+            bb.Add(comp, sh.wrapped)
+        return comp
+
+    square = (Pos(5, 5) * Rectangle(10, 10)).faces()[0]
+    through = Line((5, -5), (5, 0))      # ends ON the inside of the square's bottom edge
+    clear = Line((5, -5), (5, -1))
+    assert builder._uncut_crossing(lump(square, through))
+    assert not builder._uncut_crossing(lump(square, clear))
+    assert not builder._arrangement_sound(lump(square, through))
+    print(PASS, "two crossing loops: 15 areas, the fused 402 mm2 is 241 and 160 again")
+
+
+LOOP_ACROSS_RECT = [
+    spline([(-50, 0.482677), (18.574345, 8.057907), (-1.850483, 3.723235), (-16.440792, 27.831853),
+            (50, -3.748339)], False),
+    {"type": "rectangle", "id": "r", "x": 0, "y": 0, "width": 60, "height": 60},
+]
+
+
+def test_picked_areas_join_to_what_they_add_up_to():
+    # Every area of the sketch picked at once: the rectangle, cut in three by
+    # a spline with a loop in it. Fused one after another the three came to
+    # 3534 mm2 of the rectangle's 3600 and the extrude was refused for a
+    # tolerance of 8.5 mm; another sketch's became a solid of 1e100 mm3 with
+    # no error at all. The join is checked now (`_self_cut_join`).
+    picks = [((-27.7039, 4.135), ["r", "s"]), ((-0.0831, 9.8481), ["r", "s"]), ((9.3764, 5.6429), ["s"])]
+    for plane in ("XY", "XZ"):
+        sk = {"id": "f1", "type": "sketch", "plane": plane, "entities": LOOP_ACROSS_RECT}
+        placed = _build_sketch(sk, VAL)["plane"]
+        points = [placed.from_local_coords((x, y, 0)) for (x, y), _ids in picks]
+        doc = {"parameters": {}, "features": [
+            sk,
+            {"id": "f2", "type": "extrude", "sketch": "f1", "distance": 5, "operation": "new", "regionModel": 2,
+             "regions": [[q.X, q.Y, q.Z] for q in points], "regionEntities": [ids for _p, ids in picks],
+             "regionHoleEntities": [[] for _p in picks]},
+        ]}
+        diag = []
+        _part, errors, bodies = rebuild(doc, diagnostics=diag)
+        assert not errors and not diag, (plane, errors, diag)
+        assert len(bodies) == 1 and bodies[0]["shape"].is_valid, plane
+        assert abs(bodies[0]["shape"].volume / 5 - 3600.0) < 0.5, (plane, bodies[0]["shape"].volume / 5)
+    # the check itself: a join that fits is handed back as it is, one that
+    # does not is made again, and areas nothing joins right are refused
+    from build123d import Pos, Rectangle
+
+    a, b, c = ((Pos(x, 0) * Rectangle(10, 10)).faces()[0] for x in (0, 10, 5))
+    assert abs(builder._exact_area(a) - 100.0) < 1e-9
+    good = a + b
+    assert builder._self_cut_join([a, b], good) is good
+    assert builder._self_cut_join([a, b, b], good) is good          # one area picked twice
+    again = builder._self_cut_join([a, b], a)                        # a join that lost an area
+    assert again is not a and abs(builder._exact_area(again) - 200.0) < 1e-6
+    try:
+        builder._self_cut_join([a, c], a + c)                        # overlapping: 150 is not 200
+    except ValueError as ex:
+        assert str(ex) == builder._JOIN_REFUSED, ex
+    else:
+        raise AssertionError("areas that do not add up were joined")
+    print(PASS, "three areas picked at once are the whole 3600 mm2, on XY and on XZ")
+
+
+def test_the_whole_profile_is_refused_not_guessed():
+    # When neither the cells' union nor the loops' measures what the cells
+    # add up to, there is no whole-sketch profile to trust. Forced here with
+    # cells that overlap (nothing real is known to get this far).
+    from build123d import Plane, Pos, Rectangle
+
+    a, b = ((Pos(x, 0) * Rectangle(10, 10)).faces()[0] for x in (0, 5))
+    loops = [Pos(2.5, 0) * Rectangle(20, 12)]
+    got, why = _self_cut_profile([a, b], loops, Plane.XY, a)
+    assert got is None and why == builder._PROFILE_REFUSED, (got, why)
+    # cells that do add up are the profile
+    c = (Pos(10, 0) * Rectangle(10, 10)).faces()[0]
+    got, why = _self_cut_profile([a, c], loops, Plane.XY, a)
+    assert why is None and abs(got.area - 200.0) < 1e-6, (got and got.area, why)
+    # ... and a refused sketch says so for the whole sketch, while an area of
+    # it still builds: the areas are sound, it is the outline that is not
+    real = builder._self_cut_profile
+    builder._self_cut_profile = lambda *_a, **_k: (None, builder._PROFILE_REFUSED)
+    try:
+        errors, bodies, _diag = build([HAIRPIN])
+        assert [e.get("message") for e in errors] == [builder._PROFILE_REFUSED] or \
+            any(builder._PROFILE_REFUSED in (e.get("message") or "") for e in errors), errors
+        assert not bodies, bodies
+        errors, bodies, diag = build([HAIRPIN], regions=[[-19.1204, 7.6348, 0]], regionModel=2,
+                                     regionEntities=[["s"]], regionHoleEntities=[[]])
+        assert not errors and not diag and bodies[0]["shape"].is_valid, (errors, diag)
+    finally:
+        builder._self_cut_profile = real
+    print(PASS, "no outline the areas do not add up to: refused whole, each area still builds")
+
+
+# an OPEN spline with a loop in it, across a 60 x 60 rectangle
+LOOP_OVER_RECT = [
+    spline([(-50, -3.900768), (-29.922057, -17.87789), (15.730861, 28.671942), (-29.7383, -0.55062),
+            (-0.510954, 17.806314), (50, 1.365317)], False),
+    {"type": "rectangle", "id": "r", "x": 0, "y": 0, "width": 60, "height": 60},
+]
+
+
+def test_a_reference_from_before_the_cut_says_so():
+    # What a document saved before round 0101 holds for the area beside the
+    # loop: shown as 545 mm2, built as 547 and a sound solid, because the
+    # uncut spline took its 73 mm2 loop along. Cut at the crossing the same
+    # reference builds 473, and nothing about it had changed, so it was
+    # silent (`_note_region_recut`).
+    old = dict(regions=[[-7.4567, 8.9257, 0]], regionEntities=[["r", "s"]], regionHoleEntities=[[]])
+    errors, bodies, diag = build(LOOP_OVER_RECT, **old)
+    assert not errors and bodies[0]["shape"].is_valid, errors
+    assert abs(bodies[0]["shape"].volume / 5 - 472.87) < 5.0, bodies[0]["shape"].volume / 5
+    assert [d["kind"] for d in diag] == ["regionRecut"] and diag[0]["reason"], diag
+    assert diag[0]["feature_id"] == "f2" and diag[0]["code"] == "regionRecut", diag
+    # the same area picked in this version: its own point, and it says which
+    # areas it was picked against, so there is nothing to say
+    new = dict(regions=[[-13.7605, 3.5358, 0]], regionEntities=[["r", "s"]], regionHoleEntities=[[]],
+               regionModel=2)
+    errors, bodies, diag = build(LOOP_OVER_RECT, **new)
+    assert not errors and not diag, (errors, diag)
+    assert abs(bodies[0]["shape"].volume / 5 - 472.87) < 5.0
+    # GUARD: an old reference to an area the cut never touched is the area it
+    # always was, and stays quiet, in the same sketch ...
+    far = LOOP_OVER_RECT + [{"type": "circle", "id": "c", "x": 80, "y": 0, "radius": 5}]
+    errors, bodies, diag = build(far, regions=[[80, 0, 0]], regionEntities=[["c"]], regionHoleEntities=[[]])
+    assert not errors and not diag, (errors, diag)
+    assert abs(bodies[0]["shape"].volume - math.pi * 25 * 5) < 1e-3
+    # ... and in a sketch whose spline does not cross itself
+    plain = [spline([(-50, -4), (-20, 10), (10, -10), (50, 1)], False), LOOP_OVER_RECT[1]]
+    errors, bodies, diag = build(plain, regions=[[0, 20, 0]], regionEntities=[["r", "s"]],
+                                 regionHoleEntities=[[]])
+    assert not errors and not diag, (errors, diag)
+    # a loft profile is a region reference too, with only its point
+    lofted = {"parameters": {}, "features": [
+        sketch(LOOP_OVER_RECT),
+        {"id": "f3", "type": "sketch", "plane": {"origin": [0, 0, 20], "normal": [0, 0, 1], "xdir": [1, 0, 0]},
+         "entities": [{"type": "circle", "id": "c", "x": -8, "y": 6, "radius": 6}]},
+        {"id": "f4", "type": "loft", "operation": "new",
+         "profiles": [{"sketch": "f1", "region": [-7.4567, 8.9257, 0]}, {"sketch": "f3", "region": [-8, 6, 20]}]},
+    ]}
+    for model, notes in ((None, ["regionRecut"]), (2, [])):
+        doc = {**lofted, "features": lofted["features"][:2] + [
+            {**lofted["features"][2], **({"regionModel": model} if model else {})}]}
+        diag = []
+        _part, errors, bodies = rebuild(doc, diagnostics=diag)
+        assert not errors and bodies, errors
+        assert [d["kind"] for d in diag if d.get("feature_id") == "f4"] == notes, (model, diag)
+    print(PASS, "an area picked before the loop was cut off it: built as it is now, and said")
+
+
 # --- what must NOT change ------------------------------------------------------
 
 def test_plain_loops_are_untouched():
@@ -367,6 +682,14 @@ def main():
     test_a_loop_inside_a_longer_outline()
     test_a_bow_tie_is_its_two_triangles()
     test_an_l_drawn_with_lines_is_a_profile()
+    test_many_crossings_are_all_found()
+    test_a_figure_8_through_a_corner()
+    test_two_lobes_fuse_to_themselves()
+    test_a_lost_crossing_is_not_handed_out_as_areas()
+    test_a_lost_crossing_with_every_face_positive()
+    test_picked_areas_join_to_what_they_add_up_to()
+    test_the_whole_profile_is_refused_not_guessed()
+    test_a_reference_from_before_the_cut_says_so()
     test_plain_loops_are_untouched()
     print("ALL PASS")
 

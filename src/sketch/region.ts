@@ -33,7 +33,25 @@ export interface Region {
    *  The sidecar's `len(faces) != 1` guard does not catch it, because a
    *  rectangle's outer loop alone bounds exactly one (solid) face. */
   holeEntityIds: string[][];
+  /** Set when a curve that crosses ITSELF bounds this region (its outer loop
+   *  or a hole): the curve was cut at its own crossings to trace it (see
+   *  selfCuts). A feature made from such a region says so (REGION_MODEL). */
+  selfCut?: true;
 }
+
+/** The area model a feature's region references were picked against, written
+ *  as `regionModel` on a feature that takes a `selfCut` region and on no
+ *  other, so every other feature keeps the bytes it always had.
+ *
+ *  2: a curve that crosses itself is cut at its own crossings, and each loop
+ *  it makes is an area of its own (field round 0101). Before that the curve
+ *  was one uncut outline and the area beside it took the loop along, so a
+ *  reference saved then names a different area now, with the same ids and a
+ *  point that is still inside. The sidecar cannot tell the two apart from
+ *  the reference, so it reads this: without it, a reference that resolves
+ *  to an area with a corner on a self-crossing gets an amber note
+ *  (`_note_region_recut` in builder.py, REGION_MODEL_SELF_CUT). */
+export const REGION_MODEL = 2;
 
 export const EPS = 1e-4;
 const CIRCLE_SEGS = 64;
@@ -324,6 +342,8 @@ export function detectRegions(
     return best;
   });
 
+  // the curves that were cut at their OWN crossings (see Region.selfCut)
+  const cutIds = new Set(perEntity.filter((p) => p.selfCuts).map((p) => p.e.id));
   const regions: Region[] = [];
   for (let i = 0; i < loops.length; i++) {
     const loop = loops[i];
@@ -333,7 +353,10 @@ export function detectRegions(
     // the holes' OWN bounding entities, so a stored reference can rebuild the
     // face WITH its holes — see holeEntityIds
     const holeEntityIds = holeIdx.map((j) => traced[j]?.eids ?? []);
-    regions.push(mkRegion(sketchId, loop, holes, traced[i]?.eids ?? [], holeEntityIds));
+    const region = mkRegion(sketchId, loop, holes, traced[i]?.eids ?? [], holeEntityIds);
+    if (cutIds.size && [region.entityIds, ...region.holeEntityIds].some((g) => g.some((id) => cutIds.has(id))))
+      region.selfCut = true;
+    regions.push(region);
   }
   return regions;
 }

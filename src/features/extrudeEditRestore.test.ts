@@ -1068,3 +1068,55 @@ describe("Shift-T clears the up-to target of the feature being edited", () => {
     expect(f.upToOffset).toBe(3);
   });
 });
+
+describe("ExtrudeTool commit writes which area model its areas were picked against", () => {
+  // Round 0101 cut a curve that crosses itself at its own crossings, so each
+  // loop is an area. A reference saved before that names a different area
+  // with the same ids, and `regionModel` is how the sidecar tells them apart
+  // (types.ts; `_note_region_recut` in builder.py). An edit re-resolves the
+  // areas against the ones drawn now, so committing it is what settles an old
+  // reference.
+  const looped: SketchEntity = {
+    id: "s", type: "spline", asDrawn: true, closed: true,
+    points: [{ x: -10, y: 10 }, { x: -40, y: 28 }, { x: -40, y: -8 }],
+    tangents: [{ x: 30, y: -26 }, null, null],
+  };
+
+  it("an old reference to a lobe of a self-crossing spline is stamped when its edit commits", async () => {
+    const { tool, written, commit } = harness(
+      doc([looped], { regions: [[-30, 10, 0]], regionEntities: [["s"]], regionHoleEntities: [[]] }),
+    );
+    expect(tool.startEdit("ex1", () => {})).toBe(true);
+    await commit();
+    const f = written.feature as Extract<Feature, { type: "extrude" }>;
+    expect(f.regions).toHaveLength(1);
+    expect(f.regionModel).toBe(2);
+  });
+
+  it("an extrude no such curve bounds does not grow the key", async () => {
+    const { tool, written, commit } = harness(
+      doc(shell(), { regions: [[45, 0, 0]], regionEntities: [["outer"]], regionHoleEntities: [[["inner"]]] }),
+    );
+    expect(tool.startEdit("ex1", () => {})).toBe(true);
+    await commit();
+    expect("regionModel" in (written.feature as object)).toBe(false);
+  });
+
+  it("while an area is carried unresolved, the feature keeps what it said", async () => {
+    // the second area names an entity that is gone: the tool cannot draw it
+    // and writes it back as the document had it, so it is still an old
+    // reference and the feature must not claim otherwise
+    const { tool, written, commit } = harness(
+      doc([looped], {
+        regions: [[-30, 10, 0], [200, 0, 0]],
+        regionEntities: [["s"], ["gone"]],
+        regionHoleEntities: [[], []],
+      }),
+    );
+    expect(tool.startEdit("ex1", () => {})).toBe(true);
+    await commit();
+    const f = written.feature as Extract<Feature, { type: "extrude" }>;
+    expect(f.regions).toHaveLength(2);
+    expect("regionModel" in f).toBe(false);
+  });
+});
