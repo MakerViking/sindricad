@@ -615,3 +615,177 @@ describe("pick() on an imported scan", () => {
     expect(centre(rectView(200, 200))?.kind).toBe("face");
   });
 });
+
+// --- What is not drawn is not picked: the edge tools and the eye ------------
+//
+// Round 0101. Three ways an edge that was not on screen got picked, all of
+// them ending in a fillet on an edge the user never saw lit:
+//  - the raycast target list was filtered by visibility ONCE per model view and
+//    kept, and the eye toggle changes visibility without a new model view;
+//  - the edge tools (Fillet, Chamfer, a sweep path) passed no occlusion test,
+//    so the 13 px grab radius reached edges on the far side of the body;
+//  - of two edges drawn on one line, the nearer by a rounding error won.
+// Driven through a real Picker over real buildBodyMesh/BodyEdges bodies.
+
+/** A square face with NO edges of its own: something to hide an edge behind,
+ *  with no edge on its outline to take the pick instead. */
+function bareFace(id: string, sizePx: number, z: number) {
+  const h = worldMm(sizePx) / 2;
+  const meta = { id, name: id, faceStart: 0, faceCount: 1 };
+  const result = {
+    mesh: { positions: [-h, -h, z, h, -h, z, h, h, z, -h, h, z], indices: [0, 1, 2, 0, 2, 3], faceIds: [0, 0] },
+    edges: [],
+    bbox: { min: [-h, -h, z], max: [h, h, z] },
+    bodies: [meta],
+  } as RebuildResult;
+  return buildBodyMesh(result, meta, [], new THREE.Vector2(VIEW_W, VIEW_H), undefined);
+}
+
+/** Show or hide a body the way setModel's visibility-only path does. */
+function eye(body: ReturnType<typeof squareBody>, shown: boolean) {
+  body.mesh.visible = shown;
+  body.edges.setBodyVisible(shown);
+}
+
+/** The middle of one of a square body's edges, on screen. */
+const edgeMidOnScreen = (body: ReturnType<typeof squareBody>, id: string) => {
+  const [a, b] = body.edges.refs.find((e) => e.id === id)!.points as [number, number, number][];
+  return onScreen([(a![0] + b![0]) / 2, (a![1] + b![1]) / 2, (a![2] + b![2]) / 2]);
+};
+
+describe("the eye toggle, on the model view the picker has already seen", () => {
+  it("stops picking the edges of a body hidden AFTER the first pick", () => {
+    const a = squareBody("a", 100, 0, -150);
+    const b = squareBody("b", 100, 0, 150);
+    const view = viewOf(a, b);
+    const picker = new Picker();
+    const at = edgeMidOnScreen(b, "bR");
+    expect(picker.pickEdge(at.x, at.y, RECT, faceCam(), view)?.edge.id, "precondition: shown, it is picked").toBe("bR");
+    eye(b, false);
+    expect(picker.pickEdge(at.x, at.y, RECT, faceCam(), view), "an edge of a hidden body was picked").toBeNull();
+    expect(picker.pick(at.x, at.y, RECT, faceCam(), view), "a hidden body gave a hit").toBeNull();
+  });
+
+  it("picks the edges of a body shown AFTER the first pick", () => {
+    const a = squareBody("a", 100, 0, -150);
+    const b = squareBody("b", 100, 0, 150);
+    eye(b, false);
+    const view = viewOf(a, b);
+    const picker = new Picker();
+    const at = edgeMidOnScreen(b, "bR");
+    expect(picker.pickEdge(at.x, at.y, RECT, faceCam(), view), "precondition: hidden, nothing").toBeNull();
+    eye(b, true);
+    expect(picker.pickEdge(at.x, at.y, RECT, faceCam(), view)?.edge.id, "the body is back and its edge cannot be picked").toBe("bR");
+  });
+});
+
+describe("the edge tools' pick (the wide grab radius, with hiddenAt)", () => {
+  const toolPick = (x: number, y: number, view: ModelView, cam: THREE.Camera = faceCam()) => {
+    const picker = new Picker();
+    return picker.pickEdge(x, y, RECT, cam, view, undefined, null, picker.hiddenAt(x, y, RECT, cam, view));
+  };
+
+  it("leaves out an edge behind the face under the cursor", () => {
+    // b is 20 mm behind a, wholly under its face; the cursor is on a's face,
+    // on the pixel b's left edge projects to, 150 px from any edge of a
+    const back = squareBody("b", 100, -20);
+    const view = viewOf(squareBody("a", 400, 0), back);
+    const at = edgeMidOnScreen(back, "bL");
+    expect(new Picker().pickEdge(at.x, at.y, RECT, faceCam(), view)?.edge.id, "precondition: with no test, the hidden edge is what the raycast finds").toBe("bL");
+    expect(toolPick(at.x, at.y, view), "an edge behind the face was picked").toBeNull();
+    expect(toolPick(at.x, at.y, viewOf(back))?.edge.id, "control: nothing in front, it is picked").toBe("bL");
+  });
+
+  it("keeps the far outline edge of a face seen at a shallow angle, from well inside the face", () => {
+    // A 200 px square lying flat, looked at from 10 degrees above its plane.
+    // Its far edge is the outline. From 8 px inside the face the cursor's ray
+    // meets the face far nearer than that edge is, so a depth limit on the
+    // CURSOR's ray (what pick() uses within 3 px) would drop it.
+    const body = squareBody("a", 200, 0);
+    const view = viewOf(body);
+    const tilt = (80 * Math.PI) / 180;
+    const cam = new THREE.PerspectiveCamera(FOV, VIEW_W / VIEW_H, 0.1, 10000);
+    cam.position.set(0, -FACE_DIST * Math.sin(tilt), FACE_DIST * Math.cos(tilt));
+    cam.up.set(0, 0, 1);
+    cam.lookAt(0, 0, 0);
+    cam.updateMatrixWorld();
+    const far = body.edges.refs.find((e) => e.id === "aT")!.points as [number, number, number][];
+    const v = new THREE.Vector3((far[0]![0] + far[1]![0]) / 2, far[0]![1], 0).project(cam);
+    const x = (v.x * 0.5 + 0.5) * VIEW_W;
+    const y = (-v.y * 0.5 + 0.5) * VIEW_H + 8; // 8 px toward the viewer: on the face
+    const picker = new Picker();
+    const onFace = picker.occluderAt(x, y, RECT, cam, view);
+    expect(onFace(new THREE.Vector3(0, far[0]![1], 0)), "precondition: seen from the cursor's pixel, the outline edge is 'behind' the face").toBe(true);
+    expect(toolPick(x, y, view, cam)?.edge.id, "the outline edge of the face under the cursor could not be picked").toBe("aT");
+  });
+
+  it("takes the edge in front of two drawn on one line", () => {
+    // A box seen square on: the far top edge lands on the near top edge's
+    // line, here a sixth of a pixel further out, so it is the NEARER of the
+    // two to a cursor above the line. The cursor is outside both squares:
+    // nothing hides either edge.
+    const front = squareBody("a", 200, 0);
+    const back = squareBody("b", (200.3 * (FACE_DIST + 20)) / FACE_DIST, -20);
+    const near = edgeMidOnScreen(front, "aT");
+    const farLine = edgeMidOnScreen(back, "bT");
+    expect(near.y - farLine.y, "precondition: the far edge is the nearer to the cursor").toBeGreaterThan(0);
+    expect(near.y - farLine.y, "precondition: the two edges share a pixel").toBeLessThan(0.5);
+    for (const view of [viewOf(front, back), viewOf(back, front)]) {
+      for (const above of [1, 2, 4]) {
+        expect(toolPick(near.x, near.y - above, view)?.edge.id, `${above} px above the line the far edge was taken`).toBe("aT");
+        expect(new Picker().pick(near.x, near.y - above, RECT, faceCam(), view), "the ordinary selection agrees").toMatchObject({ kind: "edge", edge: { id: "aT" } });
+      }
+    }
+  });
+
+  it("still takes the nearer of two edges that are NOT on one pixel", () => {
+    // the back square's edge is 3 px outside the front one's: two lines
+    const front = squareBody("a", 200, 0);
+    const back = squareBody("b", (206 * (FACE_DIST + 20)) / FACE_DIST, -20);
+    const near = edgeMidOnScreen(front, "aT");
+    const farLine = edgeMidOnScreen(back, "bT");
+    expect(near.y - farLine.y).toBeGreaterThan(2);
+    expect(toolPick(near.x, farLine.y - 1, viewOf(front, back))?.edge.id, "beside the far line").toBe("bT");
+    expect(toolPick(near.x, near.y + 1, viewOf(front, back))?.edge.id, "beside the near line").toBe("aT");
+  });
+});
+
+describe("pick() from empty canvas beside a body", () => {
+  it("does not take an edge hidden behind that body", () => {
+    // `cover` has no edge on its outline (a cylinder's side has none either).
+    // b is wholly behind it, 20 mm back, its right edge 6 px inside cover's
+    // right border. The cursor is 3 px outside the border, on nothing, so
+    // there is no face under it to limit the depth by.
+    const cover = bareFace("a", 200, 0);
+    const scale = FACE_DIST / (FACE_DIST + 20); // how much smaller b draws, 20 mm back
+    const back = squareBody("b", 100, -20, (100 - 6) / scale - 50);
+    const edge = edgeMidOnScreen(back, "bR");
+    const border = VIEW_W / 2 + 100;
+    expect(border - edge.x, "precondition: the edge is 6 px inside the cover").toBeCloseTo(6, 3);
+    const edgeId = (view: ModelView) => {
+      const hit = new Picker().pick(border + 3, edge.y, RECT, faceCam(), view);
+      return hit?.kind === "edge" ? hit.edge.id : hit;
+    };
+    expect(edgeId(viewOf(back)), "control: with nothing in front, it is picked from there").toBe("bR");
+    expect(edgeId(viewOf(cover, back)), "an edge that is not drawn was picked from beside the body").toBeNull();
+  });
+
+  it("still takes an edge a fraction of a pixel inside the outline, though the body is in front of it there", () => {
+    // Where a fillet meets the wall below it: from most views that edge is a
+    // hair inside the fillet's own horizon, with the fillet in front of it on
+    // its exact pixel by more than the depth allowance. Its line is drawn all the same, half
+    // of it past the outline, and it is the outline edge of the part.
+    const cover = bareFace("a", 200, 0);
+    const scale = FACE_DIST / (FACE_DIST + 2); // 2 mm back: well past the two-pixel allowance (0.55 mm here)
+    const back = squareBody("b", 100, -2, (100 - 0.3) / scale - 50);
+    const edge = edgeMidOnScreen(back, "bR");
+    const border = VIEW_W / 2 + 100;
+    expect(border - edge.x, "precondition: the edge is 0.3 px inside the cover").toBeCloseTo(0.3, 3);
+    const behind = new Picker().occluderAt(edge.x, edge.y, RECT, faceCam(), viewOf(cover, back));
+    expect(behind(new THREE.Vector3(worldMm(edge.x - VIEW_W / 2) / scale, 0, -2)), "precondition: on its own pixel the cover is in front of it").toBe(true);
+    for (const outside of [1, 3, 8]) {
+      const hit = new Picker().pick(border + outside, edge.y, RECT, faceCam(), viewOf(cover, back));
+      expect(hit, `${outside} px outside the outline`).toMatchObject({ kind: "edge", edge: { id: "bR" } });
+    }
+  });
+});

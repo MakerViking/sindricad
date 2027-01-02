@@ -67,6 +67,10 @@ export function throughCut(
 
 export class Picker {
   private raycaster = new PickRaycaster();
+  // hiddenAt's own: it runs inside a pick that is still reading `raycaster`.
+  // A plain Raycaster, because hiddenAt brings its targets up to date once
+  // per pick instead of once per question.
+  private probe = new THREE.Raycaster();
   private ndc = new THREE.Vector2();
   private scratch = new THREE.Vector3();
   // screen-space distance (px) of the best edge hit from the last pickEdge() —
@@ -76,17 +80,26 @@ export class Picker {
   // instead of ~348k and the per-move filter is cheap. Hidden edges are not in
   // the geometry at all (BodyEdges rebuilds without them), so there is nothing
   // per-edge left to filter here — only whole-body visibility.
-  private targetCache: { view: ModelView; targets: THREE.Object3D[] } | null = null;
+  //
+  // What is cached is the list of edge OBJECTS, which a ModelView fixes for
+  // life. Which of them are shown is asked on every pick, never remembered:
+  // the list used to be filtered once and kept, and the eye toggle (setModel's
+  // visibility-only path) changes what is shown without making a new
+  // ModelView. A body hidden after the first hover stayed in it, so its
+  // invisible edges were hovered, selected and filleted; a body shown after it
+  // was missing from it, so none of its edges could be picked until the next
+  // rebuild. The raycaster tests an invisible object like any other, so the
+  // filter here is the only thing that keeps a hidden body out.
+  private targetCache: { view: ModelView; draws: BodyEdges[] } | null = null;
   private edgeTargets(view: ModelView): THREE.Object3D[] {
-    if (this.targetCache?.view !== view) {
-      const targets = edgeObjects(view).filter((d) => d.pickable).map((d) => d.object);
-      this.targetCache = { view, targets };
-    }
-    return this.targetCache.targets;
+    if (this.targetCache?.view !== view) this.targetCache = { view, draws: edgeObjects(view) };
+    const targets: THREE.Object3D[] = [];
+    for (const d of this.targetCache.draws) if (d.pickable) targets.push(d.object);
+    return targets;
   }
 
-  /** Drop the cached raycast targets — call after anything that changes which
-   *  bodies or edges are drawn (hideFlushSeams, body show/hide). */
+  /** Drop the cached edge objects. A new ModelView already does; this is for a
+   *  caller that swaps the edge objects of a view it keeps. */
   invalidate() {
     this.targetCache = null;
   }
@@ -174,7 +187,12 @@ export class Picker {
     // it the cap is the surface.
     const front = fHit ? fHit.distance : stop;
     const maxDepth = Number.isFinite(front) ? front + 2 * worldPerPixel(camera, front, rect.height) : undefined;
-    const edge = this.pickEdge(clientX, clientY, rect, camera, view, maxDepth, clip);
+    // With NO surface under the cursor there is no depth to limit by, and the
+    // grab radius reaches 13 px back over the model: an edge behind a body
+    // whose outline passes that near was picked from the empty canvas beside
+    // it. There each candidate is asked at ITS OWN pixel instead (hiddenAt).
+    const hidden = maxDepth === undefined ? this.hiddenAt(clientX, clientY, rect, camera, view, clip) : undefined;
+    const edge = this.pickEdge(clientX, clientY, rect, camera, view, maxDepth, clip, hidden);
 
     // edge only when on the line (or there's no face under the cursor at all).
     // The band depends on the face being competed for, so measure it — but only
@@ -193,7 +211,9 @@ export class Picker {
   /** Edge-only pick. Returns a precise single-edge (by:nearest) selector — used
    *  by fillet/chamfer where you want exactly the edge you clicked, not its
    *  whole axis group. Also sets this.ndc for a follow-up face pick. An edge on
-   *  the half a section cut removes is not drawn, so it is not picked. */
+   *  the half a section cut removes is not drawn, so it is not picked.
+   *  `maxDepth` and `hidden` are the two ways to leave out an edge that is not
+   *  drawn, see pickEdgeOn. */
   pickEdge(
     clientX: number,
     clientY: number,
@@ -202,13 +222,26 @@ export class Picker {
     view: ModelView,
     maxDepth?: number,
     clip: PickClip | null = null,
+    hidden?: (world: THREE.Vector3) => boolean,
   ): EdgeHit | null {
-    return this.pickEdgeOn(clientX, clientY, rect, camera, this.edgeTargets(view), maxDepth, clip);
+    return this.pickEdgeOn(clientX, clientY, rect, camera, this.edgeTargets(view), maxDepth, clip, hidden);
   }
 
   /** pickEdge over edge objects the caller supplies instead of a model's —
    *  the fillet/chamfer tool picks from a snapshot of its input edges, because
-   *  the model on screen is its own live preview (see edgeFeatureTool.ts). */
+   *  the model on screen is its own live preview (see edgeFeatureTool.ts).
+   *
+   *  An edge that is not drawn must not be picked, and there are two tests
+   *  for it. `maxDepth` is a limit along the CURSOR's ray, which is what
+   *  pick() has when a face is under the cursor and the edge has to be within
+   *  a few pixels of it. `hidden` (hiddenAt) asks each candidate at its own
+   *  pixel, which is what a pick with the whole 13 px grab radius needs: the
+   *  far border of the face under the cursor is deeper than that face is at
+   *  the cursor, by more the shallower the view, so a cursor-ray limit would
+   *  throw out the outline edge the user is reaching for.
+   *
+   *  The edge tools passed neither, so Fillet lit and took an edge on the far
+   *  side of the body from the middle of the face in front of it. */
   pickEdgeOn(
     clientX: number,
     clientY: number,
@@ -217,32 +250,49 @@ export class Picker {
     targets: THREE.Object3D[],
     maxDepth?: number,
     clip: PickClip | null = null,
+    hidden?: (world: THREE.Vector3) => boolean,
   ): EdgeHit | null {
     const eHits = this.castEdges(clientX, clientY, rect, camera, targets);
     if (!eHits.length) return null;
 
-    let best = eHits[0];
-    if (!best) return null;
-    let bestD = Infinity;
+    const cands: EdgeCandidate[] = [];
     for (const h of eHits) {
       // an edge behind the surface at this pixel is not drawn there, so it must
       // not be pickable there either (see pick())
       if (maxDepth !== undefined && h.distance > maxDepth) continue;
-      const p = (h as any).pointOnLine ?? h.point;
+      const p: THREE.Vector3 = (h as any).pointOnLine ?? h.point;
       if (clip && clip.plane.distanceToPoint(p) < -ON_CUT * h.distance) continue;
       this.scratch.copy(p).project(camera);
       const sx = (this.scratch.x * 0.5 + 0.5) * rect.width + rect.left;
       const sy = (-this.scratch.y * 0.5 + 0.5) * rect.height + rect.top;
-      const d = Math.hypot(sx - clientX, sy - clientY);
-      if (d < bestD) { bestD = d; best = h; }
+      cands.push({ hit: h, point: p, sx, sy, d: Math.hypot(sx - clientX, sy - clientY), z: this.scratch.z });
     }
-    if (bestD === Infinity) return null; // every candidate was occluded
-    this.edgeScreenDist = bestD; // used by pick() to decide edge vs face
+    // Nearest the cursor on screen first, so `hidden` (a raycast each) is
+    // asked of as few candidates as it takes to find one that is drawn.
+    cands.sort((a, b) => a.d - b.d);
+    let near: EdgeCandidate | null = null; // the nearest one that is drawn
+    let best: EdgeCandidate | null = null;
+    for (const c of cands) {
+      if (near && c.d > near.d + STACKED_PX) break;
+      // Of two edges drawn on ONE pixel, the one in FRONT. Seen square on, a
+      // box's near and far top edges are one line on screen; which was
+      // "nearer" came down to 0.0035 px of camera rounding, and the Fillet
+      // tool took the edge on the far side of the part as often as not. NDC z
+      // grows away from the camera (pickVertex does the same for corners).
+      if (near && (Math.hypot(c.sx - near.sx, c.sy - near.sy) > STACKED_PX || c.z >= best!.z)) continue;
+      if (hidden?.(c.point)) continue;
+      near ??= c;
+      best = c;
+    }
+    if (!near || !best) return null; // every candidate was occluded
+    // used by pick() to decide edge vs face: how near AN edge is, which the
+    // choice between two on one pixel does not change
+    this.edgeScreenDist = near.d;
 
     // three reports the instance (segment) index as `faceIndex` on a
     // LineSegments2 hit; the owning BodyEdges maps it back to the edge.
-    const draw = best.object.userData.edges as BodyEdges | undefined;
-    const edge = draw?.refAtSegment(best.faceIndex ?? -1);
+    const draw = best.hit.object.userData.edges as BodyEdges | undefined;
+    const edge = draw?.refAtSegment(best.hit.faceIndex ?? -1);
     if (!edge) return null;
     const selector = edgeSelectorFrom({ points: edge.points, body: edge.body });
     if (!selector) return null;
@@ -269,6 +319,83 @@ export class Picker {
     // skip hidden lines (flush-seam-hidden contact rims, hidden bodies) — the
     // raycaster tests invisible objects too, which would give ghost edge picks
     return this.raycaster.intersectObjects(targets, false);
+  }
+
+  /** A test for "this point of an edge is not drawn", for the candidates of a
+   *  pick at this cursor: where the point is on screen, and a line's width to
+   *  each side of there, a visible body surface lies in front of it by more
+   *  than the two-pixel allowance pick() gives an edge. occluderAt below asks
+   *  about the CURSOR's pixel instead, which is the same question only within
+   *  a few pixels of the cursor.
+   *
+   *  The pixels beside it are asked because an edge is a line some pixels
+   *  wide, and the edge that matters most is the one on the outline. The edge
+   *  where a fillet meets the wall below it sits a fraction of a pixel inside
+   *  the fillet's own horizon from most views: on its exact pixel the fillet
+   *  is in front of it by half a millimetre, and the line is drawn there all
+   *  the same, half of it past the outline. Asked only at its own pixel, the
+   *  outline edge of a rounded part could not be picked from beside the part.
+   *
+   *  Under a section cut (`clip`) the surface is the one the cut shows. */
+  hiddenAt(
+    clientX: number,
+    clientY: number,
+    rect: DOMRect,
+    camera: THREE.Camera,
+    view: ModelView,
+    clip: PickClip | null = null,
+  ): (world: THREE.Vector3) => boolean {
+    const shown = visibleBodyMeshes(view);
+    if (!shown.length) return () => false;
+    let meshes: THREE.Mesh[] | null = null;
+    const ndc = new THREE.Vector3();
+    const at = new THREE.Vector2();
+    const v = new THREE.Vector3();
+    return (world) => {
+      // once per pick, and only for a pick that gets as far as asking
+      meshes ??= this.meshesNear(clientX, clientY, rect, camera, shown);
+      ndc.copy(world).project(camera);
+      for (const [dx, dy] of DRAWN_PROBES) {
+        at.set(ndc.x + (2 * dx) / rect.width, ndc.y - (2 * dy) / rect.height);
+        this.probe.setFromCamera(at, camera);
+        const ray = this.probe.ray;
+        const { hits, stop } = throughCut(this.probe.intersectObjects(meshes, false), ray, clip);
+        const front = hits[0]?.distance ?? stop;
+        if (!Number.isFinite(front)) return false;
+        const depth = v.copy(world).sub(ray.origin).dot(ray.direction);
+        if (depth <= front + 2 * worldPerPixel(camera, front, rect.height)) return false;
+      }
+      return true;
+    };
+  }
+
+  /** The bodies that can hide a candidate of a pick at this cursor: those
+   *  whose bounding sphere comes within the edge grab radius of the cursor's
+   *  ray, brought up to date for a raycast. hiddenAt casts several rays per
+   *  hidden candidate, and each ray over an assembly's few thousand bodies is
+   *  a matrix inverse per body; near one cursor there are a handful. */
+  private meshesNear(clientX: number, clientY: number, rect: DOMRect, camera: THREE.Camera, shown: THREE.Mesh[]): THREE.Mesh[] {
+    flushRaycastIndex();
+    const cursor = new THREE.Vector2(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    this.probe.setFromCamera(cursor, camera);
+    const ray = this.probe.ray.clone();
+    const sphere = new THREE.Sphere();
+    const reachPx = EDGE_PICK_THRESHOLD + DRAWN_PROBE_PX;
+    const near: THREE.Mesh[] = [];
+    for (const m of shown) {
+      m.updateWorldMatrix(true, false);
+      const geo = m.geometry;
+      if (!geo.boundingSphere) geo.computeBoundingSphere();
+      if (!geo.boundingSphere) continue;
+      sphere.copy(geo.boundingSphere).applyMatrix4(m.matrixWorld);
+      const along = sphere.center.clone().sub(ray.origin).dot(ray.direction) + sphere.radius;
+      const reach = reachPx * worldPerPixel(camera, Math.max(0, along), rect.height);
+      if (ray.distanceSqToPoint(sphere.center) <= (sphere.radius + reach) ** 2) near.push(m);
+    }
+    return near;
   }
 
   /** A test for "this world point lies BEHIND the first visible body surface
@@ -365,9 +492,32 @@ export class Picker {
   }
 }
 
-// How near on screen (px) two corners must be to count as one pixel, where
-// pickVertex takes the one in front rather than the nearer.
+// How near on screen (px) two corners, or two edges, must be to count as one
+// pixel, where pickVertex and pickEdgeOn take the one in front rather than the
+// nearer.
 const STACKED_PX = 0.5;
+
+// How far to each side of an edge point hiddenAt also looks, px: about what
+// an edge line covers beside its centre (an idle edge is 1.6 px wide, the
+// edge tools' overlay 2.8).
+const DRAWN_PROBE_PX = 1.5;
+const DRAWN_PROBES: readonly (readonly [number, number])[] = [
+  [0, 0], [DRAWN_PROBE_PX, 0], [-DRAWN_PROBE_PX, 0], [0, DRAWN_PROBE_PX], [0, -DRAWN_PROBE_PX],
+];
+
+/** One edge the raycast found near the cursor, as pickEdgeOn weighs it. */
+interface EdgeCandidate {
+  hit: THREE.Intersection;
+  /** the point of the edge nearest the cursor's ray */
+  point: THREE.Vector3;
+  /** where that point is on screen, client px */
+  sx: number;
+  sy: number;
+  /** its screen distance from the cursor, px */
+  d: number;
+  /** its NDC depth: smaller is nearer the camera */
+  z: number;
+}
 
 // three.js Line2 raycast threshold is ~0.5× the on-screen pixel radius, so ~26
 // gives a comfortable ~13px grab radius. Candidates are then narrowed by screen

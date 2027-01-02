@@ -152,7 +152,7 @@ function pressPull(store: DocumentStore) {
     behindSurfaceAt: () => () => false,
     pickFaceForPressPull: () => under.shift() ?? null,
     pickDatumAt: () => null,
-    selectedFacesForPressPull: () => null,
+    selectedFacesOnOneBody: () => null,
     projectToScreen: () => ({ x: 0, y: 0 }),
     pixelWorldSize: () => 1,
     addToScene() {}, removeFromScene() {}, setPressPullGhost() {}, clearPressPullGhost() {},

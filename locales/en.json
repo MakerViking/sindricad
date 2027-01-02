@@ -737,6 +737,10 @@
       "prompt": "Drag an axis arrow, or type a distance or an angle in the panel · Enter or OK to commit · Esc to cancel"
     },
     "nothingToCommit": "Nothing to commit — drag the arrow or type a distance first",
+    "oneBodyFaces": {
+      "one": "{tool} works on one body at a time. I left out the face you selected on another body.",
+      "other": "{tool} works on one body at a time. I left out the {count} faces you selected on other bodies."
+    },
     "op": {
       "cut": "Cut",
       "intersect": "Intersect",

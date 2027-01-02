@@ -117,6 +117,9 @@ export class EdgeFeatureTool {
   private boundDown: (e: PointerEvent) => void;
   private boundUp: (e: PointerEvent) => void;
   private boundKey: (e: KeyboardEvent) => void;
+  // the pointer left the 3D view: no input edge is under it (the viewport
+  // clears its own hover the same way; this tool paints its own)
+  private boundLeave = () => this.hoverInput(null);
   private boundTick: () => void;
 
   constructor(
@@ -185,6 +188,7 @@ export class EdgeFeatureTool {
     el.addEventListener("pointermove", this.boundMove);
     el.addEventListener("pointerdown", this.boundDown, true);
     el.addEventListener("pointerup", this.boundUp);
+    el.addEventListener("pointerleave", this.boundLeave);
     window.addEventListener("keydown", this.boundKey, true);
 
     // pre-selection (Ctrl-click): skip the pick phase and go straight to the drag.
@@ -287,6 +291,7 @@ export class EdgeFeatureTool {
     el.addEventListener("pointermove", this.boundMove);
     el.addEventListener("pointerdown", this.boundDown, true);
     el.addEventListener("pointerup", this.boundUp);
+    el.addEventListener("pointerleave", this.boundLeave);
     window.addEventListener("keydown", this.boundKey, true);
     this.prompt(t("feature.rollingBack"));
 
@@ -983,6 +988,7 @@ export class EdgeFeatureTool {
     el.removeEventListener("pointermove", this.boundMove);
     el.removeEventListener("pointerdown", this.boundDown, true);
     el.removeEventListener("pointerup", this.boundUp);
+    el.removeEventListener("pointerleave", this.boundLeave);
     window.removeEventListener("keydown", this.boundKey, true);
     el.style.cursor = "default";
     if (this.raf) cancelAnimationFrame(this.raf);

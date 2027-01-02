@@ -198,12 +198,13 @@ function faceViewport() {
   return {
     suspendPicking: false,
     domElement: { style: {} as Record<string, string>, addEventListener() {}, removeEventListener() {} },
-    selectedFacesForPressPull: () => ({
+    selectedFacesOnOneBody: () => ({
       selectors: [{ kind: "face", by: "nearest", point: [0, 0, 10], body: "b1" }],
       faceIds: [3],
       anchor: new THREE.Vector3(0, 0, 10),
       normal: new THREE.Vector3(0, 0, 1),
       bodyId: "b1",
+      leftOut: [],
     }),
     rayFrom: () => ({ ray: {}, intersectObjects: () => [] }),
     projectToScreen: () => ({ x: 0, y: 0 }),

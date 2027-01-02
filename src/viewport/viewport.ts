@@ -272,6 +272,8 @@ export class Viewport {
   // so face/body picking is skipped). regionHoverAt: hover-highlight it.
   regionPickAt: ((clientX: number, clientY: number, additive: boolean) => boolean) | null = null;
   regionHoverAt: ((clientX: number, clientY: number) => boolean) | null = null;
+  /** No sketch area is under the cursor any more: the pointer left the view. */
+  regionHoverClear: (() => void) | null = null;
   onBodySelectionChange: (() => void) | null = null; // fired when the body selection changes
   /** Every rendered frame: the world mm covered by one screen pixel at the camera
    *  target, plus that target. For plane-aligned geometry that has to rescale with
@@ -557,6 +559,16 @@ export class Viewport {
       this.requestRender();
       this.queueHover(e);
     });
+    // The pointer left the 3D view: nothing in it is under the cursor any
+    // more. Crossing empty canvas on the way out clears the hover by itself,
+    // but a model that runs under the view bar or the canvas border is left
+    // straight from a face, and that face stayed lit while the pointer was on
+    // a button. The move still queued for this frame goes too, or it would
+    // light the face again a moment later.
+    c.addEventListener("pointerleave", () => {
+      this.hoverPending = null;
+      this.dropHover();
+    });
     c.addEventListener("pointerup", (e) => {
       // The drag suppressed hover (see queueHover); re-establish it for wherever
       // the cursor actually ended up, so the face under it lights straight away
@@ -686,6 +698,15 @@ export class Viewport {
     });
   }
 
+  /** Nothing is hovered: the face or edge, a lit construction plane and a
+   *  sketch area all go dark. */
+  private dropHover() {
+    this.highlighter?.clearHover();
+    this.hoverDatum(null);
+    this.regionHoverClear?.();
+    this.requestRender();
+  }
+
   private handleHover(e: PointerEvent) {
     // while redefining a cube side, hover-highlight the model face under the
     // cursor (so the user sees which face they'll capture).
@@ -722,6 +743,9 @@ export class Viewport {
     // (main.ts calls viewport.clearModel() whenever a build's mesh carries no
     // positions), which is exactly the reporter's document.
     if (this.selectionMode === "bodies" || !this.model || !this.highlighter) {
+      // Bodies mode lights no face or edge, so one lit before the switch
+      // (setSelectionMode clears it too) must not sit there through the mode.
+      this.highlighter?.clearHover();
       this.hoverDatum(this.datumUnderCursor(e.clientX, e.clientY));
       return;
     }
@@ -843,6 +867,9 @@ export class Viewport {
   setSelectionMode(m: "faces" | "bodies") {
     if (this.selectionMode === m) return;
     this.selectionMode = m;
+    // The hover belongs to the mode that lit it: the chip is clicked with the
+    // pointer off the canvas, and Bodies mode never repaints a face hover.
+    this.highlighter?.clearHover();
     // switching clears the other kind of selection so paint never mixes
     if (m === "bodies") this.highlighter?.clearSelection();
     else {
@@ -1428,10 +1455,35 @@ export class Viewport {
 
   /** Pre-selection for Press/Pull: return a selector for EACH selected face (one
    *  by:"nearest" per face so refs survive renumbering), plus the normal/centroid
-   *  of the first face to anchor the drag arrow. Null if nothing is selected. */
+   *  of the first face to anchor the drag arrow. Null if nothing is selected.
+   *  `bodyId` is the FIRST face's body only, and the selection may span
+   *  several: a tool that works on one body reads selectedFacesOnOneBody(). */
   selectedFacesForPressPull(): { selectors: Selector[]; faceIds: number[]; normal: THREE.Vector3; anchor: THREE.Vector3; bodyId: string | null } | null {
     if (!this.highlighter || !this.model) return null;
     return this.selectorsForFaceIds(this.highlighter.getSelectedFaces());
+  }
+
+  /** selectedFacesForPressPull() for a tool that works on ONE body (Press/Pull,
+   *  Offset Face, Thicken, Delete Face): the selected faces on the body of the
+   *  first one, and `leftOut`, the selected faces on every other body.
+   *
+   *  selectedFacesForPressPull returns every selected face with the body of
+   *  the FIRST, and these tools stamped that one body on the whole list. The
+   *  sidecar then looked for the second body's face on the first body and
+   *  refused with "several faces are equally close" or "the face has moved",
+   *  about a selection in which nothing was ambiguous and nothing had moved.
+   *  The caller says what it left out (features/oneBodyFaces.ts). */
+  selectedFacesOnOneBody(): { selectors: Selector[]; faceIds: number[]; normal: THREE.Vector3; anchor: THREE.Vector3; bodyId: string | null; leftOut: number[] } | null {
+    if (!this.highlighter || !this.model) return null;
+    const ids = this.highlighter.getSelectedFaces();
+    const first = ids[0];
+    if (first === undefined) return null;
+    const body = this.faceIdToBodyId(first);
+    const kept: number[] = [];
+    const leftOut: number[] = [];
+    for (const f of ids) (this.faceIdToBodyId(f) === body ? kept : leftOut).push(f);
+    const sel = this.selectorsForFaceIds(kept);
+    return sel && { ...sel, leftOut };
   }
 
   /** Same selectors as selectedFacesForPressPull(), but for an explicit list of
@@ -1612,6 +1664,11 @@ export class Viewport {
         // fast path exists for.
         if (anyShown) this.hideFlushSeams();
         for (const d of edgeObjects(this.model)) d.flush();
+        // This path keeps the Highlighter, and with it whatever was selected
+        // on a body it has just hidden: Delete then removed a face nobody
+        // could see. (The edge pick needs nothing here: Picker.edgeTargets
+        // asks which bodies are shown on every pick.)
+        if (this.highlighter?.dropHidden()) this.onSelectionChange?.();
         // Render-on-demand: flipping `visible` dirties nothing the loop can
         // see. Without this line the eye toggle repaints only because main.ts
         // happens to call setErrorEdgeMids next, which requests a frame (a
@@ -2211,21 +2268,33 @@ export class Viewport {
     };
   }
 
-  /** Edge-only pick for the fillet/chamfer edge-selection tools. */
+  /** Edge-only pick for the fillet/chamfer edge-selection tools: the wide grab
+   *  radius, over the edges that are drawn. One behind a body is left out
+   *  (Picker.hiddenAt), as the ordinary selection already left it out. */
   pickEdgeAt(clientX: number, clientY: number): EdgeHit | null {
     if (!this.model) return null;
     const rect = this.canvas.getBoundingClientRect();
-    return this.picker.pickEdge(clientX, clientY, rect, this.rig.active, this.model, undefined, this.pickClip());
+    const clip = this.pickClip();
+    const hidden = this.picker.hiddenAt(clientX, clientY, rect, this.rig.active, this.model, clip);
+    return this.picker.pickEdge(clientX, clientY, rect, this.rig.active, this.model, undefined, clip, hidden);
   }
 
   /** pickEdgeAt over an edge set the caller drew itself (addEdgeOverlay)
    *  rather than the model on screen: the fillet/chamfer tool's snapshot of
-   *  its input edges, taken before its own live preview replaced them. */
+   *  its input edges, taken before its own live preview replaced them.
+   *
+   *  The overlay is drawn depth-tested against the model on screen, so that
+   *  model is what hides an edge of it here too. This passed no test at all:
+   *  Fillet lit an edge on the far side of the body from the middle of the
+   *  face in front of it, in a colour that is depth-tested and so showed
+   *  nothing, and the click filleted it. */
   pickEdgeOn(clientX: number, clientY: number, overlay: BodyEdges[]): EdgeHit | null {
     const targets = overlay.filter((d) => d.pickable).map((d) => d.object);
     if (!targets.length) return null;
     const rect = this.canvas.getBoundingClientRect();
-    return this.picker.pickEdgeOn(clientX, clientY, rect, this.rig.active, targets, undefined, this.pickClip());
+    const clip = this.pickClip();
+    const hidden = this.model ? this.picker.hiddenAt(clientX, clientY, rect, this.rig.active, this.model, clip) : undefined;
+    return this.picker.pickEdgeOn(clientX, clientY, rect, this.rig.active, targets, undefined, clip, hidden);
   }
 
   /** Show a caller-owned edge set over the model, cut by the section plane

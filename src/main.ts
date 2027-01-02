@@ -70,6 +70,7 @@ import { ExtrudeTool } from "./features/extrudeTool";
 import { EdgeFeatureTool } from "./features/edgeFeatureTool";
 import { PressPullTool } from "./features/pressPullTool";
 import { FaceOffsetTool } from "./features/faceOffsetTool";
+import { takeOneBodyFaces } from "./features/oneBodyFaces";
 import { LoftTool } from "./features/loftTool";
 import { MoveTool } from "./features/moveTool";
 import { MeasureTool } from "./features/measureTool";
@@ -939,7 +940,8 @@ viewport.onHit = (hit) => {
 // Remove the currently-selected face(s) and heal the solid (defeature). Returns
 // false when no face is selected (so the caller can fall back to feature-delete).
 function deleteSelectedFace(): boolean {
-  const fsel = viewport.selectedFacesForPressPull();
+  // One feature removes faces of one body (oneBodyFaces.ts says what it left).
+  const fsel = takeOneBodyFaces(viewport, t("tool.deleteFace"));
   if (!fsel) return false;
   const id = store.nextId();
   store.addFeature({
@@ -1244,6 +1246,7 @@ viewport.regionHoverAt = (x, y) => {
   overlay.setHoverRegion(wr);
   return !!wr;
 };
+viewport.regionHoverClear = () => overlay.setHoverRegion(null);
 viewport.regionPickAt = (x, y, additive) => {
   if (sketch.active || toolBusy()) return false;
   const wr = regionUnderCursor(overlay, viewport, x, y);
