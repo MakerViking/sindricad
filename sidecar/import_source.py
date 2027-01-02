@@ -48,7 +48,10 @@ import blobstore
 #   1  2026-11-23  first recorded version (M2 gate + round 2 recognition)
 #   2  2026-11-23  no wall-clock recognition deadline: every stage runs, so the
 #                  same file gives the same body on any machine load
-IMPORTER_VERSION = 2
+#   3  2027-01-02  a 3MF's unit, build-item and component placements are
+#                  honoured (one body per placement, in millimetres); before,
+#                  every mesh landed once at its own origin in file units
+IMPORTER_VERSION = 3
 
 MESH_FORMATS = ("stl", "3mf", "obj", "glb")
 
@@ -66,7 +69,7 @@ DEFAULT_OPTIONS = {"canonicalize": True, "recognise": True}
 
 _CODE_FILES = ("builder.py", "import_gate.py", "import_budget.py", "meshblob.py",
                "step_assembly.py", "tessellate.py", "untrusted.py", "geom_select.py",
-               "import_source.py")
+               "import_source.py", "scan3mf.py")
 _CHUNK = 1 << 20
 _CODE_SIG = None
 
@@ -212,9 +215,21 @@ def cache_key(sha, fmt, options=None):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _gave_up(res):
+    """True for a reply that records a FAILURE to build rather than a verdict
+    on the file: the reference scan `builder._read_import` falls back to when
+    the solid build raised ("failedToBuildSolid") or took the worker down
+    ("workerCrashed"). Neither says anything lasting about the bytes. The first
+    is the blanket handler's answer to ANY exception, a bug in the reader
+    included: PART.STL, whose upper-case extension the reader refused, was
+    cached this way and then came back for the same bytes under any name."""
+    ref = res.get("reference")
+    return isinstance(ref, dict) and ref.get("why") in ("failedToBuildSolid", "workerCrashed")
+
+
 def cache_get(key):
     """The cached import reply for `key`, or None. Only a hit while the blob
-    it names is still in the blob store."""
+    it names is still in the blob store, and never a reply that gave up."""
     p = os.path.join(cache_root(), key + ".json")
     try:
         with open(p, encoding="utf-8") as fh:
@@ -223,6 +238,8 @@ def cache_get(key):
         return None
     if not isinstance(res, dict) or not isinstance(res.get("geom"), str) or "error" in res:
         return None
+    if _gave_up(res):
+        return None
     if not blobstore.default_store().has(res["geom"]):
         return None
     return res
@@ -230,8 +247,11 @@ def cache_get(key):
 
 def cache_put(key, res):
     """Remember a successful import reply. Best effort: a cache that cannot be
-    written costs the next import its time, never this one its result."""
+    written costs the next import its time, never this one its result. A reply
+    that gave up (`_gave_up`) is not remembered: the next import tries again."""
     if not isinstance(res, dict) or "error" in res or res.get("cancelled") or not res.get("geom"):
+        return
+    if _gave_up(res):
         return
     root = cache_root()
     try:

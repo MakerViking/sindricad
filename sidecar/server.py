@@ -3775,6 +3775,22 @@ def _mesh_triangle_count(path, fmt):
                                             MAX_IMPORT_SCAN_BYTES)
             return n if (complete and n) else None
         if fmt == "3mf":
+            # What the file PLACES, exactly (scan3mf.scan): the importer builds
+            # one body per build-item placement, so a part placed 20 times is
+            # 20 parts' worth of reading, sewing and checking. Stdlib-only, as
+            # this process requires. It gives up (Unreadable) on a file it
+            # cannot parse or that is past the scan window, and refuses one
+            # whose component graph is too large to build; the worker answers
+            # that file at once, so either way the stream count below sizes
+            # the deadline as it always did.
+            import scan3mf
+
+            try:
+                placed = scan3mf.scan(path, MAX_IMPORT_SCAN_BYTES).triangles
+                if placed:
+                    return placed
+            except (scan3mf.Unreadable, scan3mf.Refused):
+                pass
             # Summed over EVERY .model part, not just the first: the production
             # extension that Bambu, Orca and PrusaSlicer write leaves
             # 3D/3dmodel.model as a manifest of <build><item> references with
@@ -3829,19 +3845,19 @@ def _mesh_triangle_estimate(path, fmt):
         OBJ         corners of every `f` line, minus 2 per line (fan)
         glTF/GLB    accessor counts in the JSON chunk, times node instances
 
-    3MF is the exception, and it errs LONG on purpose: one "<triangle" per
-    triangle summed over EVERY .model part (the production extension that Bambu
-    and Orca write puts each object in its own part under 3D/Objects/), which
-    over-counts by one per part for the <triangles> container element. The
-    direction is deliberate — a count that is short buys a short deadline, and
-    a short deadline reaps a healthy import.
+    3MF counts what the file PLACES (scan3mf.scan): every mesh once per
+    <build><item> and <component> that reaches it, across every .model part
+    (the production extension that Bambu and Orca write puts each object in its
+    own part under 3D/Objects/). The importer builds one body per placement, so
+    that is the work this deadline sizes: a part placed 20 times is read, sewn
+    and checked 20 times. (Until 2027-01 the importer ignored placements, and
+    this count rightly did too.)
 
-    The <build> placements are NOT counted, and scaling by them would not be
-    erring long in a safe direction — it would be counting geometry that is
-    never read. build123d's Mesher walks GetMeshObjects() and ignores build
-    items entirely, so a part placed 20 times is read once (measured: 1, 2 and
-    20 placements of the same part all read back as one 12-face shape). The read
-    work this deadline sizes therefore does not scale with placements either.
+    When the structure cannot be read, the fallback is one "<triangle" per
+    triangle summed over every part, which over-counts by one per part for the
+    <triangles> container element and does not see placements. Erring long
+    there is deliberate: a count that is short buys a short deadline, and a
+    short deadline reaps a healthy import.
 
     Deliberately NOT builder._peek_triangle_count, which is the same idea:
     importing builder pulls build123d — and its import-time system font scan,
@@ -3919,9 +3935,21 @@ async def _import_prelude(ws, loop, req, req_id, op):
         hit = await loop.run_in_executor(None, import_source.cache_get, key)
         if hit is not None:
             hit["cached"] = True
+            if op == "import":
+                # The cache is keyed by the file's BYTES, and the name is not
+                # in them: the same bytes saved as bracket.stl must not arrive
+                # named after whichever copy was imported first. (A reimport
+                # names the feature itself, in _import_finish.)
+                hit["name"] = _import_name(req.get("path"))
             await ws.send(_reply_for(req_id, _import_finish(asked, op, src_from, hit, prov)))
             return None
     return req, prov, key, src_from
+
+
+def _import_name(path):
+    """The name an import of `path` gets: the file's stem, exactly as
+    builder._read_import derives it."""
+    return os.path.splitext(os.path.basename(str(path or "")))[0] or "Imported"
 
 
 def _import_finish(req, op, src_from, res, prov):
@@ -4118,7 +4146,11 @@ async def _dispatch(ws, loop, req, req_id, op):
             _sz = os.path.getsize(req["path"]) / (1024 * 1024)
         except OSError:
             _sz = 0.0
-        _ntri = _mesh_triangle_estimate(req["path"], req.get("format"))
+        # On a thread: a 3MF's count parses its model XML (a quarter of a
+        # second at the B-rep cap, more past it), and the read loop, and with
+        # it Cancel, must stay responsive meanwhile.
+        _ntri = await loop.run_in_executor(
+            None, _mesh_triangle_estimate, req["path"], req.get("format"))
         if _ntri:
             # A MESH is budgeted by TRIANGLES, not bytes: under the old byte
             # formula a 5.94 MiB / 124,668-triangle STL got 90 s and was reaped
@@ -4183,7 +4215,8 @@ async def _dispatch(ws, loop, req, req_id, op):
             stall=budget, on_progress=_importing,
         )
         # Only the normal path's own result is ever cached: a crash retry's
-        # degraded body must not come back for the same file next time.
+        # degraded body must not come back for the same file next time. (Nor
+        # does a solid build that failed: import_source.cache_put declines it.)
         first_ok = isinstance(res, dict) and "error" not in res and not res.get("cancelled")
         fmt = (req.get("format") or "").lower()
         if _is_worker_crash(res) and fmt in ("step", "stp"):

@@ -259,6 +259,10 @@ jobs:
           uv run python tools/mesh_eval/test_mesh_eval_math.py
           uv run python tools/test_selector_eval_math.py
           uv run python test_mesh_reference.py
+          # A 3MF imports as the file places it (unit, build items, components,
+          # mirrored winding, bounded against hostile component graphs), and
+          # PART.STL imports like part.stl without a failed read being cached.
+          uv run python test_3mf_placement.py
           uv run python test_heartbeat.py
           # The import op's progress callback must take the stalled= keyword
           # _run_stall passes: without it no import frame reached the app and a

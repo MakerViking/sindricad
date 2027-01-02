@@ -480,7 +480,7 @@ Reply (the client's `ImportWire`):
   // always
   "geom": "<blob hash>", "name": "bracket", "solid": true, "faces": 42,
   // where it came from
-  "sourceHash": "<sha256 of the file>", "importerVersion": 2,
+  "sourceHash": "<sha256 of the file>", "importerVersion": 3,
   "sourceEmbedded": true,          // a copy of a mesh file was kept for the document
   "sourceNotEmbedded": { "bytes": 0, "limit": 50331648 },  // instead: a mesh past that limit
   "cached": true,                  // this reply came from the result cache
@@ -519,7 +519,18 @@ Everything after the first line is present only when it applies.
 - **`importCheck`** says which attempt was kept (`rung`, `step`), what was measured and every
   refused attempt. It is for reporting and is not stored in the document.
 - **The result cache** is keyed on the file's sha256, the format and the importer's own
-  code, so the same file imported again is answered at once.
+  code, so the same file imported again is answered at once. A cached reply takes its
+  `name` from the path of the request, not from the file it was first made for, and a
+  reference scan that records a failed solid build (`failedToBuildSolid`,
+  `workerCrashed`) is never cached.
+- **A 3MF is built as the file places it**: one body per `<build><item>` and per
+  `<component>` under it, each with its transform, in millimetres whatever the model's
+  `unit`. A mesh no build item reaches is not imported; when the build places nothing,
+  every mesh is taken once. A mirroring transform has its winding turned back. The
+  extension of the path may be in any case. A component graph of more than 50,000
+  placements or 32 levels, objects that contain each other, and a component whose
+  `p:path` is not a part of the package are refused with a message, before lib3mf reads
+  the file (`sidecar/scan3mf.py`).
 
 A mesh over 150,000 triangles comes in as a reference scan (STL, OBJ, 3MF) up to 3,000,000;
 a GLB over 150,000 is refused. A failure is `{ "error": { "message": "..." } }`, with

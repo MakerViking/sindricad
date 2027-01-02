@@ -7284,20 +7284,31 @@ def _peek_triangle_count(path, fmt):
     for the whole file (GH #49). The sum errs LONG by one per part, for that
     part's <triangles> container element.
 
-    The placements in <build> are deliberately NOT counted. build123d's Mesher
-    reads GetMeshObjects() and never looks at a build item, so a part placed 20
-    times is read ONCE: measured, a production-extension 3MF placing one 12-face
-    box 1, 2 and 20 times reads back as one shape of 12 faces and volume 1000
-    every time. Scaling the sum by the placements charged this gate for geometry
-    that is never built, and because the gate is a HARD REFUSAL (see
-    import_geometry) erring long here means rejecting a healthy plate with a
-    fabricated number in the message: one 40,000-triangle part placed 4 times
-    was refused as "~160,004 triangles"."""
+    The placements in <build> ARE counted, each for what it places, because
+    they are what gets built: a part placed 20 times is 20 bodies
+    (`_3mf_placements`). The count is `scan3mf.scan`'s, exact per object, never
+    an average over the file: this gate is a HARD REFUSAL (see import_geometry),
+    and a placement factor averaged over a plate once charged its one big part
+    for a small part's copies and refused 31,000 triangles as 155,010. (Until
+    2027-01 the reader ignored placements altogether, and so did this count.)
+    The scan also REFUSES a component graph too large to build
+    (`scan3mf.Refused`), which is raised from here, not swallowed: it is the
+    answer for the file, not a count that could not be had. When the scan cannot
+    read the structure, the stream count below is the fallback it always was."""
     # Counts up to the MESH REFERENCE ceiling, not the B-rep one: past
     # MAX_IMPORT_TRIANGLES the import takes the mesh-body path, which needs a real
     # count to judge against its own cap. Every caller still only compares this
     # against a cap, so a sub-cap count is exact exactly as before.
     cap = MAX_MESH_REFERENCE_TRIANGLES
+    if fmt == "3mf":
+        import scan3mf
+
+        try:
+            n = scan3mf.scan(path, MAX_IMPORT_SCAN_BYTES).triangles
+        except scan3mf.Unreadable:
+            n = None
+        if n is not None:
+            return n
     try:
         if fmt == "stl":
             with open(path, "rb") as fh:
@@ -8504,8 +8515,177 @@ _SEW_TOL = 1e-6                 # Mesher's BRepBuilderAPI_Sewing() default toler
 _SEWN_VERTEX_TOL = 1.0000000000000002e-07   # what that sewing leaves on every vertex it merges
 
 
+class _MeshTooDense(ValueError):
+    """More triangles than the caller's ceiling, found only once the file was
+    read (`ntri`). Its text is `_too_dense_error`'s."""
+
+    def __init__(self, ntri):
+        super().__init__(str(_too_dense_error(ntri)))
+        self.ntri = ntri
+
+
+# millimetres per lib3mf model unit, by the enum's name
+_3MF_UNIT_MM = {"MicroMeter": 0.001, "MilliMeter": 1.0, "CentiMeter": 10.0,
+                "Inch": 25.4, "Foot": 304.8, "Meter": 1000.0}
+
+
+def _3mf_open(path):
+    """lib3mf's model of the 3MF at `path` (inside a Mesher), read only after
+    `scan3mf.guard` has bounded its component graph: lib3mf's own read walks
+    every path from a build item and cannot be interrupted, so a 2 kB file of
+    nested components would hold the worker until the watchdog killed it."""
+    import scan3mf
+
+    scan3mf.guard(path, MAX_IMPORT_SCAN_BYTES)
+    m = Mesher()
+    reader = m.model.QueryReader("3mf")
+    reader.ReadFromFile(os.fsdecode(path))
+    return m
+
+
+def _3mf_placements(m, max_triangles=None):
+    """What the 3MF in `m` builds: [(mesh object, T)], one entry per PLACEMENT.
+
+    `T` is None for a mesh used exactly as stored, else (A, t) with
+    p' = p @ A + t in MILLIMETRES (3MF writes row vectors, translation last).
+    It is the build item's transform, every component transform on the way
+    down, and the model's unit, in that order. Until 2027-01 none of the three
+    was read: `GetMeshObjects()` was iterated and every mesh landed once, at
+    its own origin, in file units. So a slicer plate (every object stored round
+    its own origin and placed by its build item) imported as a pile at the
+    origin, an inch file at 1/25.4 size, and a part placed five times once.
+
+    - A mesh object that no build item reaches is NOT built: the build is what
+      the file says to make (3MF core spec 3.4), and it is what every slicer
+      shows. When the build places nothing at all, every mesh object is taken
+      once, so a file with an empty build still imports.
+    - One entry, and so one body, per placement, in the order of the mesh
+      objects in the file and then of the build: a file that places each of
+      its objects once comes back in the order it always did.
+    - The walk is bounded by the same two limits as `scan3mf.scan`, which ran
+      before lib3mf read the file; they are repeated here because this walk is
+      the one that builds, and it must not depend on two parsers agreeing.
+    - Past `max_triangles` placed triangles it raises `_MeshTooDense`.
+
+    Colour is not placement's business: `_3mf_material_colour` reads it off the
+    file, and `_mesh_read` off the mesh object, exactly as before."""
+    import numpy as np
+
+    import scan3mf
+
+    model = m.model
+    meshes = []
+    it = model.GetMeshObjects()
+    for _i in range(it.Count()):
+        it.MoveNext()
+        meshes.append(it.GetCurrentMeshObject())
+    rank = {mesh.GetResourceID(): k for k, mesh in enumerate(meshes)}
+    unit = getattr(model.GetUnit(), "name", "MilliMeter")
+    scale = _3MF_UNIT_MM.get(unit, 1.0)
+    eye = np.eye(3)
+    zero = np.zeros(3)
+
+    def _matrix(tr):
+        f = tr.Fields
+        a = np.array([[float(f[r][c]) for c in range(3)] for r in range(3)], np.float64)
+        t = np.array([float(f[3][c]) for c in range(3)], np.float64)
+        if not (np.isfinite(a).all() and np.isfinite(t).all()) or np.linalg.det(a) == 0.0:
+            raise ValueError("This 3MF places a part with a transform that flattens "
+                             "it, so there is nothing solid to build from it.")
+        return a, t
+
+    placed = []
+    nodes = [0]
+
+    def _walk(obj, a, t, depth):
+        nodes[0] += 1
+        if nodes[0] > scan3mf.MAX_NODES:
+            raise scan3mf.Refused(
+                f"This 3MF places its parts more than {scan3mf.MAX_NODES:,} times, "
+                f"which is more than I can import. Export fewer copies from the "
+                f"program that made it.")
+        if depth > scan3mf.MAX_DEPTH:
+            raise scan3mf.Refused(
+                f"This 3MF nests its parts more than {scan3mf.MAX_DEPTH} levels "
+                f"deep, which I do not import.")
+        if obj.IsMeshObject():
+            k = rank.get(obj.GetResourceID())
+            if k is not None:
+                placed.append((k, len(placed), a, t))
+        elif obj.IsComponentsObject():
+            for i in range(obj.GetComponentCount()):
+                comp = obj.GetComponent(i)
+                ca, ct = _matrix(comp.GetTransform()) if comp.HasTransform() else (eye, zero)
+                _walk(comp.GetObjectResource(), ca @ a, ct @ a + t, depth + 1)
+
+    items = model.GetBuildItems()
+    while items.MoveNext():
+        item = items.GetCurrent()
+        a, t = _matrix(item.GetObjectTransform()) if item.HasObjectTransform() else (eye, zero)
+        _walk(item.GetObjectResource(), a, t, 1)
+    if not placed:
+        placed = [(k, k, eye, zero) for k in range(len(meshes))]
+    placed.sort(key=lambda p: (p[0], p[1]))
+    total = 0
+    out = []
+    for k, _seq, a, t in placed:
+        total += int(meshes[k].GetTriangleCount())
+        a, t = a * scale, t * scale
+        as_stored = bool((a == eye).all() and (t == zero).all())
+        out.append((meshes[k], None if as_stored else (a, t)))
+    if max_triangles is not None and total > max_triangles:
+        raise _MeshTooDense(total)
+    return out
+
+
+def _placed_arrays(V, F, T):
+    """Vertices and triangles of one placement `T` (see `_3mf_placements`) of
+    the mesh (V, F). A transform that mirrors (negative determinant) turns
+    every triangle inside out, so its winding is turned back: without that a
+    mirrored part is a solid of negative volume."""
+    import numpy as np
+
+    if T is None:
+        return V, F
+    a, t = T
+    V2 = np.asarray(V, np.float64) @ a + t
+    if np.linalg.det(a) < 0.0:
+        F = np.ascontiguousarray(F[:, ::-1])
+    return V2, F
+
+
+class _PlacedMesh:
+    """One placement of a lib3mf mesh object, as much of it as
+    `Mesher._get_shape` reads: the vertices where the placement puts them."""
+
+    class _Item:
+        __slots__ = ("Coordinates", "Indices")
+
+    def __init__(self, V, F):
+        self._v = [tuple(float(c) for c in p) for p in V]
+        self._f = [tuple(int(i) for i in tri) for tri in F]
+
+    def GetVertices(self):
+        out = []
+        for p in self._v:
+            it = self._Item()
+            it.Coordinates = p
+            out.append(it)
+        return out
+
+    def GetTriangleCount(self):
+        return len(self._f)
+
+    def GetTriangle(self, i):
+        it = self._Item()
+        it.Indices = self._f[i]
+        return it
+
+
 def _mesh_read(path):
-    """`Mesher().read(path)`, the same shapes, much faster on a big closed mesh.
+    """`Mesher().read(path)`, the same shapes, much faster on a big closed mesh,
+    and for a 3MF one shape per PLACEMENT, where the file puts it
+    (`_3mf_placements`), instead of one per mesh object at its own origin.
 
     Mesher builds one face per triangle and SEWS them (BRepBuilderAPI_Sewing),
     and the sew is super-linear: 6.7 s at 25k triangles, ~250 s at 94k
@@ -8519,34 +8699,53 @@ def _mesh_read(path):
     (`_quilt_order`, the order BRepTools_Quilt gives the sewn shells), checked
     byte for byte against the sewn shape's binary BRep (test_import_speed).
     Anything else is sewn exactly as before. Labels and colours as
-    `Mesher.read` sets them."""
+    `Mesher.read` sets them.
+
+    The reader is picked by `_mesh_fmt`, which lower-cases the extension:
+    build123d's own `Mesher.read` compares it case-sensitively, and so did this,
+    so PART.STL raised "Unknown file format .STL" and the import's blanket
+    handler made a read-only reference scan of a 12-triangle cube."""
     from build123d import Color
     from build123d.mesher import Mesher as _M
 
-    m = Mesher()
     file_name = os.fsdecode(path)
-    ext = os.path.splitext(file_name)[1]
-    if ext not in (".3mf", ".stl"):
-        raise ValueError(f"Unknown file format {ext}")
-    reader = m.model.QueryReader(ext[1:])
-    reader.ReadFromFile(file_name)
+    fmt = _mesh_fmt(file_name)
+    if fmt not in ("3mf", "stl"):
+        raise ValueError(f"Unknown file format {os.path.splitext(file_name)[1]}")
+    if fmt == "3mf":
+        m = _3mf_open(file_name)
+        placed = _3mf_placements(m, MAX_IMPORT_TRIANGLES)
+    else:
+        m = Mesher()
+        reader = m.model.QueryReader(fmt)
+        reader.ReadFromFile(file_name)
+        placed = []
+        it = m.model.GetMeshObjects()
+        for _i in range(it.Count()):
+            it.MoveNext()
+            placed.append((it.GetCurrentMeshObject(), None))
     m.unit = _M._map_3mf_to_b3d_unit[m.model.GetUnit()]
-    it = m.model.GetMeshObjects()
-    for _i in range(it.Count()):
-        it.MoveNext()
-        m.meshes.append(it.GetCurrentMeshObject())
+    arrays = {}
     shapes = []
-    for mesh in m.meshes:
+    for mesh, T in placed:
         shape = None
+        src = mesh
         try:
-            V, F = _mesh_object_arrays(mesh)
+            rid = mesh.GetResourceID()
+            if rid not in arrays:
+                arrays[rid] = _mesh_object_arrays(mesh)
+            V, F = _placed_arrays(*arrays[rid], T)
+            if T is not None:
+                src = _PlacedMesh(V, F)
             if _sewing_is_indexing(V, F):
                 shape = _sewn_by_index(V, F)
         except Exception:  # noqa: BLE001 - any doubt: sew, exactly as before
+            if T is not None and src is mesh:
+                raise     # never sew a placed part where the file does not put it
             traceback.print_exc()
             shape = None
         if shape is None:
-            shape = m._get_shape(mesh)
+            shape = m._get_shape(src)
         shape.label = mesh.GetName()
         base_mat_id, color_index, has_prop = mesh.GetObjectLevelProperty()
         if has_prop:
@@ -9894,7 +10093,20 @@ def _read_import(path, fmt, canonicalize=True, recognise=True):
             # failedToBuildSolid; a gate that raises never gets here (it is a
             # refused attempt, `checkError`, inside the ladder).
             return _import_mesh_reference(path, fmt, why="failedCheck", check=e.record)
+        except _MeshTooDense as e:
+            # The peek above counted fewer triangles than the read then placed
+            # (it is a count of the XML, the read is lib3mf's model). The read
+            # is the one that builds, so it decides: the same two answers the
+            # peek would have given.
+            if e.ntri > MAX_MESH_REFERENCE_TRIANGLES:
+                raise
+            return _import_mesh_reference(path, fmt)
         except Exception:
+            # Said in the log, because the reply will not say it: the reference
+            # scan below carries "failedToBuildSolid" and nothing else, and for
+            # a year that hid a plain bug in the reader (an upper-case
+            # extension) behind "too heavy to turn into solid geometry".
+            traceback.print_exc()
             # The mesh is UNDER the triangle screen above but still defeated the
             # solid build: a real scan (degenerate/self-intersecting triangles,
             # near-but-not-exactly-coincident "same" points from separate scan
