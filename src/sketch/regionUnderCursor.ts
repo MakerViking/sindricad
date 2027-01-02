@@ -24,7 +24,10 @@
 // Extrude draws its picked areas' outline on top of
 // everything, so what it keeps is also what the user can see.
 import type * as THREE from "three";
+import { setPrompt } from "../ui/prompt";
+import { t } from "../i18n";
 import type { SketchOverlay, WorldRegion } from "./overlay";
+import { pointInRegion } from "./region";
 
 export interface RegionPickView {
   rayFrom(clientX: number, clientY: number): { ray: THREE.Ray };
@@ -58,4 +61,95 @@ export function regionUnderCursor(
   const ray = view.rayFrom(clientX, clientY).ray;
   const behind = view.behindSurfaceAt(clientX, clientY);
   return overlay.committedRegionAtRay(ray, (world, wr) => behind(world) && !keep?.(wr));
+}
+
+/** What the hidden-profile check reads off the viewport. */
+export interface ProfileView extends RegionPickView {
+  projectToScreen(world: THREE.Vector3): { x: number; y: number };
+  readonly camera: THREE.Camera;
+}
+
+/** Rays one check may cast. Past it the answer is "not hidden": the prompt says
+ *  nothing rather than something it has not looked at. */
+const HIDDEN_RAYS = 64;
+
+/** Is every one of these areas behind a body from here, so that no click can take
+ *  one? Each is looked at in its middle and near its outline, and one point in
+ *  the open is enough to leave it pickable. */
+export function allRegionsHidden(regions: readonly WorldRegion[], view: Pick<ProfileView, "projectToScreen" | "behindSurfaceAt">): boolean {
+  let rays = 0;
+  for (const wr of regions) {
+    const { loop, interior } = wr.region;
+    const step = Math.max(1, Math.ceil(loop.length / 8));
+    const near = loop.filter((_, i) => i % step === 0)
+      .map((p) => p.clone().lerp(interior, 0.1))
+      .filter((p) => pointInRegion(p, wr.region))
+      .map((p) => wr.plane.to3D(p.x, p.y));
+    for (const world of [wr.interior3D, ...near]) {
+      if (++rays > HIDDEN_RAYS) return false;
+      const at = view.projectToScreen(world);
+      if (!view.behindSurfaceAt(at.x, at.y)(world)) return false;
+    }
+  }
+  return regions.length > 0;
+}
+
+/** The prompt of a tool that waits for a profile to be clicked. A profile behind
+ *  a body is neither drawn nor pickable (the rule above), and "select a profile"
+ *  over a plain grey plate left the user clicking at nothing: the sketch they had
+ *  just finished was under it. So while every profile is hidden, and after a click
+ *  aimed at a hidden one, the prompt says that and what to do. */
+export class ProfilePrompt {
+  private text = "";
+  private hidden = false;
+  private seenFrom = "";
+  /** another profile is welcome but not needed: only a click can say one is hidden */
+  private optional = false;
+
+  constructor(
+    private overlay: Pick<SketchOverlay, "regions" | "committedRegionAtRay">,
+    private view: ProfileView,
+    /** areas the tool has picked already: they are not what the user looks for */
+    private picked: (wr: WorldRegion) => boolean = () => false,
+  ) {}
+
+  /** Ask for a profile with `text`, or say that they are all hidden. `optional`:
+   *  the tool has enough already, so `text` is shown whatever is hidden. */
+  ask(text: string, optional = false): void {
+    this.text = text;
+    this.optional = optional;
+    this.look();
+    this.say();
+  }
+
+  /** The pointer moved over `hit` (what a click would take). Looks again when the
+   *  view has changed since, but not in the middle of an orbit. */
+  moved(hit: WorldRegion | null, buttons: number): void {
+    const was = this.hidden;
+    if (hit) this.hidden = false;
+    else if (!buttons && this.viewKey() !== this.seenFrom) this.look();
+    if (this.hidden !== was) this.say();
+  }
+
+  /** A click took nothing. When a profile lies under it behind the body, say so. */
+  missed(clientX: number, clientY: number): void {
+    const wr = this.overlay.committedRegionAtRay(this.view.rayFrom(clientX, clientY).ray);
+    if (!wr || this.picked(wr)) return;
+    this.hidden = true;
+    this.say();
+  }
+
+  private look(): void {
+    this.seenFrom = this.viewKey();
+    this.hidden = !this.optional && allRegionsHidden(this.overlay.regions.filter((wr) => !this.picked(wr)), this.view);
+  }
+
+  private viewKey(): string {
+    const c = this.view.camera;
+    return [...c.matrixWorld.elements, ...c.projectionMatrix.elements].join();
+  }
+
+  private say(): void {
+    setPrompt(this.hidden ? t("feature.profileHidden") : this.text);
+  }
 }

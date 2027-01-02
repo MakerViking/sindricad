@@ -41,6 +41,9 @@ vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
   return 0;
 });
 vi.stubGlobal("cancelAnimationFrame", () => {});
+// what the prompt banner says
+const prompts: (string | null)[] = [];
+vi.mock("../ui/prompt", () => ({ setPrompt: (m: string | null) => void prompts.push(m) }));
 afterAll(() => vi.unstubAllGlobals());
 
 const W = 800;
@@ -110,6 +113,7 @@ function setup(d: CadDocument = doc) {
     rig: h.rig,
     canvas,
     ndc: new THREE.Vector2(),
+    projScratch: new THREE.Vector3(),
     sharedRaycaster: new THREE.Raycaster(),
     scene: { modelGroup: group, renderer: { localClippingEnabled: false, setSize() {} } },
     progressive: new ProgressiveModel(group, disposeBody),
@@ -276,6 +280,7 @@ describe("a sketch left visible under its body (Thomas, 2026-11-25)", () => {
 // viewport's own handlers are on it too and stand aside: suspendPicking).
 import { ExtrudeTool } from "../features/extrudeTool";
 import { LoftTool } from "../features/loftTool";
+import { t } from "../i18n";
 
 // setPrompt and DimInput are the only DOM the pick paths touch
 (globalThis as unknown as { document: unknown }).document ??= {
@@ -409,6 +414,55 @@ for (const kind of ["extrude", "loft"] as const) {
       s.look(ABOVE);
       expect(s.ctrlClick([0, 0, 40])).toEqual([]);
       expect(s.ctrlClick([60, 0, 0])).toEqual(["beside"]);
+    });
+  });
+}
+
+// The rule above is right, and it left a user clicking at a plain grey plate: the
+// circle they had just drawn was under it, and the prompt said "Select a profile".
+for (const kind of ["extrude", "loft"] as const) {
+  describe(`${kind === "extrude" ? "Extrude" : "Loft"}: says so when the profile is behind a body`, () => {
+    const HIDDEN = t("feature.profileHidden");
+    const ASKS = t(kind === "extrude" ? "feature.extrude.pickPrompt" : "feature.loft.first");
+    const start = (d: CadDocument, eye: [number, number, number]) => {
+      const s = setup(d);
+      s.look(eye);
+      const store = { nextId: () => "f9", setPreview() {}, setEditPreview() {} };
+      const tool = kind === "extrude" ? new ExtrudeTool(s.vp, s.overlay, store as never) : new LoftTool(s.vp, s.overlay, store as never);
+      tool.start(() => {});
+      return s;
+    };
+    const press = (s: ReturnType<typeof setup>, p: [number, number, number]) => {
+      const at = s.pixel(p);
+      s.fire("pointerdown", at, 0, 1, true);
+      s.fire("pointerup", at, 0, 0, true);
+    };
+
+    it("when the only one is hidden, until an orbit brings it into view", () => {
+      const s = start(doc, ABOVE);
+      expect(prompts.at(-1)).toBe(HIDDEN);
+      expect(s.overlay.selectedRegions(), "the click still does not go through the body").toEqual([]);
+      s.look(BELOW);
+      s.moveTo([60, 0, 0]); // anywhere: the view changed
+      expect(prompts.at(-1)).toBe(ASKS);
+      s.look(ABOVE);
+      s.moveTo([60, 0, 0]);
+      expect(prompts.at(-1)).toBe(HIDDEN);
+    });
+
+    it("not when one is in the open, until the click is aimed at the hidden one", () => {
+      const s = start(docTwo, ABOVE);
+      expect(prompts.at(-1)).toBe(ASKS);
+      press(s, [0, 0, 40]);
+      expect(s.overlay.selectedRegions()).toEqual([]);
+      expect(prompts.at(-1)).toBe(HIDDEN);
+      s.moveTo([60, 0, 0]); // over the one that can be picked
+      expect(prompts.at(-1)).toBe(ASKS);
+    });
+
+    it("not when it is seen from the open side", () => {
+      start(doc, BELOW);
+      expect(prompts.at(-1)).toBe(ASKS);
     });
   });
 }

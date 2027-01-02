@@ -33,7 +33,7 @@ import { lineOperand, refPoint } from "../sketch/entityDims";
 import { distToSeg, paramOnSeg } from "../sketch/geom2d";
 import type { SketchPlane } from "../sketch/plane";
 import type { ResolvedEntity } from "../sketch/snap";
-import { lastClickAt, regionKey, regionUnderCursor, type LastClick } from "../sketch/regionUnderCursor";
+import { lastClickAt, ProfilePrompt, regionKey, regionUnderCursor, type LastClick } from "../sketch/regionUnderCursor";
 import { DimInput, type TypedRead } from "../sketch/dimInput";
 import { round } from "../ui/units";
 import { setPrompt } from "../ui/prompt";
@@ -377,6 +377,7 @@ export class ExtrudeTool {
   private sentPreview = "";
   private offBuild: (() => void) | null = null;
 
+  private profilePrompt: ProfilePrompt;
   private boundMove: (e: PointerEvent) => void;
   private boundDown: (e: PointerEvent) => void;
   private boundUp: (e: PointerEvent) => void;
@@ -388,6 +389,7 @@ export class ExtrudeTool {
     private overlay: SketchOverlay,
     private store: DocumentStore,
   ) {
+    this.profilePrompt = new ProfilePrompt(overlay, viewport);
     this.boundMove = (e) => this.onMove(e);
     this.boundDown = (e) => this.onDown(e);
     this.boundUp = (e) => this.onUp(e);
@@ -436,7 +438,7 @@ export class ExtrudeTool {
     if (this.selected.length) {
       this.beginDrag();
     } else {
-      setPrompt(t(this.fromFace ? "feature.extrude.fromFacePrompt" : "feature.extrude.pickPrompt"));
+      this.profilePrompt.ask(t(this.fromFace ? "feature.extrude.fromFacePrompt" : "feature.extrude.pickPrompt"));
     }
   }
 
@@ -629,6 +631,7 @@ export class ExtrudeTool {
     if (this.phase === "pick") {
       const r = this.regionUnder(e.clientX, e.clientY);
       this.overlay.setHoverRegion(r);
+      this.profilePrompt.moved(r, e.buttons);
       this.viewport.domElement.style.cursor = r ? "pointer" : "default";
       return;
     }
@@ -909,7 +912,7 @@ export class ExtrudeTool {
     if (e.button !== 0) return;
     if (this.phase === "pick") {
       const r = this.regionUnder(e.clientX, e.clientY);
-      if (!r) return;
+      if (!r) return this.profilePrompt.missed(e.clientX, e.clientY);
       if (this.refusesForeignRegion(r)) return;
       e.preventDefault();
       const additive = e.ctrlKey || e.metaKey || e.shiftKey;
@@ -983,11 +986,8 @@ export class ExtrudeTool {
           // when a profile is picked (beginDrag).
           this.dim.hide();
           this.panel.hide();
-          setPrompt(
-            dropped
-              ? t("feature.extrude.edit.droppedThenPick", { count: dropped })
-              : t("feature.extrude.pickPrompt"),
-          );
+          if (dropped) setPrompt(t("feature.extrude.edit.droppedThenPick", { count: dropped }));
+          else this.profilePrompt.ask(t("feature.extrude.pickPrompt"));
           return;
         }
         this.updatePreview();
