@@ -104,7 +104,7 @@ function setup(d: CadDocument = doc) {
   const listeners: Record<string, ((e: unknown) => void)[]> = {};
   const canvas = {
     addEventListener: (t: string, f: (e: unknown) => void) => (listeners[t] ??= []).push(f),
-    removeEventListener() {},
+    removeEventListener: (t: string, f: (e: unknown) => void) => void (listeners[t] = (listeners[t] ?? []).filter((g) => g !== f)),
     style: {} as Record<string, string>,
     getBoundingClientRect: () => ({ left: 0, top: 0, right: W, bottom: H, width: W, height: H }),
   };
@@ -426,8 +426,8 @@ describe("Extrude: an edit's own warning outlives the pointer", () => {
     id: "x1", type: "extrude", sketch: "f1", distance: 5, operation: "new",
     regions: ids.map(() => [500, 500, 0]), regionEntities: ids,
   });
-  const open = (eye: [number, number, number], before: [number, number, number], other = false) => {
-    const sketches = other
+  const open = (eye: [number, number, number], before: [number, number, number], areas: "one" | "two" | "two sketches" = "two") => {
+    const sketches = areas === "one" ? doc.features : areas === "two sketches"
       ? [doc.features[0]!, { ...docTwo.features[0]!, id: "f2", entities: [(docTwo.features[0] as unknown as { entities: unknown[] }).entities[1]] }]
       : docTwo.features;
     const d = { ...docTwo, features: [...sketches, extrude([["gone1"]])] } as unknown as CadDocument;
@@ -445,13 +445,15 @@ describe("Extrude: an edit's own warning outlives the pointer", () => {
   };
 
   it.each([[ABOVE, BELOW], [BELOW, ABOVE], [ABOVE, ABOVE]])("seen from %j after a session from %j", (eye, before) => {
-    const s = open(eye, before);
+    const s = open(eye, before, "one"); // all there is to pick is hidden from above
     expect(prompts.at(-1)).toBe(NOT_FOUND);
-    s.moveTo([0, 0, 60]);
-    s.moveTo([60, 0, 0]);
-    s.look(before);
-    s.moveTo([0, 0, 60]);
-    expect(prompts.at(-1)).toBe(NOT_FOUND);
+    for (const from of [eye, before, eye]) {
+      s.look(from);
+      for (const p of [[60, 0, 0], [0, 0, 0], [60, 0, 0]] as [number, number, number][]) {
+        s.moveTo(p);
+        expect(prompts.at(-1)).toBe(NOT_FOUND);
+      }
+    }
   });
 
   it("a click on a hidden area explains itself beside the warning", () => {
@@ -465,14 +467,14 @@ describe("Extrude: an edit's own warning outlives the pointer", () => {
     s.press([60, 0, 0], true);
     const NEW_SET = t("feature.extrude.edit.droppedNewSet", { count: 1 });
     expect(prompts.at(-1)).toBe(NEW_SET);
-    s.look(BELOW);
-    s.moveTo([0, 0, 60]);
+    s.press([0, 0, 40]);
+    expect(prompts.at(-1)).toBe(t("feature.profileHiddenToo", { prompt: NEW_SET }));
     s.moveTo([60, 0, 0]);
     expect(prompts.at(-1)).toBe(NEW_SET);
   });
 
   it("another sketch's area is refused, and the refusal stays while the pointer moves", () => {
-    const s = open(ABOVE, BELOW, true);
+    const s = open(ABOVE, BELOW, "two sketches");
     s.press([0, 0, 40]); // the hidden one first: its text must not come back over the refusal
     s.press([60, 0, 0]);
     expect(prompts.at(-1)).toBe(t("feature.extrude.edit.foreignRegion"));
