@@ -28,7 +28,7 @@
 
 import type { CadDocument, Feature, ParamTarget, PlaneDef, PlaneSpec, Selector, SketchConstraint, SketchEntity } from "../types";
 import * as params from "../params/engine";
-import { isNumericLiteral, spellUnitFractions } from "../params/parse";
+import { isNumericLiteral, oldFractionReading, spellUnitFractions } from "../params/parse";
 import { boundShapeFields, type FieldKind } from "../document/numFields";
 import { datumPlaneDef, planeOf } from "../document/planeOf";
 import { compileAndSolve, constraintIndexOf } from "../sketch/sketchSolve";
@@ -45,6 +45,7 @@ import { isDriven } from "../types";
 import { featureAt, featureWords, nextIdIn, noteParamRename, ownsFeature, paramConsent, withMoves, type OpContext } from "./context";
 import { toSelector, type AgentRef } from "./refs";
 import { envelope } from "./untrusted";
+import { savedReadingNote } from "./params";
 import { refuse } from "./result";
 import { t } from "../i18n";
 
@@ -789,7 +790,11 @@ function setValue(draft: CadDocument, target: ParamTarget, kind: FieldKind, hold
   }
   if (typeof raw !== "string" || !raw.trim()) refuse("badRequest", `${path} takes a number or an expression`, { at: { op, path } });
   // the text already there keeps its saved reading (parse.spellUnitFractions)
-  if (bound && params.defsOf(draft)[bound]!.expr === (raw as string).trim()) return false;
+  if (bound && params.defsOf(draft)[bound]!.expr === (raw as string).trim()) {
+    const spelled = oldFractionReading((raw as string).trim());
+    if (spelled) ctx.notes.push(savedReadingNote(bound, params.defsOf(draft)[bound]!.value, spelled));
+    return false;
+  }
   const c = params.classifyExprInput(draft, spellUnitFractions((raw as string).trim()), kind, bound);
   if (!c.ok) refuse("badExpression", `${path}: ${c.error}`, { at: { op, path } });
   if (c.ok) {

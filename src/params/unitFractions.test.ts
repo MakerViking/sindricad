@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { FakeEl, installFakeDocument } from "../ui/fakeDom.testkit";
 import { evalExpr } from "./eval";
-import { spellUnitFractions } from "./parse";
+import { oldFractionReading, spellUnitFractions } from "./parse";
 import { fieldExpr, parseFieldExpr, setUnit } from "../ui/units";
 import type { CadDocument, Feature, RebuildReply } from "../types";
 import type { GeometryBackend } from "../geometry/client";
@@ -18,7 +18,8 @@ installFakeDocument();
 (globalThis as unknown as { window: unknown }).window ??= { setTimeout, clearTimeout, addEventListener() {}, removeEventListener() {} };
 
 const { DocumentStore } = await import("../document/store");
-const { addRow, paramRow } = await import("../ui/paramsDialog");
+const { addRow, oldReadingNote, paramRow } = await import("../ui/paramsDialog");
+const { applyFeatureOp } = await import("../agent/features");
 const { applyParamOp } = await import("../agent/params");
 
 afterEach(() => setUnit("mm"));
@@ -42,13 +43,21 @@ describe("spellUnitFractions", () => {
     ["2*(1/2 in + 1 mm)", 27.4],
     ["max(1/2 in; 3/8 in)", 12.7],
     ["1/2 in * 3", 38.1],
+    ["wall*1/2 in", 127],
+    ["1/2 in * wall", 127],
+    ["2 + wall*-1/2 in", -125],
+    ["wall/2*3/4 in", 95.25],
+    ["1/(2 in)*1/2 in", 0.25],
+    ["1/-2 in", -12.7],
+    ["3*1/-2 in", -38.1],
+    ["2^-1 in", 12.7],
   ])("%s", (src, mm) => {
     expect(typed(src)).toBeCloseTo(mm, 9);
     const once = spellUnitFractions(src);
     expect(spellUnitFractions(once), "spelling it twice changed it").toBe(once);
   });
 
-  it.each(["5 in", "0.5 in", "wall/2", "1/2", "1 in / 2 in", "wall/2 in", "1/2*3 in", "5 + 3 in", "2*in", "1/2 $", ""])(
+  it.each(["5 in", "0.5 in", "wall/2", "1/2", "1 in / 2 in", "wall/2 in", "1/2*3 in", "1/2*-3 in", "wall*3 in", "wall/-2 in", "wall/--2 in", "wall/3/4 in", "5 + 3 in", "2*in", "1/2 $", ""])(
     "leaves %j exactly as it is", (src) => expect(spellUnitFractions(src)).toBe(src));
 
   it("keeps a name= prefix", () => {
@@ -114,18 +123,47 @@ describe("the Parameters dialog", () => {
   });
 });
 
+describe("a saved 1/2 in says what it is, since retyping the same text is no edit", () => {
+  it("under its row, with what to type; not under the others", () => {
+    const defs = saved().paramDefs!;
+    const note = (oldReadingNote("wall", defs.wall!)[0] as unknown as FakeEl).textContent;
+    expect(note).toContain("0.02");
+    expect(note).toContain("(1/2)*1 in");
+    expect(oldReadingNote("d1", defs.d1!)).toEqual([]);
+  });
+  it("and typing what the note says gets half an inch and ends the note", async () => {
+    const s = store(saved());
+    const box = (paramRow(s, s.document, "wall", s.document.paramDefs!.wall!) as unknown as FakeEl).children[1]!;
+    box.value = oldFractionReading("1/2 in")!;
+    box.dispatch("change");
+    await landed();
+    const def = s.document.paramDefs!.wall!;
+    expect(def.value).toBeCloseTo(12.7, 9);
+    expect(oldReadingNote("wall", def)).toEqual([]);
+  });
+});
+
 describe("an agent's param.set", () => {
-  const ctx = () => ({ noops: [], asks: [], notes: [], paramsCreated: [], paramsRenamed: [], touched: new Set(), ownsParam: () => true }) as never;
+  const ctx = () => ({ aliases: new Map(), paramsForeign: new Set(), session: { params: new Set(["wall", "d1"]), features: new Set(["f1"]) }, noops: [], asks: [], notes: [], paramsCreated: [], paramsRenamed: [], touched: new Set(), ownsParam: () => true }) as never;
   it("reads a new 1/2 in as 12.7 mm", () => {
     const d = { parameters: {}, features: [], paramDefs: {} } as unknown as CadDocument;
     applyParamOp(d, { op: "param.set", name: "wall", expr: "1/2 in" } as ParamOp, 0, ctx());
     expect(d.paramDefs!.wall!.value).toBeCloseTo(12.7, 9);
+  });
+  it("so does sending it to a field the parameter drives, with the same note", () => {
+    const d = saved() as CadDocument;
+    d.paramDefs!.d1!.expr = "1/2 in";
+    const c = ctx();
+    applyFeatureOp(d, { op: "feature.set", id: "f1", fields: { height: "1/2 in" } }, 0, c, () => false);
+    expect((c as { notes: string[] }).notes.join()).toContain("(1/2)*1 in");
+    expect(d.paramDefs!.d1).toMatchObject({ expr: "1/2 in", value: 1 / 50.8 });
   });
   it("sending back the saved text changes nothing", () => {
     const d = saved() as CadDocument;
     const c = ctx();
     applyParamOp(d, { op: "param.set", name: "wall", expr: "1/2 in" } as ParamOp, 0, c);
     expect((c as { noops: number[] }).noops).toEqual([0]);
+    expect((c as { notes: string[] }).notes.join()).toContain("(1/2)*1 in");
     expect(d.paramDefs!.wall).toMatchObject({ expr: "1/2 in", value: 1 / 50.8 });
   });
 });

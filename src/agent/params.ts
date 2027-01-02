@@ -9,7 +9,7 @@
 
 import type { CadDocument, ParamDef } from "../types";
 import * as params from "../params/engine";
-import { spellUnitFractions } from "../params/parse";
+import { oldFractionReading, spellUnitFractions } from "../params/parse";
 import { unitKind } from "../document/numFields";
 import { noteParamRename, paramConsent, withMoves, type OpContext } from "./context";
 import { refuse } from "./result";
@@ -19,6 +19,12 @@ export type ParamOp =
   | { op: "param.set"; name: string; expr: number | string; unit?: ParamDef["unit"]; comment?: string }
   | { op: "param.delete"; name: string }
   | { op: "param.rename"; from: string; to: string };
+
+/** Said when an agent sends back text that was saved with the old reading of a
+ *  fraction: the op is no change, and the value is not what the text looks like. */
+export function savedReadingNote(name: string, value: number, spelled: string): string {
+  return `${name} keeps its saved value ${value}, which is not the fraction its text looks like: in saved text a unit binds to the number before it, and sending the same text changes nothing. For that fraction, send ${spelled}`;
+}
 
 export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpContext): void {
   const defs = params.defsOf(draft);
@@ -35,6 +41,8 @@ export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpC
         }
         const sameComment = o.comment === undefined || o.comment === (def.comment ?? "");
         if (def.expr === expr && sameComment) {
+          const spelled = oldFractionReading(expr);
+          if (spelled) ctx.notes.push(savedReadingNote(o.name, def.value, spelled));
           ctx.noops.push(i);
           return;
         }

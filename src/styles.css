@@ -2051,6 +2051,13 @@ button.active {
   align-items: center;
   margin-bottom: 4px;
 }
+/* under a row: what its saved expression means, and what to type instead */
+.params-note {
+  margin: 0 0 var(--s-3);
+  font-size: 11px;
+  color: var(--warn);
+  user-select: text;
+}
 .params-head span {
   font-size: 10px;
   color: var(--text-dim);

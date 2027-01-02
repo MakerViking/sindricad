@@ -302,8 +302,9 @@ export function isNumericLiteral(src: string): boolean {
  *  inside a longer expression (`wall + 1/2 in`, `1/2 in + 3/4 in`).
  *
  *  Only a product or quotient of plain numbers (brackets and functions of plain
- *  numbers included) with the unit right after it is touched. `1 in / 2 in` is a
- *  ratio, and `wall/2 in` names a parameter: both stay as the engine reads them.
+ *  numbers included) with the unit right after it is touched. It may multiply
+ *  something else: `wall*1/2 in` is `1/2 in * wall`. `1 in / 2 in` is a ratio,
+ *  and `wall/2 in` divides a parameter: both stay as the engine reads them.
  *  A leading `name=` is kept. Text that does not tokenize comes back as it is,
  *  for the engine to refuse. */
 export function spellUnitFractions(src: string): string {
@@ -337,28 +338,48 @@ export function spellUnitFractions(src: string): string {
     }
     return -1;
   };
+  /** the index after any signs at `k`: `1/-2` is a fraction too */
+  const unsigned = (k: number): number => {
+    while (isOp(k, "-")) k++;
+    return k;
+  };
   let out = "";
   let last = 0;
   for (let i = 0; i < toks.length; i++) {
-    // a run begins a term: at the start, or after a bracket, `;`, `+` or `-`
-    if (i > 0 && !isOp(i - 1, "(;+-")) continue;
-    if (isOp(i - 1, "-") && isOp(i - 2, "/^")) continue; // a sign inside a term
+    // a run begins a term (at the start, or after a bracket, `;`, `+` or `-`), or
+    // multiplies what the run before it could not take in (a parameter, `1 in`)
+    if (i > 0 && !isOp(i - 1, "(;+-*")) continue;
+    let sign = i - 1;
+    while (isOp(sign, "-")) sign--;
+    if (sign < i - 1 && isOp(sign, "/^")) continue; // a sign inside a term
     let end = operand(i);
     let from = i; // where the last operand starts
+    let by = i - 1; // the operator before it
     while (end > 0 && isOp(end, "*/^")) {
-      const next = operand(end + 1);
+      const start = unsigned(end + 1);
+      const next = operand(start);
       if (next < 0) break;
-      from = end + 1;
+      by = end;
+      from = start;
       end = next;
     }
     const unit = toks[end];
     if (end < 0 || unit?.kind !== "ident" || !(unit.name in UNITS)) continue;
     // `3 in` and `1/2*3 in` already read as meant; a bracket takes no unit at all
-    if (toks[from]!.kind === "num" && !isOp(from - 1, "/^")) continue;
+    if (toks[from]!.kind === "num" && !isOp(by, "/^")) continue;
     const start = toks[i]!.start;
     out += `${src.slice(last, start)}(${src.slice(start, toks[end - 1]!.end)})*1 ${unit.name}`;
     last = unit.end;
     i = end;
   }
   return out + src.slice(last);
+}
+
+/** What to type to get the fraction a STORED expression shows, when the engine
+ *  reads it another way (it was saved before typed text was spelled out), or null.
+ *  Such a value is kept, and retyping the same text is no edit, so the places
+ *  that show it have to say so. */
+export function oldFractionReading(stored: string): string | null {
+  const spelled = spellUnitFractions(stored);
+  return spelled === stored ? null : spelled;
 }

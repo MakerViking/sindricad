@@ -1685,6 +1685,7 @@
       "invalid": "names are letters, digits and _ (not starting with a digit)",
       "reserved": "\"{name}\" is a reserved name"
     },
+    "oldReading": "{name} was saved when I read {expr} another way, so it keeps its value of {value}. To get the fraction you see, type {spelled}",
     "placeholder": {
       "expression": "expression",
       "name": "name"

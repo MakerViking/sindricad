@@ -10,7 +10,7 @@ import type { CadDocument, ParamDef, ParamTarget, ParamUnit } from "../types";
 import { FloatingPanel } from "./panels";
 import { FEATURE_META } from "./featureMeta";
 import { canonicalDecimal, fmtFieldValue, onUnitChange } from "./units";
-import { spellUnitFractions } from "../params/parse";
+import { oldFractionReading, spellUnitFractions } from "../params/parse";
 import { unitKind } from "../document/numFields";
 import { validatedInput, keystrokeGuard } from "./liveInputs";
 import { t, setText, setTitle } from "../i18n";
@@ -52,13 +52,13 @@ function render(store: DocumentStore, el: HTMLDivElement): void {
 
   body.appendChild(sectionTitle("params.userSection"));
   body.appendChild(headerRow());
-  for (const [name, def] of user) body.appendChild(paramRow(store, doc, name, def));
+  for (const [name, def] of user) body.append(paramRow(store, doc, name, def), ...oldReadingNote(name, def));
   body.appendChild(addRow(store));
 
   if (model.length) {
     body.appendChild(sectionTitle("params.modelSection"));
     body.appendChild(headerRow());
-    for (const [name, def] of model) body.appendChild(paramRow(store, doc, name, def));
+    for (const [name, def] of model) body.append(paramRow(store, doc, name, def), ...oldReadingNote(name, def));
   }
 
   const hint = document.createElement("div");
@@ -136,6 +136,17 @@ export function paramRow(store: DocumentStore, doc: CadDocument, name: string, d
     row.appendChild(del);
   }
   return row;
+}
+
+/** The line under a row whose saved text reads as a fraction and is not one to
+ *  the engine: `1/2 in` with 0.02 mm beside it, and retyping it changes nothing. */
+export function oldReadingNote(name: string, def: ParamDef): HTMLElement[] {
+  const spelled = oldFractionReading(def.expr);
+  if (!spelled) return [];
+  const el = document.createElement("div");
+  el.className = "params-note";
+  setText(el, "params.oldReading", { name, expr: def.expr, value: fmtFieldValue(def.value, unitKind(def.unit)), spelled });
+  return [el];
 }
 
 /** The "add a parameter" row at the bottom of the user section: name +
