@@ -239,3 +239,19 @@ describe("a cancelled add", () => {
     expect(built(store)).toEqual(["s1", "b1"]);
   });
 });
+
+// A suppressed id that names no feature went to the next feature made: ids are
+// one past the highest in the file, so an extrude whose f3 had been suppressed
+// and then deleted came in suppressed, and built nothing.
+describe("a file whose suppressed list names a feature it does not have", () => {
+  const file = (suppressed: string[]): CadDocument => ({ parameters: {}, features: [box("f1"), box("f2")], suppressed } as CadDocument);
+
+  it("does not suppress the next feature made, and keeps the ids that are real", async () => {
+    store.load(JSON.stringify(file(["f3", "f2"])));
+    expect(store.nextId()).toBe("f3");
+    store.addFeature(box("f3"));
+    expect(store.isSuppressed("f3")).toBe(false);
+    expect(await lastSent()).toEqual(["f1", "f3"]);
+    expect(store.toObject().suppressed).toEqual(["f2"]);
+  });
+});

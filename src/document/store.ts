@@ -3350,7 +3350,10 @@ export class DocumentStore {
     this.rearmProjectionValve(); // valve state must never cross documents
     // split persisted project state back out of the document; keep `this.doc`
     // pure geometry (+ viewOverrides) so undo/rebuild stay unaffected by it.
-    this.suppressed = new Set(parsed.suppressed ?? []);
+    // Only ids of features the file has: an id nothing has yet goes to the next
+    // feature made, which was then born suppressed.
+    const live = new Set((parsed.features ?? []).map((f) => f.id));
+    this.suppressed = new Set([...(parsed.suppressed ?? [])].filter((id) => live.has(id)));
     this.rollback = parsed.rollback ?? null;
     this.carried.clear(); // before the overlay is replaced: see `carried`
     for (const { overlay, mapValue } of this.overlays) overlay.loadFrom(parsed as unknown as Record<string, unknown>, mapValue);
