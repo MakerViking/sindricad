@@ -1382,6 +1382,12 @@ export type GeomErrorCode =
   | "stalled"
   | "kernelCrashed"
   | "featureCrashed"
+  | "featureTimedOut"
+  | "shellCrashed"
+  | "shellTimedOut"
+  | "shellNotHollow"
+  | "shellWallsMissing"
+  | "shellNotOpened"
   | "kernelNoShape"
   | "stoppedByOther"
   | "engineUnavailable"
@@ -1463,11 +1469,17 @@ export interface ResolveDiag {
   // of their own. A warning with a `reason`, on the amber chip only, never
   // toasted: nothing was lost (splitWarnings.ts). Kind and code are the same
   // string.
+  // "shellPiecesLeft" = a Shell with faces to open, on a body made of several
+  // separate pieces (a Pattern's copies, a Mirror across a gap), hollowed the
+  // pieces that own a picked face and left the other `count` as they were. A
+  // warning with a `reason`, on the amber chip only, never toasted: nothing
+  // was lost. Kind and code are the same string.
   kind:
     | "edge" | "face" | "combine" | "edgeOpFailed" | "sealedVoid" | "cleanUpFitted"
     | "splitSeparated" | "splitSeparatedKept" | "splitDamagedParts" | "splitMissed" | "splitBodiesGone" | "splitLegacyVolume"
     | "mergeDroppedSurfaces" | "mergeDamagedLeftOut" | "mergeSeparatePieces"
-    | "separateDroppedSurfaces" | "separateDroppedFaces" | "cutOnlyHidden" | "joinOnlyHidden" | "joinPiecesLeftOut" | "joinPiecesApart";
+    | "separateDroppedSurfaces" | "separateDroppedFaces" | "cutOnlyHidden" | "joinOnlyHidden" | "joinPiecesLeftOut" | "joinPiecesApart"
+    | "shellPiecesLeft";
   resolved: number; // how many entities matched (0 for a skipped combine)
   confidence: number; // 0..1 — margin to the runner-up candidate (1 = lone clear winner)
   lossy: boolean; // a marginal / drift-path match was taken (or a feature was skipped)
@@ -1489,7 +1501,8 @@ export interface ResolveDiag {
    *  separateDroppedFaces: loose faces dropped;
    *  mergeDamagedLeftOut: damaged solids left out; mergeSeparatePieces: the
    *  pieces the merged body is now; joinPiecesLeftOut: pieces left out of a join;
-   *  joinPiecesApart: pieces of a join that stay apart in the body */
+   *  joinPiecesApart: pieces of a join that stay apart in the body;
+   *  shellPiecesLeft: pieces of the body a Shell left as they were */
   count?: number;
   failed?: { mid: [number, number, number] }[]; // edgeOpFailed only: failed edges' midpoints
   // Ambiguous-reference repair (reason === "ambiguous nearest pick"): `at` is the
