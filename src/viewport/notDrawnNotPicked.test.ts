@@ -107,7 +107,10 @@ function viewport() {
   vp.hoverPending = null;
   vp.hoverRaf = 0;
   let selectionNews = 0;
-  vp.onSelectionChange = () => { selectionNews++; };
+  const heard: string[] = [];
+  vp.onSelectionChange = () => { selectionNews++; heard.push("change"); };
+  const hiddenFaces: number[][] = [];
+  vp.onSelectionHidden = (ids: number[]) => { hiddenFaces.push(ids); heard.push("hidden"); };
   vp.regionHoverAt = () => false;
   let regionClears = 0;
   vp.regionHoverClear = () => { regionClears++; };
@@ -134,7 +137,7 @@ function viewport() {
     return true;
   };
   const fire = (type: string, e: unknown = {}) => { for (const fn of listeners.get(type) ?? []) fn(e); };
-  return { vp, ...m, h, hovered, litHover, atBase, fire, listeners, selectionNews: () => selectionNews, regionClears: () => regionClears };
+  return { vp, ...m, h, hovered, litHover, atBase, fire, listeners, selectionNews: () => selectionNews, hiddenFaces, heard, regionClears: () => regionClears };
 }
 
 describe("hiding a body with the eye", () => {
@@ -153,6 +156,29 @@ describe("hiding a body with the eye", () => {
     expect(k.vp.selectedFacesForPressPull().faceIds, "a tool would still be handed the hidden face").toEqual([0]);
     expect(k.selectionNews(), "the selection changed and nobody was told").toBe(1);
     expect(k.atBase(k.b), "the hidden body kept its selection paint for when it is shown again").toBe(true);
+  });
+
+  it("names the faces that went, before it says the selection changed", () => {
+    // A face click selects the feature that made the face as well (main.ts).
+    // That stayed selected after the hide, and Delete removed it on the body
+    // nobody could see: whoever selected more than the face has to be told
+    // WHICH faces went.
+    const k = viewport();
+    k.h.toggleSelectFace(0); // on a
+    k.h.toggleSelectFace(1); // on b
+    k.h.toggleSelectFace(2); // on b
+    k.vp.setModel(k.result, false, ["b"]);
+    expect(k.hiddenFaces).toEqual([[1, 2]]);
+    expect(k.heard).toEqual(["hidden", "change"]);
+  });
+
+  it("names no faces when only an edge went", () => {
+    const k = viewport();
+    k.h.toggleSelectFace(0); // on a, which stays
+    k.h.toggleSelectEdge(k.b.edges.refs[0]!);
+    k.vp.setModel(k.result, false, ["b"]);
+    expect(k.hiddenFaces).toEqual([]);
+    expect(k.heard).toEqual(["change"]);
   });
 
   it("drops the hover on it too", () => {

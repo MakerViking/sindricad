@@ -165,24 +165,27 @@ export class Highlighter {
   }
 
   /** Take out of the selection, and out of the hover, every face and edge of a
-   *  body that is not shown. Returns whether the selection changed.
+   *  body that is not shown. Returns the faces it took out, or null when the
+   *  selection did not change (an edge alone gives an empty list).
    *
    *  The eye toggle keeps this Highlighter (setModel's visibility-only path),
    *  so a face selected before its body was hidden stayed selected with
    *  nothing on screen to show it, and Delete then removed it on the hidden
    *  body. What is not drawn is not pickable; it is not selected either.
    *  Whole-body selections stay: the Browser row still shows those. */
-  dropHidden(): boolean {
+  dropHidden(): number[] | null {
     const hidden = (bodyId: string | undefined) => bodyId !== undefined && this.bodyById(bodyId)?.mesh.visible === false;
     const faceHidden = (faceId: number) => bodyOfFace(this.view, faceId)?.mesh.visible === false;
     if (this.hoveredFace != null && faceHidden(this.hoveredFace)) this.hoverFace(null);
     if (this.hoveredEdge && hidden(this.hoveredEdge.body)) this.hoverEdge(null);
     let changed = false;
+    const faces: number[] = [];
     // toggling repaints as it removes, so the body is its own colours when it
     // is shown again
     for (const f of [...this.selectedFaces]) {
       if (!faceHidden(f)) continue;
       this.toggleSelectFace(f);
+      faces.push(f);
       changed = true;
     }
     for (const e of [...this.selectedEdges]) {
@@ -190,7 +193,7 @@ export class Highlighter {
       this.toggleSelectEdge(e);
       changed = true;
     }
-    return changed;
+    return changed ? faces : null;
   }
 
   /** the currently selected edge lines (for pre-selected fillet/chamfer). */

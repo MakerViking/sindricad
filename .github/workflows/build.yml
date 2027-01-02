@@ -1212,6 +1212,17 @@ jobs:
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/own_commit_e2e.cjs
 
+      # Clicking a face also selects the feature that made it, and Delete takes
+      # the selected feature when no face is selected. Delete on a face and
+      # Delete again, or a face selected and its body then hidden, removed that
+      # whole feature. The rule is unit-tested; that main.ts applies it to a
+      # real Delete and a real hide is only seen here.
+      - name: A face click's feature selection end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/face_owner_selection_e2e.cjs
+
       # Field report 9ee3fb35. The unit test pins the selection function; this is
       # the only oracle for the seam — that the repaint actually re-runs when the
       # marker moves, and that its output reaches viewport.datumQuads, the array

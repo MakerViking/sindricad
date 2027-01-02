@@ -750,6 +750,86 @@ describe("the edge tools' pick (the wide grab radius, with hiddenAt)", () => {
   });
 });
 
+/** One body, two faces, one edge: a rounded nose (face 0, a cylinder of
+ *  radius 20 about a vertical axis 20 mm behind the focus, turned from facing
+ *  the camera to `past` radians beyond its horizon on the right) and the wall
+ *  that leaves it there going back (face 1). The edge "nose" is where they
+ *  meet. Returns where that edge and the nose's horizon are on screen. */
+function roundedNose(past = 0.09) {
+  const R = 20;
+  const h = worldMm(100);
+  // the horizon as the face camera sees it: the eye is FACE_DIST + R from the axis
+  const horizonAt = Math.acos(R / (FACE_DIST + R));
+  const end = horizonAt + past;
+  const at = (a: number, y: number): [number, number, number] => [R * Math.sin(a), y, -R + R * Math.cos(a)];
+  const steps = 240;
+  const positions: number[] = [];
+  const indices: number[] = [];
+  const faceIds: number[] = [];
+  for (let i = 0; i <= steps; i++) positions.push(...at((end * i) / steps, -h), ...at((end * i) / steps, h));
+  for (let i = 0; i < steps; i++) {
+    const a = 2 * i;
+    indices.push(a, a + 2, a + 3, a, a + 3, a + 1);
+    faceIds.push(0, 0);
+  }
+  const lo = at(end, -h), hi = at(end, h);
+  const n = positions.length / 3;
+  positions.push(...lo, ...hi, lo[0] - 2, -h, lo[2] - 30, hi[0] - 2, h, hi[2] - 30);
+  indices.push(n, n + 2, n + 3, n, n + 3, n + 1);
+  faceIds.push(1, 1);
+  const meta = { id: "r", name: "r", faceStart: 0, faceCount: 2 };
+  const edges: RebuildResult["edges"] = [{ id: "nose", points: [lo, hi], body: "r" }];
+  const result = { mesh: { positions, indices, faceIds }, edges, bbox: { min: [-R, -h, -60], max: [R, h, 0] }, bodies: [meta] } as RebuildResult;
+  const body = buildBodyMesh(result, meta, edges, new THREE.Vector2(VIEW_W, VIEW_H), undefined);
+  const edgeMid = at(end, 0);
+  return { view: viewOf(body), edge: onScreen(edgeMid), horizon: onScreen(at(horizonAt, 0)), edgePoint: new THREE.Vector3(...edgeMid) };
+}
+
+/** ONE body of two separate solids: a bare 200 px cover at the focus (face 0,
+ *  no edges) and a 100 px square `back` mm behind it with its four edges
+ *  (face 1), its right edge `insidePx` inside the cover's right border. */
+function coverAndSquareInOneBody(insidePx: number, back: number) {
+  const scale = FACE_DIST / (FACE_DIST + back);
+  const H = worldMm(200) / 2;
+  const h = worldMm(100) / 2;
+  const cx = worldMm((100 - insidePx) / scale - 50);
+  const c = (x: number, y: number): [number, number, number] => [cx + x, y, -back];
+  const meta = { id: "p", name: "p", faceStart: 0, faceCount: 2 };
+  const edges: RebuildResult["edges"] = [
+    { id: "pL", points: [c(-h, -h), c(-h, h)], body: "p" },
+    { id: "pR", points: [c(h, -h), c(h, h)], body: "p" },
+    { id: "pB", points: [c(-h, -h), c(h, -h)], body: "p" },
+    { id: "pT", points: [c(-h, h), c(h, h)], body: "p" },
+  ];
+  const result = {
+    mesh: {
+      positions: [-H, -H, 0, H, -H, 0, H, H, 0, -H, H, 0, ...c(-h, -h), ...c(h, -h), ...c(h, h), ...c(-h, h)],
+      indices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+      faceIds: [0, 0, 1, 1],
+    },
+    edges,
+    bbox: { min: [-H, -H, -back], max: [H, H, 0] },
+    bodies: [meta],
+  } as RebuildResult;
+  const body = buildBodyMesh(result, meta, edges, new THREE.Vector2(VIEW_W, VIEW_H), undefined);
+  return { view: viewOf(body), edge: onScreen([cx + h, 0, -back]), border: VIEW_W / 2 + 100 };
+}
+
+/** A body of `count` vertical edges and no face, the edges half a pixel
+ *  apart about the screen centre at depth `z`. */
+function lineStack(id: string, count: number, z: number) {
+  const scale = FACE_DIST / (FACE_DIST - z);
+  const h = worldMm(100);
+  const meta = { id, name: id, faceStart: 0, faceCount: 0 };
+  const edges: RebuildResult["edges"] = [];
+  for (let i = 0; i < count; i++) {
+    const x = worldMm((i - count / 2) * 0.5) / scale;
+    edges.push({ id: `${id}${i}`, points: [[x, -h, z], [x, h, z]], body: id });
+  }
+  const result = { mesh: { positions: [], indices: [], faceIds: [] }, edges, bbox: { min: [-h, -h, z], max: [h, h, z] }, bodies: [meta] } as RebuildResult;
+  return buildBodyMesh(result, meta, edges, new THREE.Vector2(VIEW_W, VIEW_H), undefined);
+}
+
 describe("pick() from empty canvas beside a body", () => {
   it("does not take an edge hidden behind that body", () => {
     // `cover` has no edge on its outline (a cylinder's side has none either).
@@ -770,22 +850,83 @@ describe("pick() from empty canvas beside a body", () => {
     expect(edgeId(viewOf(cover, back)), "an edge that is not drawn was picked from beside the body").toBeNull();
   });
 
-  it("still takes an edge a fraction of a pixel inside the outline, though the body is in front of it there", () => {
+  it("still takes an edge a fraction of a pixel inside the horizon of its own face", () => {
     // Where a fillet meets the wall below it: from most views that edge is a
     // hair inside the fillet's own horizon, with the fillet in front of it on
-    // its exact pixel by more than the depth allowance. Its line is drawn all the same, half
-    // of it past the outline, and it is the outline edge of the part.
-    const cover = bareFace("a", 200, 0);
-    const scale = FACE_DIST / (FACE_DIST + 2); // 2 mm back: well past the two-pixel allowance (0.55 mm here)
-    const back = squareBody("b", 100, -2, (100 - 0.3) / scale - 50);
+    // its exact pixel by far more than the depth allowance. Its line is drawn
+    // all the same, half of it past the outline, and it is the outline edge of
+    // the part.
+    const { view, edge, horizon, edgePoint } = roundedNose();
+    expect(horizon.x - edge.x, "precondition: the edge is inside the outline").toBeGreaterThan(0.1);
+    expect(horizon.x - edge.x, "precondition: by less than a line's width").toBeLessThan(1);
+    const behind = new Picker().occluderAt(edge.x, edge.y, RECT, faceCam(), view);
+    expect(behind(edgePoint), "precondition: on its own pixel the rounded face is in front of it").toBe(true);
+    for (const outside of [1, 3, 8]) {
+      const hit = new Picker().pick(horizon.x + outside, edge.y, RECT, faceCam(), view);
+      expect(hit, `${outside} px outside the outline`).toMatchObject({ kind: "edge", edge: { id: "nose" } });
+    }
+    // and the same answer from a body whose raycast tree is gone (the face's
+    // own triangle list is read instead)
+    view.bodies[0]!.mesh.geometry.disposeBoundsTree();
+    expect(view.bodies[0]!.mesh.geometry.boundsTree ?? null, "precondition: no tree").toBeNull();
+    expect(new Picker().pick(horizon.x + 3, edge.y, RECT, faceCam(), view), "without a raycast tree").toMatchObject({ kind: "edge", edge: { id: "nose" } });
+  });
+
+  it("does not take an edge of ANOTHER solid a pixel inside the outline, far behind it", () => {
+    // What the pixels beside an edge were first asked for whatever covered it:
+    // an edge 1.2 px inside the outline of a solid 20 mm in front of it passed
+    // as drawn, because 1.5 px to one side of it there is empty canvas. An
+    // idle edge line reaches 0.8 px from its centre: nothing of this one is
+    // on screen. Seen along a row of cylinders, the rims of the ones behind
+    // sit just inside the outline of the one in front like that.
+    const scale = FACE_DIST / (FACE_DIST + 20);
+    const back = squareBody("b", 100, -20, (100 - 1.2) / scale - 50);
     const edge = edgeMidOnScreen(back, "bR");
     const border = VIEW_W / 2 + 100;
-    expect(border - edge.x, "precondition: the edge is 0.3 px inside the cover").toBeCloseTo(0.3, 3);
-    const behind = new Picker().occluderAt(edge.x, edge.y, RECT, faceCam(), viewOf(cover, back));
-    expect(behind(new THREE.Vector3(worldMm(edge.x - VIEW_W / 2) / scale, 0, -2)), "precondition: on its own pixel the cover is in front of it").toBe(true);
+    expect(border - edge.x, "precondition: the edge is 1.2 px inside the cover").toBeCloseTo(1.2, 3);
+    const from = (view: ModelView, outside: number) => {
+      const picker = new Picker();
+      const hit = picker.pick(border + outside, edge.y, RECT, faceCam(), view);
+      const tool = picker.pickEdge(border + outside, edge.y, RECT, faceCam(), view, undefined, null, picker.hiddenAt(border + outside, edge.y, RECT, faceCam(), view));
+      return { select: hit?.kind === "edge" ? hit.edge.id : hit, tool: tool?.edge.id ?? null };
+    };
     for (const outside of [1, 3, 8]) {
-      const hit = new Picker().pick(border + outside, edge.y, RECT, faceCam(), viewOf(cover, back));
-      expect(hit, `${outside} px outside the outline`).toMatchObject({ kind: "edge", edge: { id: "bR" } });
+      expect(from(viewOf(back), outside), "control: with nothing in front, it is picked from there").toEqual({ select: "bR", tool: "bR" });
+      // the solid in front as another body
+      expect(from(viewOf(bareFace("a", 200, 0), back), outside), `${outside} px outside another body's outline`).toEqual({ select: null, tool: null });
     }
+  });
+
+  it("does not take it either when both solids are one body", () => {
+    // A pattern's copies are ONE body of separate solids: the test is about
+    // the FACE in front, not about which body it belongs to.
+    const { view, edge, border } = coverAndSquareInOneBody(1.2, 20);
+    expect(border - edge.x, "precondition: the edge is 1.2 px inside the cover").toBeCloseTo(1.2, 3);
+    for (const outside of [1, 3, 8]) {
+      const picker = new Picker();
+      const x = border + outside;
+      expect(picker.pick(x, edge.y, RECT, faceCam(), view), `${outside} px outside the outline`).toBeNull();
+      expect(picker.pickEdge(x, edge.y, RECT, faceCam(), view, undefined, null, picker.hiddenAt(x, edge.y, RECT, faceCam(), view)), `the edge tools, ${outside} px outside`).toBeNull();
+    }
+  });
+
+  it("asks once about an edge another face hides, not once per pixel beside it", () => {
+    // 40 edges behind a cover, all within reach of the cursor and all hidden:
+    // the pick that finds none drawn asks about every one of them. Five rays
+    // each was 30 to 40 microseconds per hidden edge in the browser, and a
+    // crowded view has thousands behind the face under the cursor.
+    const cover = bareFace("a", 400, 0);
+    const lines = lineStack("b", 40, -20);
+    const view = viewOf(cover, lines);
+    const picker = new Picker();
+    const x = VIEW_W / 2, y = VIEW_H / 2;
+    let rays = 0;
+    const probe = (picker as unknown as { probe: THREE.Raycaster }).probe;
+    const cast = probe.intersectObjects.bind(probe);
+    probe.intersectObjects = ((...a: Parameters<typeof cast>) => { rays++; return cast(...a); }) as typeof probe.intersectObjects;
+    expect(new Picker().pickEdge(x, y, RECT, faceCam(), view), "precondition: with no test one of them is picked").not.toBeNull();
+    expect(picker.pickEdge(x, y, RECT, faceCam(), view, undefined, null, picker.hiddenAt(x, y, RECT, faceCam(), view))).toBeNull();
+    expect(rays, "precondition: every hidden edge was asked about").toBeGreaterThanOrEqual(40);
+    expect(rays, "rays cast for 40 hidden edges").toBeLessThanOrEqual(44);
   });
 });

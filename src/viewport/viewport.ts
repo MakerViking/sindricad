@@ -274,6 +274,11 @@ export class Viewport {
   regionHoverAt: ((clientX: number, clientY: number) => boolean) | null = null;
   /** No sketch area is under the cursor any more: the pointer left the view. */
   regionHoverClear: (() => void) | null = null;
+  /** The eye hid a body and these selected faces went out of the selection
+   *  with it (ids of the model on screen). Fired before onSelectionChange.
+   *  A face click selects more than the face (main.ts selects the feature
+   *  that made it), and that has to go when the face does. */
+  onSelectionHidden: ((faceIds: number[]) => void) | null = null;
   onBodySelectionChange: (() => void) | null = null; // fired when the body selection changes
   /** Every rendered frame: the world mm covered by one screen pixel at the camera
    *  target, plus that target. For plane-aligned geometry that has to rescale with
@@ -1668,7 +1673,13 @@ export class Viewport {
         // on a body it has just hidden: Delete then removed a face nobody
         // could see. (The edge pick needs nothing here: Picker.edgeTargets
         // asks which bodies are shown on every pick.)
-        if (this.highlighter?.dropHidden()) this.onSelectionChange?.();
+        const gone = this.highlighter?.dropHidden();
+        if (gone) {
+          // before the news, so whoever hears it finds everything that hung
+          // on those faces already gone (see onSelectionHidden)
+          if (gone.length) this.onSelectionHidden?.(gone);
+          this.onSelectionChange?.();
+        }
         // Render-on-demand: flipping `visible` dirties nothing the loop can
         // see. Without this line the eye toggle repaints only because main.ts
         // happens to call setErrorEdgeMids next, which requests a frame (a

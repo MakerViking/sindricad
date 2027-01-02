@@ -322,19 +322,28 @@ export class Picker {
   }
 
   /** A test for "this point of an edge is not drawn", for the candidates of a
-   *  pick at this cursor: where the point is on screen, and a line's width to
-   *  each side of there, a visible body surface lies in front of it by more
-   *  than the two-pixel allowance pick() gives an edge. occluderAt below asks
-   *  about the CURSOR's pixel instead, which is the same question only within
-   *  a few pixels of the cursor.
+   *  pick at this cursor: where the point is on screen, a visible body surface
+   *  lies in front of it by more than the two-pixel allowance pick() gives an
+   *  edge. occluderAt below asks about the CURSOR's pixel instead, which is
+   *  the same question only within a few pixels of the cursor.
    *
-   *  The pixels beside it are asked because an edge is a line some pixels
-   *  wide, and the edge that matters most is the one on the outline. The edge
-   *  where a fillet meets the wall below it sits a fraction of a pixel inside
-   *  the fillet's own horizon from most views: on its exact pixel the fillet
-   *  is in front of it by half a millimetre, and the line is drawn there all
-   *  the same, half of it past the outline. Asked only at its own pixel, the
-   *  outline edge of a rounded part could not be picked from beside the part.
+   *  One case is let through although the surface covers the point's own
+   *  pixel: the surface is a face the edge itself lies on, and a line's width
+   *  to one side of the point nothing covers it. That is an edge a hair inside
+   *  the horizon of its own face. The edge where a fillet meets the wall below
+   *  it sits a fraction of a pixel inside the fillet's horizon from most
+   *  views: on its exact pixel the fillet is in front of it by half a
+   *  millimetre, and the line is drawn there all the same, half of it past the
+   *  outline. Asked only at its own pixel, the outline edge of a rounded part
+   *  could not be picked from beside the part.
+   *
+   *  Only the edge's OWN face is forgiven that way. The pixels beside the
+   *  point used to be asked whatever covered it, and an edge tens of
+   *  millimetres behind another solid, within a pixel and a half of that
+   *  solid's outline, passed as drawn (a row of cylinders seen along the row).
+   *  It also means a hidden candidate costs one ray and one short look-up
+   *  where it cost five rays, and on a crowded view most candidates are
+   *  hidden.
    *
    *  Under a section cut (`clip`) the surface is the one the cut shows. */
   hiddenAt(
@@ -355,15 +364,20 @@ export class Picker {
       // once per pick, and only for a pick that gets as far as asking
       meshes ??= this.meshesNear(clientX, clientY, rect, camera, shown);
       ndc.copy(world).project(camera);
-      for (const [dx, dy] of DRAWN_PROBES) {
-        at.set(ndc.x + (2 * dx) / rect.width, ndc.y - (2 * dy) / rect.height);
+      for (const probe of DRAWN_PROBES) {
+        at.set(ndc.x + (2 * probe[0]) / rect.width, ndc.y - (2 * probe[1]) / rect.height);
         this.probe.setFromCamera(at, camera);
         const ray = this.probe.ray;
         const { hits, stop } = throughCut(this.probe.intersectObjects(meshes, false), ray, clip);
         const front = hits[0]?.distance ?? stop;
         if (!Number.isFinite(front)) return false;
+        const allowance = 2 * worldPerPixel(camera, front, rect.height);
         const depth = v.copy(world).sub(ray.origin).dot(ray.direction);
-        if (depth <= front + 2 * worldPerPixel(camera, front, rect.height)) return false;
+        if (depth <= front + allowance) return false;
+        // Covered on its own pixel. The pixels beside it are worth asking only
+        // when what covers it is a face the edge lies on; a section cap
+        // (no hit, a finite stop) is nobody's face.
+        if (probe === OWN_PIXEL && !(hits[0] && faceReaches(hits[0], world, allowance))) return true;
       }
       return true;
     };
@@ -371,9 +385,9 @@ export class Picker {
 
   /** The bodies that can hide a candidate of a pick at this cursor: those
    *  whose bounding sphere comes within the edge grab radius of the cursor's
-   *  ray, brought up to date for a raycast. hiddenAt casts several rays per
-   *  hidden candidate, and each ray over an assembly's few thousand bodies is
-   *  a matrix inverse per body; near one cursor there are a handful. */
+   *  ray, brought up to date for a raycast. hiddenAt casts a ray per
+   *  candidate, and each ray over an assembly's few thousand bodies is a
+   *  matrix inverse per body; near one cursor there are a handful. */
   private meshesNear(clientX: number, clientY: number, rect: DOMRect, camera: THREE.Camera, shown: THREE.Mesh[]): THREE.Mesh[] {
     flushRaycastIndex();
     const cursor = new THREE.Vector2(
@@ -499,11 +513,57 @@ const STACKED_PX = 0.5;
 
 // How far to each side of an edge point hiddenAt also looks, px: about what
 // an edge line covers beside its centre (an idle edge is 1.6 px wide, the
-// edge tools' overlay 2.8).
+// edge tools' overlay 2.8). The point's own pixel comes first, and decides
+// alone unless the edge's own face is what covers it.
 const DRAWN_PROBE_PX = 1.5;
+const OWN_PIXEL: readonly [number, number] = [0, 0];
 const DRAWN_PROBES: readonly (readonly [number, number])[] = [
-  [0, 0], [DRAWN_PROBE_PX, 0], [-DRAWN_PROBE_PX, 0], [0, DRAWN_PROBE_PX], [0, -DRAWN_PROBE_PX],
+  OWN_PIXEL, [DRAWN_PROBE_PX, 0], [-DRAWN_PROBE_PX, 0], [0, DRAWN_PROBE_PX], [0, -DRAWN_PROBE_PX],
 ];
+
+const reachLocal = new THREE.Vector3();
+const reachClosest = new THREE.Vector3();
+const reachTri = new THREE.Triangle();
+
+/** Does the B-rep FACE a body raycast landed on (`hit`) come within `tol` of
+ *  the world point `world`? True for a point of an edge that bounds that
+ *  face, wherever on the face the ray landed; false for a point of anything
+ *  else behind it. hiddenAt asks it with the two-pixel depth allowance, so a
+ *  face that only passes that near the point would not have hidden it anyway.
+ *
+ *  A walk down the body's raycast tree around the point, so the size of the
+ *  face does not matter (one textured face has had 50,000 triangles). Without
+ *  a tree, the face's own triangle list. */
+function faceReaches(hit: THREE.Intersection, world: THREE.Vector3, tol: number): boolean {
+  const body = bodyOfHit(hit);
+  const mesh = hit.object as THREE.Mesh;
+  const geo = mesh.geometry;
+  if (!body || !geo) return false;
+  const faceId = body.faceIds[hit.faceIndex ?? -1];
+  if (faceId === undefined) return false;
+  const local = mesh.worldToLocal(reachLocal.copy(world));
+  const reach = tol / (mesh.matrixWorld.getMaxScaleOnAxis() || 1);
+  const near = (tri: THREE.Triangle) => tri.closestPointToPoint(local, reachClosest).distanceToSquared(local) <= reach * reach;
+  const tree = geo.boundsTree;
+  if (tree) {
+    return tree.shapecast({
+      intersectsBounds: (box) => box.distanceToPoint(local) <= reach,
+      // the index is the triangle's own (the tree is built `indirect`, see
+      // raycastIndex.ts), which is what faceIds is keyed on
+      intersectsTriangle: (tri, index) => body.faceIds[index] === faceId && near(tri),
+    });
+  }
+  const index = geo.getIndex();
+  const pos = geo.getAttribute("position");
+  if (!index || !pos) return false;
+  for (const t of body.faceTriangles.get(faceId) ?? []) {
+    reachTri.a.fromBufferAttribute(pos, index.getX(t * 3));
+    reachTri.b.fromBufferAttribute(pos, index.getX(t * 3 + 1));
+    reachTri.c.fromBufferAttribute(pos, index.getX(t * 3 + 2));
+    if (near(reachTri)) return true;
+  }
+  return false;
+}
 
 /** One edge the raycast found near the cursor, as pickEdgeOn weighs it. */
 interface EdgeCandidate {
