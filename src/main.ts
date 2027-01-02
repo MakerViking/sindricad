@@ -70,6 +70,8 @@ import { ExtrudeTool } from "./features/extrudeTool";
 import { EdgeFeatureTool } from "./features/edgeFeatureTool";
 import { PressPullTool } from "./features/pressPullTool";
 import { FaceOffsetTool } from "./features/faceOffsetTool";
+import { takeOneBodyFaces } from "./features/oneBodyFaces";
+import { FaceOwnerSelection } from "./features/faceOwnerSelection";
 import { LoftTool } from "./features/loftTool";
 import { MoveTool } from "./features/moveTool";
 import { MeasureTool } from "./features/measureTool";
@@ -887,7 +889,11 @@ store.onMeta(() => {
 });
 
 let selectedFeature: string | null = null;
+// Which selected feature is only selected because a face of it was clicked
+// (faceOwnerSelection.ts): that one goes when the face does.
+const faceOwner = new FaceOwnerSelection();
 function selectFeature(id: string | null) {
+  faceOwner.forget();
   selectedFeature = id;
   timeline.select(id);
   tree.select(id);
@@ -931,15 +937,25 @@ viewport.onHit = (hit) => {
   if (toolBusy()) return;
   if (hit?.kind === "face") {
     const owner = featureForFace(hit.faceId);
-    if (owner) selectFeature(owner); // show which feature this face came from
+    if (owner) {
+      selectFeature(owner); // show which feature this face came from
+      faceOwner.note(owner);
+    }
     setPrompt(t("status.faceHit"));
   }
+};
+// The eye hid a body with selected faces on it. The faces are out of the
+// selection (Viewport.setModel); the feature a click on one of them selected
+// goes too, or Delete would remove it on the body that was just hidden.
+viewport.onSelectionHidden = (faceIds) => {
+  if (faceOwner.afterHide(selectedFeature, faceIds.map(featureForFace))) selectFeature(null);
 };
 
 // Remove the currently-selected face(s) and heal the solid (defeature). Returns
 // false when no face is selected (so the caller can fall back to feature-delete).
 function deleteSelectedFace(): boolean {
-  const fsel = viewport.selectedFacesForPressPull();
+  // One feature removes faces of one body (oneBodyFaces.ts says what it left).
+  const fsel = takeOneBodyFaces(viewport, t("tool.deleteFace"));
   if (!fsel) return false;
   const id = store.nextId();
   store.addFeature({
@@ -953,6 +969,11 @@ function deleteSelectedFace(): boolean {
   // this step back out instead of doing nothing.
   noteCommitted(id);
   viewport.clearSelection();
+  // Nor is the feature the face click selected left selected: the face is
+  // used up, and a second Delete (or the key repeating) removed that whole
+  // feature. After a selection over two bodies it was a feature of the body
+  // whose face had just been left out.
+  if (faceOwner.afterDeleteFace(selectedFeature)) selectFeature(null);
   setStatus(t("status.deletingFace"), ""); // real outcome (healed, or an error) comes from the rebuild
   setPrompt(null);
   return true;
@@ -1244,6 +1265,7 @@ viewport.regionHoverAt = (x, y) => {
   overlay.setHoverRegion(wr);
   return !!wr;
 };
+viewport.regionHoverClear = () => overlay.setHoverRegion(null);
 viewport.regionPickAt = (x, y, additive) => {
   if (sketch.active || toolBusy()) return false;
   const wr = regionUnderCursor(overlay, viewport, x, y);

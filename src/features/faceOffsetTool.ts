@@ -23,6 +23,7 @@ import { axisDragDistance } from "./manipulator";
 import { HANDLE_IDLE, HANDLE_HOT, HANDLE_CUT as HANDLE_IN } from "../viewport/colors3d";
 import { t } from "../i18n";
 import { isImeComposing } from "../ui/focus";
+import { takeOneBodyFaces } from "./oneBodyFaces";
 
 export type FaceOffsetMode = "offsetFace" | "thicken";
 
@@ -88,7 +89,8 @@ export class FaceOffsetTool {
     el.addEventListener("pointerup", this.boundUp);
     window.addEventListener("keydown", this.boundKey, true);
 
-    const pre = this.viewport.selectedFacesForPressPull();
+    // one body's worth of the selection, as the Ctrl-click add below takes
+    const pre = takeOneBodyFaces(this.viewport, t(`tool.${mode}`));
     if (pre) this.beginDrag(pre.selectors, pre.faceIds, pre.anchor, pre.normal, pre.bodyId);
     else setPrompt(t(`feature.faceOffset.pick.${mode}`));
   }

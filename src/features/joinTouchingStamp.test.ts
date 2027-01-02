@@ -198,9 +198,9 @@ describe("thicken", () => {
     const viewport = {
       ...viewportStub,
       // a face picked before the tool: start goes straight to the drag
-      selectedFacesForPressPull: () => ({
+      selectedFacesOnOneBody: () => ({
         selectors: [{ kind: "face", by: "normal", dir: [0, 0, 1] }], faceIds: [0],
-        anchor: new THREE.Vector3(0, 0, 5), normal: new THREE.Vector3(0, 0, 1), bodyId: "body1",
+        anchor: new THREE.Vector3(0, 0, 5), normal: new THREE.Vector3(0, 0, 1), bodyId: "body1", leftOut: [],
       }),
     } as unknown as Viewport;
     new FaceOffsetTool(viewport, store).start("thicken", () => {});
