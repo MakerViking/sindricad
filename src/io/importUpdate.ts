@@ -10,8 +10,15 @@
 // is the feature replaced, as ONE undo step. The old geometry blob is never
 // deleted from the local store, so Undo restores the old import exactly.
 //
-// A document whose imports predate the current importer is OFFERED the update
-// once per open (offerImportUpdates), never re-imported behind the user's back.
+// A document with imports the current importer would read differently is
+// OFFERED the update once per open (offerImportUpdates), never re-imported
+// behind the user's back. Which imports those are is decided per format
+// (outdatedImports): an importer fix for one format is not news for the rest.
+//
+// The comparison also says WHERE the model sits (its box and centre of mass,
+// placeDetails). Without that an update that only moves the parts, which is
+// what honouring a 3MF's plate positions does to an old import, read "stays
+// the same" in the one dialog the user reads before pressing Update.
 
 import type { DocumentStore } from "../document/store";
 import type { GeometryBackend } from "../geometry/client";
@@ -19,9 +26,9 @@ import type { CadDocument, Feature, ImportCompareRow, ImportFormat } from "../ty
 import { featureErrorText } from "../geometry/featureErrorText";
 import { FEATURE_META } from "../ui/featureMeta";
 import { localeTag, t } from "../i18n";
-import { fmtCount } from "../ui/units";
+import { fieldText, fmtCount, fmtLength, getUnit } from "../ui/units";
 import { IMPORT_RESULT_KEYS, MESH_IMPORT_FORMATS, importProvenance, importResultFields } from "./files";
-import { IMPORTER_VERSION } from "./importerVersion";
+import { IMPORTER_CHANGED_AT, IMPORTER_VERSION } from "./importerVersion";
 
 type ImportFeature = Extract<Feature, { type: "import" }>;
 
@@ -43,13 +50,32 @@ const PROVENANCE_KEYS: ReadonlySet<string> = new Set(["sourceHash", "importerVer
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-/** Every import in `doc` made by an older importer (or before importers were
- *  recorded) that an update CAN run on: a mesh format, with a copy embedded or
- *  a path to read. A STEP or BREP is exact already and is never offered. */
+/** The importer version from which import `f` is as good as current: the
+ *  last one that changed what a file of its format imports as.
+ *
+ *  One exception, by what the feature itself records. Until version 3 the
+ *  reader refused an STL whose extension was not lower case (PART.STL), and
+ *  the import landed as a read-only reference scan. Such a scan, and only
+ *  that, is worth re-reading with version 3. */
+function changedAt(f: ImportFeature): number {
+  const at = IMPORTER_CHANGED_AT[f.format] ?? IMPORTER_VERSION;
+  if (at < 3 && f.format === "stl" && f.meshOnly === true && typeof f.source === "string") {
+    const ext = /\.([^./\\]+)$/.exec(f.source)?.[1] ?? "";
+    if (ext !== ext.toLowerCase()) return 3;
+  }
+  return at;
+}
+
+/** Every import in `doc` that the current importer would read differently
+ *  (made before the version that last changed its format, or before importers
+ *  were recorded) and that an update CAN run on: a mesh format, with a copy
+ *  embedded or a path to read. A STEP or BREP is exact already and is never
+ *  offered. "Update Import from Source" in the Timeline menu stays available
+ *  for every import; this only decides who is TOLD. */
 export function outdatedImports(doc: CadDocument): ImportFeature[] {
   return (doc.features ?? []).filter((f): f is ImportFeature => {
     if (f.type !== "import" || !MESH_IMPORT_FORMATS.has(f.format)) return false;
-    if ((f.importerVersion ?? 0) >= IMPORTER_VERSION) return false;
+    if ((f.importerVersion ?? 0) >= changedAt(f)) return false;
     const embedded = f.sourceEmbedded === true && typeof f.sourceHash === "string";
     return embedded || (typeof f.source === "string" && f.source.length > 0);
   });
@@ -67,6 +93,36 @@ export function featureLabel(features: readonly Feature[], id: string): string {
   return f.type === "import" && typeof own === "string" && own.trim() ? `${kind} ${own.trim()}` : `${kind} ${i + 1}`;
 }
 
+/** Below this (mm) a move or a size change is not worth a phrase: under the
+ *  last decimal a length is shown to in any unit. */
+const PLACE_SHOWN = 0.0005;
+
+/** What moved between two states of a comparison row, in words: the model's
+ *  box moved ("position moved by 141.421 mm"), changed size ("size 1 × 1 × 1
+ *  → 25.4 × 25.4 × 25.4 mm"), or neither while its centre of mass did (a part
+ *  mirrored or turned about its own middle). Empty when both are where they
+ *  were, or when the sidecar sent no position. */
+function placeDetails(a: ImportCompareRow["before"], b: ImportCompareRow["before"]): string[] {
+  const parts: string[] = [];
+  const dist = (p: readonly number[], q: readonly number[]) => Math.hypot(...p.map((v, i) => v - q[i]!));
+  if (a.box && b.box) {
+    const mid = (x: readonly number[]) => [0, 1, 2].map((i) => (x[i]! + x[i + 3]!) / 2);
+    const ext = (x: readonly number[]) => [0, 1, 2].map((i) => x[i + 3]! - x[i]!);
+    const moved = dist(mid(a.box), mid(b.box));
+    if (moved >= PLACE_SHOWN) parts.push(t("file.importUpdate.detail.moved", { distance: fmtLength(moved) }));
+    const ea = ext(a.box), eb = ext(b.box);
+    if (ea.some((v, i) => Math.abs(v - eb[i]!) >= PLACE_SHOWN)) {
+      const size = (e: number[]) => e.map((v) => fieldText(v)).join(" × ");
+      parts.push(t("file.importUpdate.detail.size", { from: size(ea), to: size(eb), unit: getUnit() }));
+    }
+  }
+  if (!parts.length && a.centre && b.centre) {
+    const moved = dist(a.centre, b.centre);
+    if (moved >= PLACE_SHOWN) parts.push(t("file.importUpdate.detail.centre", { distance: fmtLength(moved) }));
+  }
+  return parts;
+}
+
 /** One comparison row in words: "Chamfer 4: changes faces 12 → 10, volume 99 → 98.5 mm³". */
 export function describeCompareRow(row: ImportCompareRow, label: string, features?: readonly Feature[]): string {
   const verdict = t(`file.importUpdate.verdict.${row.verdict}`);
@@ -77,6 +133,7 @@ export function describeCompareRow(row: ImportCompareRow, label: string, feature
     if (a.bodies !== b.bodies) parts.push(t("file.importUpdate.detail.bodies", { from: fmtCount(a.bodies), to: fmtCount(b.bodies) }));
     if (a.faces !== b.faces) parts.push(t("file.importUpdate.detail.faces", { from: fmtCount(a.faces), to: fmtCount(b.faces) }));
     if (vol(a.volume) !== vol(b.volume)) parts.push(t("file.importUpdate.detail.volume", { from: vol(a.volume), to: vol(b.volume) }));
+    parts.push(...placeDetails(a, b));
     if (row.type !== "import" && a.owned !== b.owned) {
       parts.push(t("file.importUpdate.detail.owned", { from: fmtCount(a.owned), to: fmtCount(b.owned) }));
     }

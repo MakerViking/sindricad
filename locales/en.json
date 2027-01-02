@@ -1275,9 +1275,12 @@
       "current": "{name} is already what the current importer makes, so nothing changed.",
       "detail": {
         "bodies": "bodies {from} → {to}",
+        "centre": "center of mass moved by {distance}",
         "error": "({message})",
         "faces": "faces {from} → {to}",
+        "moved": "position moved by {distance}",
         "owned": "its faces {from} → {to}",
+        "size": "size {from} → {to} {unit}",
         "volume": "volume {from} → {to} mm³"
       },
       "failed": "I couldn't update {name}: {reason}",

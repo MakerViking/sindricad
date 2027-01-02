@@ -3658,14 +3658,20 @@ def test_peek_counts_every_model_part_of_a_3mf():
     d = tempfile.mkdtemp()
     tri = b'<triangle v1="0" v2="1" v3="2"/>'
 
+    ns = (b' xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"'
+          b' xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06"')
+
     def _part(n):
-        return (b'<?xml version="1.0"?><model><resources><object id="1"><mesh>'
+        return (b'<?xml version="1.0"?><model' + ns + b'><resources><object id="1"><mesh>'
                 b"<vertices/><triangles>" + tri * n
                 + b"</triangles></mesh></object></resources></model>")
 
     def _manifest(objectids):
-        items = b"".join(b'<item objectid="%d"/>' % i for i in objectids)
-        return (b'<?xml version="1.0"?><model><resources/><build>'
+        # one build item per entry, each naming object 1 of that part, the way
+        # the production extension writes a plate
+        items = b"".join(b'<item objectid="1" p:path="/3D/Objects/object_%d.model"/>' % i
+                         for i in objectids)
+        return (b'<?xml version="1.0"?><model' + ns + b'><resources/><build>'
                 + items + b"</build></model>")
 
     bambu = os.path.join(d, "bambu.3mf")
@@ -3674,17 +3680,14 @@ def test_peek_counts_every_model_part_of_a_3mf():
         z.writestr("3D/Objects/object_2.model", _part(3_000))
         z.writestr("3D/Objects/object_3.model", _part(2_000))
     got = builder._peek_triangle_count(bambu, "3mf")
-    # +1 per triangle-bearing part: "<triangle" also matches each part's own
-    # <triangles> container element. Over, never under.
-    assert 5_000 <= got <= 5_002, f"counted {got} triangles across 2 parts, want 5,000"
+    assert got == 5_000, f"counted {got} triangles across 2 parts, want 5,000"
 
-    # Placements are NOT counted. The production extension lets ONE part be
-    # placed by several <build><item> entries, but build123d's Mesher walks
-    # GetMeshObjects() and never reads a build item, so a part placed twice is
-    # READ ONCE — measured, a real production-extension 3MF placing one 12-face
-    # box 1, 2 and 20 times reads back as a single 12-face shape every time.
-    # This count feeds a HARD REFUSAL below, so scaling by placements rejected
-    # healthy plates for triangles that no code path builds.
+    # Placements ARE counted, each for what it places. The production extension
+    # lets ONE part be placed by several <build><item> entries, and since
+    # 2027-01 the reader builds one body per placement (`_3mf_placements`;
+    # before that it read every mesh once and ignored the build, and this count
+    # rightly ignored it too). So a part placed twice is twice the triangles.
+    # test_3mf_placement.py checks this count against what the reader builds.
     inst = os.path.join(d, "instanced.3mf")
     with zipfile.ZipFile(inst, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("3D/3dmodel.model", _manifest([2, 2]))
@@ -3694,29 +3697,28 @@ def test_peek_counts_every_model_part_of_a_3mf():
         z.writestr("3D/3dmodel.model", _manifest([2]))
         z.writestr("3D/Objects/object_2.model", _part(3_000))
     got2 = builder._peek_triangle_count(inst, "3mf")
-    assert got2 == builder._peek_triangle_count(once, "3mf"), (
-        f"placing a part twice changed the count ({got2} vs "
-        f"{builder._peek_triangle_count(once, '3mf')}) — the reader builds one "
-        f"copy either way")
-    assert 3_000 <= got2 <= 3_001, (
-        f"2 items placing 1 part counted {got2}, want the ~3,000 on disk")
+    assert builder._peek_triangle_count(once, "3mf") == 3_000
+    assert got2 == 6_000, (
+        f"2 items placing 1 part of 3,000 triangles counted {got2}, want the "
+        f"6,000 that get built")
 
     # ...and the refusal that count feeds does not fire on a mixed plate. One
     # big object plus a small one duplicated is the ordinary Bambu/Orca plate,
     # and an averaged placement factor over the whole file charged the big part
-    # for the small one's copies: 31,002 real triangles were reported as
-    # 155,010 and refused as "almost certainly an organic/scanned model".
+    # for the small one's copies: the plate was reported as 155,010 triangles
+    # and refused as "almost certainly an organic/scanned model". The count is
+    # per object: 30,000 once plus 1,000 eight times.
     plate = os.path.join(d, "plate.3mf")
     with zipfile.ZipFile(plate, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("3D/3dmodel.model", _manifest([2, 3, 3, 3, 3, 3, 3, 3, 3]))
         z.writestr("3D/Objects/object_2.model", _part(30_000))
         z.writestr("3D/Objects/object_3.model", _part(1_000))
     got3 = builder._peek_triangle_count(plate, "3mf")
-    assert 31_000 <= got3 <= 31_002, (
-        f"a plate of 31,000 triangles with one part placed 8 times counted "
-        f"{got3}")
+    assert got3 == 38_000, (
+        f"a plate of one 30,000-triangle part and a 1,000-triangle part placed "
+        f"8 times counted {got3}, want 38,000")
     assert got3 <= builder.MAX_IMPORT_TRIANGLES, (
-        f"{got3:,} would refuse a 31,000-triangle plate as too dense")
+        f"{got3:,} would refuse a 38,000-triangle plate as too dense")
 
     # The zip-bomb sentinel still fires, and now on the TOTAL declared size:
     # three parts of 40 MiB each are past the 64 MiB scan window together while

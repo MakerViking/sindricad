@@ -1170,20 +1170,25 @@ def test_the_triangle_count_is_exact_for_every_mesh_encoding():
 
 def _multipart_3mf(path, per_part, items=None):
     """A production-extension 3MF: a manifest root plus one .model part per
-    entry of `per_part` (its triangle count). `items` is the objectid list the
-    root's <build> places, defaulting to one item per part."""
+    entry of `per_part` (its triangle count). `items` is the list of part
+    numbers the root's <build> places (2 is the first part), defaulting to one
+    item per part; each item names its part by `p:path`, as the extension
+    requires."""
     import zipfile
 
     tri = b'<triangle v1="0" v2="1" v3="2"/>'
+    ns = (b' xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"'
+          b' xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06"')
     oids = list(range(2, 2 + len(per_part))) if items is None else items
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("3D/3dmodel.model",
-                   b'<?xml version="1.0"?><model><resources/><build>'
-                   + b"".join(b'<item objectid="%d"/>' % o for o in oids)
+                   b'<?xml version="1.0"?><model' + ns + b'><resources/><build>'
+                   + b"".join(b'<item objectid="%d" p:path="/3D/Objects/object_%d.model"/>' % (o, o)
+                              for o in oids)
                    + b"</build></model>")
         for i, n in enumerate(per_part):
             z.writestr("3D/Objects/object_%d.model" % (i + 2),
-                       b'<?xml version="1.0"?><model><resources><object id="%d">'
+                       b'<?xml version="1.0"?><model' + ns + b'><resources><object id="%d">'
                        % (i + 2) + b"<mesh><vertices/><triangles>" + tri * n
                        + b"</triangles></mesh></object></resources></model>")
     return path
@@ -1193,13 +1198,13 @@ def test_an_instanced_3mf_counts_what_gets_built():
     """Two things the multi-part count must not get wrong.
 
     INSTANCING. The 3MF production extension lets one part be PLACED several
-    times by <build><item>. Those placements are NOT counted, because nothing
-    builds them: build123d's Mesher walks GetMeshObjects() and never reads a
-    build item, so a part placed twice is READ ONCE — measured, one 12-face box
-    placed 1, 2 and 20 times reads back as a single 12-face shape every time.
-    Scaling by the placements was not erring long in a safe direction, it was
-    counting geometry no code path produces; the deadline this number sizes
-    does not scale with placements either.
+    times by <build><item>. Those placements ARE counted, because each one is
+    built: since 2027-01 the reader makes one body per placement
+    (builder._3mf_placements), so a part placed twice is read, sewn and checked
+    twice, and the deadline this number sizes has to cover that. (Before, the
+    reader ignored the build and read every mesh once, and this count rightly
+    did too.) The count is scan3mf.scan's, exact per object;
+    test_3mf_placement.py checks it against what the reader builds.
 
     THE SCAN WINDOW. MAX_IMPORT_SCAN_BYTES is a budget for the WHOLE file, not
     for each part: a bomb split into 100 parts that are each under the window
@@ -1213,24 +1218,22 @@ def test_an_instanced_3mf_counts_what_gets_built():
     d = tempfile.mkdtemp(prefix="sindri-3mf-parts-")
     real = server.MAX_IMPORT_SCAN_BYTES
     try:
-        # one part, placed twice: 2,000 on disk and 2,000 read (+1 container).
-        # Asserted against the SAME part placed once, so the test fails if the
-        # placements ever start moving the number again.
+        # one part, placed twice: 2,000 on disk and 4,000 built. Asserted
+        # against the SAME part placed once, so the test fails if the
+        # placements ever stop moving the number again.
         inst = _multipart_3mf(os.path.join(d, "instanced.3mf"), [2_000],
                               items=[2, 2])
         got = server._mesh_triangle_estimate(inst, "3mf")
         once = _multipart_3mf(os.path.join(d, "once.3mf"), [2_000], items=[2])
         plain = server._mesh_triangle_estimate(once, "3mf")
-        assert got == plain, (
-            "placing a part twice changed the count (%d vs %d) — the reader "
-            "builds one copy either way" % (got, plain))
-        assert 2_000 <= got <= 2_002, (
-            "2 items placing 1 part counted %d, want the ~2,000 that gets "
-            "read" % got)
+        assert plain == 2_000, plain
+        assert got == 4_000, (
+            "2 items placing 1 part of 2,000 triangles counted %d, want the "
+            "4,000 that get built" % got)
 
         four = _multipart_3mf(os.path.join(d, "four.3mf"), [500] * 4)
         exact = server._mesh_triangle_estimate(four, "3mf")
-        assert 2_000 <= exact <= 2_004, exact
+        assert exact == 2_000, exact
         one_part_bytes = 500 * len(b'<triangle v1="0" v2="1" v3="2"/>')
         server.MAX_IMPORT_SCAN_BYTES = one_part_bytes + 512
         # The EXACT count is what the window governs, and giving up is the only
@@ -1252,7 +1255,7 @@ def test_an_instanced_3mf_counts_what_gets_built():
         server.MAX_IMPORT_SCAN_BYTES = real
         shutil.rmtree(d, ignore_errors=True)
     print(f"{PASS} an instanced 3MF counts the {got:,} triangles it actually "
-          f"reads, and the scan window is spent across parts, not per part")
+          f"builds, and the scan window is spent across parts, not per part")
 
 
 def test_an_uncountable_mesh_errs_LONG_rather_than_short():

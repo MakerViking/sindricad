@@ -488,7 +488,7 @@ Reply (the client's `ImportWire`):
   // always
   "geom": "<blob hash>", "name": "bracket", "solid": true, "faces": 42,
   // where it came from
-  "sourceHash": "<sha256 of the file>", "importerVersion": 2,
+  "sourceHash": "<sha256 of the file>", "importerVersion": 3,
   "sourceEmbedded": true,          // a copy of a mesh file was kept for the document
   "sourceNotEmbedded": { "bytes": 0, "limit": 50331648 },  // instead: a mesh past that limit
   "cached": true,                  // this reply came from the result cache
@@ -527,7 +527,20 @@ Everything after the first line is present only when it applies.
 - **`importCheck`** says which attempt was kept (`rung`, `step`), what was measured and every
   refused attempt. It is for reporting and is not stored in the document.
 - **The result cache** is keyed on the file's sha256, the format and the importer's own
-  code, so the same file imported again is answered at once.
+  code, so the same file imported again is answered at once. A cached reply takes its
+  `name` from the path of the request, not from the file it was first made for, and a
+  reference scan that records a failed solid build (`failedToBuildSolid`,
+  `workerCrashed`) is never cached.
+- **`format` picks the reader** for STL, 3MF and OBJ, not the extension of `path`, which
+  may be in any case or missing (`plate.3mf`, `PLATE.3MF` and `plate.dat` read alike when
+  the request says `"3mf"`).
+- **A 3MF is built as the file places it**: one body per `<build><item>` and per
+  `<component>` under it, each with its transform, in millimetres whatever the model's
+  `unit`. A mesh no build item reaches is not imported; when the build places nothing,
+  every mesh is taken once. A mirroring transform has its winding turned back. A
+  component graph of more than 50,000 placements or 32 levels, objects that contain each
+  other, and a component whose `p:path` is not a part of the package are refused with a
+  message, before lib3mf reads the file (`sidecar/scan3mf.py`).
 
 A mesh over 150,000 triangles comes in as a reference scan (STL, OBJ, 3MF) up to 3,000,000;
 a GLB over 150,000 is refused. A failure is `{ "error": { "message": "..." } }`, with
@@ -568,12 +581,16 @@ as it is and with the import's fields replaced, and compares every feature from 
 ```jsonc
 { "rows": [ { "id": "f4", "type": "chamfer", "verdict": "same" | "changed" | "broken" | "fixed",
               "before": { "bodies": 1, "faces": 12, "volume": 1000.0, "owned": 2, "shaky": 0,
-                          "error": null },
+                          "box": [-5, -5, 0, 5, 5, 10], "centre": [0, 0, 5], "error": null },
               "after": { /* the same fields */ } } ],
   "summary": { "same": 1, "changed": 0, "broken": 0, "fixed": 0 } }
 ```
 `bodies`, `faces` and `volume` are the whole model's after that feature, `owned` counts the
 faces attributed to it, `shaky` its diagnostics, and `error` is `{message, code?}` or null.
+`box` is the model's bounding box `[minX, minY, minZ, maxX, maxY, maxZ]` in mm (reference
+scans included) and `centre` the centre of mass of its solids; each is null when there is
+nothing to place. They are part of the verdict: an update that only moves the parts (a 3MF
+whose build transforms are now honoured) reads `changed`, never `same`.
 
 ### `insertDocument`
 
