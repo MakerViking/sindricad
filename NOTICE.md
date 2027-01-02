@@ -26,15 +26,11 @@ distributing SindriCAD under its own terms.
 
 - **Open CASCADE Technology (OCCT)** 7.9.3 - LGPL-2.1 **with the Open CASCADE Exception**.
   Source: https://github.com/Open-Cascade-SAS/OCCT (tag V7_9_3).
-  Ships as shared libraries inside the `cadquery-ocp-novtk` Python wheel, in the sidecar
-  runtime. It is loaded by the geometry sidecar, a **separate process**, and is not linked
-  into the application binary. Users may replace those libraries with a compatible modified
-  OCCT. The Open CASCADE Exception additionally permits incorporating OCCT header material
-  into the application.
+  Linked **dynamically** (system shared library); users may relink with a compatible
+  modified OCCT. The Open CASCADE Exception additionally permits incorporating OCCT header
+  material into the application.
 - **opencascade-rs / opencascade-sys** (vendored fork, `third_party/opencascade-rs/`) -
   LGPL-2.1. Upstream: https://github.com/bschwind/opencascade-rs (fork patched for OCCT 7.9).
-  Source only: compiled for the off-by-default `rust-geom` feature (which links a system
-  OCCT) and not part of any distributed build.
 - **OCP** (OpenCASCADE Python bindings, used by the geometry sidecar) - LGPL-2.1.
   Source: https://github.com/CadQuery/OCP. Runs as a **separate process** (the sidecar),
   communicating over a local WebSocket - not linked into the application binary.
@@ -43,9 +39,7 @@ distributing SindriCAD under its own terms.
 
 - **PlaneGCS** (from FreeCAD), via **@salusoft89/planegcs** - LGPL-2.0-or-later.
   Source: https://github.com/FreeCAD/FreeCAD (src/Mod/Sketcher/App/PlaneGCS) and
-  https://github.com/Salusoft89/planegcs. Used as a WebAssembly module, rebuilt from the
-  unmodified 1.1.7 source with different linker flags; the commit, the flags and the build
-  are in `vendor/planegcs/PROVENANCE.md`.
+  https://github.com/Salusoft89/planegcs. Used as a WebAssembly module.
 
 ## Permissively licensed components
 
@@ -129,5 +123,5 @@ be regenerated the same way whenever `uv.lock` changes.
 For the LGPL components above (OCCT, OCP, PlaneGCS), the corresponding source code is
 available at the URLs listed. For any distributed binary build, the complete corresponding
 source of these libraries is also available from the project for a period of at least three
-(3) years upon request. OCCT and OCP ship as shared libraries that only the separate sidecar
-process loads, so users may replace them with compatible modified versions.
+(3) years upon request. SindriCAD links OCCT dynamically and runs OCP as a separate process,
+so users may replace these libraries with compatible modified versions.
