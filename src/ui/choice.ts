@@ -119,7 +119,8 @@ export function ownKeyboard(name: string, root: Element, onKey: (e: KeyboardEven
     if (e.key === "Tab" && !ctrl) return tabWithin(root, e);
     if (MODAL_NAV_KEYS.has(e.key)) return;
     const k = e.key.toLowerCase();
-    const copies = ctrl && (k === "a" || k === "c");
+    // Ctrl+Insert is the other Copy
+    const copies = ctrl && (k === "a" || k === "c" || k === "insert");
     // Ctrl+Alt is AltGr on Windows: it types @ or { on many layouts
     const edits = isEditableTarget(e.target) && (!ctrl || e.altKey || FIELD_EDIT_KEYS.has(k));
     if (!copies && !edits) e.preventDefault();

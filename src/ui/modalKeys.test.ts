@@ -172,7 +172,7 @@ describe("a dialog owns the keyboard", () => {
     const Field = g.HTMLTextAreaElement as new () => object;
     const release = ownKeyboard("x", new MarkupEl("div") as never, () => false);
     const kept = (k: Key & { altKey?: boolean }, target: unknown) => !press({ ...k, target }).defaultPrevented;
-    for (const key of ["v", "x", "z", "V", "a", "Backspace"]) expect(kept({ key, ctrlKey: true }, new Field()), `Ctrl+${key}`).toBe(true);
+    for (const key of ["v", "x", "z", "V", "a", "Backspace", "Insert"]) expect(kept({ key, ctrlKey: true }, new Field()), `Ctrl+${key}`).toBe(true);
     expect(kept({ key: "@", ctrlKey: true, altKey: true }, new Field()), "AltGr").toBe(true);
     expect(kept({ key: "é" }, new Field())).toBe(true);
     for (const key of ["w", "r", "s", "p"]) expect(kept({ key, ctrlKey: true }, new Field()), `Ctrl+${key}`).toBe(false);

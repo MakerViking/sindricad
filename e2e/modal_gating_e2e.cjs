@@ -180,6 +180,13 @@ const FAILING = { ...DOC, features: [...DOC.features, { id: "f3", type: "extrude
   check(await text() === "holehole", "Ctrl+V pastes", await text());
   await page.keyboard.press("Control+z");
   check(await text() === "hole", "Ctrl+Z undoes the typing, not the model", `${await text()} ${await ids()}`);
+  await page.keyboard.press("End");
+  await page.keyboard.type("s");
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Control+Insert");
+  await page.keyboard.press("Shift+Insert");
+  await page.keyboard.press("Shift+Insert");
+  check(await text() === "holesholes", "Ctrl+Insert copies and Shift+Insert pastes", await text());
   await page.keyboard.press("Escape");
 
   console.log("\n=== the sketch being edited cannot be deleted under it ===");
