@@ -9,6 +9,7 @@
 
 import type { CadDocument, ParamDef } from "../types";
 import * as params from "../params/engine";
+import { spellUnitFractions } from "../params/parse";
 import { unitKind } from "../document/numFields";
 import { noteParamRename, paramConsent, withMoves, type OpContext } from "./context";
 import { refuse } from "./result";
@@ -23,8 +24,11 @@ export function applyParamOp(draft: CadDocument, o: ParamOp, i: number, ctx: OpC
   const defs = params.defsOf(draft);
   switch (o.op) {
     case "param.set": {
-      const expr = String(o.expr).trim();
+      const typed = String(o.expr).trim();
       const def = defs[o.name];
+      // text that is already there keeps its saved reading; new text is read
+      // the way the Parameters dialog reads it
+      const expr = def?.expr === typed ? typed : spellUnitFractions(typed);
       if (def) {
         if (o.unit && o.unit !== def.unit) {
           refuse("badRequest", `parameter ${o.name} is in ${def.unit}; its unit cannot change`, { at: { op: i, path: `ops[${i}].unit` } });

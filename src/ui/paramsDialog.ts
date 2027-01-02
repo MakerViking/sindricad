@@ -9,7 +9,8 @@ import { icon } from "./icons";
 import type { CadDocument, ParamDef, ParamTarget, ParamUnit } from "../types";
 import { FloatingPanel } from "./panels";
 import { FEATURE_META } from "./featureMeta";
-import { fmtFieldValue, onUnitChange } from "./units";
+import { canonicalDecimal, fmtFieldValue, onUnitChange } from "./units";
+import { spellUnitFractions } from "../params/parse";
 import { unitKind } from "../document/numFields";
 import { validatedInput, keystrokeGuard } from "./liveInputs";
 import { t, setText, setTitle } from "../i18n";
@@ -66,6 +67,13 @@ function render(store: DocumentStore, el: HTMLDivElement): void {
   body.appendChild(hint);
 }
 
+/** Text typed into an expression box, as the document stores it. The table is in
+ *  mm and degrees whatever the display unit, so only the decimal comma and a
+ *  fraction with a unit after it need spelling out. */
+function typedExpr(raw: string): string {
+  return spellUnitFractions(canonicalDecimal(raw.trim()));
+}
+
 function sectionTitle(key: string): HTMLElement {
   const el = document.createElement("div");
   el.className = "params-section";
@@ -84,7 +92,8 @@ function headerRow(): HTMLElement {
   return row;
 }
 
-function paramRow(store: DocumentStore, doc: CadDocument, name: string, def: ParamDef): HTMLElement {
+/** One parameter's row. Exported for the test of what an unchanged box does. */
+export function paramRow(store: DocumentStore, doc: CadDocument, name: string, def: ParamDef): HTMLElement {
   const row = document.createElement("div");
   row.className = "params-row";
   const issue = store.paramIssues[name];
@@ -94,7 +103,9 @@ function paramRow(store: DocumentStore, doc: CadDocument, name: string, def: Par
   }
 
   row.appendChild(validatedInput(name, (raw) => (raw === name ? null : store.renameParam(name, raw))));
-  row.appendChild(validatedInput(def.expr, (raw) => store.setParamExpr(name, raw)));
+  // Unchanged text keeps what was saved, whatever it reads as; typed text has its
+  // fractions spelled for the engine, or `1/2 in` is stored as 0.0197 mm.
+  row.appendChild(validatedInput(def.expr, (raw) => (raw === def.expr ? null : store.setParamExpr(name, typedExpr(raw)))));
 
   const value = document.createElement("span");
   value.className = "params-value";
@@ -150,7 +161,7 @@ export function addRow(store: DocumentStore): HTMLElement {
   setText(add, "params.add");
   const commit = () => {
     if (!name.value.trim() || !expr.value.trim()) return;
-    const err = store.addParam(name.value.trim(), expr.value.trim(), unit.value as ParamUnit);
+    const err = store.addParam(name.value.trim(), typedExpr(expr.value), unit.value as ParamUnit);
     if (err) {
       add.title = err;
       add.classList.add("input-error");

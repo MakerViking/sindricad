@@ -28,7 +28,7 @@
 
 import type { CadDocument, Feature, ParamTarget, PlaneDef, PlaneSpec, Selector, SketchConstraint, SketchEntity } from "../types";
 import * as params from "../params/engine";
-import { isNumericLiteral } from "../params/parse";
+import { isNumericLiteral, spellUnitFractions } from "../params/parse";
 import { boundShapeFields, type FieldKind } from "../document/numFields";
 import { datumPlaneDef, planeOf } from "../document/planeOf";
 import { compileAndSolve, constraintIndexOf } from "../sketch/sketchSolve";
@@ -283,7 +283,7 @@ function valueOf(draft: CadDocument, v: unknown, kind: FieldKind, op: number, pa
   if (typeof v === "number" || isPlainNumber(v)) {
     out = { value: Number(v) };
   } else if (typeof v === "string" && v.trim()) {
-    const c = params.classifyExprInput(draft, v.trim(), kind, null);
+    const c = params.classifyExprInput(draft, spellUnitFractions(v.trim()), kind, null);
     if (!c.ok) refuse("badExpression", `${path}: ${c.error}`, { at: { op, path } });
     out = { value: c.value, bind: { expr: c.expr, kind, ...(c.name ? { name: c.name } : {}) } };
   } else {
@@ -788,7 +788,9 @@ function setValue(draft: CadDocument, target: ParamTarget, kind: FieldKind, hold
     return "own";
   }
   if (typeof raw !== "string" || !raw.trim()) refuse("badRequest", `${path} takes a number or an expression`, { at: { op, path } });
-  const c = params.classifyExprInput(draft, (raw as string).trim(), kind, bound);
+  // the text already there keeps its saved reading (parse.spellUnitFractions)
+  if (bound && params.defsOf(draft)[bound]!.expr === (raw as string).trim()) return false;
+  const c = params.classifyExprInput(draft, spellUnitFractions((raw as string).trim()), kind, bound);
   if (!c.ok) refuse("badExpression", `${path}: ${c.error}`, { at: { op, path } });
   if (c.ok) {
     valueOf(draft, c.value, kind, op, path, rule);
