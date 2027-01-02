@@ -76,7 +76,7 @@ and on `ResolveDiag` entries.
 | `fontUnusable` | the font of a text has no outlines to make geometry from (a colour or bitmap font) |
 | `cleanUpFitted` | warning (`ResolveDiag` with a `reason`): Clean Up turned flat faces of a body into curved ones. Right for a faceted import, wrong for a part that was meant to have flats |
 | `upToLevel` | warning (`ResolveDiag`): a Press/Pull's "up to" target is already level with the face, so it moved nothing. Has a `reason` the first time; once the app has stamped the feature as seen it comes with `acknowledged: true` and no `reason` |
-| `regionRebound` | warning (`ResolveDiag` with a `reason`): the sketch area an extrude was made from changed shape. Either the point stored with it is outside the area its entity ids name, or a curve drawn since cuts across the area and the extrude covers one piece of it; the extrude may cover another area than the one picked |
+| `regionRebound` | warning (`ResolveDiag` with a `reason`): the sketch area an extrude, revolve or sweep was made from changed shape. Either the point stored with it is outside the area its entity ids name, or a curve drawn since cuts across the area and the feature covers one piece of it; the feature may cover another area than the one picked |
 | `regionRecut` | warning (`ResolveDiag` with a `reason`): an extrude or loft whose areas were picked before self-crossing curves were cut at their own crossings (no `regionModel`, or one below 2) resolved to an area that touches such a crossing; it is built as the reference finds it now and may not cover the area it was made for |
 | `regionOnEdge` | warning (`ResolveDiag` with a `reason`): the point stored with a sketch area (an extrude's, a loft profile's) is on the line between two areas its ids cannot tell apart, so which one was picked cannot be told; the smallest is built, as it always was |
 | `planeStartUnsure` | warning (`ResolveDiag` with a `reason`): the edge of a Plane Normal to Edge moved or turned so far that either end could be its start; the plane is built at the likelier one |
@@ -284,14 +284,14 @@ Reply `result` is one of:
     the selector is still `by:"match"` on a fingerprint equal to `old` (compare the
     values, not the key order).
   - **Region point** `{ feature, field, index?, kind: "region", refresh: true, old, to }`:
-    an extrude's stored area point (`field` `regions`, with `index`, or the legacy
-    `region`) lay outside the cell its `regionEntities` named, and those ids alone named
+    the stored area point of an extrude, a revolve or a sweep (`field` `regions`, with
+    `index`, or an extrude's legacy `region`) lay outside the cell its `regionEntities` named, and those ids alone named
     exactly one cell. `to` is a point inside that cell now. Replace the point with `to`
     only while it still equals `old` exactly. Its `regionRebound` note is left out of
     `diagnostics` in the reply that offers it. Not offered when the ids name several
     cells or none (the point still decides there, and the note shows), nor on or after
     the first red feature. A warm checkpoint that holds such a note is resumed before
-    the extrude, so a reopened document is offered it too.
+    that feature, so a reopened document is offered it too.
   - **Plane cache** `{ feature, field: "plane", kind: "plane", refresh: true, old, to }`:
     a datum plane on a body edge (a Plane at Angle about an edge, a Plane Normal to
     Edge on one) reads its cached `plane` as its side and its start, so the cache
@@ -369,11 +369,25 @@ or a **full payload**, when the client's `known` etag for that body is stale or 
   "faceCount": 12
 }
 ```
-Both forms can carry two identity fields, taken from the envelope (never the cached
+Both forms can carry three identity fields, taken from the envelope (never the cached
 mesh) because they change without the geometry: `nodeRef` (`"<importFeatureId>/<nodeIndex>"`,
-the imported assembly node a body came from) and `pieceOf` (`["body114", 2]`: a piece a
+the imported assembly node a body came from), `pieceOf` (`["body114", 2]`: a piece a
 split made, the body it came from and its number, which the app uses to show a piece of a
-renamed body as "<rename> (2)").
+renamed body as "<rename> (2)") and `lineage` (`["f2/0", "f9/0"]`: where the body comes
+from).
+
+**Body lineage.** A body `id` is a creation counter (`body2` is the second body the build
+made), so it names another body once an earlier feature makes one more or one fewer.
+`lineage` stays with the body. Each key is `"<featureId>/<n>"`, the n-th body that feature
+made. A body joined from others (a Join extrude, a Combine join that consumes its tools)
+holds the keys of all of them, then its own. A piece a Split or a Separate made holds
+every key of the whole body, then `"<the body's first key>><featureId>/<pieceNumber>"`.
+Mirror, the body patterns, Scale and Simplify Mesh store the lineage of the body they were
+made on as `bodyLineage`, beside `body` (the id it had then). With `bodyLineage`, the
+sidecar works on the one body that holds more of those keys than any other, whatever its
+id; the feature fails in words when no body holds any (the body is gone) or several tie
+(it was cut into pieces). With `body` alone it goes by the id, and with neither it takes
+the newest body, as every such feature saved before the fields existed.
 
 The client (`Geometry.assemble()` in `src/geometry/client.ts`) keeps the last full
 payload per body id and merges stubs + full payloads into one flat mesh (vertex/index/
@@ -1042,7 +1056,7 @@ and each chunk decodes independently. The framing rides in one extra envelope fi
 
 - **`seq: 0` (the head)** carries every non-body field (`protocol`, `bbox`,
   `diagnostics`, `planes`, `projectionUpdates`, `selectorUpgrades`, `featureError(s)`) plus a **`manifest`**: one entry
-  per body of the reply, in final order, as `{id, name, etag, nodeRef?, pieceOf?, unchanged?}` plus
+  per body of the reply, in final order, as `{id, name, etag, nodeRef?, pieceOf?, lineage?, unchanged?}` plus
   `{faceCount, nVerts3, nIdx, nTris, nEdges, hasNormals?}` **for full bodies only**.
   Sizes are absent on stubs by design - the sidecar does not have them, because those
   arrays live in the client's own per-body cache. The head carries no `bodies`.

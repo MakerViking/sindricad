@@ -11401,6 +11401,101 @@ def _normal_plane(f, ctx):
     return Plane(origin=p, x_dir=_unit(y.cross(t)), z_dir=t)
 
 
+def _region_points(f):
+    """The interior points of the sketch areas feature `f` was made from: its
+    `regions`, or the legacy single `region`. Falsy for a feature that takes
+    the whole sketch."""
+    pts = f.get("regions")
+    if not pts and f.get("region"):
+        pts = [f["region"]]
+    return pts
+
+
+def _picked_profile_faces(f, entry, ctx):
+    """The sketch areas feature `f` was made from, as faces of sketch `entry`,
+    holes included: one per entry of `regions`. None for a feature that names
+    no area, which takes the whole sketch.
+
+    ONE resolver for every feature that stores picked areas (Extrude, Revolve,
+    Sweep), so they read `regions` / `regionEntities` / `regionHoleEntities`
+    the same way and say the same things about a reference that went stale.
+    Revolve and Sweep read no area at all before this was shared: they took
+    every profile of the sketch and filled the holes of the one clicked."""
+    pts = _region_points(f)
+    if not pts:
+        return None
+    # precompute cell bboxes ONCE (region picking is per-point)
+    cells = [(fc, fc.bounding_box()) for fc in entry.get("faces") or []]
+    if not cells:
+        raise ValueError("no profile found under the selected area")
+    # Entity ids recorded when each area was picked. They outlive the point:
+    # see _region_anchor_from_entities and field report a20cca53. Absent on
+    # every document written before this existed, which is why the point stays
+    # the fallback rather than being replaced.
+    ents = f.get("regionEntities") or []
+    # Each area's HOLE loops, parallel to `ents`. Without them the anchor is
+    # derived from the outer loop alone, which rebuilds a SOLID face whose
+    # centre sits inside the hole — field report 19314fdc, "extrude the shell
+    # wall ... the result is never the shell, but the inside loop extrusion".
+    hole_ents = f.get("regionHoleEntities") or []
+    # a reference from before self-crossing curves were cut, in a sketch that
+    # has one (see `_note_region_recut`)
+    recut = bool(entry.get("selfCutAt")) and _regions_predate_self_cut(f)
+    sel = []
+    for i, p in enumerate(pts):
+        # `_region_face_from_entities`, never the raw anchor: the check that
+        # the rebuilt profile IS the cell the anchor landed in lives inside it,
+        # and a caller that skips it inherits field 19314fdc. The stored point
+        # goes in too — it is the tie-break when the ids name several cells,
+        # and it is only ever consulted there among the cells the ids permit.
+        rf = (
+            _region_face_from_entities(
+                entry, cells, ents[i],
+                hole_ents[i] if i < len(hole_ents) else None,
+                Vector(*p), ctx.diagnostics, f.get("id"),
+                refresh_key=p,
+            )
+            if i < len(ents)
+            else None
+        )
+        if rf is None:
+            rf = _region_face_at(
+                cells, Vector(*p), ctx.diagnostics, f.get("id"),
+            )
+        if rf is not None:
+            sel.append(rf)
+            if recut:
+                _note_region_recut(entry, rf, Vector(*p), ctx.diagnostics, f.get("id"))
+    if not sel:
+        raise ValueError("no profile found under the selected area")
+    return sel
+
+
+def _picked_profile(f, entry, ctx):
+    """What a Revolve or Sweep is made from: the areas it names, joined into
+    one profile the way an Extrude joins them, or the whole sketch (`entry`'s
+    own compound, exactly as before) when it names none. Absent on every
+    revolve and sweep saved before they stored areas."""
+    faces = _picked_profile_faces(f, entry, ctx)
+    if faces is None:
+        if entry["sketch"] is None and entry.get("profileRefused"):
+            raise ValueError(entry["profileRefused"])
+        return entry["sketch"]
+    return _joined_areas(faces, entry)
+
+
+def _joined_areas(faces, entry):
+    """Several picked areas of one sketch as one profile."""
+    target = faces[0]
+    for s in faces[1:]:
+        target = target + s
+    if len(faces) > 1 and entry.get("selfCutAt"):
+        # areas that share pieces of a self-crossing spline: the fuse
+        # can go wrong quietly, so it is checked (`_self_cut_join`)
+        target = _self_cut_join(faces, target)
+    return target
+
+
 def _handle_extrude(f, ctx):
     # A missing sketch is almost always an UPSTREAM failure, not a broken
     # reference: the sketch feature raised (bad profile, non-planar wires) and so
@@ -11452,53 +11547,9 @@ def _handle_extrude(f, ctx):
     start_off = ctx.val(f.get("startOffset") or 0)
     # region points (one per selected area) pick + combine specific
     # profiles; a ring (annulus) keeps its hole, several areas union.
-    pts = f.get("regions")
-    if not pts and f.get("region"):
-        pts = [f["region"]]
+    pts = _region_points(f)
     if pts:
-        # precompute cell bboxes ONCE (region picking is per-point)
-        cells = [(fc, fc.bounding_box()) for fc in entry["faces"]]
-        # Entity ids recorded when each area was picked. They outlive the point:
-        # see _region_anchor_from_entities and field report a20cca53. Absent on
-        # every document written before this existed, which is why the point stays
-        # the fallback rather than being replaced.
-        ents = f.get("regionEntities") or []
-        # Each area's HOLE loops, parallel to `ents`. Without them the anchor is
-        # derived from the outer loop alone, which rebuilds a SOLID face whose
-        # centre sits inside the hole — field report 19314fdc, "extrude the shell
-        # wall ... the result is never the shell, but the inside loop extrusion".
-        hole_ents = f.get("regionHoleEntities") or []
-        # a reference from before self-crossing curves were cut, in a sketch
-        # that has one (see `_note_region_recut`)
-        recut = bool(entry.get("selfCutAt")) and _regions_predate_self_cut(f)
-        sel = []
-        for i, p in enumerate(pts):
-            # `_region_face_from_entities`, never the raw anchor: the check that
-            # the rebuilt profile IS the cell the anchor landed in lives inside it,
-            # and a caller that skips it inherits field 19314fdc. The stored point
-            # goes in too — it is the tie-break when the ids name several cells,
-            # and it is only ever consulted there among the cells the ids permit.
-            rf = (
-                _region_face_from_entities(
-                    entry, cells, ents[i],
-                    hole_ents[i] if i < len(hole_ents) else None,
-                    Vector(*p), ctx.diagnostics, f.get("id"),
-                    refresh_key=p,
-                )
-                if i < len(ents)
-                else None
-            )
-            if rf is None:
-                rf = _region_face_at(
-                    cells, Vector(*p), ctx.diagnostics, f.get("id"),
-                )
-            if rf is not None:
-                sel.append(rf)
-                if recut:
-                    _note_region_recut(entry, rf, Vector(*p), ctx.diagnostics, f.get("id"))
-        if not sel:
-            raise ValueError("no profile found under the selected area")
-        prof_faces = sel
+        prof_faces = _picked_profile_faces(f, entry, ctx)
     else:
         # whole sketch: every cell it built. The plain path still extrudes `sk`
         # itself (unchanged behaviour); the face list is what the up-to and
@@ -11545,13 +11596,7 @@ def _handle_extrude(f, ctx):
         shift = Pos(sn.X * shift_by, sn.Y * shift_by, sn.Z * shift_by)
         prof_faces = [shift * fc for fc in prof_faces]
     if pts or shift_by or resnapped:
-        target = prof_faces[0]
-        for s in prof_faces[1:]:
-            target = target + s
-        if len(prof_faces) > 1 and entry.get("selfCutAt"):
-            # areas that share pieces of a self-crossing spline: the fuse
-            # can go wrong quietly, so it is checked (`_self_cut_join`)
-            target = _self_cut_join(prof_faces, target)
+        target = _joined_areas(prof_faces, entry)
     else:
         target = sk  # whole sketch, unmoved — the original path, byte for byte
     if up_any:
@@ -13878,8 +13923,122 @@ _PATTERN_BROKEN = (
 )
 
 
+# The whole-body tools that can say which body they work on (`_own_body`), and
+# what each is called in a sentence.
+_OWN_BODY_TOOLS = {"mirror": "Mirror", "patternRect": "Pattern", "patternCircular": "Pattern",
+                   "scale": "Scale", "simplifyMesh": "Simplify Mesh"}
+
+
+def _lineage(*bodies):
+    """The lineage keys (`lineage`) of `bodies` as one list, in order, each
+    once: what a body joined from them carries. A new list every time, because
+    snapshots share the ones on the bodies."""
+    out = []
+    for b in bodies:
+        for k in b.get("lineage") or ():
+            if k not in out:
+                out.append(k)
+    return out
+
+
+def _lineage_pieces(target, pieces, fid):
+    """Give the pieces feature `fid` (a Split, a Separate) cut body `target`
+    into their lineage: each keeps every key the whole body had and gains one
+    of its own, "<the body's first key>><fid>/<n>". `target` is piece 1 (it
+    stays the body it was), `pieces` are the new bodies, 2 and up.
+
+    The key names the body that was cut, not only the feature and a number: one
+    Split cuts several bodies, and "piece 2" of one must never be taken for
+    "piece 2" of another when the first is gone. A tool made on the whole body
+    finds every piece holding its keys equally, which is a refusal
+    (`_body_by_lineage`), not a guess at the piece."""
+    whole = list(target.get("lineage") or ())
+    if not whole or not pieces:
+        return
+    for k, b in enumerate([target, *pieces], start=1):
+        b["lineage"] = whole + [f"{whole[0]}>{fid}/{k}"]
+
+
+def _body_by_lineage(bodies, keys):
+    """(body, 1) for the one body that holds more of the lineage `keys` than
+    any other, else (None, how many bodies tie for it); (None, 0) when no body
+    holds any.
+
+    `keys` is a body's `lineage` as it was when a tool was made on it. The body
+    is then found again by where it comes from, not by its id, which is a
+    creation counter: add a Join boss to the part earlier in the timeline and
+    the part is a new body with a new id; delete an earlier body and every id
+    after it names the next body along (review of r0101/w2-target: a Mirror made
+    on the only body failed after a boss was joined on, and with three bodies a
+    Mirror moved from one to another without a word). A joined body holds the
+    keys of everything joined into it, so it is still found; a body cut into
+    pieces leaves several bodies holding the same keys, and a tie is not
+    guessed at."""
+    want = {k for k in keys if isinstance(k, str)}
+    best, tied = 0, []
+    for b in bodies:
+        n = len(want.intersection(b.get("lineage") or ()))
+        if n > best:
+            best, tied = n, [b]
+        elif n and n == best:
+            tied.append(b)
+    return (tied[0], 1) if len(tied) == 1 else (None, len(tied))
+
+
+def _aimed(f, bodies):
+    """Feature `f` as its handler is to see it: itself, or, for a whole-body
+    tool that carries `bodyLineage`, a copy whose `body` is the id that body has
+    in THIS build (`_body_by_lineage`). `body` alone, on a feature written by
+    hand, is the plain id it always was for every feature that names a body.
+
+    Done once, ahead of the handler, so that everything reading `body` (the
+    private copies, `_own_body`) is aimed at the same body. Raises in words
+    when the body is gone or has become several: falling back to the id, or to
+    the newest body, would change a body nobody picked."""
+    label = _OWN_BODY_TOOLS.get(f.get("type"))
+    keys = f.get("bodyLineage")
+    if label is None or not isinstance(keys, list) or not keys:
+        return f
+    body, tied = _body_by_lineage(bodies, keys)
+    if body is None and tied:
+        raise ValueError(
+            f"{label}: the body it was made on is {tied} bodies at this point in the "
+            f"timeline, and I cannot tell which one it should work on. Delete it and "
+            f"make it again on the body you want.")
+    if body is None:
+        raise ValueError(
+            f"{label}: the body it was made on no longer exists at this point in "
+            f"the timeline. Delete it and make it again on the body you want.")
+    return f if f.get("body") == body["id"] else {**f, "body": body["id"]}
+
+
+def _own_body(f, ctx, label):
+    """The body a whole-body tool (Mirror, Pattern, Scale, Simplify Mesh) works
+    on: the one it names in `body`, which the tool stamps from the body that was
+    selected when it was made, else the active (newest) body.
+
+    Without `body` these could only ever reach the newest body, whatever was
+    selected, and said nothing about it. Absent on every such feature saved
+    before the field existed, which keeps the active body and so rebuilds
+    exactly as it did. A named body that is not there any more is refused in
+    words: falling back to the newest one would change a body nobody picked.
+
+    The tool stamps `bodyLineage` beside `body`, and the rebuild loop has
+    already pointed `body` at that body's id in this build (`_aimed`)."""
+    bid = f.get("body")
+    if not bid:
+        return ctx.require_active(label)
+    act = ctx.find_body(bid)
+    if act is None:
+        raise ValueError(
+            f"{label}: the body it was made on no longer exists at this point in "
+            f"the timeline. Delete it and make it again on the body you want.")
+    _refuse_scan(act, label)
+    return act
+
+
 def _handle_mirror(f, ctx):
-    act = ctx.require_active("Mirror")
+    act = _own_body(f, ctx, "Mirror")
     ref = f.get("plane")
     # A datum that is not registered HERE: it comes later in the timeline, it is
     # suppressed, or it failed to build. _plane_of's own "unknown plane
@@ -13910,12 +14069,15 @@ def _handle_mirror(f, ctx):
 
 def _handle_revolve(f, ctx):
     entry = _require_sketch(ctx, f.get("sketch"), "revolve")
-    sk = entry["sketch"]
     angle = ctx.val(f.get("angle", 360))
     # A zero-degree revolve swept nothing yet still produced a body, so the
     # timeline showed a healthy feature that had done nothing at all.
     if angle == 0:
         raise ValueError("Revolve: angle must not be 0 — nothing would be swept")
+    # The areas it was made from (`regions`, stored and resolved as an
+    # Extrude's are), holes and all; the whole sketch for a revolve that names
+    # none, as every revolve saved before it stored them.
+    sk = _picked_profile(f, entry, ctx)
     try:
         solid = revolve(sk, axis=AXES[f.get("axis", "Z")], revolution_arc=angle)
     except Exception as ex:
@@ -14820,9 +14982,13 @@ def _sweep_path(f, ctx):
 
 
 def _handle_sweep(f, ctx):
-    prof = _require_sketch(ctx, f.get("profile"), "sweep")["sketch"]
-    if prof is None:
-        raise ValueError("sweep profile has no closed section")
+    entry = _require_sketch(ctx, f.get("profile"), "sweep")
+    if entry["sketch"] is None and not (entry.get("profileRefused") and entry.get("faces") and _region_points(f)):
+        # (a sketch whose whole outline was refused still has its areas)
+        raise ValueError(entry.get("profileRefused") or "sweep profile has no closed section")
+    # The areas it was made from (`regions`, as on an Extrude): a ring keeps
+    # its hole and sweeps a tube. The whole sketch for a sweep that names none.
+    prof = _picked_profile(f, entry, ctx)
     # A helix winds around a circle in the `path` sketch instead of following
     # its curves. Its own sweep mode and its own path; every other sweep is
     # built exactly as before.
@@ -16250,7 +16416,7 @@ def _handle_texture(f, ctx):
 
 
 def _handle_pattern_rect(f, ctx):
-    act = ctx.require_active("Pattern")
+    act = _own_body(f, ctx, "Pattern")
     cx, cy = ctx.val(f["countX"]), ctx.val(f["countY"])
     # A count of 0 used to return the original body with no error at all, so the
     # pattern silently did nothing and the timeline showed a healthy feature.
@@ -16261,7 +16427,7 @@ def _handle_pattern_rect(f, ctx):
 
 
 def _handle_pattern_circular(f, ctx):
-    act = ctx.require_active("Pattern")
+    act = _own_body(f, ctx, "Pattern")
     n = ctx.val(f["count"])
     _require_positive("Pattern", count=n)
     act["shape"] = _pattern_circular(
@@ -16270,12 +16436,12 @@ def _handle_pattern_circular(f, ctx):
 
 
 def _handle_simplify_mesh(f, ctx):
-    act = ctx.require_active("Simplify Mesh")
+    act = _own_body(f, ctx, "Simplify Mesh")
     act["shape"] = _simplify_mesh(act["shape"], ctx.val(f.get("tolerance", 1)))
 
 
 def _handle_scale(f, ctx):
-    act = ctx.require_active("Scale")
+    act = _own_body(f, ctx, "Scale")
     factor = ctx.val(f.get("factor", 1))
     # A factor of 0 collapses the solid to a point; OCCT reports that as
     # Standard_ConstructionError. Negative factors DO work (mirror through the
@@ -16409,14 +16575,17 @@ def _handle_separate(f, ctx):
     has_solid = bool(whole.solids())
     dropped = _loose_parts_left_out(whole, has_solid=has_solid)
     b["shape"] = pieces[0]
+    made = []
     for i, piece in enumerate(pieces[1:], start=2):
         nb = ctx.new_body(piece, f"{b['name']} ({i})", node_ref=b.get("node_ref"))
+        made.append(nb)
         # Body state that lives beside the shape travels with each piece: its
         # textures and face colours are keyed by face. (`_intact` does not need
         # to: the debris pass never touches a single-solid body.)
         for key in ("_textures", "_faceSlots"):
             if b.get(key):
                 nb[key] = b[key]
+    _lineage_pieces(b, made, f.get("id"))
     if not dropped:
         return
     one = dropped == 1
@@ -17352,6 +17521,9 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
     bodies = []  # ordered [{id, name, shape}]
     counter = {"n": 0}
     errors = []
+    # The feature that is running, and how many bodies it has made so far: what
+    # a body's own lineage key is made of (`lineage`, see `_body_by_lineage`).
+    making = {"fid": None, "k": 0}
 
     def new_body(shape, name=None, node_ref=None, mesh=None):
         counter["n"] += 1
@@ -17378,6 +17550,15 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
         # Omitted otherwise, like node_ref, so every other body dict is unchanged.
         if mesh is not None:
             entry["mesh"] = mesh
+        # Where this body comes from, as "<feature id>/<n>": the n-th body that
+        # feature made. The id above is a creation counter, so it moves to
+        # another body when an earlier feature makes one more or one fewer;
+        # this key does not. A Join, a Split and a Separate extend the list
+        # (`_lineage`, `_lineage_pieces`). Never changed in place: snapshots
+        # share it.
+        if making["fid"] is not None:
+            entry["lineage"] = [f"{making['fid']}/{making['k']}"]
+            making["k"] += 1
         bodies.append(entry)
         return bodies[-1]
 
@@ -17523,6 +17704,7 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
 
     for i in range(start, len(features)):
         f = features[i]
+        making["fid"], making["k"] = f.get("id"), 0
         t_feat = time.monotonic()
         # Announce the feature BEFORE running it, not only after. The tick at the
         # bottom of this loop fires once a feature has finished, so the one that
@@ -17560,6 +17742,10 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
             handler = _FEATURE_HANDLERS.get(t)
             if handler is None:
                 raise ValueError(f"unknown feature type: {t}")
+            # A whole-body tool that says where its body comes from is aimed
+            # at that body, whatever id it has in this build (`_aimed`). Before
+            # the private copies, which are taken of the bodies it names.
+            f = _aimed(f, bodies)
             # The bodies it names run on private copies: what OCCT writes into
             # its arguments never reaches a shape a snapshot holds.
             swapped = _swap_in_private_copies(f, bodies, active) if t in _COPY_FIRST else ()
@@ -17726,6 +17912,10 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
             entry["node_ref"] = b["node_ref"]
         if b.get("piece_of"):
             entry["piece_of"] = b["piece_of"]
+        # Where the body comes from (`_body_by_lineage`): the app stamps it on
+        # a tool made on this body, so it has to reach the wire.
+        if b.get("lineage"):
+            entry["lineage"] = b["lineage"]
         if b.get("mesh"):
             entry["mesh"] = b["mesh"]
         out_bodies.append(entry)
@@ -18143,6 +18333,11 @@ def _save_checkpoint(persist, i, bodies, datums, errors, counter_n, diagnostics=
             # show the pieces under their import's name instead.
             if b.get("piece_of"):
                 entry["piece_of"] = b["piece_of"]
+            # And for where the body comes from (lineage): dropped here, a
+            # Mirror made on a picked body would find no body after a resume
+            # from disk and fail on a document that built a minute ago.
+            if b.get("lineage"):
+                entry["lineage"] = list(b["lineage"])
             if b.get("mesh"):
                 # A scan has no shape to serialise, but it is NOT shapeless
                 # debris: its hash and transform are the whole body. Without
@@ -18243,6 +18438,8 @@ def _restore_from_disk(store, chain_keys):
                     shapeless["_intact"] = True
                 if ent.get("piece_of"):
                     shapeless["piece_of"] = ent["piece_of"]
+                if ent.get("lineage"):
+                    shapeless["lineage"] = ent["lineage"]
                 if ent.get("mesh"):
                     shapeless["mesh"] = ent["mesh"]
                 bodies.append(shapeless)
@@ -18289,6 +18486,8 @@ def _restore_from_disk(store, chain_keys):
                 body["_intact"] = True
             if ent.get("piece_of"):
                 body["piece_of"] = ent["piece_of"]
+            if ent.get("lineage"):
+                body["lineage"] = ent["lineage"]
             bodies.append(body)
             mod[ent["body_id"]] = (shape, ent["blob_key"])
         snap = {
@@ -18411,12 +18610,16 @@ def _first_unrefreshed_lossy(features, snap, upto, roll):
     return None
 
 
+# The features that store picked sketch areas (`_picked_profile_faces`).
+_AREA_FEATURES = frozenset(("extrude", "revolve", "sweep"))
+
+
 def _has_refreshable(f):
     """A feature whose saved reference a build can refresh: a `by:"match"` pick,
-    or an extrude's region point (its regionRebound note replays from a
-    checkpoint just like a lossy-match note)."""
+    or the region point of an extrude, revolve or sweep (its regionRebound note
+    replays from a checkpoint just like a lossy-match note)."""
     return _has_pick(f, "match") or (
-        f.get("type") == "extrude" and bool(f.get("regions") or f.get("region"))
+        f.get("type") in _AREA_FEATURES and bool(f.get("regions") or f.get("region"))
         and bool(f.get("regionEntities")))
 
 
@@ -18507,7 +18710,7 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
                 if len(rec) > 3 and rec[3] is not None:
                     u["body"] = rec[3]
                 out.append(u)
-        if f.get("type") == "extrude":
+        if f.get("type") in _AREA_FEATURES:
             out.extend(_region_point_refreshes(f, sink))
         if f.get("type") in _NESTED_UPGRADE_PATHS:
             out.extend(_nested_upgrades(f, sink, held))
@@ -18585,8 +18788,8 @@ def _fp_running_like(fp, old):
 
 
 def _region_point_refreshes(f, sink):
-    """Region-point refreshes the build recorded for extrude `f`
-    (_offer_region_point_refresh): {feature, field, index?, kind: "region",
+    """Region-point refreshes the build recorded for `f`, an extrude, a revolve
+    or a sweep (_offer_region_point_refresh): {feature, field, index?, kind: "region",
     refresh: True, old, to}. `old` is the point as built, so the store writes
     `to` only over that same point. Their regionRebound notes are marked
     `refreshed` and the reply leaves them out, like a refreshed lossy match."""
@@ -21501,11 +21704,15 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
         only = hits[0] if len(hits) == 1 else None
         if touching_only:
             joined = new_body(_unify_body(merged, drop_debris=False), name)
+            joined["lineage"] = _lineage(*hits, joined)
             _state_into_join(joined, hits, only)
             _keep_join_pieces(diag, feature_id, joined, parts, any(b.get("_intact") for b in hits))
             return
         left_out = []
         joined = new_body(_unify_body(merged, dropped=left_out), name)
+        # Where the joined body comes from: everything joined into it, then
+        # this join. A tool made on one of those bodies finds it here.
+        joined["lineage"] = _lineage(*hits, joined)
         _state_into_join(joined, hits, only)
         # The prism is new geometry, so every solid of it is the user's. A hit
         # body can go whole: its box overlapping the prism's is enough to be
@@ -23016,8 +23223,10 @@ def _do_split(f, ctx):
             errors_mod.SPLIT_MISSED_ALL)
 
     for target, r in changed:
+        n_before = len(ctx.bodies)
         if r.get("legacy"):
             _commit_legacy(target, r, keep, grouped, plane, ctx.new_body)
+            _lineage_pieces(target, ctx.bodies[n_before:], f.get("id"))
             continue
         pieces = r["pieces"]
         if keep == "both":
@@ -23049,6 +23258,7 @@ def _do_split(f, ctx):
                 # stayed behind on whatever body later took the positional id
                 # (an edit to fewer pieces, an undo; lost on redo and reopen).
                 nb["piece_of"] = [target["id"], k]
+            _lineage_pieces(target, ctx.bodies[n_before:], f.get("id"))
         else:
             want = 1 if keep == "top" else -1
             kept = [_wrap_topods(p) for p, side, whole in pieces if side == want or whole]
@@ -23323,6 +23533,11 @@ def _do_combine(f, bodies, find_body, diag=None):
     # Thread registry of a hole in one were lost by joining them in.
     if op == "join":
         _state_into_join(target, tools)
+        # A tool body joined in and gone lives on in the target, lineage too. A
+        # tool that is kept is still its own body, and the only one a tool made
+        # on it may find.
+        if not f.get("keepTools"):
+            target["lineage"] = _lineage(target, *tools)
 
     if not f.get("keepTools"):
         consumed = {t["id"] for t in tools}
@@ -31614,9 +31829,10 @@ def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
 
 REGION_REBOUND_EPS = 1e-6  # mm, float noise on a boundary-grazing point
 _REGION_REBOUND_REASON = (
-    "The sketch area this extrude was made from has changed shape, so "
-    "it may now cover a different area than the one you picked. "
-    "Check the result, or edit the extrude and pick the area again.")
+    "The sketch area this was made from has changed shape, so it may "
+    "now cover a different area than the one you picked. Check the "
+    "result. To pick the area again, edit an extrude, or delete a "
+    "revolve or sweep and make it again.")
 
 # The picker works on a POLYGON (src/sketch/region.ts entityPolyline and
 # slotOutline), the sidecar cell on the TRUE curve, so a stored point can lie
@@ -31911,8 +32127,8 @@ def _piece_forgives(ce, P, entry, curved):
 def _note_region_rebound(face, point, diag, feature_id, entry=None, refresh_key=None):
     """Amber when the entity ids named a cell that does not hold the stored point.
 
-    The ids win over the point (field a20cca53), so the extrude covers the cell
-    the ids name; but a point that is NOT in that cell means the sketch changed
+    The ids win over the point (field a20cca53), so the feature (an extrude, a
+    revolve or a sweep) covers the cell the ids name; but a point that is NOT in that cell means the sketch changed
     shape under the reference, and the area covered may no longer be the one
     picked. That used to be silent (widen-timeline). It also fires on a
     legitimate move of the sketch, which is right for a warning. Which cell is

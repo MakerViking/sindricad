@@ -24,7 +24,9 @@ import { choose } from "../ui/choice";
 import { setPrompt } from "../ui/prompt";
 import { toast } from "../ui/toast";
 import { DimInput } from "../sketch/dimInput";
-import type { Axis3, EdgeFingerprint, Feature, MidplaneRef, PlaneDef, PlaneHinge, PlaneLine, PlanePath, PlanePoint, PlaneSpec, Selector } from "../types";
+import type { Axis3, BodyPick, EdgeFingerprint, Feature, MidplaneRef, PlaneDef, PlaneHinge, PlaneLine, PlanePath, PlanePoint, PlaneSpec, ProfileAreas, Selector } from "../types";
+import { profileAreas } from "../document/profileAreas";
+import { selectedBodyPick } from "../document/bodyLineage";
 import { findSelectorAt, picksByPosition, replaceSelectorAt } from "./repickReference";
 import { authorMatches } from "./authorMatch";
 import { datumPlaneDef, planeDefOf, planeOf } from "../document/planeOf";
@@ -1159,10 +1161,48 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   // Simplify Mesh: merge near-coplanar facets of the active (imported) body into
   // fewer, larger faces. Tune the angular tolerance in the inspector (higher =
   // fewer faces, but coarsens curved regions).
-  function startSimplifyMesh() {
+  async function startSimplifyMesh() {
     if (busy()) return;
     if (needsBody(t("tool.simplifyMesh"))) return;
-    commitNew({ id: store.nextId(), type: "simplifyMesh", tolerance: 1 });
+    const on = await targetBody(t("tool.simplifyMesh"));
+    if (!on) return;
+    commitNew({ id: store.nextId(), type: "simplifyMesh", tolerance: 1, ...on });
+  }
+
+  /** The bodies the selection names: the selected bodies, or, with none, the
+   *  bodies that own the selected faces and edges (a click on a body in the
+   *  model selects a face of it, not the body). Only bodies of the model as
+   *  built now. */
+  function selectedBodyIds(): string[] {
+    const live = new Set((store.buildState.result?.bodies ?? []).map((b) => b.id));
+    const picked = viewport.getSelectedBodies().filter((id) => live.has(id));
+    if (picked.length) return picked;
+    const owners = new Set<string>();
+    for (const faceId of viewport.getSelectedFaceIds()) {
+      const id = viewport.faceIdToBodyId(faceId);
+      if (id) owners.add(id);
+    }
+    for (const sel of viewport.selectedEdgeSelectors()) if (sel.body) owners.add(sel.body);
+    return [...owners].filter((id) => live.has(id));
+  }
+
+  /** What a whole-body tool (Mirror, Pattern, Scale, Simplify Mesh) is made
+   *  on, as the fields to spread into its feature (`selectedBodyPick`): the ONE body
+   *  the selection names, by its id and by where it comes from. Nothing when
+   *  nothing is selected, or when the selected body is the newest one, which
+   *  the tool takes anyway (the Inspector's Body row says so): the feature is
+   *  then exactly what these tools always wrote. With several bodies selected
+   *  it asks which; null when that is cancelled.
+   *
+   *  These tools wrote no body at all, so the sidecar could only ever reach
+   *  the newest one: Body1 selected, Mirror pressed, and Body2 was mirrored
+   *  without a word. Move has always read the selection (startMove). */
+  async function targetBody(tool: string): Promise<BodyPick | null> {
+    const built = store.buildState.result?.bodies ?? [];
+    const ids = selectedBodyIds();
+    if (ids.length <= 1) return ids[0] ? selectedBodyPick(built, ids[0]) : {};
+    const body = await chooseBody(t("feature.starters.whichBody", { tool }), built.filter((b) => ids.includes(b.id)));
+    return body ? selectedBodyPick(built, body) : null;
   }
 
   // Clean Up: repair boolean rot on all bodies at this point in the timeline —
@@ -1178,12 +1218,15 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     setStatus(t("feature.starters.cleanUpAdded"), "");
   }
 
-  // Scale: resize the active body about the origin (handy for fixing the units of
-  // an import). Default factor 1 — set it in the inspector.
-  function startScale() {
+  // Scale: resize the selected body (the newest one when none is selected, see
+  // targetBody) about the origin (handy for fixing the units of an import).
+  // Default factor 1 — set it in the inspector.
+  async function startScale() {
     if (busy()) return;
     if (needsBody(t("tool.scale"))) return;
-    commitNew({ id: store.nextId(), type: "scale", factor: 1 });
+    const on = await targetBody(t("tool.scale"));
+    if (!on) return;
+    commitNew({ id: store.nextId(), type: "scale", factor: 1, ...on });
   }
 
   // Move: translate / rotate the selected bodies (or the active one), typed in
@@ -1222,11 +1265,16 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
 
   // Mirror: choose the symmetry plane, XY/XZ/YZ or a construction plane by id
   // (GH #64; the sidecar resolves the id where the mirror runs, so the mirror
-  // follows the plane). Mirrors the active body and unions the reflection.
+  // follows the plane). Mirrors the selected body (the newest one when none is
+  // selected, see targetBody) and unions the reflection.
   // `planeId` (a construction plane's right-click entry) skips the chooser.
   async function startMirror(planeId?: string) {
     if (busy()) return;
     if (needsBody(t("tool.mirror"))) return;
+    // Read before the plane is asked for: the selection is what the user had
+    // when they pressed Mirror.
+    const on = await targetBody(t("tool.mirror"));
+    if (!on) return;
     // Only the planes that exist where the mirror lands: it is inserted at the
     // rollback marker, and a suppressed plane is not built.
     const datums = store.document.features
@@ -1240,7 +1288,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       ...datums,
     ]);
     if (!plane) return;
-    commitNew({ id: store.nextId(), type: "mirror", plane });
+    commitNew({ id: store.nextId(), type: "mirror", plane, ...on });
   }
 
   // Revolve/Loft boolean into the active body (New/Join/Cut) the same way extrude
@@ -1254,17 +1302,38 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     ]);
   }
 
+  /** The profile a Revolve or a Sweep is made from: the selected areas of ONE
+   *  sketch, as the fields the feature stores them in (`areas`, exactly an
+   *  Extrude's), or, with nothing selected and a single area in sight, that
+   *  area's whole sketch with no fields at all, which is what both always
+   *  wrote. Null when there is nothing to take.
+   *
+   *  Both tools read the selection only for its sketch id: every profile of
+   *  that sketch was revolved or swept, and the hole of the one clicked was
+   *  filled (a ring swept to a solid rod), with no message. Areas selected in
+   *  a second sketch cannot join the first's, so they are left out in words. */
+  function pickedProfile(tool: string): { wr: WorldRegion; areas: Partial<ProfileAreas> } | null {
+    const selected = overlay.selectedRegions();
+    const wr = selected[0] ?? (overlay.regions.length === 1 ? overlay.regions[0] : null);
+    if (!wr) return null;
+    if (!selected.length) return { wr, areas: {} };
+    const mine = selected.filter((r) => r.sketchId === wr.sketchId);
+    if (mine.length < selected.length) toast(t("feature.starters.profileOneSketch", { tool }), { kind: "warning" });
+    return { wr, areas: profileAreas(mine) };
+  }
+
   // Revolve: spin a sketch profile around the X/Y/Z axis (defaults to a full 360°;
   // edit the angle in the inspector for a partial revolve). Uses the selected
-  // profile area, or the only one if the sketch has just a single profile.
+  // profile areas (pickedProfile), or the only one if the sketch has just a
+  // single profile.
   async function startRevolve() {
     if (busy()) return;
-    const regions = overlay.selectedRegions();
-    const wr = regions[0] ?? (overlay.regions.length === 1 ? overlay.regions[0] : null);
-    if (!wr) {
+    const picked = pickedProfile(t("tool.revolve"));
+    if (!picked) {
       setStatus(t("feature.starters.revolve.needsProfile"), "");
       return;
     }
+    const { wr, areas } = picked;
     const axis = await choose<"X" | "Y" | "Z">(t("feature.starters.revolve.axisTitle"), [
       { value: "X", label: t("feature.starters.axis.x") },
       { value: "Y", label: t("feature.starters.axis.y") },
@@ -1274,7 +1343,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     const operation = await chooseSolidOperation(t("feature.starters.revolve.opTitle"));
     if (!operation) return;
     commitNew({
-      id: store.nextId(), type: "revolve", sketch: wr.sketchId, axis, angle: 360, operation, joinTouchingOnly: true,
+      id: store.nextId(), type: "revolve", sketch: wr.sketchId, ...areas, axis, angle: 360, operation, joinTouchingOnly: true,
     });
   }
 
@@ -1389,6 +1458,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
    *  when there are several, then the pitch and turns, then the operation. */
   async function startHelixSweep(
     wr: WorldRegion,
+    areas: Partial<ProfileAreas>,
     pathSketch: SketchFeature,
     circles: { id: string; x: number; y: number; r: number }[],
   ) {
@@ -1438,7 +1508,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     // says so.
     const flip = operation === "cut" ? behind && !ahead : ahead && !behind;
     commitNew({
-      id: store.nextId(), type: "sweep", profile: wr.sketchId, path: pathSketch.id,
+      id: store.nextId(), type: "sweep", profile: wr.sketchId, ...areas, path: pathSketch.id,
       helixCircle: circle.id, pitch: size.pitch, turns: size.turns, ...(flip ? { flip: true } : {}), operation,
       joinTouchingOnly: true, // a new sweep joins only what it touches (types.ts)
     });
@@ -1458,12 +1528,14 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   // round a rim, Shift-click one edge, click a picked edge to drop it.
   async function startSweep() {
     if (busy()) return;
-    const regions = overlay.selectedRegions();
-    const wr = regions[0] ?? (overlay.regions.length === 1 ? overlay.regions[0] : null);
-    if (!wr) {
+    // The selected areas of the profile sketch ride on every sweep made below
+    // (pickedProfile): a ring sweeps a tube, not a rod.
+    const picked = pickedProfile(t("tool.sweep"));
+    if (!picked) {
       setStatus(t("feature.starters.sweep.needsProfile"), "");
       return;
     }
+    const { wr, areas } = picked;
     // Edges win over a sketch path when both are available: picking edges is an
     // explicit act aimed at this command, whereas a path sketch merely exists in
     // the document. Same pre-selection the Fillet/Chamfer hint advertises, so
@@ -1475,7 +1547,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     if (pathEdges.length) {
       viewport.clearSelection(); // consumed — leaving it lit would re-apply on the next run
       commitNew({
-        id: store.nextId(), type: "sweep", profile: wr.sketchId, pathEdges, operation: "new", joinTouchingOnly: true,
+        id: store.nextId(), type: "sweep", profile: wr.sketchId, ...areas, pathEdges, operation: "new", joinTouchingOnly: true,
       });
       return;
     }
@@ -1484,7 +1556,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     const label = (id: string) => t("feature.starters.sweep.sketchLabel", { n: all.findIndex((f) => f.id === id) + 1 });
     const edgesOnScreen = viewport.visibleEdgeLines().length > 0;
     const pickEdges = () => {
-      edgeFeature.start("sweep", created, { type: "sweep", profile: wr.sketchId, operation: "join", joinTouchingOnly: true });
+      edgeFeature.start("sweep", created, { type: "sweep", profile: wr.sketchId, ...areas, operation: "join", joinTouchingOnly: true });
       clearSelectionForCreate();
     };
     if (candidates.length === 0) {
@@ -1523,10 +1595,10 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
           ])
         : "helix";
       if (!kind) return;
-      if (kind === "helix") return startHelixSweep(wr, pathSketch, circles);
+      if (kind === "helix") return startHelixSweep(wr, areas, pathSketch, circles);
     }
     commitNew({
-      id: store.nextId(), type: "sweep", profile: wr.sketchId, path: pathId, operation: "new", joinTouchingOnly: true,
+      id: store.nextId(), type: "sweep", profile: wr.sketchId, ...areas, path: pathId, operation: "new", joinTouchingOnly: true,
     });
   }
 
@@ -1825,8 +1897,9 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
     clearSelectionForCreate();
   }
 
-  // Pattern: replicate the active body — rectangular grid or circular array. Edit
-  // counts / spacing / angle in the inspector.
+  // Pattern: replicate the selected body (the newest one when none is selected,
+  // see targetBody) — rectangular grid or circular array. Edit counts / spacing /
+  // angle in the inspector.
   async function startPattern() {
     if (busy()) return;
     if (needsBody(t("tool.pattern"))) return;
@@ -1835,24 +1908,26 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
       { value: "circular", label: t("feature.starters.pattern.circular"), hint: t("feature.starters.pattern.circularHint") },
     ]);
     if (!kind) return;
-    addBodyPattern(kind);
+    await addBodyPattern(kind);
   }
 
   /** The same body pattern, when the caller already knows which kind — the
    *  ribbon's "Rect Pattern" / "Circular Pat." buttons name it, so asking again
    *  would be a dialog with one sensible answer. Speaks if there is no body. */
-  function startBodyPattern(kind: "rect" | "circular") {
+  async function startBodyPattern(kind: "rect" | "circular") {
     if (busy()) return;
     if (needsBody(t(kind === "rect" ? "tool.patternRect" : "tool.patternCircular"))) return;
-    addBodyPattern(kind);
+    await addBodyPattern(kind);
   }
 
-  function addBodyPattern(kind: "rect" | "circular") {
+  async function addBodyPattern(kind: "rect" | "circular") {
+    const on = await targetBody(t(kind === "rect" ? "tool.patternRect" : "tool.patternCircular"));
+    if (!on) return;
     const id = store.nextId();
     if (kind === "rect") {
-      commitNew({ id, type: "patternRect", countX: 3, countY: 1, spacingX: 30, spacingY: 30 });
+      commitNew({ id, type: "patternRect", countX: 3, countY: 1, spacingX: 30, spacingY: 30, ...on });
     } else {
-      commitNew({ id, type: "patternCircular", count: 4, angle: 360, axis: "Z" });
+      commitNew({ id, type: "patternCircular", count: 4, angle: 360, axis: "Z", ...on });
     }
     // commitNew landed in the inspector, where the counts and spacing are
     focusInspector?.(); // ...with the first count selected, so typing replaces it

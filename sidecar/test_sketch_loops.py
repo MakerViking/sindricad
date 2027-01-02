@@ -669,6 +669,42 @@ def test_plain_loops_are_untouched():
     print(PASS, "plain loops: the same face as ever, and a closed spline is still one edge")
 
 
+def test_a_revolve_of_picked_lobes():
+    """Revolve and Sweep read picked areas through the same resolver, so a lobe
+    revolves alone, two lobes join to what they add up to, and a reference from
+    before the cut says so."""
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    def volume(shape):
+        g = GProp_GProps()
+        BRepGProp.VolumeProperties_s(shape.wrapped, g, 1e-7)
+        return g.Mass()
+
+    pts = [(10, 0), (30, 20), (30, 0), (10, 20), (5, 10)]
+    sk = {"id": "s", "type": "sketch", "plane": "XZ", "entities": [
+        {"id": "e0", "type": "spline", "closed": True, "points": [{"x": x, "y": y} for x, y in pts]}]}
+    # a point in each lobe, either side of the crossing at x = 19.78, z = 10
+    lobes = [[12.0, 0.0, 10.0], [28.0, 0.0, 10.0]]
+
+    def revolved(picked, **more):
+        diag = []
+        out = builder.rebuild({"parameters": {}, "features": [sk, {
+            "id": "r", "type": "revolve", "sketch": "s", "axis": "Z", "angle": 360,
+            "regions": picked, "regionEntities": [["e0"]] * len(picked),
+            "regionHoleEntities": [[]] * len(picked), **more}]}, diagnostics=diag)
+        assert not out[1], out[1]
+        assert len(out[2]) == 1 and out[2][0]["shape"].is_valid
+        return volume(out[2][0]["shape"]), [d["kind"] for d in diag]
+
+    (a, na), (b, nb), (both, n2) = (revolved(p, regionModel=2) for p in ([lobes[0]], [lobes[1]], lobes))
+    assert abs(a - b) > 1000, (a, b)
+    assert abs(a + b - both) < 1e-5 * both, (a, b, both)
+    assert na == nb == n2 == [], (na, nb, n2)
+    assert revolved([lobes[0]])[1] == ["regionRecut"]
+    print(PASS, f"lobes revolve to {a:.1f} and {b:.1f} mm3, both to {both:.1f}")
+
+
 def main():
     print("A closed wire is not always a loop (round 0101)")
     test_the_l_is_not_one_face()
@@ -690,6 +726,7 @@ def main():
     test_picked_areas_join_to_what_they_add_up_to()
     test_the_whole_profile_is_refused_not_guessed()
     test_a_reference_from_before_the_cut_says_so()
+    test_a_revolve_of_picked_lobes()
     test_plain_loops_are_untouched()
     print("ALL PASS")
 

@@ -30,7 +30,7 @@ function replyFor(doc: CadDocument, errors: (d: CadDocument) => FeatureError[], 
       mesh: { positions: new Float32Array(0), indices: new Uint32Array(0), faceIds: new Uint32Array(0) },
       edges: [],
       bbox: { min: [0, 0, 0], max: [1, 1, 1] },
-      bodies: prims.map((_, i) => ({ id: `body${i + 1}`, name: `Body${i + 1}`, faceStart: 0, faceCount: 6 })),
+      bodies: prims.map((f, i) => ({ id: `body${i + 1}`, name: `Body${i + 1}`, faceStart: 0, faceCount: 6, lineage: [`${f.id}/0`] })),
       ...(featureErrors.length ? { featureErrors, featureError: featureErrors[featureErrors.length - 1] } : {}),
       ...(diags(doc).length ? { diagnostics: diags(doc) } : {}),
     },
@@ -928,6 +928,41 @@ describe("what the cold agent found (run 4)", () => {
       expect(code(res), String(radius)).toBe("badRequest");
     }
     expect(agentState(r.deps).approvals.pending()).toEqual([]);
+  });
+
+  it("a mirror or a body pattern takes the body it names, and the active body without one", async () => {
+    const two = (): CadDocument => ({ parameters: {}, features: [
+      { id: "f1", type: "box", length: 40, width: 30, height: 20, x: 0, y: 0, z: 10 },
+      { id: "f2", type: "box", length: 4, width: 4, height: 4, x: 100, y: 0, z: 2 },
+    ] as Feature[] });
+    const r = rig(two());
+    await settle();
+    const res = await ok(r, [
+      { op: "feature.add", feature: { type: "mirror", plane: "YZ", body: "body1" } },
+      { op: "feature.add", feature: { type: "patternRect", countX: 2, countY: 1, spacingX: 50, spacingY: 50, body: "body1" } },
+      { op: "feature.add", feature: { type: "patternCircular", count: 3, axis: "Z", body: "body1" } },
+      { op: "feature.add", feature: { type: "mirror", plane: "YZ" } },
+    ]);
+    expect(code(res), JSON.stringify(res)).toBe("ok");
+    const made = r.store.document.features.slice(2) as unknown as { type: string; body?: string; bodyLineage?: string[] }[];
+    expect(made.map((f) => [f.type, f.body])).toEqual([["mirror", "body1"], ["patternRect", "body1"], ["patternCircular", "body1"], ["mirror", undefined]]);
+    // with the id, where the body comes from: "body1" is a counter, and names
+    // another body once an earlier feature makes one more or one fewer
+    expect(made.map((f) => f.bodyLineage)).toEqual([["f1/0"], ["f1/0"], ["f1/0"], undefined]);
+    expect("body" in made[3]! || "bodyLineage" in made[3]!, "no body named: the fields are absent, not empty").toBe(false);
+    // The ACTIVE body named outright is stored too (the app's own tools leave
+    // it out): a batch can make another body ahead of the mirror, and the
+    // agent said which one it meant.
+    const named = await ok(r, [{ op: "feature.add", feature: { type: "mirror", plane: "XZ", body: "body2" } }]);
+    expect(code(named), JSON.stringify(named)).toBe("ok");
+    const last = r.store.document.features[r.store.document.features.length - 1] as unknown as { body?: string; bodyLineage?: string[] };
+    expect([last.body, last.bodyLineage]).toEqual(["body2", ["f2/0"]]);
+    // a body that is not in the model is refused by path, with nothing written
+    const before = snapshot(r.store);
+    const bad = await ok(r, [{ op: "feature.add", feature: { type: "mirror", plane: "YZ", body: "body9" } }]);
+    expect(code(bad)).toBe("unknownBody");
+    if (!bad.ok) expect(bad.error.at?.path).toBe("ops[0].feature.body");
+    expect(snapshot(r.store)).toEqual(before);
   });
 
   it("a count that a parameter makes fractional is refused", async () => {

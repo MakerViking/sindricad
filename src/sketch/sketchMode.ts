@@ -77,6 +77,7 @@ import { PatternFlow, PATTERN_TOOLS, ENTITY_PATTERNS, type PatternHost } from ".
 import { PathPatternFlow, type PathPatternHost } from "./pathPatternFlow";
 import { ProjectPanel } from "./projectPanel";
 import { checkSketch } from "./check";
+import { areaSketchOf, isAreaFeature } from "../document/profileAreas";
 import { showCheckPanel, hideCheckPanel } from "./checkPanel";
 import { CONFLICT, EDGE_HOVER, SKETCH_POINT_HOVER } from "../viewport/colors3d";
 
@@ -6911,7 +6912,7 @@ export class SketchMode {
     return true;
   }
 
-  /** The area references of the extrudes built on this sketch, each as it
+  /** The area references of the extrudes, revolves and sweeps built on this sketch, each as it
    *  reads now: the document's, or this session's re-pointing of it
    *  (`regionCarry`). Only those that record ids: a bare point is named by
    *  nothing an edit here renames. Empty for a sketch nothing is built on. */
@@ -6920,7 +6921,7 @@ export class SketchMode {
     if (!sketch || !this.store) return [];
     const out: ReturnType<SketchMode["regionRefs"]> = [];
     for (const f of this.store.document.features) {
-      if (f.type !== "extrude" || f.sketch !== sketch || !f.regionEntities) continue;
+      if (!isAreaFeature(f) || areaSketchOf(f) !== sketch || !f.regionEntities) continue;
       f.regionEntities.forEach((ids, index) => {
         const now = this.regionCarry[f.id]?.[index];
         const entityIds = now?.entityIds ?? ids;

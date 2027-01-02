@@ -28,12 +28,14 @@ import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, fieldRan
 import { p2lSideFlipped, paramStep, paramSteps, refreshStep, refreshSteps } from "./projectionWalk";
 import { applyPointCarry, type PointCarry } from "./pointCarry";
 import { sketchLabel } from "./sketchLabel";
+import { areaSketchOf, isAreaFeature } from "./profileAreas";
 import { copySketch, deleteKeepingSketches, moveSketchPlane, ownDatumOf, type SketchPlaneMove, type SketchTarget } from "./sketchPlaneEdits";
 import { t } from "../i18n";
 import { sanitizeCanvases, type CanvasPatch } from "./canvas";
 
-/** Area references of the extrudes built on a sketch, re-pointed by an edit
- *  inside it (SketchMode.carryRegionRefs): extrude id, then index into its
+/** Area references of the features built on a sketch's areas (extrudes,
+ *  revolves and sweeps, profileAreas.ts), re-pointed by an edit
+ *  inside it (SketchMode.carryRegionRefs): feature id, then index into its
  *  `regions`, then what that reference reads now. Travels with the sketch's
  *  commit (replaceFeature) and lands in the same mutate, so one undo takes
  *  back both. */
@@ -44,7 +46,7 @@ export interface CarriedRegionRef {
   point: [number, number, number];
 }
 
-/** Write `carry` into the extrudes on sketch `sketchId`. A reference keeps the
+/** Write `carry` into the extrudes, revolves and sweeps on sketch `sketchId`. A reference keeps the
  *  shape its feature already has: hole ids only where the feature records
  *  them (absent and `[]` read differently, see types.ts), and nothing for an
  *  index the feature does not have. */
@@ -52,7 +54,7 @@ export function applyRegionCarry(d: CadDocument, sketchId: string, carry: Region
   for (const [id, refs] of Object.entries(carry)) {
     const i = d.features.findIndex((f) => f.id === id);
     const f = d.features[i];
-    if (!f || f.type !== "extrude" || f.sketch !== sketchId || !f.regionEntities) continue;
+    if (!isAreaFeature(f) || areaSketchOf(f) !== sketchId || !f.regionEntities) continue;
     const next = {
       ...f,
       regionEntities: [...f.regionEntities],
@@ -66,7 +68,7 @@ export function applyRegionCarry(d: CadDocument, sketchId: string, carry: Region
       if (next.regionHoleEntities) next.regionHoleEntities[n] = ref.holeEntityIds.map((g) => [...g]);
       if (next.regions && n < next.regions.length) next.regions[n] = [...ref.point];
     }
-    d.features[i] = next;
+    d.features[i] = next as Feature;
   }
 }
 
@@ -1549,11 +1551,11 @@ export class DocumentStore {
     const slot = (f: Record<string, unknown> | undefined, u: RegionPointRefresh): unknown =>
       u.field === "regions" ? (f?.regions as unknown[] | undefined)?.[u.index ?? -1] : f?.region;
     const find = (d: CadDocument, u: RegionPointRefresh) =>
-      d.features.find((x) => x.id === u.feature && x.type === "extrude") as unknown as Record<string, unknown> | undefined;
+      d.features.find((x) => x.id === u.feature && isAreaFeature(x)) as unknown as Record<string, unknown> | undefined;
     if (!ups.some((u) => same(slot(find(this.doc, u), u), u.old))) return null;
     return (d) => {
       for (const u of ups) {
-        const i = d.features.findIndex((x) => x.id === u.feature && x.type === "extrude");
+        const i = d.features.findIndex((x) => x.id === u.feature && isAreaFeature(x));
         if (i < 0 || !same(slot(d.features[i] as unknown as Record<string, unknown>, u), u.old)) continue;
         // replace the objects: the delta wire protocol diffs features by reference
         const nf = { ...d.features[i] } as unknown as Record<string, unknown>;

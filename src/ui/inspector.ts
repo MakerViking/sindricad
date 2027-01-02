@@ -20,6 +20,8 @@ import type { FieldKind } from "../document/numFields";
 import { icon } from "./icons";
 import { t, setText, setTitle } from "../i18n";
 import { featureErrorMessages } from "../geometry/featureErrorText";
+import { areaCount } from "../document/profileAreas";
+import { bodyByLineage } from "../document/bodyLineage";
 
 /** Whether selecting this feature type actually opens an editor (numeric fields
  *  here, or the sketch editor). The context menu labels "Edit" honestly — a
@@ -407,6 +409,9 @@ export class Inspector {
     // belong to some other shape of it (a sweep that is not a helix).
     box.appendChild(title(t("inspector.featureTitle", { label: labelOf(f.type), id: f.id }), true));
     box.appendChild(this.failureBlock());
+    // What it was made on or from, before the "nothing to edit" hint: a Mirror
+    // has no number to type, and its body is the one thing there is to read.
+    for (const row of this.madeFromRows(f)) box.appendChild(row);
     if (!isInspectorEditable(f.type, f)) {
       const hint = document.createElement("div");
       hint.className = "empty-state";
@@ -534,6 +539,33 @@ export class Inspector {
         ),
       );
     }
+  }
+
+  /** The rows that say what a feature was made ON or FROM, when that is a
+   *  selection and not a number: the body a Mirror, a Pattern, a Scale or a
+   *  Simplify Mesh works on, and the sketch areas a Revolve or a Sweep takes.
+   *  Read-only: none of them has a tool that picks again, and each row's
+   *  tooltip says how to change it.
+   *
+   *  A feature with no such field says what it falls back on, which nothing
+   *  in the app said before: those tools took the newest body, or every
+   *  profile of the sketch, whatever was selected. */
+  private madeFromRows(f: Feature): HTMLElement[] {
+    if (f.type === "mirror" || f.type === "patternRect" || f.type === "patternCircular" || f.type === "scale" || f.type === "simplifyMesh") {
+      if (!f.body && !f.bodyLineage?.length) return [infoRow("inspector.onBody.label", t("inspector.onBody.newest"), t("inspector.onBody.newestTitle"))];
+      // Found the way the build finds it (bodyByLineage), never by the stored
+      // id alone: that id is a counter, and after an earlier body is added or
+      // deleted it is another body's, whose name this row would then show.
+      const on = bodyByLineage(this.store.buildState.result?.bodies ?? [], f);
+      return [infoRow("inspector.onBody.label", (on && (this.store.bodyName(on.id) ?? on.name)) ?? t("inspector.onBody.picked"), t("inspector.onBody.pickedTitle"))];
+    }
+    if (f.type === "revolve" || f.type === "sweep") {
+      const n = areaCount(f);
+      return [n === null
+        ? infoRow("inspector.profile.label", t("inspector.profile.whole"), t("inspector.profile.wholeTitle"))
+        : infoRow("inspector.profile.label", t("inspector.profile.areas", { count: n }), t("inspector.profile.areasTitle"))];
+    }
+    return [];
   }
 
   /** A closed sketch's dimensions, edited through the store. A plain number
@@ -885,6 +917,23 @@ function targetRow(value: string, onClear: () => void, locked: boolean, keys: Ta
   clear.disabled = locked;
   clear.addEventListener("click", onClear);
   cell.append(name, clear);
+  row.append(lab, cell);
+  return row;
+}
+
+/** A read-only row in the shape of a target row: a label, and words where the
+ *  input would sit (what a feature was made on or from). `hint` is its tooltip. */
+function infoRow(labelKey: string, value: string, hint: string): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "param-row param-row-target";
+  const lab = document.createElement("label");
+  setText(lab, labelKey);
+  const cell = document.createElement("span");
+  cell.className = "param-target";
+  const name = document.createElement("span");
+  name.textContent = value;
+  row.title = hint;
+  cell.append(name);
   row.append(lab, cell);
   return row;
 }

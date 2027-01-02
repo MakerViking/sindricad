@@ -47,6 +47,7 @@ import { toSelector, type AgentRef } from "./refs";
 import { envelope } from "./untrusted";
 import { refuse } from "./result";
 import { t } from "../i18n";
+import { areaSketchOf, isAreaFeature } from "../document/profileAreas";
 
 type SketchFeature = Extract<Feature, { type: "sketch" }>;
 type Num = number | string;
@@ -742,16 +743,14 @@ async function createSketch(draft: CadDocument, o: Extract<SketchOp, { op: "sket
   ctx.sketches.push(report(sk, i, o.as, r, fresh, added, ctx, where.plane));
 }
 
-/** Later features that extrude a profile bounded by `eid`: removing it would
- *  leave them to fall back on a stored point, which picks whatever area now
- *  covers it, silently. */
+/** Later features that extrude, revolve or sweep a profile bounded by `eid`:
+ *  removing it would leave them to fall back on a stored point, which picks
+ *  whatever area now covers it, silently. */
 function profileUsers(draft: CadDocument, sketchId: string, eid: string): string[] {
   return draft.features
-    .filter((f) => f.type === "extrude" && f.sketch === sketchId)
-    .filter((f) => {
-      const x = f as Extract<Feature, { type: "extrude" }>;
-      return (x.regionEntities ?? []).some((g) => g.includes(eid)) || (x.regionHoleEntities ?? []).some((h) => h.some((g) => g.includes(eid)));
-    })
+    .filter(isAreaFeature)
+    .filter((x) => areaSketchOf(x) === sketchId)
+    .filter((x) => (x.regionEntities ?? []).some((g) => g.includes(eid)) || (x.regionHoleEntities ?? []).some((h) => h.some((g) => g.includes(eid))))
     .map((f) => f.id);
 }
 
@@ -820,7 +819,7 @@ async function editSketch(draft: CadDocument, o: Extract<SketchOp, { op: "sketch
     if (!sk.entities.some((e) => e.id === id)) refuse("unknownEntity", `${path}: sketch ${sk.id} has no entity ${JSON.stringify(eid)}`, { at: { op: i, path }, fix: "call sketch_read for the entity ids" });
     const users = profileUsers(draft, sk.id, id);
     if (users.length) {
-      refuse("entityInUse", `${path}: ${id} bounds a profile that ${users.join(", ")} extrudes; removing it would leave that extrude to pick an area by a stored point, silently. Delete or rebuild ${users.length > 1 ? "those" : "that"} first`, { at: { op: i, path }, details: { features: users } });
+      refuse("entityInUse", `${path}: ${id} bounds a profile that ${users.join(", ")} ${users.length > 1 ? "are" : "is"} made from; removing it would leave that feature to pick an area by a stored point, silently. Delete or rebuild ${users.length > 1 ? "those" : "that"} first`, { at: { op: i, path }, details: { features: users } });
     }
     if ((sk.patterns ?? []).some((p) => "sources" in p && p.sources.includes(id))) {
       refuse("entityInUse", `${path}: a pattern in this sketch copies ${id}`, { at: { op: i, path } });

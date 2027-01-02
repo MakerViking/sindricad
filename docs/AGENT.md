@@ -281,4 +281,7 @@ the shim needs nothing. With no such folder it stays off and says why on stderr.
   and outside undo, so it could not be one undo step with the rest.
 - Body ids are positional, so an insert or delete before other features can
   re-aim a later feature that names a body by id; the answer warns and lists the
-  ids that changed, but cannot stop it.
+  ids that changed, but cannot stop it. A mirror or a body pattern is the
+  exception: its `body` is stored with where that body comes from
+  (`bodyLineage`, docs/PROTOCOL.md "Body lineage"), so it stays on that body or
+  fails in words.

@@ -29,6 +29,7 @@ import * as params from "../params/engine";
 import { renameRefs } from "../params/parse";
 import { t } from "../i18n";
 import { planeOf } from "./planeOf";
+import { areaSketchOf, isAreaFeature } from "./profileAreas";
 
 type SketchFeature = Extract<Feature, { type: "sketch" }>;
 type DatumFeature = Extract<Feature, { type: "datumPlane" }>;
@@ -308,11 +309,13 @@ export function moveSketchPlane(
 
   // Replace, never patch in place: the wire protocol diffs features by reference.
   d.features = d.features.map((f) => {
-    if (f.type === "extrude" && f.sketch === sketchId) {
+    // every feature made from this sketch's areas (profileAreas.ts): an
+    // extrude, and a revolve or a sweep that names its areas
+    if (isAreaFeature(f) && areaSketchOf(f) === sketchId) {
       return {
         ...f,
         ...(f.regions ? { regions: f.regions.map(shift) } : {}),
-        ...(f.region ? { region: shift(f.region) } : {}),
+        ...(f.type === "extrude" && f.region ? { region: shift(f.region) } : {}),
       };
     }
     if (f.type === "loft" && f.profiles?.some((p) => p.sketch === sketchId)) {

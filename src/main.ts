@@ -2213,7 +2213,7 @@ function handleAction(action: string) {
   // a sketch, pattern the BODY, which is what the name promises; startBodyPattern
   // speaks if there is no body to pattern.
   if (!sketch.active && (action === "patternRect" || action === "patternCircular")) {
-    starters.startBodyPattern(action === "patternRect" ? "rect" : "circular");
+    void starters.startBodyPattern(action === "patternRect" ? "rect" : "circular");
     return;
   }
   // Pattern on Path copies sketch geometry along a sketch curve: there is
@@ -2404,13 +2404,13 @@ function handleAction(action: string) {
       void starters.startPattern();
       break;
     case "simplify-mesh":
-      starters.startSimplifyMesh();
+      void starters.startSimplifyMesh();
       break;
     case "clean-up":
       starters.startCleanUp();
       break;
     case "scale":
-      starters.startScale();
+      void starters.startScale();
       break;
     case "move":
       starters.startMove();
