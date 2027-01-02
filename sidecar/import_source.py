@@ -50,7 +50,15 @@ import blobstore
 #                  same file gives the same body on any machine load
 #   3  2027-01-02  a 3MF's unit, build-item and component placements are
 #                  honoured (one body per placement, in millimetres); before,
-#                  every mesh landed once at its own origin in file units
+#                  every mesh landed once at its own origin in file units.
+#                  3MF only; for the other formats it changed one thing, an
+#                  STL whose extension is not lower case no longer lands as a
+#                  reference scan
+#
+# A bump must also say WHICH formats it changed, in IMPORTER_CHANGED_AT beside
+# the app's copy of this number (src/io/importerVersion.ts): the offer is made
+# per format, so that a 3MF fix does not send every document with an STL in it
+# a notice that ends in "nothing changed".
 IMPORTER_VERSION = 3
 
 MESH_FORMATS = ("stl", "3mf", "obj", "glb")

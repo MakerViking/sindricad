@@ -618,6 +618,42 @@ def test_an_upper_case_extension_imports_like_a_lower_case_one():
               and r.get("geom") == want3.get("geom"), {k: r.get(k) for k in ("solid", "faces", "meshOnly", "reference")})
 
 
+def test_the_format_asked_for_picks_the_reader_not_the_extension():
+    """The extension is only a guess at the format. A caller that names the
+    format and hands in its own path (the app names its embedded copies
+    <sha>.<fmt>, an agent may name a file anything) gets that reader: a 3MF at
+    plate.dat was read as an STL, "the STL file is truncated", and the blanket
+    handler made a reference scan of a 12-triangle cube."""
+    import server
+
+    src = _write("plate.3mf", _obj(1, 20), _item(1, _move(100, 100, 10)))
+    want, wb = _bodies(src)
+    check("plate.3mf is one editable cube at 100..120 (the control)",
+          want.get("solid") is True and not want.get("meshOnly") and wb and len(wb) == 1
+          and _is(wb[0], 8000.0, [100, 100, 10], [120, 120, 30]), (want.get("solid"), wb))
+    for name in ("plate.dat", "plate", "plate.3mf.bak", "plate.stl"):
+        p = os.path.join(tempfile.mkdtemp(dir=_ROOT), name)
+        shutil.copyfile(src, p)
+        r, b = _bodies(p, "3mf")
+        check(f"the same 3MF at {name}, imported as 3mf, is the same cube in the same place",
+              r.get("solid") is True and not r.get("meshOnly") and not r.get("reference")
+              and r.get("geom") == want.get("geom") and b and len(b) == 1
+              and _is(b[0], 8000.0, [100, 100, 10], [120, 120, 30]),
+              ({k: r.get(k) for k in ("solid", "faces", "meshOnly", "reference", "error")}, b))
+    stl = _cube_stl(os.path.join(tempfile.mkdtemp(dir=_ROOT), "cube.stl"))
+    want = server._import_job(stl, "stl")
+    check("cube.stl is an editable solid of 6 faces (the control)",
+          want.get("solid") is True and want.get("faces") == 6 and not want.get("meshOnly"), want)
+    for name in ("cube.bin", "cube", "cube.3mf"):
+        p = os.path.join(tempfile.mkdtemp(dir=_ROOT), name)
+        shutil.copyfile(stl, p)
+        r = server._import_job(p, "stl")
+        check(f"the same STL at {name}, imported as stl, is the same editable solid",
+              r.get("solid") is True and r.get("faces") == 6 and not r.get("meshOnly") and not r.get("reference")
+              and r.get("geom") == want.get("geom"),
+              {k: r.get(k) for k in ("solid", "faces", "meshOnly", "reference", "error")})
+
+
 def test_a_failed_solid_build_is_not_cached_and_a_cached_reply_is_named_for_its_request():
     import builder
 
@@ -668,6 +704,7 @@ def main():
         test_the_reader_bounds_its_own_walk,
         test_a_structure_the_scan_cannot_read,
         test_an_upper_case_extension_imports_like_a_lower_case_one,
+        test_the_format_asked_for_picks_the_reader_not_the_extension,
         test_a_failed_solid_build_is_not_cached_and_a_cached_reply_is_named_for_its_request,
     ]
     only = sys.argv[1:]

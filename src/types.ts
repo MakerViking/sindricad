@@ -1695,6 +1695,13 @@ export interface ImportCompareState {
   bodies: number;
   faces: number;
   volume: number;
+  // WHERE the model sits after the feature, in mm: the box of every body
+  // [minX, minY, minZ, maxX, maxY, maxZ] and the centre of mass of its solids.
+  // null when there is nothing to place (no body; no volume). An update that
+  // only moves the parts changes nothing else in this state. Absent from a
+  // sidecar older than 2027-01, which compared counts and volume alone.
+  box?: [number, number, number, number, number, number] | null;
+  centre?: [number, number, number] | null;
   // faces whose last modifier is this feature (the build's face ownership)
   owned: number;
   error: { message: string; code?: string } | null;

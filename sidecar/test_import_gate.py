@@ -922,7 +922,7 @@ def _with_mesher(fake, fn):
     """Run fn with the import's mesh read (`builder._mesh_read`, Mesher().read's
     shapes) replaced by fake(None, path)."""
     saved = builder._mesh_read
-    builder._mesh_read = lambda path: fake(None, path)
+    builder._mesh_read = lambda path, fmt=None: fake(None, path)
     try:
         return fn()
     finally:

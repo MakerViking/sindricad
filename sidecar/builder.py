@@ -8363,7 +8363,15 @@ def _has_curved_face(shape):
     return False
 
 
-def _mesh_fmt(path):
+def _mesh_fmt(path, fmt=None):
+    """The mesh format to read `path` as: the one the caller ASKED for when it
+    names one, else the extension's, lower-cased. The request wins because the
+    extension is only a guess at it: a 3MF at `plate.dat`, imported as "3mf",
+    was read as an STL (and before that refused as "Unknown file format .dat"),
+    and either way the blanket handler made a reference scan of it."""
+    asked = (fmt or "").lower()
+    if asked in ("stl", "3mf", "obj"):
+        return asked
     ext = os.path.splitext(path)[1].lower().lstrip(".")
     return ext if ext in ("stl", "3mf", "obj") else "stl"
 
@@ -8682,7 +8690,7 @@ class _PlacedMesh:
         return it
 
 
-def _mesh_read(path):
+def _mesh_read(path, fmt=None):
     """`Mesher().read(path)`, the same shapes, much faster on a big closed mesh,
     and for a 3MF one shape per PLACEMENT, where the file puts it
     (`_3mf_placements`), instead of one per mesh object at its own origin.
@@ -8701,15 +8709,16 @@ def _mesh_read(path):
     Anything else is sewn exactly as before. Labels and colours as
     `Mesher.read` sets them.
 
-    The reader is picked by `_mesh_fmt`, which lower-cases the extension:
-    build123d's own `Mesher.read` compares it case-sensitively, and so did this,
-    so PART.STL raised "Unknown file format .STL" and the import's blanket
-    handler made a read-only reference scan of a 12-triangle cube."""
+    The reader is picked by `_mesh_fmt`: the format the caller asked for
+    (`fmt`), else the lower-cased extension. build123d's own `Mesher.read`
+    compares the extension case-sensitively, and so did this, so PART.STL
+    raised "Unknown file format .STL" and the import's blanket handler made a
+    read-only reference scan of a 12-triangle cube."""
     from build123d import Color
     from build123d.mesher import Mesher as _M
 
     file_name = os.fsdecode(path)
-    fmt = _mesh_fmt(file_name)
+    fmt = _mesh_fmt(file_name, fmt)
     if fmt not in ("3mf", "stl"):
         raise ValueError(f"Unknown file format {os.path.splitext(file_name)[1]}")
     if fmt == "3mf":
@@ -9051,7 +9060,7 @@ def _one_shell_solid(body):
     return n == 1
 
 
-def _sew_mesh_file(path, report=None, recognise=True):
+def _sew_mesh_file(path, report=None, recognise=True, fmt=None):
     """Read a triangle-mesh file (STL/3MF/OBJ) into a sewn, editable B-rep body,
     climbing the import ladder (M2 design 3.1, 3.2): every result is judged by
     the import gate (import_gate.py) against the file's own triangles before
@@ -9072,7 +9081,11 @@ def _sew_mesh_file(path, report=None, recognise=True):
 
     `recognise=False` is the crash retry (server `_import_safe_job`): R3 only,
     no unify anywhere, the light gate, then R4. The first attempt crashed the
-    worker somewhere after the read, and this repeats none of it."""
+    worker somewhere after the read, and this repeats none of it.
+
+    `fmt` is the format the import asked for; it picks the reader for the gate
+    and for the build alike (`_mesh_fmt`). Without it the extension decides,
+    which is right for the temporary .stl the OBJ and glTF paths hand in."""
     import import_gate
 
     t_start = _recog_clock()   # the recognition deadline counts from here (S3)
@@ -9101,7 +9114,8 @@ def _sew_mesh_file(path, report=None, recognise=True):
     # bar opened at RECOGNISE (65%) and a refused replane then said "Reading
     # file" at 65% or more.
     _import_phase(IMPORT_PHASE_READ)
-    mesh = import_gate.load_mesh(path, _mesh_fmt(path), tick=lambda: progress_tick(keep_index=True))
+    fmt = _mesh_fmt(path, fmt)
+    mesh = import_gate.load_mesh(path, fmt, tick=lambda: progress_tick(keep_index=True))
     lad = _Ladder(report, mesh, recognise)
     nn = _stl_distinct_normals(path)
     too_detailed_to_fit = nn is not None and nn > MAX_IMPORT_FACET_DIRECTIONS
@@ -9133,7 +9147,7 @@ def _sew_mesh_file(path, report=None, recognise=True):
     # this read is still a READ crash, which is what the server's crash retry
     # reads from the heartbeat (the scan retry, not the safe one).
     _import_phase(IMPORT_PHASE_READ)
-    shapes = _mesh_read(path)
+    shapes = _mesh_read(path, fmt)
     if not shapes:
         raise ValueError("no geometry found in the mesh file")
     raw = shapes[0] if len(shapes) == 1 else Compound(list(shapes))
@@ -10053,7 +10067,7 @@ def _read_import(path, fmt, canonicalize=True, recognise=True):
                 shape = _sew_triangles(pos, idx, report=fit_report, recognise=recognise)
             else:
                 try:
-                    shape = _sew_mesh_file(path, report=fit_report, recognise=recognise)
+                    shape = _sew_mesh_file(path, report=fit_report, recognise=recognise, fmt=fmt)
                 except ImportCheckRefused:
                     raise
                 except Exception as e:
