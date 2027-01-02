@@ -413,6 +413,11 @@ jobs:
           # rectangle's corner) must both own it, or the corner area loses its
           # name and the extrude drifts onto a neighbour (field report d7659f36).
           uv run python test_region_coincident_entities.py
+          # A closed wire is not always a loop (round 0101): two rectangles
+          # from one corner, a spline pulled into a loop, three lines on one
+          # straight line. Each was made a Face and kept: the wrong area
+          # extruded, an inside-out solid, a 10 s / 4.5 GB sketch build.
+          uv run python test_sketch_loops.py
           # Field report 780bdbd0: both sweep-path defects were SILENT — a path
           # split by a 1e-6 rounding gap, and a closed path swept to zero volume
           # — so test_smoke's `part.volume > 100` on a smooth arc pipe stayed

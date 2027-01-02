@@ -29821,10 +29821,19 @@ def _region_anchor_from_entities(entry, eids, hole_eids=None):
                 closed = wr.is_closed
                 if not (closed() if callable(closed) else closed):
                     return None
-            faces = _faces_from_edges(eds)
+            # ... and that one closed wire must be ONE LOOP. Two rectangles
+            # drawn from the same corner combine into a single closed wire
+            # through that corner, and its Face has area 0 and a centre of
+            # (0, 0, 0): the anchor then picked whichever cell holds the sketch
+            # origin, for every area of the L the user clicked (field round
+            # 0101, an arm clicked and the corner square extruded). A wire
+            # that crosses or retraces itself bounds several areas or none,
+            # which is exactly the "not one face" this function refuses.
+            if len(wires) != 1:
+                return None
+            return _loop_face(wires[0])
         except Exception:
             return None
-        return faces[0] if len(faces) == 1 else None
 
     face = one_face(eids)
     if face is None:
@@ -30770,8 +30779,23 @@ def _subdivide_faces(edges, plane, by_ent=None):
         args = TopTools_ListOfShape()
         args.Append(cover.wrapped)
         tools = TopTools_ListOfShape()
+        # A spline that crosses ITSELF goes in as the pieces between its own
+        # crossings: the splitter intersects each edge with the others and
+        # never with itself (see `_split_self_crossing`). `cut_into` keeps
+        # which pieces an edge became, for the attribution below. A failure
+        # here must cost that one edge its cut, not the sketch its areas.
+        cut_into = {}
         for e in edges:
-            tools.Append(e.wrapped)
+            try:
+                parts = _split_self_crossing(e)
+            except Exception:
+                parts = None
+            if parts:
+                cut_into[e.wrapped.TShape()] = parts
+                for part in parts:
+                    tools.Append(part)
+            else:
+                tools.Append(e.wrapped)
         sp.SetArguments(args)
         sp.SetTools(tools)
         sp.Perform()
@@ -30807,12 +30831,15 @@ def _subdivide_faces(edges, plane, by_ent=None):
                     wr = _wrapped_or_none(ed)
                     if wr is None:
                         continue
-                    pieces = 0
-                    for piece in sp.Modified(wr):
-                        eid_of.setdefault(piece.TShape(), set()).add(eid)
-                        pieces += 1
-                    if not pieces:
-                        eid_of.setdefault(wr.TShape(), set()).add(eid)
+                    # what went into the splitter for this edge: itself, or
+                    # the pieces it was cut into at its own crossings
+                    for src in cut_into.get(wr.TShape()) or [wr]:
+                        pieces = 0
+                        for piece in sp.Modified(src):
+                            eid_of.setdefault(piece.TShape(), set()).add(eid)
+                            pieces += 1
+                        if not pieces:
+                            eid_of.setdefault(src.TShape(), set()).add(eid)
         except Exception:
             eid_of = {}
 
@@ -30868,7 +30895,24 @@ def _subdivide_faces(edges, plane, by_ent=None):
 
 
 def _faces_from_edges(edges):
-    """Assemble line/arc edges into faces from their closed loops."""
+    """Assemble line/arc edges into faces from their closed loops.
+
+    A closed wire is NOT always a loop. `Wire.combine` chains edges by their
+    ends alone, so it closes a wire that crosses itself (a bow tie of four
+    lines, a spline pulled into a loop), one that runs back along itself (three
+    lines on one straight line, closed) and two loops joined through a shared
+    corner. The kernel makes a Face of each without complaint, and that face
+    is not a region of the plane: measured area 0, or the signed difference of
+    the lobes, or negative, `is_valid` False. It used to be kept. As the
+    whole-sketch profile it extruded inside out (a closed spline with one
+    small loop: volume -1.387 mm3, no error), and fused with the sketch's
+    other faces it cost the whole build (rectangle + circle + the three lines:
+    10 s and over 4 GB against 0.01 s, field round 0101).
+
+    Such a wire gives the areas it really encloses instead, from the same
+    arrangement the region picker uses (`_subdivide_faces`) run on its own
+    edges: the bow tie's two triangles, the spline's two lobes, nothing for
+    the three lines. A wire that is a plain loop is untouched."""
     if not edges:
         return []
     try:
@@ -30883,10 +30927,390 @@ def _faces_from_edges(edges):
             closed = closed()
         if not closed:
             continue
-        face = _face_from_wire(w)
+        face = _loop_face(w)
         if face is not None:
             out.append(face)
+            continue
+        cells, _labels = _subdivide_faces(list(w.edges()), Plane.XY)
+        # ... and only those: a spline drawn out and back over itself leaves
+        # the arrangement one cell with no area, which is not a profile.
+        out.extend(c for c in cells if c.area > _SECTION_MIN_AREA)
     return out
+
+
+def _loop_face(w):
+    """The face a closed wire bounds, or None when the wire is not one simple
+    loop and so bounds no single face (see `_faces_from_edges`). `w` is in the
+    sketch's own XY frame, like every edge this module assembles.
+
+    It has to be decided BEFORE the face is made, and that is the other half
+    of the bug. build123d's `Face(wire)` runs ShapeFix on the wire, and
+    ShapeFix "repairs" a self-intersection by rewriting the EDGE: measured on
+    the closed spline with one small loop, the curve came back evaluating to
+    the crossing point over 87% of its parameter range, the big lobe gone.
+    The edge is shared with the arrangement that runs next
+    (`_subdivide_faces`), so the sketch's cells were then cut from the ruined
+    curve too. That is why the area the user clicked did not exist in the
+    build at all (field round 0101: 607 mm2 clicked, a 0.7 mm2 solid).
+    Nothing below changes an edge, and a wire that fails never reaches
+    ShapeFix.
+
+    Three tests, because no one of them sees every case (all measured):
+
+      `_self_crossings`, for a spline edge. The kernel's own check compares an
+      edge with itself through Geom2dInt, which missed crossings on 47 of 200
+      random splines.
+
+      The kernel's wire self-intersection check, on the wire as drawn. It
+      flagged all 329 of 329 random self-crossing line loops and none of the
+      70 simple ones, and it is what sees two loops chained through a corner.
+      (`is_valid` on the finished face is the same check after ShapeFix has
+      been at the wire, and it passed a spline that crosses itself twice as a
+      VALID face of 244 mm2, the difference of its lobes.)
+
+      Area. Lines that run out and back along each other enclose nothing and
+      cross nothing: a closed wire of area exactly 0 the kernel calls valid.
+
+    A wire that passes costs about a quarter more than its face alone did
+    (0.11 ms on a hexagon against 0.44)."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepCheck import BRepCheck_Status, BRepCheck_Wire
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    from OCP.TopoDS import TopoDS_Edge
+    from OCP.gp import gp_Pln
+
+    try:
+        for ed in w.edges():
+            # None is a curve lying on itself: no loop either
+            if _self_crossings(ed) != []:
+                return None
+        mk = BRepBuilderAPI_MakeFace(gp_Pln(), w.wrapped, True)
+        if not mk.IsDone():
+            return None
+        raw = mk.Face()
+        if (BRepCheck_Wire(w.wrapped).SelfIntersect(raw, TopoDS_Edge(), TopoDS_Edge())
+                != BRepCheck_Status.BRepCheck_NoError):
+            return None
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(raw, props)
+        if not abs(props.Mass()) > _SECTION_MIN_AREA:
+            return None
+    except Exception:
+        return None
+    return _face_from_wire(w)
+
+
+# --- a spline that crosses itself ---------------------------------------------
+# OCCT's boolean machinery never intersects an edge with ITSELF, so a spline
+# pulled into a loop went into the arrangement as one edge and came out as one
+# nonsense cell (field round 0101: a closed spline whose tangent handle was
+# dragged past its point showed one 607 mm2 area, and the only cell built was
+# the 0.6 mm2 loop at the handle). `_subdivide_faces` now cuts such an edge at
+# its own crossings first, which is all the splitter needs.
+
+# Work allowed per arc of the curve before the search gives up. A spline that
+# does not cross itself costs about 2 visits per arc and one that does about 60
+# per crossing; the cap is for a curve lying ON itself (a spline drawn out and
+# back through the same points), where every piece of one pass overlaps a
+# piece of the other all the way down.
+_SELF_CROSS_VISITS_MIN = 4000
+_SELF_CROSS_VISITS_PER_ARC = 40
+
+
+def _fits_half_plane(dirs):
+    """Do all of these 2-D directions lie strictly inside one half-plane?"""
+    angs = sorted(math.atan2(y, x) for x, y in dirs if x * x + y * y > 0.0)
+    if len(angs) < 2:
+        return True
+    gaps = [b - a for a, b in zip(angs, angs[1:])] + [angs[0] + 2 * math.pi - angs[-1]]
+    return max(gaps) > math.pi + 1e-9
+
+
+def _pt_seg_dist(p, a, b):
+    """Distance from 2-D point p to the segment ab."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    l2 = dx * dx + dy * dy
+    t = 0.0 if l2 <= 0.0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2))
+    return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
+
+
+def _seg_hit(a, b, c, d):
+    """(s, t), both in [0, 1], where the 2-D segments ab and cd cross, or None."""
+    rx, ry, sx, sy = b[0] - a[0], b[1] - a[1], d[0] - c[0], d[1] - c[1]
+    den = rx * sy - ry * sx
+    if den == 0.0:
+        return None
+    qx, qy = c[0] - a[0], c[1] - a[1]
+    s, t = (qx * sy - qy * sx) / den, (qx * ry - qy * rx) / den
+    return (s, t) if 0.0 <= s <= 1.0 and 0.0 <= t <= 1.0 else None
+
+
+class _BezierPiece:
+    """One Bezier piece of a curve: its parameter range on the curve and its
+    control points, with the two bounds the search prunes by."""
+
+    __slots__ = ("u0", "u1", "c", "box", "fat")
+
+    def __init__(self, u0, u1, c):
+        self.u0, self.u1, self.c = u0, u1, c
+        xs, ys = [p[0] for p in c], [p[1] for p in c]
+        self.box = (min(xs), min(ys), max(xs), max(ys))
+        # How far the curve can stray from its chord: it lies in the hull of
+        # its control points, so no further than the furthest of them.
+        self.fat = max(_pt_seg_dist(p, c[0], c[-1]) for p in c[1:-1]) if len(c) > 2 else 0.0
+
+    def legs(self):
+        c = self.c
+        return [(c[k + 1][0] - c[k][0], c[k + 1][1] - c[k][1]) for k in range(len(c) - 1)]
+
+    def halve(self):
+        c = self.c
+        left, right, row = [c[0]], [c[-1]], c
+        while len(row) > 1:
+            row = [((row[k][0] + row[k + 1][0]) / 2, (row[k][1] + row[k + 1][1]) / 2)
+                   for k in range(len(row) - 1)]
+            left.append(row[0])
+            right.append(row[-1])
+        um = (self.u0 + self.u1) / 2
+        return _BezierPiece(self.u0, um, left), _BezierPiece(um, self.u1, right[::-1])
+
+
+def _curve_closed(curve, f, l):
+    """Does the curve end where it starts (whether or not it is periodic)?"""
+    return curve.Value(f).Distance(curve.Value(l)) <= 1e-7
+
+
+def _self_crossings(edge):
+    """Where a spline edge in the sketch's XY frame crosses ITSELF: a list of
+    `(u, v)`, u < v, the two curve parameters of each crossing. [] for an edge
+    that does not cross itself and for one that cannot (a line, an arc, a
+    circle). None when the search gave up (`_SELF_CROSS_VISITS_*`): the curve
+    lies on itself and has no crossings to cut at.
+
+    OCCT has a self-intersection of its own (Geom2dInt_GInter on one curve) and
+    it is not usable: on 200 random sketch splines it missed crossings on 47,
+    and it reports the seam of every closed curve as one. This is the
+    textbook subdivision instead, which cannot miss a crossing above its
+    resolution:
+
+      The curve is taken apart into its Bezier arcs. A piece whose control
+      polygon legs all point into one half-plane moves strictly forward along
+      some direction, so it cannot meet itself, and neither can two adjoining
+      pieces whose legs TOGETHER do. Anything else is halved (de Casteljau,
+      exact) and asked again.
+
+      Two pieces that do not adjoin cannot meet when their chords are further
+      apart than the two pieces stray from them (`fat`). That bound is what
+      keeps a hairpin cheap: its two legs run 0.0003 mm apart for 10 mm on
+      one measured spline, and plain bounding boxes overlap there all the way
+      down.
+
+      Two nearly straight pieces whose chords cross are handed to Newton on
+      the real curve, and the answer is kept only if it IS a crossing: two
+      parameters apart, one point, to 1e-9.
+
+    Checked against a 2500-chord brute force on 600 random splines, open and
+    closed, with and without tangent handles: the same crossings on every one.
+    About 0.1 ms for a spline of a few points, 3 ms for 128, 50 ms for 1000."""
+    from OCP.BRep import BRep_Tool
+    from OCP.Geom import Geom_BSplineCurve
+    from OCP.GeomConvert import GeomConvert_BSplineCurveToBezierCurve
+    from OCP.TColStd import TColStd_Array1OfReal
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    wr = _wrapped_or_none(edge)
+    if wr is None:
+        return []
+    curve = BRep_Tool.Curve_s(wr, 0.0, 0.0)
+    if not isinstance(curve, Geom_BSplineCurve):
+        return []
+    f, l = BRep_Tool.Range_s(wr)
+    span = l - f
+    if not span > 0:
+        return []
+    bs = curve
+    if curve.IsPeriodic():
+        bs = curve.Copy()
+        bs.SetNotPeriodic()  # same curve, same parameters, and it has arcs now
+    if bs.IsRational():
+        return []  # no sketch curve is; its control points are not a hull in 2-D
+    conv = GeomConvert_BSplineCurveToBezierCurve(bs, f, l, 1e-9)
+    n = conv.NbArcs()
+    if n < 1:
+        return []
+    kn = TColStd_Array1OfReal(1, n + 1)
+    conv.Knots(kn)
+    pieces = []
+    for i in range(1, n + 1):
+        arc = conv.Arc(i)
+        pieces.append(_BezierPiece(kn.Value(i), kn.Value(i + 1), [
+            (arc.Pole(k).X(), arc.Pole(k).Y()) for k in range(1, arc.NbPoles() + 1)]))
+    size = max(1e-9, max(p.box[2] - p.box[0] + p.box[3] - p.box[1] for p in pieces))
+    tiny = size * 1e-9
+    found = []
+    pa, pb, va, vb = gp_Pnt(), gp_Pnt(), gp_Vec(), gp_Vec()
+    # Closed by where it ends, not by being periodic: making a face from a
+    # closed spline leaves its edge NOT periodic (ShapeFix again), and the
+    # seam of such a curve is one point with two parameters all the same.
+    closed = _curve_closed(curve, f, l)
+
+    def polish(u, v, a=None, b=None):
+        """Newton on C(u) = C(v); True when it is a crossing (of pieces a, b)."""
+        for _ in range(40):
+            curve.D1(u, pa, va)
+            curve.D1(v, pb, vb)
+            fx, fy = pa.X() - pb.X(), pa.Y() - pb.Y()
+            det = va.Y() * vb.X() - va.X() * vb.Y()
+            if abs(det) < 1e-14:
+                return False  # the two passes are parallel here: a touch, not a crossing
+            du = (fx * vb.Y() - fy * vb.X()) / det
+            dv = (fx * va.Y() - fy * va.X()) / det
+            u, v = u + du, v + dv
+            if abs(du) + abs(dv) < 1e-13 * max(1.0, span):
+                break
+        else:
+            return False
+        if a is not None:
+            # It has to be THIS pair's crossing. One that Newton wandered off
+            # to belongs to another pair, which will find it from closer.
+            wa, wb = a.u1 - a.u0, b.u1 - b.u0
+            if not (a.u0 - 0.5 * wa <= u <= a.u1 + 0.5 * wa
+                    and b.u0 - 0.5 * wb <= v <= b.u1 + 0.5 * wb):
+                return False
+        if u > v:
+            u, v = v, u
+        if u < f - 1e-9 * span or v > l + 1e-9 * span:
+            return False
+        sep = v - u
+        if sep < 1e-7 * span or (closed and span - sep < 1e-7 * span):
+            return False  # one parameter twice (or the seam of a closed curve)
+        curve.D0(u, pa)
+        curve.D0(v, pb)
+        if math.hypot(pa.X() - pb.X(), pa.Y() - pb.Y()) > 1e-9 * max(1.0, size):
+            return False
+        u, v = min(max(u, f), l), min(max(v, f), l)
+        if not any(abs(u - p) < 1e-7 * span and abs(v - q) < 1e-7 * span for p, q in found):
+            found.append((u, v))
+        return True
+
+    def apart(a, b):
+        p, q = a.box, b.box
+        if p[2] < q[0] or q[2] < p[0] or p[3] < q[1] or q[3] < p[1]:
+            return True
+        a0, a1, b0, b1 = a.c[0], a.c[-1], b.c[0], b.c[-1]
+        if _seg_hit(a0, a1, b0, b1) is not None:
+            return False
+        gap = min(_pt_seg_dist(a0, b0, b1), _pt_seg_dist(a1, b0, b1),
+                  _pt_seg_dist(b0, a0, a1), _pt_seg_dist(b1, a0, a1))
+        return gap > a.fat + b.fat
+
+    def small(p):
+        return ((p.box[2] - p.box[0]) + (p.box[3] - p.box[1]) <= tiny
+                or p.u1 - p.u0 <= span * 1e-12)
+
+    def flat(p):
+        c = p.c
+        return p.fat <= 1e-3 * math.hypot(c[-1][0] - c[0][0], c[-1][1] - c[0][1])
+
+    # A closed curve of one or two arcs has pairs that touch at BOTH ends;
+    # halve until every pair shares one end at most.
+    while closed and len(pieces) < 3:
+        pieces = [h for p in pieces for h in p.halve()]
+    n = len(pieces)
+    # Work list: (piece,) asks whether a piece meets itself, (a, b, adjoining)
+    # whether two do. An adjoining pair is always ordered so that a ENDS where
+    # b STARTS, which is the end their halves still share.
+    todo = [(p,) for p in pieces]
+    import numpy as np
+    boxes = np.array([p.box for p in pieces])
+    for i in range(n - 1):
+        todo.append((pieces[i], pieces[i + 1], True))
+        if i + 2 < n:
+            rest, b = boxes[i + 2:], boxes[i]
+            near = np.nonzero((rest[:, 0] <= b[2]) & (rest[:, 2] >= b[0])
+                              & (rest[:, 1] <= b[3]) & (rest[:, 3] >= b[1]))[0]
+            for h in near:
+                j = i + 2 + int(h)
+                if not (closed and i == 0 and j == n - 1):
+                    todo.append((pieces[i], pieces[j], False))
+    if closed:
+        todo.append((pieces[n - 1], pieces[0], True))  # across the seam
+    budget = max(_SELF_CROSS_VISITS_MIN, _SELF_CROSS_VISITS_PER_ARC * n)
+    while todo:
+        budget -= 1
+        if budget < 0:
+            return None
+        job = todo.pop()
+        if len(job) == 1:
+            p = job[0]
+            if _fits_half_plane(p.legs()) or small(p):
+                continue
+            a, b = p.halve()
+            todo += [(a,), (b,), (a, b, True)]
+            continue
+        a, b, adjoining = job
+        if adjoining:
+            if _fits_half_plane(a.legs() + b.legs()) or (small(a) and small(b)):
+                continue
+            a1, a2 = a.halve()
+            b1, b2 = b.halve()
+            todo += [(a2, b1, True), (a1, b1, False), (a1, b2, False), (a2, b2, False)]
+            continue
+        if apart(a, b):
+            continue
+        sa, sb = small(a), small(b)
+        if sa and sb:
+            polish((a.u0 + a.u1) / 2, (b.u0 + b.u1) / 2)
+            continue
+        if flat(a) and flat(b):
+            hit = _seg_hit(a.c[0], a.c[-1], b.c[0], b.c[-1])
+            if hit is not None and polish(a.u0 + hit[0] * (a.u1 - a.u0),
+                                          b.u0 + hit[1] * (b.u1 - b.u0), a, b):
+                continue
+        ha = [a] if sa else list(a.halve())
+        hb = [b] if sb else list(b.halve())
+        todo += [(x, y, False) for x in ha for y in hb]
+    return sorted(found)
+
+
+def _split_self_crossing(edge):
+    """The pieces a spline edge that crosses itself is cut into at its own
+    crossings, as raw TopoDS edges on the SAME curve, or None for an edge that
+    does not cross itself (nearly every edge there is: the caller keeps it).
+
+    A piece that starts and ends at one crossing is a closed loop, and is cut
+    once more in the middle: a closed edge is the one thing the splitter
+    would have to treat specially, and two open ones it does not."""
+    crossings = _self_crossings(edge)
+    if not crossings:
+        return None
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+
+    wr = edge.wrapped
+    curve = BRep_Tool.Curve_s(wr, 0.0, 0.0)
+    f, l = BRep_Tool.Range_s(wr)
+    span = l - f
+    eps = 1e-9 * span
+    cuts = []
+    for u in sorted(p for pair in crossings for p in pair):
+        if eps < u - f and eps < l - u and (not cuts or u - cuts[-1] > eps):
+            cuts.append(u)
+    # The ends of the curve stay ends: a closed spline's edge already has its
+    # one vertex at the seam, so the piece through it is two, and a crossing
+    # AT the seam (a figure 8 drawn through its own first point) needs no cut.
+    stops = [f] + cuts + [l]
+    bounds = list(zip(stops, stops[1:]))
+    out = []
+    for a, b in bounds:
+        ends_meet = curve.Value(a).Distance(curve.Value(b)) <= 1e-7
+        for p0, p1 in ([(a, (a + b) / 2), ((a + b) / 2, b)] if ends_meet else [(a, b)]):
+            mk = BRepBuilderAPI_MakeEdge(curve, p0, p1)
+            if not mk.IsDone():
+                return None
+            out.append(mk.Edge())
+    return out or None
 
 
 def _face_from_wire(w):

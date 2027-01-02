@@ -216,7 +216,7 @@ export function detectRegions(
     const segs = entitySegments(e).map(
       ([a, b]) => ({ x1: a.x, y1: a.y, x2: b.x, y2: b.y, eid: e.id, round: roundInfo }) as Seg,
     );
-    return { e, segs, box: segsBBox(segs), round };
+    return { e, segs, box: segsBBox(segs), round, selfCuts: canCrossItself(e) ? selfCuts(segs) : null };
   });
 
   // 1. collect every closed loop. Do any two entities' curves actually CROSS at
@@ -688,7 +688,99 @@ export function pointOnSegInterior(px: number, py: number, s: Seg): number | nul
   return dx * dx + dy * dy > EPS * EPS ? null : t;
 }
 
-type EntSegs = { segs: Seg[]; box: Box; round: RoundGeom | null };
+type EntSegs = {
+  segs: Seg[];
+  box: Box;
+  round: RoundGeom | null;
+  /** Where this entity's own curve crosses ITSELF, per segment index (see
+   *  selfCuts). null for an entity that cannot, and for one that does not. */
+  selfCuts?: Map<number, THREE.Vector2[]> | null;
+};
+
+/** Curves whose vertices the user placed one by one, which are the only ones
+ *  that can cross themselves. A circle, arc, rectangle, polygon or slot outline
+ *  comes from a formula above and cannot, and proving that for a 64-vertex
+ *  circle costs 2016 segment pairs. */
+export const canCrossItself = (e: ResolvedEntity) =>
+  e.type === "spline" || (e.type === "projected" && e.curve.kind === "poly");
+
+/** Every index pair of `segs` whose bounding boxes could possibly touch, once
+ *  each, via a uniform grid.
+ *
+ *  Cell size is the LONGEST segment's bbox extent, which is what makes the grid
+ *  correct AND cheap: no segment's box can then span more than a 2x2 block of
+ *  cells, and two boxes that overlap must contain a common point, whose cell
+ *  both of them registered in. Missing a pair is therefore impossible.
+ *
+ *  Without this, one 1000-fit-point spline was 499,500 segment-pair tests
+ *  (measured 554 ms, on its own, freezing the UI while the panel opened).
+ *  Curves are locally connected, so nearly all of those pairs are nowhere near
+ *  each other. */
+export function forEachNearbyPair(
+  segs: { x1: number; y1: number; x2: number; y2: number }[],
+  visit: (i: number, j: number) => void,
+): void {
+  const n = segs.length;
+  if (n < 2) return;
+  let cell = 0;
+  for (const s of segs)
+    cell = Math.max(cell, Math.abs(s.x2 - s.x1), Math.abs(s.y2 - s.y1));
+  if (!(cell > 0)) return; // every segment is a point: nothing can cross
+
+  const grid = new Map<string, number[]>();
+  segs.forEach((s, i) => {
+    const cx0 = Math.floor(Math.min(s.x1, s.x2) / cell), cx1 = Math.floor(Math.max(s.x1, s.x2) / cell);
+    const cy0 = Math.floor(Math.min(s.y1, s.y2) / cell), cy1 = Math.floor(Math.max(s.y1, s.y2) / cell);
+    for (let cx = cx0; cx <= cx1; cx++)
+      for (let cy = cy0; cy <= cy1; cy++) {
+        const k = `${cx},${cy}`;
+        const bucket = grid.get(k);
+        if (bucket) bucket.push(i);
+        else grid.set(k, [i]);
+      }
+  });
+
+  // A pair sharing more than one cell would otherwise be visited more than once.
+  const seen = new Set<number>();
+  for (const bucket of grid.values())
+    for (let a = 0; a < bucket.length; a++)
+      for (let b = a + 1; b < bucket.length; b++) {
+        const i = bucket[a]!, j = bucket[b]!;
+        const lo = Math.min(i, j), hi = Math.max(i, j);
+        const id = lo * n + hi;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        visit(lo, hi);
+      }
+}
+
+/** Where one entity's own segments cross each other, keyed by the index of
+ *  each segment that has to be split there, or null when they never do.
+ *
+ *  anyCrossing and planarize only ever compared DIFFERENT entities, so a
+ *  spline pulled into a loop was traced as one outline that crosses itself:
+ *  one filled area whose number was the difference of its lobes, while the
+ *  sidecar built something else again (field round 0101: a tangent handle
+ *  dragged past its point, 607 mm2 shown and selected, a 0.7 mm2 sliver
+ *  built). Cut at its own crossings, the curve traces as the areas it really
+ *  encloses, and builder.py cuts the same edge the same way
+ *  (_split_self_crossing), so both sides offer the same areas. */
+function selfCuts(segs: Seg[]): Map<number, THREE.Vector2[]> | null {
+  const cuts = new Map<number, THREE.Vector2[]>();
+  forEachNearbyPair(segs, (i, j) => {
+    const a = segs[i], b = segs[j];
+    if (!a || !b) return;
+    // strict-interior, so the endpoint every consecutive pair shares is no hit
+    const p = segCross(a, b);
+    if (!p) return;
+    for (const k of [i, j]) {
+      const at = cuts.get(k);
+      if (at) at.push(p);
+      else cuts.set(k, [p]);
+    }
+  });
+  return cuts.size ? cuts : null;
+}
 
 /** Is point p (already known to lie on rnd's circle) within rnd's own sweep? A
  *  full circle's sweep is TAU so it always is; an arc's uses the same
@@ -798,6 +890,7 @@ function anyCrossing(per: EntSegs[]): boolean {
   for (let i = 0; i < per.length; i++) {
     const pi = per[i];
     if (!pi) continue;
+    if (pi.selfCuts) return true; // a curve that crosses itself (see selfCuts)
     for (let j = i + 1; j < per.length; j++) {
       const pj = per[j];
       if (!pj || !boxesOverlap(pi.box, pj.box)) continue;
@@ -839,12 +932,16 @@ function planarize(per: EntSegs[]): Seg[] {
       if (j === i || !pj || !boxesOverlap(pi.box, pj.box)) continue;
       if (pi.round || pj.round) roundPts.push(...roundTouchPoints(pi, pj));
     }
-    for (const a of pi.segs) {
+    for (let k = 0; k < pi.segs.length; k++) {
+      const a = pi.segs[k];
+      if (!a) continue;
       const rx = a.x2 - a.x1, ry = a.y2 - a.y1;
       const len2 = rx * rx + ry * ry;
       const cuts: { x: number; y: number; t: number }[] = [];
       const addCut = (x: number, y: number) =>
         cuts.push({ x, y, t: ((x - a.x1) * rx + (y - a.y1) * ry) / len2 });
+      // where this curve crosses ITSELF on this segment (see selfCuts)
+      for (const p of pi.selfCuts?.get(k) ?? []) addCut(p.x, p.y);
       for (let j = 0; j < per.length; j++) {
         const pj = per[j];
         if (j === i || !pj || !boxesOverlap(pi.box, pj.box)) continue;

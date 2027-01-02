@@ -139,8 +139,13 @@ conscious rather than accidental:
   `splitOnFace`, `splitDamaged`, `splitMissedAll`). When it cuts some of several
   bodies, the ones it missed are named in a warning, unless the choice was "All
   visible bodies".
-- **Self-intersecting sketch profile** (figure-eight) — extrudes without comment.
-  Detecting this cheaply is not obvious, and OCCT produces *a* result.
+- **Self-intersecting sketch profile** (figure-eight): decided since (round
+  0101). "OCCT produces *a* result" turned out to be an area-0 or inside-out
+  face, and for a spline a ruined edge. A closed wire that is not one simple
+  loop (a bow tie of lines, a spline pulled into a loop, lines run back along
+  each other) now gives the areas it really encloses, in the sketch and in the
+  build alike, or none. See `_faces_from_edges` and `_loop_face` in
+  `sidecar/builder.py`, `selfCuts` in `src/sketch/region.ts`.
 - **`revolve` with `angle: 720`** — accepts a self-overlapping sweep.
 - **`scale` with a negative factor** — mirrors through the origin. Probably
   intended; noted in case it is not.

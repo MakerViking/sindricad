@@ -16,8 +16,10 @@ import type { ResolvedEntity } from "./snap";
 import {
   EPS,
   boxesOverlap,
+  canCrossItself,
   entityPolyline,
   entitySegments,
+  forEachNearbyPair,
   pointOnSegInterior,
   segCross,
   segsBBox,
@@ -346,63 +348,10 @@ function tinySegments(per: Checked[]): SketchIssue[] {
 
 // --- self crossings ---
 
-/** Curves whose vertices the user placed one by one. A circle, arc, rectangle,
- *  polygon or slot outline comes from a formula in region.ts and cannot cross
- *  itself, and proving that for a 64-vertex circle costs 2016 segment pairs. */
-const userVertexed = (e: ResolvedEntity) =>
-  e.type === "spline" || (e.type === "projected" && e.curve.kind === "poly");
-
-/** Every index pair of `segs` whose bounding boxes could possibly touch, once
- *  each, via a uniform grid.
- *
- *  Cell size is the LONGEST segment's bbox extent, which is what makes the grid
- *  correct AND cheap: no segment's box can then span more than a 2x2 block of
- *  cells, and two boxes that overlap must contain a common point, whose cell
- *  both of them registered in. Missing a pair is therefore impossible.
- *
- *  Without this, one 1000-fit-point spline was 499,500 segment-pair tests
- *  (measured 554 ms, on its own, freezing the UI while the panel opened).
- *  Curves are locally connected, so nearly all of those pairs are nowhere near
- *  each other. */
-function forEachNearbyPair(segs: Seg2[], visit: (i: number, j: number) => void): void {
-  const n = segs.length;
-  if (n < 2) return;
-  let cell = 0;
-  for (const s of segs)
-    cell = Math.max(cell, Math.abs(s.x2 - s.x1), Math.abs(s.y2 - s.y1));
-  if (!(cell > 0)) return; // every segment is a point: nothing can cross
-
-  const grid = new Map<string, number[]>();
-  segs.forEach((s, i) => {
-    const cx0 = Math.floor(Math.min(s.x1, s.x2) / cell), cx1 = Math.floor(Math.max(s.x1, s.x2) / cell);
-    const cy0 = Math.floor(Math.min(s.y1, s.y2) / cell), cy1 = Math.floor(Math.max(s.y1, s.y2) / cell);
-    for (let cx = cx0; cx <= cx1; cx++)
-      for (let cy = cy0; cy <= cy1; cy++) {
-        const k = `${cx},${cy}`;
-        const bucket = grid.get(k);
-        if (bucket) bucket.push(i);
-        else grid.set(k, [i]);
-      }
-  });
-
-  // A pair sharing more than one cell would otherwise be visited more than once.
-  const seen = new Set<number>();
-  for (const bucket of grid.values())
-    for (let a = 0; a < bucket.length; a++)
-      for (let b = a + 1; b < bucket.length; b++) {
-        const i = bucket[a]!, j = bucket[b]!;
-        const lo = Math.min(i, j), hi = Math.max(i, j);
-        const id = lo * n + hi;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        visit(lo, hi);
-      }
-}
-
 function selfCrossings(per: Checked[]): SketchIssue[] {
   const out: SketchIssue[] = [];
   for (const { e, segs } of per) {
-    if (!userVertexed(e)) continue;
+    if (!canCrossItself(e)) continue;
     forEachNearbyPair(segs, (i, j) => {
       const a = segs[i], b = segs[j];
       if (!a || !b) return;
