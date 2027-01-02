@@ -22893,11 +22893,30 @@ def _simplify_mesh(shape, tol_deg):
 #     The eleventh has room everywhere and a face 0.175 mm wide under a 1.6 mm
 #     wall: a face narrower than `_SHELL_SLIVER` walls goes to the sandbox too
 #     (none of 830 accepted Shells measured has one under a quarter of its
-#     wall; 12 of the 820 in fixtures/shell_good.json go to the sandbox).
+#     wall). Of the 950 accepted Shells of fixtures/shell_good.json, 17 go to
+#     the sandbox by one of the three screens here.
+#   * with faces to open, two flat faces that MEET and that the wall squeezes
+#     out (`_shell_squeezed`) go to the sandbox as well. Review 2027-01: a box
+#     60x40x20, its top rim chamfered 1 mm, Shell 3 mm with the bottom open,
+#     has room everywhere and no face under 0.45 walls wide, and took the
+#     process down. So did every rim chamfer tried that is smaller than about
+#     1.2 walls with the opening on the far side (8 of 8; 0.5 mm under a 1 mm
+#     wall is one). What they share: the wall takes more from the two long
+#     sides of each chamfer strip than the strip is wide, the strips meet at
+#     the corners, and the kernel would have to drop them together. Measured
+#     over 1,895 Shells of two corpora and 135 chamfered boxes that no other
+#     screen names: this one sends 10 crashes to the sandbox, 13 Shells the
+#     kernel refuses anyway, 2 refused for loose faces and 2 it builds (0.6 s
+#     each); it costs 0.8 ms a Shell. One squeezed face alone (a single
+#     chamfered edge) builds in-process, 10 of 10, and so does any number with
+#     no face to open, 17 of 17: not sent. After it, 0 of the 135 crash.
 #   * everything else runs in-process as before, under `_kernel_deadline`: the
 #     supervisor stops it at `_shell_budget` and the feature is left out with a
 #     sentence that says so. The stalls measure as having room, so no screen
 #     finds them; a deadline does.
+# A HEURISTIC still: these screens are fitted to the crashes measured, and a
+# Shell none of them names can take the worker down as before. server.py
+# recovers (the worker restarts, the Shell is left out, `shellCrashed`).
 _SHELL_SANDBOX_MAX_FACES = 300
 _SHELL_SANDBOX_TIMEOUT = 20.0
 # `_shell_budget`: seconds one kernel offset of a body that is not a big import
@@ -22915,6 +22934,11 @@ _SHELL_BUDGET_MAX = 150.0
 # the measured crashes, and 77 ms on a 102-face plate whose Shell takes 0.64 s.
 _SHELL_SCREEN_RAYS = 600
 _SHELL_SLIVER = 0.25
+# `_shell_squeezed` looks only at flat faces narrower than this many walls (a
+# chamfer on a square edge is squeezed out under 0.83 walls; the bound keeps
+# the screen to a handful of faces), with at most this many straight edges.
+_SHELL_SQUEEZE_WIDTH = 2.0
+_SHELL_SQUEEZE_EDGES = 12
 _SHELL_SANDBOX_CACHE = {}
 _SHELL_SANDBOX_CACHE_MAX = 8
 # Kernel codes that say the SHAPE defeats the offset, not the wall: Thomas's
@@ -23045,10 +23069,11 @@ def _shell_offset(shape, amt, openings, thickness):
         faceted import bodies SEGFAULTS (edit battery 1: enclosure-0002,
         mixed-0001, thingi-153948, the worker gone) or runs for minutes
         (Thomas's phone case > 400 s, thingi-447330 > 300 s).
-      * any other body with no room for the wall somewhere (`_shell_room`), or
-        with a face far narrower than the wall (`_SHELL_SLIVER`): in the
-        throwaway process too, for `_shell_budget` seconds. That is where the
-        small native bodies crashed.
+      * any other body with no room for the wall somewhere (`_shell_room`),
+        with a face far narrower than the wall (`_SHELL_SLIVER`), or with flat
+        faces that meet and that the wall squeezes out (`_shell_squeezed`): in
+        the throwaway process too, for `_shell_budget` seconds. That is where
+        the small native bodies crashed.
       * the rest: in-process, as always, under `_kernel_deadline`.
 
     Sandboxed, only the kernel call moves: build123d's own `offset()` runs here
@@ -23064,7 +23089,7 @@ def _shell_offset(shape, amt, openings, thickness):
         n_faces = len(shape.faces())
     except Exception:
         n_faces = 0
-    thin = sliver = None
+    thin = sliver = squeezed = None
     if n_faces > _SHELL_SANDBOX_MAX_FACES and _carries_import_tolerance(shape):
         timeout = _SHELL_SANDBOX_TIMEOUT
     else:
@@ -23077,6 +23102,8 @@ def _shell_offset(shape, amt, openings, thickness):
             if narrow is not None and narrow[0] < _SHELL_SLIVER * abs(thickness):
                 sliver = narrow
         if thin is None and sliver is None:
+            squeezed = _shell_squeezed(shape, abs(thickness), openings)
+        if thin is None and sliver is None and squeezed is None:
             with _kernel_deadline(timeout):
                 return _shell_kernel(shape, amt, openings)
     from build123d import Solid as _Solid
@@ -23088,6 +23115,9 @@ def _shell_offset(shape, amt, openings, thickness):
         + (f"{_shell_room_words(thin, abs(thickness))} " if thin is not None else "")
         + (f"At ({sliver[1][0]:.2f}, {sliver[1][1]:.2f}, {sliver[1][2]:.2f}) it has a face "
            f"only {sliver[0]:.3f}mm wide, far narrower than the wall. " if sliver else "")
+        + (f"At ({squeezed[0]:.2f}, {squeezed[1]:.2f}, {squeezed[2]:.2f}) flat faces meet that "
+           f"are too narrow to keep inside a wall of {abs(thickness):g}mm (a chamfer smaller "
+           "than the wall does this; chamfering after the Shell avoids it). " if squeezed else "")
         + "A thinner wall or another face to open may work.")
     joins = {Kind.ARC: "GeomAbs_Arc", Kind.INTERSECTION: "GeomAbs_Intersection"}
 
@@ -23144,6 +23174,112 @@ def _shell_why_not(shape, t, openings):
     if clause is None:
         return None
     return f"Shell with a wall of {t:g}mm failed on this part. {clause}"
+
+
+def _shell_squeezed(shape, t, openings):
+    """Where two flat faces MEET that a wall `t` squeezes out of the hollow, as
+    (x, y, z) at the middle of one of them, or None. None without `openings`,
+    and None when it cannot be measured.
+
+    The hollow's copy of a face is the face moved in by the wall, and each
+    side of it moves in with its neighbour: by t * tan(a / 2) across a convex
+    edge whose two faces turn by the angle a, outwards by as much across a
+    concave one, not at all where the neighbour is a face to open (the wall
+    ends there). A face is squeezed out when nothing is left between its sides:
+    a 1 mm chamfer on a square edge is 1.41 mm wide and loses 0.41 walls on
+    either side, so a wall past 1.7 mm leaves none of it. Exact for a flat
+    face with straight sides that is convex, which is what a chamfer strip and
+    the triangle at a chamfered corner are; a face of another kind is not
+    judged. What the answer is for: the note at `_SHELL_SANDBOX_MAX_FACES`."""
+    if not openings:
+        return None
+    try:
+        from OCP.BRepClass import BRepClass_FaceClassifier
+        from OCP.BRepGProp import BRepGProp
+        from OCP.GProp import GProp_GProps
+        from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN
+        from OCP.TopExp import TopExp
+        from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+        from OCP.gp import gp_Pnt
+
+        faces = list(shape.faces())
+        opened = [o.wrapped for o in openings]
+        across = None
+        gone = []
+        for k, f in enumerate(faces):
+            if k % 64 == 0:
+                progress_tick(keep_index=True)
+            if f.geom_type != GeomType.PLANE or any(f.wrapped.IsSame(o) for o in opened):
+                continue
+            g = GProp_GProps()
+            BRepGProp.LinearProperties_s(f.wrapped, g)
+            if g.Mass() <= 0 or 2.0 * abs(f.area) / g.Mass() >= _SHELL_SQUEEZE_WIDTH * t:
+                continue
+            edges = f.edges()
+            if not 3 <= len(edges) <= _SHELL_SQUEEZE_EDGES or any(e.geom_type != GeomType.LINE for e in edges):
+                continue
+            if across is None:
+                across = TopTools_IndexedDataMapOfShapeListOfShape()
+                TopExp.MapShapesAndAncestors_s(shape.wrapped, TopAbs_EDGE, TopAbs_FACE, across)
+            n = f.normal_at(f.center())
+            ux = edges[0] % 0.5
+            uy = n.cross(ux)
+            sides, mids = [], []  # a side: (a, b, inset), the face has a . p >= b in its own plane
+            for e in edges:
+                m = e @ 0.5
+                inward = n.cross(e % 0.5)
+                probe = m + inward * min(1e-3, 0.1 * e.length)
+                if BRepClass_FaceClassifier(f.wrapped, gp_Pnt(probe.X, probe.Y, probe.Z), 1e-7).State() != TopAbs_IN:
+                    inward = inward * -1.0
+                other = next((x for x in across.FindFromKey(e.wrapped) if not x.IsSame(f.wrapped)), None)
+                if other is None:
+                    sides = None
+                    break
+                if any(other.IsSame(o) for o in opened):
+                    inset = 0.0
+                else:
+                    nn = next(q for q in faces if q.wrapped.IsSame(other)).normal_at(m)
+                    turn = math.acos(max(-1.0, min(1.0, n.dot(nn))))
+                    if turn > math.radians(175.0):
+                        sides = None  # a knife edge: the inset has no bound
+                        break
+                    inset = t * math.tan(turn / 2.0) * (-1.0 if nn.dot(inward) > 0 else 1.0)
+                a = (inward.dot(ux), inward.dot(uy))
+                mids.append((m.dot(ux), m.dot(uy)))
+                sides.append((a, a[0] * mids[-1][0] + a[1] * mids[-1][1], inset))
+            if not sides:
+                continue
+            # convex only: every side lies wholly on the inner side of every other
+            if any(a[0] * x + a[1] * y < b - 1e-6 for a, b, _inset in sides for x, y in mids):
+                continue
+            sides = [(a, b + inset) for a, b, inset in sides]
+            # What is left is convex, so when anything is left one of its
+            # corners is where two of the moved sides cross.
+            left = False
+            for i in range(len(sides)):
+                for j in range(i + 1, len(sides)):
+                    (a1, b1), (a2, b2) = sides[i], sides[j]
+                    det = a1[0] * a2[1] - a1[1] * a2[0]
+                    if abs(det) < 1e-9:
+                        continue
+                    x = (b1 * a2[1] - a1[1] * b2) / det
+                    y = (a1[0] * b2 - b1 * a2[0]) / det
+                    if all(a[0] * x + a[1] * y >= b - 1e-7 for a, b in sides):
+                        left = True
+                        break
+                if left:
+                    break
+            if not left:
+                gone.append(f)
+        for i, f in enumerate(gone):
+            mine = [v.wrapped for v in f.vertices()]
+            for other in gone[i + 1:]:
+                if any(v.wrapped.IsSame(w) for v in other.vertices() for w in mine):
+                    c = f.center()
+                    return (c.X, c.Y, c.Z)
+    except Exception:
+        return None
+    return None
 
 
 def _shell_room_words(thin, t):
@@ -23387,7 +23523,19 @@ def _shell(shape, thickness, openings, keep=frozenset(), left=None):
 
 
 def _shell_one(shape, thickness, openings, keep=frozenset()):
-    """`_shell` for one piece with its openings, or a whole body with none."""
+    """`_shell` for one piece with its openings, or a whole body with none:
+    what the kernel made of it (`_shell_made`), kept only when none of the
+    checks below finds it is not a Shell."""
+    out = _shell_made(shape, thickness, openings, keep)
+    _shell_refuse_wrong(shape, out, thickness, openings)
+    return out
+
+
+def _shell_made(shape, thickness, openings, keep=frozenset()):
+    """What the kernel makes of this Shell, UNCHECKED, or a refusal in words
+    when it makes nothing. Apart from `_shell_one`, only
+    tools/gen_shell_good.py calls this: the judge of the checks has to see the
+    results they refuse too."""
     amt = -abs(thickness)  # negative = hollow inward
     try:
         if openings:
@@ -23428,6 +23576,13 @@ def _shell_one(shape, thickness, openings, keep=frozenset()):
             "thicker than the body's narrowest span; try a smaller thickness. "
             f"[{type(ex).__name__}]"
         )
+    return out
+
+
+def _shell_refuse_wrong(shape, out, thickness, openings):
+    """Raise when `out`, the kernel's answer for this Shell of `shape`, is not
+    one: the body unchanged, broken walls, next to nothing left, or a solid
+    that is not a shell of this body (`_shell_flaw`)."""
     # When the opening runs smoothly into a neighbour (a filleted rim, a rounded
     # sketch corner, a slot's flat side), the Intersection join hands the INPUT
     # back with no error, and the feature stayed green on an unchanged body. A
@@ -23459,15 +23614,18 @@ def _shell_one(shape, thickness, openings, keep=frozenset()):
     # ...or a solid with a loose surface beside it (a boss running past a
     # block's side: the 3-face bubble as the solid, 1,362 mm3, and the 8 outer
     # faces as an open surface the export then writes with open edges), or a
-    # face wound inside out (negative area: the peanut hole), or a face with no
-    # area at all (a pointed cone, its side open, shelled a second time: the rim
-    # came back without its seam, area 0.0, and the volume read 94.5 mm3 for
-    # 298.7), all valid by BRepCheck.
+    # face wound inside out (negative area: the peanut hole), or a face that
+    # measures no area where its surface has some (a pointed cone, its side
+    # open, shelled a second time: the rim came back without its seam, area
+    # 0.0, and the volume read 94.5 mm3 for 298.7), all valid by BRepCheck.
+    # A face whose SURFACE has no area is none of these (`_face_is_collapsed`):
+    # a wall as thick as a fillet's radius brings the inner fillet down to a
+    # line, the kernel keeps it as a face, and the cup around it is right.
     if not broken:
         try:
             faces = out.faces()
             broken = (sum(len(x.faces()) for x in out.solids()) != len(faces)
-                      or any(f.area <= _SHELL_NO_AREA for f in faces))
+                      or any(f.area <= _SHELL_NO_AREA and not _face_is_collapsed(f) for f in faces))
         except Exception:
             pass
     # ...or a valid solid with almost nothing in it (recognition check 3: an
@@ -23514,7 +23672,6 @@ def _shell_one(shape, thickness, openings, keep=frozenset()):
                     "kernel could not build closed walls around this shape. Try a "
                     "smaller thickness or open a different face.")
             raise GeomError(_SHELL_FLAW_WORDS[flaw].format(t=abs(thickness)), code=flaw)
-    return out
 
 
 # --- Shell: is what came back a shell of this body? --------------------------
@@ -23548,9 +23705,16 @@ def _shell_one(shape, thickness, openings, keep=frozenset()):
 # Cost, measured: 2 to 10 ms on bodies under 20 faces, bounded by
 # `_SHELL_CHECK_PROBES` points per test on larger ones: 0.11 s on a plate of
 # 102 faces (kernel 0.36 s), 0.54 s at 306 (3.0 s), 0.93 s at 822 (24.5 s).
-# Tested against the 820 Shells of fixtures/shell_good.json, which another
-# judge calls right (tools/gen_shell_good.py): none is refused, and each has
-# the volume it had before the checks existed.
+# Measured again on real results (review 2027-01, plates of holes, 0.3 mm
+# wall): 0.03 s at 26 faces, 0.11 s at 106 (kernel 0.3 to 0.5 s), 0.6 s at 306
+# (1.7 to 2.1 s), 1.1 s at 816 (9.5 to 11 s), 1.8 s at 1,206 (19 to 22 s). The
+# BRepCheck of the result, which is older than these tests, costs more than
+# they do past a few hundred faces: 4.2 s at 816, 7.0 s at 1,206.
+# Tested against the 981 Shells of fixtures/shell_good.json, which another
+# judge calls right on the kernel's unchecked answer (tools/gen_shell_good.py).
+# 950 are accepted with the volume they had before the checks existed; the 31
+# refused are named one by one in test_shell_result.py (`REFUSED_ON_PURPOSE`):
+# in each the face picked to open is still a face of the result.
 _SHELL_CHECK_PROBES = 150
 _SHELL_CHECK_SLACK = 1.25
 # A point under an opening counts as rim when a face that stays is within this
@@ -23563,8 +23727,64 @@ _SHELL_MOUTH_SLACK = 1.05
 _SHELL_BROKEN = "broken"
 # A face of the result with this area (mm2) or less is no face: far under what
 # the kernel can resolve (1e-7 mm), and zero or negative is what the broken ones
-# measure.
+# measure. Unless zero is the right answer (`_face_is_collapsed`).
 _SHELL_NO_AREA = 1e-9
+# Points per side of the grid `_face_is_collapsed` lays over a face's surface.
+_SHELL_COLLAPSED_GRID = 6
+
+
+def _face_is_collapsed(face):
+    """True when the SURFACE under `face` has no area inside the face's own
+    bounds: it has come down to a line, an arc or a point, and zero is then the
+    area the face should measure.
+
+    That is what a Shell makes of a convex fillet when the wall equals its
+    radius (a cup: cylinder, bottom edge rounded 2 mm, wall 2 mm): the inner
+    fillet has radius 0, the kernel keeps it as a face drawn along the inner
+    corner, and the cup is right (9,093.1 mm3 against 9,093.2 by hand, the
+    export closed). A rounded box does it eight times over. A face that
+    measures nothing on a surface that HAS area there is the broken kind: the
+    cone rim that lost its seam spans 68 mm2 of cone.
+
+    Measured on the surface itself (a grid over the face's parameter range,
+    its cells added up), so it asks nothing of the wires that may be the
+    broken part. False when it cannot be measured: zero is then unexplained."""
+    try:
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.BRepTools import BRepTools
+
+        u0, u1, v0, v1 = BRepTools.UVBounds_s(face.wrapped)
+        if not all(math.isfinite(x) and abs(x) < 1e50 for x in (u0, u1, v0, v1)):
+            return False
+        surf = BRepAdaptor_Surface(face.wrapped)
+        n = _SHELL_COLLAPSED_GRID
+        grid = []
+        for i in range(n):
+            u = u0 + (u1 - u0) * i / (n - 1)
+            row = []
+            for j in range(n):
+                p = surf.Value(u, v0 + (v1 - v0) * j / (n - 1))
+                row.append((p.X(), p.Y(), p.Z()))
+            grid.append(row)
+
+        def tri(a, b, c):
+            x = (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1])
+            y = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2])
+            z = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            return 0.5 * math.sqrt(x * x + y * y + z * z)
+
+        spanned = 0.0
+        for i in range(n - 1):
+            for j in range(n - 1):
+                spanned += tri(grid[i][j], grid[i + 1][j], grid[i][j + 1])
+                spanned += tri(grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1])
+        # No area: none, or a strip thinner than the kernel resolves (1e-7 mm)
+        # along all its length, which is what a line measures on a large part.
+        pts = [p for row in grid for p in row]
+        length = math.sqrt(sum((max(p[k] for p in pts) - min(p[k] for p in pts)) ** 2 for k in range(3)))
+        return spanned <= max(_SHELL_NO_AREA, 1e-7 * length)
+    except Exception:
+        return False
 
 _SHELL_FLAW_WORDS = {
     errors_mod.SHELL_NOT_HOLLOW: (

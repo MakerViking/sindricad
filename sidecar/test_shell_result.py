@@ -14,10 +14,11 @@ Three things went wrong with no error and a green feature:
   * small native bodies took the worker down inside BRepOffset (11 documents of
     6 to 22 faces), where only imports past 300 faces ran in the sandbox.
 
-The checks that refuse a result (`builder._shell_flaw`) are tested both ways:
-on results built BY HAND to be wrong in exactly one way each, so the test does
-not lean on the kernel misbehaving, and on a corpus of Shells that are right,
-none of which may be refused (`test_no_good_shell_is_refused`).
+The checks that refuse a result (`builder._shell_refuse_wrong`) are tested
+both ways: on results built BY HAND to be wrong in exactly one way each, so the
+test does not lean on the kernel misbehaving, and on a corpus of Shells that
+are right, none of which may be refused (`test_no_good_shell_is_refused`)
+unless it is named, with its reason, in `REFUSED_ON_PURPOSE`.
 """
 
 import copy
@@ -36,8 +37,8 @@ import builder  # noqa: E402
 import errors  # noqa: E402
 from build123d import (  # noqa: E402
     Axis, Box, Circle, Compound, Cone, Cylinder, Ellipse, Line, Part, Plane, Polygon, Polyline, Pos,
-    Rectangle, RegularPolygon, Rot, Sphere, Spline, Torus, chamfer, extrude, fillet, loft, make_face,
-    revolve,
+    RadiusArc, Rectangle, RectangleRounded, RegularPolygon, Rot, Sphere, Spline, Torus, chamfer, extrude,
+    fillet, loft, make_face, revolve,
 )
 
 PASS = "  ok"
@@ -270,13 +271,68 @@ def test_a_second_shell_of_the_same_body_is_the_first_or_refused():
         print(PASS, f"a pointed cone, its side open: {first:.1f} mm3 both times")
 
 
+def test_a_wall_as_thick_as_a_round_is_not_broken():
+    """A cup: a cylinder, its bottom edge rounded 2 mm, Shell 2 mm with the top
+    open. The hollow's copy of the round has radius 0, the kernel keeps it as a
+    face drawn along the inner corner, and that face has no area. The test for
+    faces of no area (the cone above) called the cup broken: red Shell, solid
+    body, in every saved document with a wall the size of a round (review
+    2027-01). Zero is the RIGHT area for a face whose surface has none."""
+    def cup(r, t):
+        feats = [
+            {"id": "s1", "type": "sketch", "plane": "XY",
+             "entities": [{"type": "circle", "id": "e1", "radius": 20, "x": 0, "y": 0}]},
+            {"id": "x2", "type": "extrude", "sketch": "s1", "distance": 30, "operation": "new"},
+            {"id": "f3", "type": "fillet", "radius": r,
+             "edges": [{"kind": "edge", "by": "nearest", "point": [0, 20, 0], "body": "body1"}]},
+        ]
+        solid = rebuild(feats)[1][-1]["shape"].volume
+        errs, bodies, _diag = rebuild(feats + [{"id": "h4", "type": "shell", "thickness": t, "faces": [
+            {"kind": "face", "by": "nearest", "point": [0, 0, 30], "body": "body1"}]}])
+        return solid, errs, bodies[-1]["shape"]
+
+    for r in (2.0, 3.0, 5.0):
+        solid, errs, out = cup(r, r)
+        assert not errs, f"a cup with a {r:g} mm round and a {r:g} mm wall is refused: {errs[0]['message'][:110]}"
+        want = solid - math.pi * (20 - r) ** 2 * (30 - r)  # the hollow: a plain cylinder, its corner sharp
+        assert abs(out.volume - want) < 1e-4 * want, (r, out.volume, want)
+        flat = [f for f in out.faces() if f.area <= builder._SHELL_NO_AREA]
+        assert flat and all(builder._face_is_collapsed(f) for f in flat), (r, len(flat))
+        assert not any(builder._face_is_collapsed(f) for f in out.faces() if f.area > 1.0), r
+    print(PASS, f"cups with a round the size of the wall (2, 3, 5 mm) are hollowed: at 5 mm {out.volume:.1f} mm3, "
+                f"{want:.1f} by hand, the inner round kept as a face of no area")
+
+    # a rounded case does it eight times over: four sides and four corners
+    case = fillet(extrude(RectangleRounded(80, 50, 6), 30).edges().group_by(Axis.Z)[0], 2)
+    out = builder._shell(case, 2, [case.faces().sort_by(Axis.Z)[-1]])
+    want = case.volume - extrude(RectangleRounded(76, 46, 4), 28).volume
+    assert abs(out.volume - want) < 1e-4 * want, (out.volume, want)
+    flat = [f for f in out.faces() if f.area <= builder._SHELL_NO_AREA]
+    assert len(flat) == 8 and all(builder._face_is_collapsed(f) for f in flat), len(flat)
+    print(PASS, f"a rounded case, bottom round 2 mm, wall 2 mm: {out.volume:.1f} mm3 ({want:.1f} by hand), "
+                f"{len(flat)} faces of no area, all on a line or an arc")
+
+    # ...and the face of no area that IS broken still reads as broken: the cone
+    # rim of the test above spans 68 mm2 of cone and measures none of it
+    cone = Cone(10, 0, 20)
+    side = [f for f in cone.faces() if f.geom_type.name == "CONE"]
+    builder._shell_made(cone, 1, side)
+    again = builder._shell_made(cone, 1, side)
+    lost = [f for f in again.faces() if f.area <= builder._SHELL_NO_AREA]
+    if lost:
+        assert not any(builder._face_is_collapsed(f) for f in lost), "the cone's seamless rim passes for a collapsed face"
+        print(PASS, f"the cone's second answer has {len(lost)} face of no area on a surface that has some: still broken")
+    else:
+        print(PASS, "(this kernel no longer loses the cone's rim the second time: nothing to tell apart)")
+
+
 # ------------------------------------------------------ Shells that are right
 
 def _bodies():
     """Bodies a Shell is made on: primitives, prisms (convex, concave, acute),
     holes, bosses, pockets, ribs, necks, rounds and chamfers, revolves, lofts, a
-    spline wall, separate pieces. Same list, same order, as the round's corpus
-    (scratch/w2-shell/lab/corpus.py), which judged each Shell with an oracle."""
+    spline wall, separate pieces, and rounds and chamfers the size of a wall.
+    tools/gen_shell_good.py judges each Shell of them with an oracle."""
     out = []
     add = lambda n, s: out.append((n, s))  # noqa: E731
     for a, b, c in ((20, 20, 10), (40, 30, 20), (60, 10, 10), (8, 8, 30), (25, 25, 25)):
@@ -343,6 +399,30 @@ def _bodies():
                                               for i in range(3) for j in range(2)]))
     add("cross", Box(40, 12, 12) + Box(12, 40, 12))
     add("box cyl cut corner", Box(30, 30, 20) - Pos(15, 15, 0) * Cylinder(8, 20))
+    # Rounds and chamfers the SIZE OF A WALL (the walls are 0.5, 1, 2 and 3.5).
+    # The bodies above have rounds of 3, 4 and 5, so no wall ever met one,
+    # and that is where the hollow's copy of a round comes down to a line: a
+    # cup with a 2 mm round under a 2 mm wall was refused as broken, and no
+    # test saw it (review 2027-01).
+    add("cup round 2", fillet(Cylinder(20, 30).edges().group_by(Axis.Z)[0], 2))
+    add("cup round 3.5", fillet(Cylinder(20, 30).edges().group_by(Axis.Z)[0], 3.5))
+    add("cyl round both 2", fillet(Cylinder(20, 30).edges(), 2))
+    add("cyl chamfer bottom 2", chamfer(Cylinder(20, 30).edges().group_by(Axis.Z)[0], 2))
+    arc = make_face([Line((0, 0), (16.5, 0)), RadiusArc((16.5, 0), (20, 3.5), -3.5), Line((20, 3.5), (20, 30)),
+                     Line((20, 30), (0, 30)), Line((0, 30), (0, 0))])
+    add("revolved cup arc 3.5", revolve(Plane.XZ * arc, Axis.Z))
+    case = extrude(RectangleRounded(80, 50, 6), 30)
+    add("rounded case round 2", fillet(case.edges().group_by(Axis.Z)[0], 2))
+    add("rounded case round 1", fillet(case.edges().group_by(Axis.Z)[0], 1))
+    add("rounded case chamfer 2", chamfer(case.edges().group_by(Axis.Z)[0], 2))
+    add("rounded prism r2", extrude(RectangleRounded(60, 40, 2), 20))
+    bx = Box(40, 30, 20)
+    add("box round vertical 2", fillet(bx.edges().filter_by(Axis.Z), 2))
+    add("box round bottom 1", fillet(bx.edges().group_by(Axis.Z)[0], 1))
+    add("box round all but top 2", fillet(bx.edges().filter_by(Axis.Z) + bx.edges().group_by(Axis.Z)[0], 2))
+    add("box chamfer bottom 2", chamfer(bx.edges().group_by(Axis.Z)[0], 2))
+    add("box chamfer vertical 1", chamfer(bx.edges().filter_by(Axis.Z), 1))
+    add("box chamfer top rim 1", chamfer(Box(60, 40, 20).edges().group_by(Axis.Z)[-1], 1))
     return out
 
 
@@ -373,22 +453,88 @@ def _openings_of(shape):
     return out
 
 
+# Shells of the corpus that the oracle cannot fault and that are REFUSED ON
+# PURPOSE: name -> words the refusal has to carry. A Shell of the fixture that
+# is refused and is not named here fails `test_no_good_shell_is_refused`; so
+# does one named here that is accepted. Adding a name is a decision, with its
+# evidence, and never a way to make the test pass.
+#
+# What the 31 share, measured on the kernel's own answer with a solid
+# classifier and distances only (300 points on the picked face, round
+# 2027-01): the face picked to be OPENED is still a face of the result, on 83
+# to 100 % of its area. The oracle judges hollow and walls from random points
+# in the body and is no judge of the mouth (tools/gen_shell_good.py), so it
+# passes them.
+#   * 23 came back with the picked face whole and the hollow sealed behind it
+#     (2 or 3 closed boundaries for 1). On 15 of them every point of the face
+#     is within a wall of a face that stays, so walls alone fill the mouth and
+#     no Shell of that wall could open it: a neck 3 mm thick under a 2 mm
+#     wall, a 1 mm round under 2 mm. The other 8 had room for a window and got
+#     none. Either way a face was picked to open and nothing is open, and the
+#     refusal says so. They built green before these checks.
+#   * 4 are a round picked as the opening that the kernel only slit: 83 to
+#     97 % of the round is still there, the wall under it thinning to nothing.
+#   * 4 were refused before these checks existed, by the older ones: the body
+#     handed back unchanged, and three results BRepCheck calls invalid.
+_NOT_OPENED = "did not open the face you picked"
+REFUSED_ON_PURPOSE = {
+    # the picked face whole, the hollow sealed behind it
+    "box chamfer vertical 1 | smallest | t0.5": _NOT_OPENED,
+    "box chamfer vertical 1 | smallest | t1": _NOT_OPENED,
+    "box round all but top 2 | curved | t3.5": _NOT_OPENED,
+    "box round all but top 2 | smallest | t3.5": _NOT_OPENED,
+    "box round bottom 1 | smallest | t2": _NOT_OPENED,
+    "box round bottom 1 | smallest | t3.5": _NOT_OPENED,
+    "box round vertical 2 | smallest | t1": _NOT_OPENED,
+    "box round vertical 2 | smallest | t3.5": _NOT_OPENED,
+    "chamfer vertical | smallest | t2": _NOT_OPENED,
+    "dumbbell | smallest | t2": "only 3.00mm thick: no room to leave a hollow",
+    "dumbbell | smallest | t3.5": "only 3.00mm thick: no room to leave a hollow",
+    "fillet all but top | curved | t3.5": _NOT_OPENED,
+    "fillet all but top | smallest | t3.5": _NOT_OPENED,
+    "fillet bottom | smallest | t3.5": _NOT_OPENED,
+    "fillet vertical | smallest | t2": _NOT_OPENED,
+    "fillet vertical | smallest | t3.5": _NOT_OPENED,
+    "revolve 180 | bottom | t3.5": "only 6.33mm thick: no room to leave a hollow",
+    "rounded case round 1 | smallest | t2": _NOT_OPENED,
+    "rounded case round 1 | smallest | t3.5": _NOT_OPENED,
+    "rounded case round 2 | curved | t3.5": _NOT_OPENED,
+    "rounded case round 2 | smallest | t3.5": _NOT_OPENED,
+    "rounded prism r2 | smallest | t1": _NOT_OPENED,
+    "rounded prism r2 | smallest | t3.5": _NOT_OPENED,
+    # a round picked as the opening, slit and otherwise still there
+    "box round vertical 2 | smallest | t0.5": _NOT_OPENED,
+    "fillet vertical | smallest | t1": _NOT_OPENED,
+    "rounded case round 2 | smallest | t0.5": _NOT_OPENED,
+    "rounded prism r2 | smallest | t0.5": _NOT_OPENED,
+    # refused before these checks: unchanged, or invalid by BRepCheck
+    "D prism | top | t3.5": "Shell left the body unchanged",
+    "revolve 180 | bottom | t0.5": "came back broken",
+    "revolve 180 | bottom | t1": "came back broken",
+    "revolve 180 | bottom | t2": "came back broken",
+}
+
+
 def test_no_good_shell_is_refused():
     """Every Shell in fixtures/shell_good.json builds, is accepted, and has the
-    volume recorded there. The file lists the Shells of the corpus above (54
-    bodies, up to 7 sets of faces to open, walls of 0.5, 1, 2 and 3.5 mm) that
-    an ORACLE judged right, independently of `_shell_flaw`: 700 random points
-    in the body's box and 60 under each picked face, each required to be
-    material exactly where it is inside the body and within the wall of a face
-    that stays. A check that refuses results is worth nothing if it refuses
-    these, and this is the only test that can say it does not.
+    volume recorded there; the ones in `REFUSED_ON_PURPOSE`, and only those,
+    are refused in the words given there. The file lists the Shells of the
+    corpus above (72 bodies, up to 7 sets of faces to open, walls of 0.5, 1, 2
+    and 3.5 mm) that an ORACLE judged right, independently of the checks and
+    of whether they accept: 700 random points in the body's box, each required
+    to be material exactly where it is inside the body and within the wall of
+    a face that stays, taken on what the kernel made before any check saw it.
+    A check that refuses results is worth nothing if it refuses these, and
+    this is the only test that can say it does not.
 
     Every Shell gets its own copy of the body, as a rebuild from the document
     does: the kernel call can change its input (see the cone above), and the
     recorded volumes are those of a body nothing has touched."""
     want = json.load(open(os.path.join(HERE, "fixtures", "shell_good.json")))["shells"]
-    assert len(want) >= 500, f"the corpus shrank to {len(want)} Shells"
-    seen, refused, moved, checked, sandboxed = 0, [], [], 0.0, 0
+    assert len(want) >= 900, f"the corpus shrank to {len(want)} Shells"
+    stale = sorted(set(REFUSED_ON_PURPOSE) - set(want))
+    assert not stale, f"REFUSED_ON_PURPOSE names Shells that are not in the file: {stale}"
+    seen, refused, let_in, moved, checked, sandboxed = 0, [], [], [], 0.0, 0
     real_run = builder._shell_sandbox_run
 
     def counting(*a, **k):
@@ -412,18 +558,25 @@ def test_no_good_shell_is_refused():
                     try:
                         out = builder._shell(shape, t, faces)
                     except Exception as ex:
-                        refused.append(f"{name}: {str(ex)[:90]}")
+                        if REFUSED_ON_PURPOSE.get(name, "\0") not in str(ex):
+                            refused.append(f"{name}: {str(ex)[:90]}")
                         continue
                     checked += time.perf_counter() - t0
-                    if abs(out.volume - want[name]) > 1e-4 * max(1.0, want[name]):
+                    if name in REFUSED_ON_PURPOSE:
+                        let_in.append(name)
+                    elif abs(out.volume - want[name]) > 1e-4 * max(1.0, want[name]):
                         moved.append(f"{name}: {out.volume:.4f}, recorded {want[name]:.4f}")
     finally:
         builder._shell_sandbox_run = real_run
     assert seen == len(want), f"{len(want) - seen} recorded Shells are not in the corpus any more"
     assert not refused, f"{len(refused)} good Shells are refused:\n  " + "\n  ".join(refused[:20])
+    assert not let_in, ("Shells listed in REFUSED_ON_PURPOSE are accepted now (take them off the list if that "
+                        "is meant):\n  " + "\n  ".join(let_in[:20]))
     assert not moved, f"{len(moved)} Shells changed volume:\n  " + "\n  ".join(moved[:20])
-    print(PASS, f"all {seen} Shells the oracle judged right are accepted with their recorded volume "
-                f"({checked:.1f} s in all, {sandboxed} of them sandboxed)")
+    kept = seen - len(REFUSED_ON_PURPOSE)
+    print(PASS, f"all {kept} Shells the oracle judged right are accepted with their recorded volume "
+                f"({checked:.1f} s in all, {sandboxed} of them sandboxed); the {len(REFUSED_ON_PURPOSE)} "
+                "refused on purpose are refused in their own words")
 
 
 # ------------------------------------------------------ where the kernel runs
@@ -532,6 +685,82 @@ def test_the_box_that_segfaulted_the_worker_is_refused_in_words():
     print(PASS, f"the crashing Shell is one red feature, the body kept ({res['volume']:.0f} mm3): {msg[:88]}...")
 
 
+RIM = """
+import json, sys
+sys.path.insert(0, %r)
+import builder
+feats = [
+    {"id": "f1", "type": "box", "length": 60, "width": 40, "height": 20},
+    {"id": "c2", "type": "chamfer", "distance": %r, "edges": [
+        {"kind": "edge", "by": "nearest", "point": [0, 20, 10], "body": "body1"},
+        {"kind": "edge", "by": "nearest", "point": [0, -20, 10], "body": "body1"},
+        {"kind": "edge", "by": "nearest", "point": [30, 0, 10], "body": "body1"},
+        {"kind": "edge", "by": "nearest", "point": [-30, 0, 10], "body": "body1"}]},
+    {"id": "h3", "type": "shell", "thickness": %r,
+     "faces": [{"kind": "face", "by": "nearest", "point": [0, 0, -10], "body": "body1"}]},
+]
+_p, errs, bodies = builder.rebuild({"parameters": {}, "features": feats}, diagnostics=[])
+print("RESULT " + json.dumps({"errors": [[e["feature_id"], e["message"]] for e in errs],
+                              "faces": len(bodies[-1]["shape"].faces()),
+                              "volume": bodies[-1]["shape"].volume}))
+"""
+
+
+def test_a_chamfered_rim_smaller_than_the_wall_is_refused_in_words():
+    """A box 60x40x20, its top rim chamfered 1 mm, Shell 3 mm with the bottom
+    open: room for the wall everywhere, no face under 0.45 walls wide, and exit
+    139 inside BRepOffset (review 2027-01). Every rim chamfer smaller than
+    about 1.2 walls did it with the opening on the far side, 0.5 mm under a
+    1 mm wall too. The wall squeezes the four chamfer strips out of the hollow
+    where they meet (`_shell_squeezed`), so the kernel call runs in the
+    sandbox. Each document in a child, so this test fails instead of dying."""
+    for c, t in ((1.0, 3.0), (0.5, 1.0)):
+        r = subprocess.run([sys.executable, "-c", RIM % (HERE, c, t)], capture_output=True, text=True, timeout=300,
+                           env=dict(os.environ, SINDRI_DISK_CACHE="0"))
+        assert r.returncode == 0, f"chamfer {c:g}, wall {t:g}: the Shell took the process down (exit {r.returncode})"
+        res = json.loads([ln for ln in r.stdout.splitlines() if ln.startswith("RESULT ")][0][7:])
+        assert [e[0] for e in res["errors"]] == ["h3"], res
+        msg = res["errors"][0][1]
+        # the sandbox stopped it and names the chamfer; or a kernel that no longer crashes refused it its own way
+        assert "Shell" in msg and res["faces"] == 10, res
+        assert "sandbox" not in msg or "chamfer smaller than the wall" in msg, msg
+        print(PASS, f"rim chamfer {c:g} mm, wall {t:g} mm, bottom open: one red Shell, the body kept: ...{msg[-150:]}")
+
+    # the screen itself: what it sends to the sandbox, and what it does not
+    def rim(c, edges="rim"):
+        b = Box(60, 40, 20)
+        top = b.edges().group_by(Axis.Z)[-1]
+        return chamfer(top if edges == "rim" else top[:1], c)
+
+    def bottom(x):
+        return [x.faces().sort_by(Axis.Z)[0]]
+
+    b = rim(1.0)
+    at = builder._shell_squeezed(b, 3.0, bottom(b))
+    assert at is not None and abs(at[2] - 9.5) < 0.05, at   # on a chamfer strip, half a millimetre under the top
+    assert builder._shell_squeezed(b, 1.0, bottom(b)) is None, "a 1 mm chamfer has room inside a 1 mm wall"
+    assert builder._shell_squeezed(b, 1.7, bottom(b)) is None and builder._shell_squeezed(b, 1.72, bottom(b)) is not None, \
+        "a 1 mm chamfer on a square edge is squeezed out past 1.707 mm"
+    assert builder._shell_squeezed(b, 3.0, []) is None, "a closed Shell builds with squeezed faces: not screened"
+    one = rim(1.0, "one")
+    assert builder._shell_squeezed(one, 3.0, bottom(one)) is None, "one squeezed strip alone builds: not screened"
+    plain = Box(60, 40, 20)
+    assert builder._shell_squeezed(plain, 3.0, bottom(plain)) is None
+    # next to the face that is opened a strip loses nothing on that side
+    assert builder._shell_squeezed(b, 3.0, [b.faces().sort_by(Axis.Z)[-1]]) is None
+
+    forks = []
+    real_run = builder._shell_sandbox_run
+    builder._shell_sandbox_run = lambda *a, **k: forks.append(a) or real_run(*a, **k)
+    try:
+        out = builder._shell(one, 3.0, bottom(one))
+    finally:
+        builder._shell_sandbox_run = real_run
+    assert forks == [] and out.volume > 0, "a box with one chamfered edge was sandboxed"
+    print(PASS, "the screen: a 1 mm rim chamfer is squeezed out past a 1.71 mm wall; one strip alone, a closed "
+                "Shell and a strip beside the opening are left in-process")
+
+
 def main():
     for fn in (test_a_piece_with_no_face_picked_is_left_as_it_was,
                test_a_face_picked_on_every_piece_hollows_every_piece,
@@ -540,9 +769,11 @@ def main():
                test_a_closed_shell_whose_core_ate_the_walls_is_refused,
                test_a_picked_face_the_kernel_left_whole_is_not_green,
                test_a_second_shell_of_the_same_body_is_the_first_or_refused,
+               test_a_wall_as_thick_as_a_round_is_not_broken,
                test_a_plain_shell_runs_in_process_under_a_deadline,
                test_a_part_with_no_room_for_the_wall_goes_to_the_sandbox,
                test_the_box_that_segfaulted_the_worker_is_refused_in_words,
+               test_a_chamfered_rim_smaller_than_the_wall_is_refused_in_words,
                test_no_good_shell_is_refused):
         print(fn.__name__)
         fn()

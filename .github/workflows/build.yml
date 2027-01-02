@@ -145,7 +145,8 @@ jobs:
           uv run python test_shell_room.py
           # A Shell is what was asked for or it is refused: pieces with no face
           # picked are left alone, results that are not shells are not kept,
-          # and none of the Shells in fixtures/shell_good.json is refused.
+          # and none of the Shells in fixtures/shell_good.json is refused
+          # except the ones the test names, each with its reason.
           uv run python test_shell_result.py
           # Press/Pull that moved almost nothing, and Mirror of an imported
           # body that came back broken, are refused instead of going green.
