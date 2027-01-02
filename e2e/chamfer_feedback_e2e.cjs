@@ -82,6 +82,23 @@ const DOC = {
     return { x: Math.round(p.x), y: Math.round(p.y), tops: tops.length };
   }, skip);
 
+  /** The same point once the view has stopped moving. The load fit animates the
+   *  camera for about half a second after the edges appear, so a point read
+   *  straight away is a few pixels off by the time a slow runner clicks it, and
+   *  the click misses the edge. Still = unchanged for 300 ms. */
+  const stillEdgePoint = async (skip) => {
+    let p = await topEdgePoint(skip);
+    let since = Date.now();
+    const end = since + 15000;
+    while (Date.now() < end && Date.now() - since < 300) {
+      await page.waitForTimeout(50);
+      const q = await topEdgePoint(skip);
+      if (q?.x !== p?.x || q?.y !== p?.y) since = Date.now();
+      p = q;
+    }
+    return p;
+  };
+
   const clickAt = async (p) => {
     await page.mouse.move(p.x, p.y);
     await page.mouse.down();
@@ -98,7 +115,7 @@ const DOC = {
   await page.waitForFunction(
     () => window.__sindri.viewport.visibleEdgeLines().length > 0, null, { timeout: 120000 },
   ).catch(() => {});
-  const edge = await topEdgePoint(0);
+  const edge = await stillEdgePoint(0);
   check("the plate built and its top edges are on screen", !!edge && edge.tops >= 4,
     edge ? `${edge.tops} top edge(s)` : "no edges");
   if (!edge) { await page.screenshot({ path: `${OUT}/setup-failed.png` }); await browser.close(); process.exit(1); }
@@ -149,7 +166,7 @@ const DOC = {
   check("the tool stood down", (await busy()).edgeFeature === false);
 
   // --- 2. Ctrl+Z reaches the app while the tool is open ---------------------
-  const edge2 = await topEdgePoint(1);
+  const edge2 = await stillEdgePoint(1);
   await page.evaluate(() => window.__sindri.handleAction("chamfer"));
   await clickAt(edge2);
   await settled();

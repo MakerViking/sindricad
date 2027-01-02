@@ -31,6 +31,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 vi.mock("../ui/toast", () => ({ toast: (m: string) => { h.toasts.push(m); return () => {}; } }));
 
 import { DocumentStore } from "../document/store";
+import { notePatternCopies, patternCopiesSaved } from "./patternCopiesNotice";
 import { openDocumentAtPath, saveToCurrentPath } from "./files";
 import type { GeometryBackend } from "../geometry/client";
 
@@ -97,5 +98,20 @@ describe("the pattern-copies notice", () => {
     expect(await open(AFFECTED)).toHaveLength(1);
     expect(await open(AFFECTED)).toEqual([]);
     expect(await open(AFFECTED)).toEqual([]);
+  });
+
+  it("still says it, and does not throw, where there is no storage at all", () => {
+    const g = globalThis as unknown as Record<string, unknown>;
+    const kept = g["localStorage"];
+    delete g["localStorage"];
+    try {
+      const said: string[] = [];
+      const doc = JSON.parse(h.files.get(AFFECTED)!);
+      expect(notePatternCopies(doc, AFFECTED, (m) => void said.push(m))).toBe(true);
+      expect(said).toHaveLength(1);
+      expect(() => patternCopiesSaved(doc, AFFECTED)).not.toThrow();
+    } finally {
+      g["localStorage"] = kept;
+    }
   });
 });

@@ -40,9 +40,11 @@ export function patternCopiesAffected(doc: CadDocument): { sketch: Sketch; patte
   return out;
 }
 
-function readSeen(storage: Storage): string[] {
+// `localStorage` is only touched inside the two try blocks: where storage is
+// blocked or missing, naming it is what throws.
+function readSeen(storage?: Storage): string[] {
   try {
-    const v = JSON.parse(storage.getItem(SEEN_KEY) ?? "[]");
+    const v = JSON.parse((storage ?? localStorage).getItem(SEEN_KEY) ?? "[]");
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
   } catch {
     return [];
@@ -55,16 +57,16 @@ function seenKey(hit: ReturnType<typeof patternCopiesAffected>, path: string): s
   return [path, ids.join(",")].join("\n");
 }
 
-function addSeen(storage: Storage, seen: string[], key: string): void {
+function addSeen(storage: Storage | undefined, seen: string[], key: string): void {
   try {
-    storage.setItem(SEEN_KEY, JSON.stringify([...seen, key].slice(-SEEN_MAX)));
+    (storage ?? localStorage).setItem(SEEN_KEY, JSON.stringify([...seen, key].slice(-SEEN_MAX)));
   } catch {
     // storage full or blocked: the notice may be said again next open
   }
 }
 
 /** After a document is saved to `path`: its patterns need no notice there. */
-export function patternCopiesSaved(doc: CadDocument, path: string, storage: Storage = localStorage): void {
+export function patternCopiesSaved(doc: CadDocument, path: string, storage?: Storage): void {
   const hit = patternCopiesAffected(doc);
   if (!hit.length) return;
   const key = seenKey(hit, path);
@@ -78,7 +80,7 @@ export function notePatternCopies(
   doc: CadDocument,
   path: string,
   show: (message: string) => void,
-  storage: Storage = localStorage,
+  storage?: Storage,
 ): boolean {
   const hit = patternCopiesAffected(doc);
   if (!hit.length) return false;
