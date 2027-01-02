@@ -18196,7 +18196,7 @@ def _env_sig(_dir=None):
                 if not os.path.exists(thread_table):
                     thread_table = os.path.join(here, "..", "thread_standards.json")
             for name in ("builder.py", "geom_select.py", "tessellate.py",
-                         "untrusted.py", "font_coverage.py", "import_gate.py",
+                         "untrusted.py", "font_coverage.py", "import_gate.py", "scan3mf.py",
                          "selector_tuning.json", "offset_wedge.py", "shell_sandbox.py",
                          "thread_standards.py", thread_table):
                 try:

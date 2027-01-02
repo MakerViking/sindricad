@@ -20,6 +20,7 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### AI
 
+- **Agent edits are safer.** An agent is told when a change broke the model and could not be taken back. It can no longer reuse face and edge references from a file you had open before, and an edit that was waiting for a build no longer lands in another document you open meanwhile.
 - **An agent's `expect` check on a query looks at every match.** It used to judge only the
   matches inside the query's `limit`, so the same check could pass or fail depending on how
   many results the agent asked to see.
@@ -46,6 +47,13 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Documents
 
+- **A step keeps its own undo.** Undo after deleting a suppressed feature brings it back still suppressed, and undo of an add or a delete with the timeline rolled back puts the marker back where it was. A new feature no longer comes in suppressed because of a leftover entry in the file.
+- **If the feature a tool is editing is deleted before you press OK, I say the edit was not saved.** It used to be dropped without a word. While a tool or a sketch is open, the timeline and the Browser no longer let you delete, suppress, reorder or roll back features.
+- **Save As no longer leaves a recovery snapshot of the old file behind.** The next launch offered to recover work you had already saved.
+- **Deleting a sketch that other features are made from asks first and names them.** If you go ahead, the message says the sketch was deleted instead of asking you to fix it.
+- **Deleting a construction plane no longer breaks the sketches on it.** They stay where they are. In a file that already has such a sketch, open it and press Finish to repair it.
+- **Compute All builds an edit made while it runs as soon as it finishes.** It also shows as a running operation with Cancel.
+- **A length typed as a fraction, like `1/2 in`, is half an inch in the Parameters dialog too**, also inside longer expressions such as `wall + 1/2 in`. It used to be stored as 0.0197 mm with no error. Expressions already saved in your files keep the value they had, and the dialog marks them and shows what to type to get the fraction.
 - **A sketch on the outside wall of a shelled box no longer goes amber.** On each of the four outer walls it said its face reference "no longer identifies one face" and stayed where it was drawn instead of following the wall, because the spot you clicked also lines up with the inside of the opposite wall. The face the click is on now wins.
 - **A parameter that resizes a closed sketch no longer shifts a corner you pinned to the origin.** I now solve a sketch you are not editing with the origin in it, the same way the open sketch does, so a corner coincident with the origin stays at 0,0.
 - **Older documents now hold their faces and edges by identity.** Fillets, chamfers, press/pulls and up-to targets saved as a clicked point are rewritten, after the next build, to the face or edge they actually bound, so widening a sketch upstream no longer lets them drift onto a neighbour. This now also happens in a model that already shows a red or amber step: a step is rewritten only when it built without an error or warning of its own and comes before the first red step, and never while a tool preview is open. A pick that was a tie stays a clicked point. When a saved face or edge is only a rough match after an edit, such as every face of a body you just widened, I store the shape it bound in that same build and do not light an amber "no longer a close match" note for it; widening a sketch used to put that note on a dozen steps of a model that built fine. The note still shows when I cannot store the new shape, for example on a step after a red one. None of this is an undo step, and opening an older document no longer marks it as unsaved: if you close it without saving, it is rewritten again the next time it opens, also when the model comes back from the cache.
@@ -57,6 +65,15 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Sketch
 
+- **Pattern on Path copies sketch geometry along a curve.** Select what to copy (an LED hole, a slot, a rectangle, text), choose Pattern > Path Pat. and click the path: a line, an arc, a circle, a spline, an outline, or a chain of them joined end to end. Set the count and the copies spread evenly over the whole path, or switch to Spacing to put one every so many millimetres. Turn on Follow path and each copy turns with it. The copies follow when you change the path later, and a double-click on one opens the pattern again. An older version of SindriCAD does not know this pattern.
+- **Extrude builds the sketch area you clicked.** When two shapes shared an edge or part of one, overlapped in an L, or had a corner on another shape's centre, a neighbouring area could be built instead. When a line is later drawn across an area that is already extruded, the extrude now shows an amber warning that its area changed shape, where it used to build one side silently.
+- **A curve that crosses itself makes the areas you see.** A spline pulled into a loop, or a figure 8, now gives one area per loop, and the one you click is the one that builds. It used to extrude as a thin sliver or come out broken. An extrude or loft made earlier on such a sketch shows a note asking you to check it. Three lines drawn back along each other no longer make Finish Sketch take many seconds and gigabytes of memory.
+- **A new or re-opened sketch no longer opens upside down and mirrored.**
+- **The view buttons no longer close the sketch you are working in.** That covers Fit, ISO, Top, Front, Right, the projection button, Faces/Bodies, Home and the ? shortcut list. Fit now frames what you have drawn. Clicking in a sketch you see edge-on is refused with a message, where it used to place a point absurdly far away.
+- **Polygons, slots and splines stay attached to what you snap them onto while drawing.** That is a polygon's centre and first corner, a slot's two centres, and a spline's ends.
+- **Constraints no longer switch off after an internal solver error.** I tell you, keep your drawing, and try again after the next change. A dimension typed while a sketch could not be solved no longer takes what you drew afterwards with it.
+- **Placing, editing or deleting a Rect, Circular or hole pattern is its own undo step.** Hex Holes, Honeycomb and Grid Holes now share one button in the sketch ribbon.
+- **The Fix tool no longer highlights points of projected geometry**, which are fixed already. It takes a rectangle's or polygon's centre over a corner when both are in reach, like the other sketch tools, so zoom in to fix a corner of a very small shape.
 - **A sketch on a turned body is square to the body.** Sketching on a flat face used to line the sketch's X axis up with the world, so on a part turned 45 degrees the grid and the rectangle tool sat 45 degrees off it. The sketch now takes its axes from the face's own edges, whether you click the face or select it first and press Sketch. A face that is already square to the world gets the same axes and grid as before, and so does a round face.
 - **H and V dimension what you selected from the origin.** In a sketch, select a point (a line or arc end, a corner, a centre, a standalone point, a spline end) and press H for its horizontal distance from the origin or V for its vertical one. Select several and each gets its own. A line standing upright gets its distance from the vertical axis on H, a flat one its distance from the horizontal axis on V; any other line is dimensioned by its start point, and a circle or an arc by its centre. The value is what the sketch measures now, so nothing moves, and it is the same dimension the Dimension tool makes: you can retype it, name it or drive it from a parameter, and Ctrl+Z takes the whole press back in one step. A dimension that is already there is not added twice, and one the sketch already holds (a point fixed in place, or the second end of a line held vertical) is left out and I tell you so, rather than adding an amber one. With the Dimension tool waiting on its second pick, H or V finishes it against the axis. Both keys can be changed in Help > Customize Shortcuts, and they are in the command palette too. Making a line's distance from an axis by hand no longer adds an amber parallel when the line was already held vertical or horizontal.
 - **Splines have tangent handles.** Select a spline and every fit point shows a handle: drag either end of it to set the direction and strength of the curve through that point, and the curve bends there while the point itself stays put. A handle you have set is drawn solid, one the spline still sets itself is dashed. Double-click a handle's end, or right-click it (or its fit point) and choose Reset tangent, to give that point back its automatic shape. Each drag is one undo step and Esc cancels it. At a spline end you made tangent to another curve, the handle keeps that direction and the drag only changes its length; when the other curve turns, the handle turns with it. The model is built from exactly the curve you see, and mirrored, patterned, offset, copied and pasted splines keep their handles. Handles come on splines drawn since 2026-10 (older ones build a different curve and get none). An older version of SindriCAD warns when it opens a document with a handle set, and builds that spline without it.
@@ -112,6 +129,19 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Modelling
 
+- **Cut, Join and Combine no longer crash after certain chamfers.** A chamfer that ran out to a point against an earlier one left an edge of no length, and every later boolean on that body failed with "the geometry kernel crashed". The holes are cut now. When the kernel does crash inside a boolean, I leave out that one feature and build the rest.
+- **Joining round halves no longer crashes or loses material.** Two half cones that share a tip crashed the kernel, and a Join could quietly leave a mirrored cone or a re-joined sphere broken.
+- **Combine (Cut) no longer refuses a small tool in a large body.** A 2 mm hole through a 200 x 200 x 3 plate was refused as "removed nothing". Join across two bodies that overlap each other no longer says "Join added no material" when it does add some.
+- **Revolve and Sweep use only the sketch area you selected, holes included.** They used to take every area in the sketch and fill the holes.
+- **Mirror, Pattern, Scale and Simplify Mesh work on the body you selected**, instead of the newest one, and stay on it when you add or delete features earlier in the timeline. The Inspector shows which body it is.
+- **Shell no longer goes green on a result that is not a shell.** When the kernel leaves the body solid, eats a wall or keeps the picked face closed, the Shell is refused and the body stays as it was. Such a Shell in an older file now shows red. A Shell on a body made of several pieces no longer shrinks the pieces you did not pick a face on, and one that crashes or runs far too long now costs only that Shell.
+- **Pattern and Mirror no longer keep a broken result with a green chip.** I refuse it in words and leave the body as it was.
+- **Press/Pull and Offset Face tell you when a distance was limited, and to what.** One step moves a round face by at most 90% of its radius, and pushes a flat face in by at most 90% of the body's thickness. This used to happen silently.
+- **A circular pattern over -360° makes every copy.** It used to put the last one on top of the first. Patterns whose copies land on each other, and revolves past a full turn, now say so.
+- **Revolve and Loft no longer leave an empty body.** An axis that points straight out of the sketch, areas in one plane, and a sketch with no closed area are refused with the reason. When a loft fails, I name the sketch that did not build, or say that the areas have different numbers of holes.
+- **More construction planes** (Construct, in the list beside Plane at Angle): **Plane Through 3 Points** takes corners of a body or sketch points, and **Plane Through 2 Edges** takes two straight edges or sketch lines that are parallel or meet. **Plane at Angle** can now also turn about the line between two points. They all follow the model when it changes. (GH #64)
+- **A textured face that is pulled or covered no longer breaks the document.** The model builds, the texture is left off the face that is gone, and the Texture turns amber so you can re-pick it. A texture also stays on a body when you join something onto it.
+- **"Re-pick face" is only offered for faces.** On a fillet, chamfer or sweep that had lost an edge, picking a face there could round the wrong edge. A feature that already has a face stored among its edges turns red and says how to repair it.
 - **Draft says when it comes back broken, instead of going green.** A draft on a face next to
   a fillet could come back from the geometry kernel as a broken solid with no error, so the
   part looked fine and printed wrong. Now the draft is refused with the angle named, and the
@@ -352,6 +382,11 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Interface
 
+- **Keys pressed while a dialog is open no longer reach the model behind it.** Delete used to remove the selected feature, and a tool key started a tool. Tab stays inside the dialog, and pressing Enter on Cancel in the publish form now cancels instead of publishing.
+- **When a step you just made fails, its message stays until you dismiss it**, and the step is selected so you can fix it right away. Opening another document no longer leaves a feature selected there, and that document's own failures are always reported.
+- **Extrude and Loft tell you when the profile you want is behind a body**, and what to do about it.
+- **Messages fit small windows.** Error messages no longer cover the view buttons, the keyboard shortcut list scrolls, and a long status no longer breaks the document name in two.
+- **Measure reads exact sizes.** Area and length come from the real geometry instead of the display mesh, and circles, arcs, cylinders and spheres also show diameter and radius. "Centers" between two hole rims is right when the holes differ in size. A value that is only approximate is marked with "≈".
 - **Print the keyboard shortcuts.** Press ? (or Help > Keyboard Shortcuts) and click Print… at
   the bottom of the list. You get a one-page, black-on-white sheet with the keys as they are set on
   your computer, so a key you changed in Help > Customize Shortcuts is printed as you changed it.
@@ -379,6 +414,11 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Viewport
 
+- **Hidden bodies and edges no longer get picked.** Hiding a body with the eye left its edges pickable, and a body shown again could not be picked. Fillet, Chamfer and the sweep path no longer take an edge behind the face under the cursor.
+- **Delete on a face no longer removes a whole feature on the second press.** Hiding a body also drops what you had selected on it, so Delete can't change a body you can't see.
+- **Press/Pull, Offset Face, Thicken and Delete Face say when a face selection spans several bodies**, and work on the first body's faces. The step used to fail.
+- **A face no longer stays lit** after the pointer leaves the 3D view or after switching to Bodies.
+- **Right-click a side of the view cube and "Set from face" works again.** In installed builds it took the click and changed nothing. The graphics switches in the View menu now wait for the next start, as they say.
 - **Materials for bodies: glass, plexi, metals, wood and more.** Right-click a body >
   Appearance... and pick from 15 presets (plastics, rubber, aluminium, steel, chrome, brass,
   copper, gold, glass, plexi, light and dark wood), then any colour and a roughness. Metals
@@ -392,6 +432,8 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Import
 
+- **3MF files import where the file places them, at the right size.** The file's unit, plate positions, scaling and repeated copies are all honoured, so a slicer plate no longer collapses onto the origin and an inch file is no longer 25.4 times too small. Documents with an older 3MF import are offered "Update import from source", and the dialog says how far parts move and what size the model becomes. Nothing is re-imported on its own.
+- **Mesh files with an upper-case extension, such as PART.STL, import as editable solids** instead of reference scans.
 - **Rotating a reference scan with Move turns it about the pivot.** It turned about the world
   origin, so the scan landed away from where the preview showed it. A scan you already
   rotated this way moves to where the preview put it.
@@ -538,6 +580,9 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### Export
 
+- **Exported files carry the names you gave your bodies.** Separate part files, STEP parts and GLB objects use the name shown in the Browser. File names keep spaces and brackets, where they used to become underscores.
+- **STEP export keeps names with accents, Chinese or Japanese characters and emoji.** "Gehäuse" no longer comes out as "GehÃ¤use".
+- **Textured bodies exported as GLB no longer show see-through gaps in viewers.**
 - **3MF and STL exports come out closed where a part has a hair-thin edge.** Where two
   curved surfaces meet at a tangent, the kernel can leave an edge a few hundredths of a
   micron long, and the export had a hole that size, which PrusaSlicer reports as
@@ -565,6 +610,9 @@ This file starts on 2026-08-03. For anything before that, see the
 
 ### App
 
+- **If the geometry engine cannot start, I say so and why**, for example when antivirus software blocked a file, instead of staying at "connecting to sidecar…".
+- **Bug reports arrive complete.** Busy sessions used to lose the kind of report, your language and your graphics details. If a report can't be sent, the message says why, and Send can't be clicked twice.
+- **Publishing to TinkerAtlas accepts long titles in Japanese, Chinese and other non-Latin scripts.**
 - **SindriCAD no longer comes with my own test printers.** Every install was set up with my
   two printers, so the palette showed a red "offline" dot and the app checked an address on
   your home network every 30 seconds. If your printer list is still exactly those two, it is

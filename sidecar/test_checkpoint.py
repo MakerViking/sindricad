@@ -741,7 +741,7 @@ def test_every_module_builder_imports_is_in_env_sig():
     imported = (imported & local) - {"builder"}
     body = src[src.index("def _env_sig("):]
     body = body[:body.index("\ndef ", 1)]
-    hashed = {n[:-3] for n in re.findall(r'"([a-z_]+\.py)"', body)}
+    hashed = {n[:-3] for n in re.findall(r'"([a-z0-9_]+\.py)"', body)}
     missing = sorted((imported | _ENV_SIG_EXTRA) - hashed - set(_ENV_SIG_EXEMPT))
     assert not missing, f"builder imports {missing} but _env_sig does not hash them"
     stale = sorted(set(_ENV_SIG_EXEMPT) - imported)

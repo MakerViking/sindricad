@@ -162,7 +162,15 @@ _SHELLED_BLOCK_MIRRORED = {"parameters": {}, "features": [
 def test_a_mirror_the_tidy_up_broke_comes_back_sound():
     """RED before: no error, and the mirrored body BRepCheck invalid (20
     faces), though the kernel's own join of the two halves was sound."""
-    errors, src, out = _run(copy.deepcopy(_SHELLED_BLOCK_MIRRORED))
+    # The Shell itself is refused now, and rightly: 1352.5 mm3 with a face wound
+    # inside out across the hole, where 1552.3 is right by hand. It is let through
+    # here because its valid-by-BRepCheck answer is what broke the Mirror's tidy-up.
+    real = builder._shell_refuse_wrong
+    builder._shell_refuse_wrong = lambda shape, out, *a, **k: out
+    try:
+        errors, src, out = _run(copy.deepcopy(_SHELLED_BLOCK_MIRRORED))
+    finally:
+        builder._shell_refuse_wrong = real
     assert _sound(src), "the shell did not build: the test is not testing the Mirror"
     if errors:
         assert errors[0]["feature_id"] == "m8" and "Mirror came back broken" in errors[0]["message"], errors
