@@ -19697,8 +19697,94 @@ def _noop_eps(ref):
     mirroring the tolerances used by _unify_body / cleanup elsewhere in this
     file. The ONE definition every boolean no-op guard shares
     (_boolean_into_bodies for extrude/revolve/loft/sweep, _do_combine for
-    Combine) — tune it here, never inline a copy."""
+    Combine) — tune it here, never inline a copy.
+
+    A share of a volume is a SCREEN, not a verdict: at or above it the boolean
+    plainly did something. Under it the guard measures the change itself
+    before it refuses (`_cut_took_material`, `_no_material`, `_union_vol`),
+    because a small real change beside a big body or a big tool is under any
+    share of either."""
     return max(1e-6, 1e-4 * (ref or 0.0))
+
+
+# Two shapes that share less than a skin this thick are in contact, they do not
+# overlap; and a remainder this thin is debris, not a body. The kernel calls
+# 1e-7 mm coincident and shares nothing there; a block sunk 1e-5 mm into a
+# plate comes back as a real sliver of its whole footprint, which the share
+# thresholds always refused as nothing and this keeps refusing.
+#
+# Half a micron: the app shows and takes lengths to three decimals of a
+# millimetre (src/ui/units.ts), so anything thinner reads "0 mm" wherever it
+# is shown, and 0.001 mm, the smallest depth that can be typed and read back,
+# is material, as it always was to an extrude Cut. At 1e-4 (the first value) a
+# tool resting 0.0002 mm into a plate was consumed by Combine (Cut) for a
+# pocket nobody can see, where it had been refused as removing nothing.
+_NOOP_SKIN = 5e-4  # mm
+
+
+def _no_material(shape, vol=None):
+    """Is `shape` nothing: no solid, under the absolute floor of `_noop_eps`,
+    or a skin whose mean thickness (2 x volume / area, a slab's own thickness)
+    is under `_NOOP_SKIN`? `shape` is a volume MEASURED ITSELF, what two shapes
+    share or what a boolean left, so its size is the only thing it is judged
+    by.
+
+    A share of some other volume cannot answer this. "Under 0.01% of the body"
+    called a 2 mm hole through a 200 x 200 x 3 plate nothing (9.4 mm3 of
+    120,000), and the 2 mm disc an Intersect leaves of that plate an empty
+    body; "under 0.01% of the tool" called 0.5 mm shaved off a small part by a
+    big block nothing. Unmeasurable counts as nothing: the guards that ask are
+    already in doubt, and refuse as they always did."""
+    v = _try_vol(shape) if vol is None else vol
+    if v is None or v < _noop_eps(0.0):
+        return True
+    try:
+        c = _as_compound(shape)
+        if not c.solids():
+            return True
+        return 2.0 * v < _NOOP_SKIN * abs(c.area)
+    except Exception:
+        return True
+
+
+def _cut_took_material(removed, pairs):
+    """The second opinion for a Cut whose volume change `removed` is under its
+    guard's threshold: did it take real material after all?
+
+    The guards read a cut as the difference of two body volumes and hold it
+    against a share of a volume (the body's in Combine, the tool's in the
+    extrude family). A real cut that is small beside that volume fell under
+    the share and was refused as "removed nothing". Here the overlap itself is
+    measured: for each (body, tool) of `pairs`, what the two share. The cut is
+    real when some pair shares material (`_no_material`) and the bodies lost
+    at least half of the biggest share, so a boolean that handed the body back
+    unchanged is still a no-op whatever the tool overlaps.
+
+    One extra boolean per pair, paid only by a cut the old threshold refused."""
+    shared = 0.0
+    for base, tool in pairs:
+        progress_tick()
+        try:
+            common = _serial_bool(_as_compound(base), _as_compound(tool), "common", tidy=False)
+        except Exception:
+            continue
+        v = _try_vol(common)
+        if v is not None and v > shared and not _no_material(common, v):
+            shared = v
+    return shared > 0.0 and removed >= 0.5 * shared
+
+
+def _union_vol(shapes):
+    """Volume of the union of `shapes`, or None when it cannot be measured.
+    Their volumes added up count whatever two of them share twice."""
+    try:
+        union = _as_compound(shapes[0])
+        for sh in shapes[1:]:
+            progress_tick()
+            union = _serial_bool(union, _as_compound(sh), "fuse", tidy=False)
+    except Exception:
+        return None
+    return _try_vol(union)
 
 
 def _validated_boolean_cleanup(raw, cleaned, analyzer):
@@ -20208,7 +20294,7 @@ def _private_copy(shapes):
 
 
 def _tidied_bool(base, tool, kind, keep=frozenset(), copies=False, refuse_broken=None,
-                 private=False):
+                 private=False, checked=None, structure=True):
     """build123d's own `base + tool` (kind "fuse") or `base - tool` ("cut"),
     operator and all (a Part's `+` is a FUZZY fuse, a Solid's is not), with
     the whole-body tidy-up replaced by `_tidy_and_check`: a tidy-up that
@@ -20218,6 +20304,44 @@ def _tidied_bool(base, tool, kind, keep=frozenset(), copies=False, refuse_broken
     `refuse_broken`, a sentence, is raised when the checks the tidy-up ran
     found the boolean itself invalid on a valid `base`. The boolean runs on a
     `_private_copy` of `base` and `tool` (`private=True`: they are one already).
+
+    `checked` is for a join of a body with its own copies, which nothing
+    looked at on a body made here: a tidy-up that broke a valid join was kept
+    (a mirrored shelled block came back invalid, green), and so was a join
+    the kernel itself got wrong (no solid at all, or one solid of no volume).
+    Checked, the join is refused with the `refuse_broken` sentence when it is
+    broken on a sound body or holds less than the body that went in
+    (`_union_lost`). Left unsaid it is on for a join of copies that has a
+    sentence, which is a Mirror; False is off. A pattern hands every step of
+    its chain the same dict: it remembers the last result's volume (the next
+    step's body, so measured once) and that the body went in broken, which
+    stops the asking, so it comes out as it always did.
+
+    Broken is read off the tidied body's shells and solids (`structure`,
+    `_structure_sound`), and on an imported body off the faces the join
+    changed as before, NOT off a BRepCheck of the whole body. That is paid
+    only on the way to a refusal. One per Mirror and per pattern, with three
+    volumes per join, made a Mirror or an overlapping pattern of a 1,786-face
+    body 30% to 120% slower, and doubled them on a small import. So on a body
+    made here no face is checked, as before round 0101: a join whose shells
+    and solids are in order around an invalid face is kept. None was seen:
+    on the 325 joins of copies in the round-0101 corpus (169 documents with
+    a Mirror or a pattern) the two verdicts agree on every one, 323 sound and
+    2 broken, and the three broken joins the fuzzer found were all broken in
+    shells and solids with every face valid. What is left to pay is mostly
+    the volumes, two for a Mirror and one per cell for a pattern (an extrude
+    Join measures four, a Cut three). Against the unchecked join, last
+    feature only, three interleaved runs on a busy machine: up to +13% on
+    the 1,786-face body (47 ms on a 450 ms Mirror, 85 ms on a 1.3 s pattern
+    of three), inside the noise on three small bodies made here, and +47% to
+    +73% on the Mirror and the touching pattern of a 13-face import (30 ms
+    on 42, 60 on 115), whose two fitted cylinders take 12 ms to integrate
+    each time its volume is asked. On Thomas's phone case (13,022 faces,
+    which reads as made here) a Mirror across its end is 6.5 to 7.0 s
+    unchecked, 10.0 s with the whole-body check and 7.4 to 8.1 s this way;
+    and a Mirror 2 mm inside its side, which left NO BODY and a green chip,
+    is refused. A pattern asks for its `structure` once, of the finished body
+    (`_fuse_pattern_cells`).
 
     The boolean's history comes from the operation build123d builds, caught on
     its way into `base._bool_op` (an attribute on this one shape, removed
@@ -20258,21 +20382,88 @@ def _tidied_bool(base, tool, kind, keep=frozenset(), copies=False, refuse_broken
     tools = tool if isinstance(tool, (list, tuple)) else [tool]
     added = [t.wrapped for t in tools if t is not None]
     outcome = {}
+    if checked is None:
+        checked = {} if copies and kind == "fuse" else False
+    if not refuse_broken:
+        checked = False  # nothing to refuse with
+    memo = {} if checked is False else checked
+    imported = copies and _carries_import_tolerance(base)
     try:
         raw = out.wrapped
         out.wrapped = downcast(_tidy_and_check(
             raw, lambda c: _bool_provenance(ops[0], raw, [base.wrapped], added, c, copies),
             _parallel_analyzer, keep, whole=False, merge_old=not copies, outcome=outcome,
-            check_changed=copies and _carries_import_tolerance(base)))
+            check_changed=imported,
+            structure=structure and checked is not False and not memo.get("unsound")))
     except Exception:
         pass  # keep the un-tidied boolean rather than fail it
-    if refuse_broken and outcome.get("broken") and BRepCheck_Analyzer(base.wrapped).IsValid():
+
+    def went_in_sound():
+        # One whole-body check, paid only on the way to a refusal. A body that
+        # went in broken is not refused for coming out broken, and a chain is
+        # told so it stops asking (`checked`).
+        if memo.get("unsound") or not BRepCheck_Analyzer(base.wrapped).IsValid():
+            memo["unsound"] = True
+            return False
+        return True
+
+    if refuse_broken and outcome.get("broken") and went_in_sound():
         # The boolean itself came back invalid on a sound body, and was only
-        # ever found out because the tidy-up checked it (an imported body):
-        # on Thomas's phone case a +1 mm push of the back came back with no
-        # volume at all. One whole-body check, paid only on this path.
+        # ever found out because the tidy-up checked it (an imported body, a
+        # Mirror, a pattern): on Thomas's phone case a +1 mm push of the back
+        # came back with no volume at all.
         raise ValueError(refuse_broken)
+    if checked is not False:
+        lost = _union_lost(out, given, imported, memo.setdefault("volumes", {}))
+        if lost == "all" or (lost and went_in_sound()):
+            raise ValueError(refuse_broken)
     return out
+
+
+def _union_lost(out, base, imported=False, volumes=None):
+    """Did `out`, the join of `base` with a copy of itself or of a part of
+    itself, come back holding less than `base`? "all" when nothing is left of
+    it (no solid, or no volume to speak of), True when it is smaller, else
+    False. A copy is never bigger than `base`, so `base` is the biggest thing
+    that went in and the only one measured.
+
+    `volumes` remembers what was measured, by TShape: down a pattern's chain
+    each result is the next step's `base`. A volume is an integration over
+    every face, 9 to 18 ms on bodies of 13 fitted and 1,786 flat faces, and
+    measuring result, body and copy afresh at every step was 101 ms of a
+    232 ms pattern of three.
+
+    Smaller by more than `_noop_eps` on a body made here, where a boolean
+    that changes nothing moves the volume by nothing at all (measured on cuts
+    that miss: 0 to 1e-9 mm3 on bodies of 0.6 to 4 million). An `imported`
+    body (`_carries_import_tolerance`) is only as exact as its tolerance, and
+    a sound boolean moves its volume by up to 0.2% (`_SPLIT_VOLUME_TOL_FACTOR`
+    has the measurements): there it takes the 1% Split allows at most,
+    `_SPLIT_VOLUME_TOL_CAP`.
+
+    A union holds at least the biggest thing in it (`_boolean_on_bodies` says
+    the same of a Join). The kernel can hand back less and report no error: a
+    circular pattern of six overlapping copies came back with no solid at all
+    and a green chip, and a copy whose round boss only touches the next
+    copy's flat side along a line came back as one solid of no volume."""
+    def tshape(shape):
+        w = _wrapped_or_none(shape)
+        return None if w is None else w.TShape()  # None: empty, or several shapes
+
+    key = tshape(base)
+    known = volumes.get(key) if volumes and key is not None else None
+    before = _try_vol(base) if known is None else known
+    v = _try_vol(out)  # 0.0 for a shape with nothing in it
+    if volumes is not None:
+        volumes.clear()  # only the last result is ever asked for again
+        if tshape(out) is not None:
+            volumes[tshape(out)] = v
+    if not before or v is None:
+        return False  # nothing to measure it by
+    slack = _SPLIT_VOLUME_TOL_CAP * before if imported else _noop_eps(before)
+    if v >= before - slack:
+        return False
+    return "all" if _no_material(out, v) else True
 
 
 # An edge tolerance above this marks a body as imported for the Mirror /
@@ -20335,8 +20526,55 @@ def _parallel_analyzer(shape):
     return BRepCheck_Analyzer(shape, True, True)
 
 
+def _structure_sound(shape):
+    """Are the shells and solids of the TopoDS `shape` in order: every shell
+    connected, a solid's shells closed and consistently oriented
+    (BRepCheck_Shell), and each where it belongs, a hole inside its body and
+    no two crossing (BRepCheck_Solid)?
+
+    The part of a whole-body BRepCheck that is not one face at a time, and
+    the same verdict on it: a shape with no solid in it has nothing wrong
+    here (`_union_lost` is what refuses an empty join). It reads topology,
+    and classifies one point per shell, where the whole check samples every
+    edge of every face against its surface: 0.55 ms against 8.5 on a mirrored
+    20-face import, 11 against 189 on 3,566 faces, 29 against 308 on 5,346,
+    263 against 1,830 on the 13,022-face phone case (184 of the 263 is the
+    shell's Orientation(), which grows faster than the face count).
+    It does NOT look at a face: a join whose shells close around a face that
+    is itself invalid passes (`_tidied_bool` says who checks faces, and what
+    was measured). Unreadable counts as unsound: what asks then pays the
+    whole check."""
+    from OCP.BRepCheck import BRepCheck_NoError, BRepCheck_Shell, BRepCheck_Solid
+    from OCP.TopAbs import TopAbs_SHELL, TopAbs_SOLID
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    def clean(check):
+        return all(st == BRepCheck_NoError for st in check.Status())
+
+    try:
+        solids, shells, walls = (TopTools_IndexedMapOfShape() for _ in range(3))
+        TopExp.MapShapes_s(shape, TopAbs_SOLID, solids)
+        TopExp.MapShapes_s(shape, TopAbs_SHELL, shells)
+        for i in range(1, solids.Extent() + 1):
+            TopExp.MapShapes_s(solids.FindKey(i), TopAbs_SHELL, walls)
+        for i in range(1, shells.Extent() + 1):
+            shell = shells.FindKey(i)
+            check = BRepCheck_Shell(TopoDS.Shell_s(shell))
+            if not clean(check):
+                return False
+            if walls.Contains(shell) and not (check.Closed() == BRepCheck_NoError
+                                              and check.Orientation() == BRepCheck_NoError):
+                return False
+        return all(clean(BRepCheck_Solid(TopoDS.Solid_s(solids.FindKey(i))))
+                   for i in range(1, solids.Extent() + 1))
+    except Exception:
+        return False
+
+
 def _tidy_and_check(raw, provenance, analyzer, keep=frozenset(), whole=True, merge_old=True,
-                    outcome=None, check_changed=False):
+                    outcome=None, check_changed=False, structure=False):
     """`_tidy_boolean_local` of the boolean result `raw`, validated.
 
     Each attempt tidies its OWN BRepBuilderAPI_Copy of `raw`: the raw result
@@ -20370,7 +20608,11 @@ def _tidy_and_check(raw, provenance, analyzer, keep=frozenset(), whole=True, mer
     the body (`_bool_provenance(copies=True)`), where two unchanged faces were
     tidied together already and only a face the boolean rebuilt has anything
     to merge with (9 of 9 native mirrors and overlapping cells identical to
-    the whole-body pass). It also keeps a flat text on BOTH halves."""
+    the whole-body pass). It also keeps a flat text on BOTH halves.
+
+    `structure=True` also asks `_structure_sound` of the tidied body, where
+    `whole` is not asked: what a join of copies is checked by, at a
+    twentieth of the whole-body check (`_tidied_bool` has the measurements)."""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
     from OCP.TopAbs import TopAbs_FACE
     from OCP.TopExp import TopExp
@@ -20438,7 +20680,7 @@ def _tidy_and_check(raw, provenance, analyzer, keep=frozenset(), whole=True, mer
             if not screen:
                 broke_a_wall(report)  # names the faces a retry keeps out
             return False
-        return True
+        return not structure or _structure_sound(shape)
 
     def broke_a_wall(report):
         """Did the merge break a face it reported unchanged (one of `raw`'s)?
@@ -20853,7 +21095,7 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
         if split_disjoint:
             lumps = solid.solids()
             if len(lumps) > 1:
-                fused = _fuse_pattern_cells(list(lumps))
+                fused = _fuse_pattern_cells(list(lumps), checked=False)
                 for part in _as_compound(fused).solids():
                     new_body(part)
                 return
@@ -20917,8 +21159,16 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
         if merged_vol is not None and biggest is not None \
                 and merged_vol < biggest - eps(biggest):
             raise ValueError(_JOIN_LOST_MATERIAL.format(kind=kind.capitalize()))
-        if merged_vol is not None and hit_vol is not None \
-                and merged_vol <= hit_vol + eps(prism_vol):
+        added_nothing = merged_vol is not None and hit_vol is not None \
+            and merged_vol <= hit_vol + eps(prism_vol)
+        if added_nothing and len(parts) > 1:
+            # `hit_vol` is a SUM, and bodies that overlap each other count
+            # what they share twice: a 90 mm3 boss across two blocks sharing
+            # 100 mm3 read as "added no material". Measured against what the
+            # bodies really held, their union, before refusing.
+            union_vol = _union_vol(parts)
+            added_nothing = union_vol is None or merged_vol <= union_vol + eps(prism_vol)
+        if added_nothing:
             if kind == "thicken":
                 raise ValueError("Join added no material: the thickened face is already "
                                  "inside the body.")
@@ -20979,7 +21229,10 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
                 # entire body slipped past it silently (field report
                 # X-doug-revolve-empty) while Intersect's sibling guard a few
                 # lines down already catches its own empty-body case.
-                if after < eps(before):
+                # Under 0.01% of the body is the screen; emptied is what is
+                # left being no material (`_no_material`), so a cut that
+                # leaves a small real piece of a big body is a cut.
+                if after < eps(before) and _no_material(newshape, after):
                     emptied.append(b.get("name") or b.get("id"))
             # The sealed-void backstop. A cut that ADDS a void did not break the
             # surface, it closed a bubble inside the body — the invisible result
@@ -20991,7 +21244,12 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
                     sealed = True
         if not hits and _cut_only_hidden(bodies, solid, hidden, eps(prism_vol), diag, feature_id):
             return
-        if not hits or (measured and removed < eps(prism_vol)):
+        # Under 0.01% of the TOOL is the screen, not the verdict: a big prism
+        # that shaves 0.5 mm off a small part removes far less than that, and
+        # was refused as not reaching any body. What the prism and the bodies
+        # share is measured before refusing (`_cut_took_material`).
+        if not hits or (measured and removed < eps(prism_vol) and not _cut_took_material(
+                removed, [(b["shape"], solid) for b in hits])):
             if cut_noop_error is not None:
                 raise cut_noop_error
             if cut_noop_msg:
@@ -21030,7 +21288,10 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
             newshape = _serial_bool(_as_compound(b["shape"]), solid, "common",
                                     keep=frozenset(b.get("_faceSlots") or ()))
             v = _try_vol(newshape)
-            if v is not None and v < eps(_try_vol(b["shape"])):
+            # Under 0.01% of the body is the screen; empty is what is left
+            # being no material, so a 2 mm profile keeps its 2 mm disc of a
+            # 200 mm plate.
+            if v is not None and v < eps(_try_vol(b["shape"])) and _no_material(newshape, v):
                 raise ValueError(
                     "Intersect would leave the body empty — the profile doesn't "
                     "overlap it."
@@ -21063,7 +21324,9 @@ def _cut_only_hidden(bodies, solid, hidden, eps, diag, feature_id):
             continue
         before = _try_vol(b["shape"])
         after = _try_vol(_serial_bool(_as_compound(b["shape"]), solid, "cut", tidy=False))
-        if before is not None and after is not None and before - after >= eps:
+        if before is not None and after is not None and (
+                before - after >= eps
+                or _cut_took_material(before - after, [(b["shape"], solid)])):
             reached.append(b)
     if not reached:
         return False
@@ -22664,7 +22927,7 @@ def _do_combine(f, bodies, find_body, diag=None):
             "reason": f"{len(named) - len(tools)} of {len(named)} tool bodies already consumed or missing",
         })
 
-    shape = target["shape"]
+    shape = start = target["shape"]
     before_vol = _try_vol(shape)
     # A join stamped `joinTouchingOnly` keeps every piece it is given
     # (`_keep_join_pieces`), so it fuses what the user saw: a chip an earlier
@@ -22703,7 +22966,13 @@ def _do_combine(f, bodies, find_body, diag=None):
                                           if v is not None])
             if after_vol < biggest - _noop_eps(biggest):
                 raise ValueError(_JOIN_LOST_MATERIAL.format(kind="Combine (Join)"))
-        if op == "cut" and after_vol >= before_vol - guard_eps:
+        # `guard_eps`, 0.01% of the TARGET, is a screen and not the verdict:
+        # under it the change itself is measured before any of the three
+        # guards below refuses. On its own it called a 2 mm hole through a
+        # 200 x 200 x 3 plate nothing (9.4 mm3 of 120,000), and the 2 mm disc
+        # an Intersect keeps of that plate an empty body.
+        if op == "cut" and after_vol >= before_vol - guard_eps and not _cut_took_material(
+                before_vol - after_vol, [(start, t["shape"]) for t in tools]):
             raise ValueError(
                 "Combine (Cut) removed nothing — no tool body overlaps the target."
             )
@@ -22713,12 +22982,12 @@ def _do_combine(f, bodies, find_body, diag=None):
         # cannot be seen, selected meaningfully, or printed (docs/EDGE-CASES.md
         # §3). Same class as the no-op above — the user loses their body and is
         # told nothing.
-        if op == "cut" and after_vol < guard_eps:
+        if op == "cut" and after_vol < guard_eps and _no_material(shape, after_vol):
             raise ValueError(
                 "Combine (Cut) would remove the whole target body — the tools "
                 "cover all of it."
             )
-        if op == "intersect" and after_vol < guard_eps:
+        if op == "intersect" and after_vol < guard_eps and _no_material(shape, after_vol):
             raise ValueError(
                 "Combine (Intersect) would leave the target empty — the tools "
                 "don't overlap it."
@@ -23306,7 +23575,7 @@ def _rot_for(axis, deg):
     return Rot(0, 0, deg)
 
 
-def _fuse_pattern_cells(cells):
+def _fuse_pattern_cells(cells, checked=True):
     """Union pattern cells. Bbox-DISJOINT cells (the common grid) need no
     boolean at all: bbox-disjoint ⇒ solid-disjoint, and fusing disjoint solids
     yields exactly the compound of them — the old incremental `result + cell`
@@ -23315,7 +23584,21 @@ def _fuse_pattern_cells(cells):
     incremental chain: one N-tool fuse of mutually-overlapping solids measured
     ~3x SLOWER than the chain (each chain step collapses the intermediate to
     one solid, shrinking later steps). Touching-exactly counts as overlapping
-    (tolerance guard) so shared faces still merge like before."""
+    (tolerance guard) so shared faces still merge like before.
+
+    THE CHAIN IS CHECKED (`checked`), on a body made here as on an import.
+    Nothing looked at it before: six overlapping copies about an axis left a
+    body with no solid in it, and a copy touching the next along a line left
+    one solid of no volume that no later cut could reach, both green. Each
+    step is refused when it holds less than went into it (`_tidied_bool`,
+    `_union_lost`), and the finished body has its shells and solids read once
+    (`_structure_sound`: 29 ms on 5,346 faces). Only when that fails does the
+    chain run again with every step's tidy-up checked the same way, so a
+    tidy-up that broke a sound join falls back to the join as the kernel made
+    it; what is still broken then is refused in words. A body that went in
+    broken is left to come out as it always did. `checked=False` is the chain
+    as it was, for a caller whose cells are not copies of a body (a New
+    Body's lumps)."""
     if len(cells) == 1:
         return cells[0]
     tol = 1e-6
@@ -23328,10 +23611,29 @@ def _fuse_pattern_cells(cells):
     )
     if disjoint:
         return _as_compound(cells)
-    result = cells[0]
-    for cell in cells[1:]:
-        # Every cell is a moved copy of the same tidied shape.
-        result = _tidied_bool(result, cell, "fuse", copies=True, refuse_broken=_PATTERN_BROKEN)
+
+    def chain(memo, structure=False):
+        result = cells[0]
+        for cell in cells[1:]:
+            # Every cell is a moved copy of the same tidied shape.
+            result = _tidied_bool(result, cell, "fuse", copies=True, refuse_broken=_PATTERN_BROKEN,
+                                  checked=memo, structure=structure)
+        return result
+
+    if not checked:
+        return chain(False)
+
+    def sound(shape):
+        w = _wrapped_or_none(_as_compound(shape))
+        return w is not None and _structure_sound(w)
+
+    result = chain({})
+    if sound(result) or not sound(cells[0]):
+        return result
+    memo = {}
+    result = chain(memo, structure=True)
+    if not sound(result) and not memo.get("unsound"):
+        raise ValueError(_PATTERN_BROKEN)
     return result
 
 

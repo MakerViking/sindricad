@@ -213,6 +213,11 @@ jobs:
           # TA 995a4717: a Join the kernel returned EMPTY deleted the body, and a
           # failed tidy-up damaged the body BEFORE the boolean.
           uv run python test_join_lost_material.py
+          # Round 0101: a boolean is refused as "did nothing" only when the
+          # change itself measures as nothing (a 2 mm hole in a big plate was
+          # refused), and a native Pattern or Mirror is checked like an import.
+          uv run python test_noop_measured.py
+          uv run python test_copies_join_checked.py
           # The tidy-up after a boolean merges only what the edit touched: the
           # whole-body pass re-merged an imported body's kept-apart facets
           # into an invalid face (and took minutes), and erased a flat text.
