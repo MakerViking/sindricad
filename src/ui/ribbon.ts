@@ -230,9 +230,16 @@ export const SKETCH: Group[] = [
       { action: "patternCircular", label: t("ribbon.abbrev.patternCircular"), name: t("tool.patternCircular"), iconName: "patternCircular" },
       { action: "patternPath", label: t("ribbon.abbrev.patternPath"), name: t("tool.patternPath"), iconName: "patternPath" },
       { action: "boltCircle", label: t("tool.boltCircle"), iconName: "boltCircle" },
-      { action: "hexHoles", label: t("tool.hexHoles"), iconName: "hexHoles" },
-      { action: "honeycomb", label: t("tool.honeycomb"), iconName: "honeycomb" },
-      { action: "gridHoles", label: t("tool.gridHoles"), iconName: "gridHoles" },
+      // One button for the three hole fields: with each on its own, CONSTRAINTS
+      // fell into the overflow at 2560 px once Pattern on Path joined the group.
+      {
+        label: t("tool.hexHoles"),
+        children: [
+          { action: "hexHoles", label: t("tool.hexHoles"), iconName: "hexHoles" },
+          { action: "honeycomb", label: t("tool.honeycomb"), iconName: "honeycomb" },
+          { action: "gridHoles", label: t("tool.gridHoles"), iconName: "gridHoles" },
+        ],
+      },
     ],
   },
   {

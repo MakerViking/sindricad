@@ -886,7 +886,7 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   /** A plane made and selected, so the inspector offers its Offset. */
   const addPlane = (f: Omit<Extract<Feature, { type: "datumPlane" }>, "id" | "type">, made: string) => {
     const id = store.nextId();
-    store.addFeature({ id, type: "datumPlane", ...f });
+    commitNew({ id, type: "datumPlane", ...f });
     selectFeature(id);
     setStatus(made, "");
   };
