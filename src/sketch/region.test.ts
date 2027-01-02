@@ -697,8 +697,9 @@ describe("thin curved band beside a larger area (field report 49ed09fd)", () => 
 });
 
 // The ids a traced area carries are what an extrude names it by in the saved
-// document, and the sidecar reads them back by the tracer's own rule
-// (builder.py `_cell_names`; sidecar/test_region_coincident_entities.py quotes
+// document. The sidecar labels a shared edge with both shapes, so it reads
+// these ids together with the area's stored point (builder.py
+// `_region_cells_tiered`; sidecar/test_region_coincident_entities.py quotes
 // these very sets). Round 0101, sketch0.
 describe("detectRegions names a shared edge by the shape the sketch lists first", () => {
   const idsAt = (regions: ReturnType<typeof detectRegions>, x: number, y: number) =>

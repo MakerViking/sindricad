@@ -6942,9 +6942,10 @@ export class SketchMode {
    *  build (measured: a rectangle stacked on an exploded one extruded as the
    *  one below it). Named by the area's exact ids, both agree. An area whose
    *  curves kept their names keeps its reference untouched, unless the app
-   *  would now resolve it elsewhere. (Since round 0101 the build reads a
-   *  reference by the app's own names first, builder.py `_cell_names`; the
-   *  re-pointing stays, exact names being the ones no reading can mistake.)
+   *  would now resolve it elsewhere. (Since round 0101 the build also takes
+   *  the area the stored point is inside when every edge of it has an owner
+   *  the reference names, builder.py `_region_cells_tiered`; the re-pointing
+   *  stays, exact names being the ones no reading can mistake.)
    *
    *  A Trim does more than rename. The piece that keeps the cut curve's id
    *  can bound a different area than the whole curve did, and the area a

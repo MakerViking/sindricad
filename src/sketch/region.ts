@@ -1016,13 +1016,15 @@ function traceLoops(segs: Seg[]): TracedLoop[] {
   // two entities lay down a coincident edge the dedupe keeps the first — a shared
   // boundary genuinely belongs to both, and either id re-derives the same point.
   //
-  // "The first" is a CONTRACT with the sidecar, not an accident to tidy up: the
-  // ids traced here are what every saved extrude names its area by, and the
-  // build reads them back by this very rule (builder.py `_cell_names`: one
-  // owner per edge, the entity the sketch lists first, outer loop only). When
-  // it matched them against its own both-owners label instead, the area beside
-  // a shared edge extruded as its neighbour (round 0101, sketch0). Changing
-  // which owner is kept here changes what saved documents mean there.
+  // The ids traced here are what every saved extrude names its area by, and the
+  // sidecar labels a shared edge with BOTH owners. When it matched the saved
+  // ids against that label alone, the area beside a shared edge extruded as
+  // its neighbour (round 0101, sketch0). It now takes the area the stored
+  // point is inside when each of that area's edges has SOME owner the
+  // reference names (builder.py `_region_cells_tiered`, HELD), so either owner
+  // may be kept here; it does not work this choice out for itself. What the
+  // build does need is that every edge of an area is named by one of the
+  // shapes that draw it, and that `interior` is well inside the area.
   const he: { from: string; to: string; angle: number; curv: number; eid?: string | undefined }[] = [];
   const seen = new Set<string>();
   for (const s of segs) {

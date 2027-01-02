@@ -149,6 +149,124 @@ def test_a_hole_drawn_in_the_area_is_silent():
     print(PASS, "a hole drawn inside an extruded area follows quietly")
 
 
+# The review of that fix: it only spoke when the piece built still carried every
+# saved id, which a rectangle drawn as ONE shape does and the same box drawn
+# with the Line tool does not (the piece left of the new line no longer touches
+# the right-hand line, so no cell carries all four ids and the anchor picks).
+
+
+def _lines_doc(extra=(), pt=(-35, 0, 0)):
+    """The same 50 x 40 box as `_rect_doc`, drawn as four lines l0..l3."""
+    c = [(-60, -20), (-10, -20), (-10, 20), (-60, 20)]
+    ents = [{"id": f"l{i}", "type": "line", "x1": c[i][0], "y1": c[i][1],
+             "x2": c[(i + 1) % 4][0], "y2": c[(i + 1) % 4][1]} for i in range(4)]
+    return {"parameters": {}, "features": [
+        {"id": "s1", "type": "sketch", "plane": "XY", "entities": [*ents, *extra]},
+        {"id": "ex", "type": "extrude", "sketch": "s1", "distance": 5, "operation": "new",
+         "regions": [list(pt)], "regionEntities": [["l0", "l1", "l2", "l3"]],
+         "regionHoleEntities": [[]]}]}
+
+
+def test_a_curve_across_an_area_of_separate_lines_says_so():
+    vol, diag = _built(_lines_doc())
+    assert abs(vol - 10000) < 1e-6 and not diag, (vol, diag)
+    cut = {**LINE_ACROSS, "id": "c"}
+    vol, diag = _built(_lines_doc([cut]))
+    assert abs(vol - 8000) < 1e-6, f"which piece is built must not change: {vol}"
+    assert [d.get("code") for d in diag] == [errors_mod.REGION_REBOUND], (
+        f"10000 mm3 became {vol:.0f} with no message: {diag}")
+    assert diag[0]["feature_id"] == "ex" and diag[0]["at"] == [-35, 0, 0], diag
+    builder._REFRESH_SEEN.clear()
+    r = _reply(_lines_doc([cut]))
+    assert len(_notes(r)) == 1 and not _region_refreshes(r), (_notes(r), r.get("selectorUpgrades"))
+    # a closed shape lying over a corner of the box: the anchor rebuilt from
+    # the four lines lands "in a hole", and the stored point decides
+    over = {"id": "q", "type": "rectangle", "x": -10, "y": 20, "width": 20, "height": 20}
+    vol, diag = _built(_lines_doc([over]))
+    assert abs(vol - 9500) < 1e-6, vol
+    assert [d.get("code") for d in diag] == [errors_mod.REGION_REBOUND], diag
+    # a hole is still not a cut
+    vol, diag = _built(_lines_doc([{"id": "h", "type": "circle", "radius": 5, "x": -20, "y": 10}]))
+    assert abs(vol - (2000 - math.pi * 25) * 5) < 1e-3 and not diag, (vol, diag)
+    # lines that only close by crossing (a "#"): no anchor can be rebuilt at
+    # all, and the stored point alone picked a half of the middle square
+    hash_ = [{"id": "a", "type": "line", "x1": -30, "y1": -10, "x2": 30, "y2": -10},
+             {"id": "b", "type": "line", "x1": -30, "y1": 10, "x2": 30, "y2": 10},
+             {"id": "c", "type": "line", "x1": -10, "y1": -30, "x2": -10, "y2": 30},
+             {"id": "d", "type": "line", "x1": 10, "y1": -30, "x2": 10, "y2": 30}]
+
+    def middle(extra=()):
+        return _built({"parameters": {}, "features": [
+            {"id": "s1", "type": "sketch", "plane": "XY", "entities": [*hash_, *extra]},
+            {"id": "ex", "type": "extrude", "sketch": "s1", "distance": 5, "operation": "new",
+             "regions": [[2, 3, 0]], "regionEntities": [["a", "b", "c", "d"]],
+             "regionHoleEntities": [[]]}]})
+
+    vol, diag = middle()
+    assert abs(vol - 2000) < 1e-6 and not diag, (vol, diag)
+    vol, diag = middle([{"id": "x", "type": "line", "x1": 0, "y1": -10, "x2": 0, "y2": 10}])
+    assert abs(vol - 1000) < 1e-6, vol
+    assert [d.get("code") for d in diag] == [errors_mod.REGION_REBOUND], diag
+    print(PASS, "a cut area whose pieces each lost a saved id is amber too, and builds as before")
+
+
+# A rectangle and a circle that overlap: three areas, all of them {e0, e1}, and
+# the stored point is what tells them apart.
+OVERLAP = [{"id": "e0", "type": "rectangle", "x": 45, "y": 10, "width": 15, "height": 30},
+           {"id": "e1", "type": "circle", "x": 25, "y": 30, "radius": 20}]
+
+
+def _overlap(extra, pt):
+    return {"parameters": {}, "features": [
+        {"id": "s1", "type": "sketch", "plane": "XY", "entities": [*OVERLAP, *extra]},
+        {"id": "ex", "type": "extrude", "sketch": "s1", "distance": 5, "operation": "new",
+         "regions": [list(pt)], "regionEntities": [["e0", "e1"]], "regionHoleEntities": [[]]}]}
+
+
+def test_a_later_shape_on_a_shared_edge_does_not_hand_the_area_to_a_neighbour():
+    """The part of the circle outside the rectangle, 1211.5 mm2, then a second
+    rectangle drawn with its bottom side ON the first one's top side, across
+    the picked part. The two areas NOT picked keep the saved ids but for a
+    co-owner on that shared side. Reading them as named (the first fix for
+    sketch0 did, by a name worked out in the tracer's place) handed the extrude
+    to the 45 mm2 lens, an area never picked. They are admitted only by a
+    stored point inside them, so the piece that holds the point is built, as
+    before round 0101, and now it is said."""
+    pt = (23.84, 30.84, 0)
+    vol, diag = _built(_overlap([], pt))
+    assert abs(vol / 5 - 1211.53) < 0.5 and not diag, (vol / 5, diag)
+    later = {"id": "e9", "type": "rectangle", "x": 45, "y": 40, "width": 35, "height": 30}
+    vol, diag = _built(_overlap([later], pt))
+    assert abs(vol / 5 - 860.79) < 0.5, (
+        f"built {vol / 5:.2f} mm2; the piece holding the stored point is 860.79 "
+        "(45.11 is the lens, which was never picked)")
+    assert [d.get("code") for d in diag] == [errors_mod.REGION_REBOUND], diag
+    builder._REFRESH_SEEN.clear()
+    r = _reply(_overlap([later], pt))
+    assert len(_notes(r)) == 1 and not _region_refreshes(r), (_notes(r), r.get("selectorUpgrades"))
+    print(PASS, "a later shape on a shared edge leaves the extrude on its own piece, amber")
+
+
+def test_a_guess_among_the_named_areas_says_so():
+    """The 45 mm2 lens, then a small circle drawn inside it. The lens now has a
+    hole the reference does not name, the two other areas still carry exactly
+    the saved ids, the stored point is in neither, and the nearer of them is
+    built. That choice is as old as the tie-break (which area is built is not
+    changed here), and it was made without a word whenever the point was
+    inside the chosen area's bounding box."""
+    hole = {"id": "h", "type": "circle", "x": 40, "y": 21, "radius": 1}
+    for pt in ((40, 21, 0), (40, 23, 0)):  # under the new circle, and beside it
+        vol, diag = _built(_overlap([], pt))
+        assert abs(vol / 5 - 45.11) < 0.1 and not diag, (vol / 5, diag)
+        vol, diag = _built(_overlap([hole], pt))
+        assert abs(vol / 5 - 404.89) < 0.5, vol / 5
+        assert [d.get("code") for d in diag] == [errors_mod.REGION_REBOUND], (pt, diag)
+        builder._REFRESH_SEEN.clear()
+        r = _reply(_overlap([hole], pt))
+        assert len(_notes(r)) == 1 and not _region_refreshes(r), (_notes(r), r.get("selectorUpgrades"))
+    print(PASS, "an area the stored point is not in, chosen among several named ones, is amber")
+
+
 # --- a stored point ON the line between two areas (round 0101, sketch1) --------
 #
 # A 40 x 40 square centred on the origin and a 30 x 30 one from the origin to
@@ -672,6 +790,9 @@ def main():
     test_a_curve_drawn_across_the_area_says_so()
     test_a_cut_area_is_never_offered_a_fresh_point()
     test_a_hole_drawn_in_the_area_is_silent()
+    test_a_curve_across_an_area_of_separate_lines_says_so()
+    test_a_later_shape_on_a_shared_edge_does_not_hand_the_area_to_a_neighbour()
+    test_a_guess_among_the_named_areas_says_so()
     test_a_point_on_the_line_between_areas_says_so()
     test_a_point_inside_the_smaller_of_two_overlapping_faces_is_quiet()
     test_circle_sag_sliver_is_silent()
