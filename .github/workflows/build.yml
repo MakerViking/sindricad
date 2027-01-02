@@ -156,6 +156,9 @@ jobs:
           # Press/Pull that moved almost nothing, and Mirror of an imported
           # body that came back broken, are refused instead of going green.
           uv run python test_press_pull_too_little.py
+          # A distance cut short by the 90% cap, a revolve or loft that encloses
+          # nothing, copies on top of each other: said or refused, never green.
+          uv run python test_says_what_it_built.py
           uv run python test_mirror_checked.py
           uv run python test_selector_ambiguity.py
           uv run python test_error_codes.py

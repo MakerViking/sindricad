@@ -62,6 +62,9 @@ SKETCH_PLANE_FAILED = "sketchPlaneFailed"    # ...it is there and did not build
 SKETCH_NOT_BUILT = "sketchNotBuilt"          # an extrude, revolve, sweep or loft uses sketch `feature_ref`, which did not build
 LOFT_HOLES_DIFFER = "loftHolesDiffer"        # the areas of a loft have different numbers of holes
 LOFT_TOO_MANY_HOLES = "loftTooManyHoles"     # the areas of a loft have the same number of holes, more than one
+LOFT_FLAT = "loftFlat"                       # the areas of a loft all lie in one plane, so it has no depth
+LOFT_EMPTY = "loftEmpty"                     # a loft came back with no volume (it folds back over itself)
+REVOLVE_FLAT = "revolveFlat"                 # a revolve's axis is square to its sketch, so it sweeps no solid
 SPLIT_FACE_GONE = "splitFaceGone"           # the face its plane is anchored to belongs to a body not there
 SPLIT_CRASHED = "splitCrashed"              # the worker died while a split was cutting
 FEATURE_CRASHED = "featureCrashed"          # the worker died building this feature; the build was rerun without it
@@ -115,6 +118,10 @@ REGION_ON_EDGE = "regionOnEdge"             # a stored region point is on the li
 # Plane warning (advisory, amber):
 PLANE_START_UNSURE = "planeStartUnsure"     # a Plane Normal to Edge's edge moved or turned so far that either end could be its start
 PLANE_CORNER_UNSURE = "planeCornerUnsure"   # a plane through a body corner: that corner's edge moved or turned so far that either end could be it
+# Warnings that a step built something other than what was typed (amber):
+DISTANCE_LIMITED = "distanceLimited"        # a Press/Pull or Offset Face moved `count` faces by `distance` mm at least, not the `asked` mm (the 90% cap)
+REVOLVE_OVER_TURN = "revolveOverTurn"       # a revolve's angle is past a full turn; `angle` degrees were built
+PATTERN_OVERLAP = "patternOverlap"          # a pattern's `parts` copies stand in only `count` different places
 # Texture warning (amber, on the Texture): found after the build, when the body is meshed
 TEXTURE_FACE_LOST = "textureFaceLost"       # a face the texture was put on is not on the body any more; the texture is left off it
 # Fillet/chamfer error (the feature changed nothing, so it is red):
@@ -141,7 +148,8 @@ ALL = frozenset({
     BLEND_CORNER_TAKEN, BLEND_EDGE_NOT_TWO_FACES, MIRROR_NO_PLANE, UP_TO_LEVEL, REGION_REBOUND, REGION_RECUT,
     REGION_ON_EDGE,
     SKETCH_PLANE_GONE, SKETCH_PLANE_LATER, SKETCH_PLANE_FAILED, SKETCH_NOT_BUILT,
-    LOFT_HOLES_DIFFER, LOFT_TOO_MANY_HOLES,
+    LOFT_HOLES_DIFFER, LOFT_TOO_MANY_HOLES, LOFT_FLAT, LOFT_EMPTY, REVOLVE_FLAT,
+    DISTANCE_LIMITED, REVOLVE_OVER_TURN, PATTERN_OVERLAP,
     PLANE_START_UNSURE, PLANE_CORNER_UNSURE, KERNEL_NO_SHAPE, DRAFT_BROKEN,
     TEXTURE_FACE_LOST,
     FACE_AMONG_EDGES,

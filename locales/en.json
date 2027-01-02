@@ -383,6 +383,10 @@
         "one": "This cut removed nothing: the only body it reaches is {body}, which was hidden when you made the cut, so I left it alone. To cut it, delete this cut, show {body} and make the cut again.",
         "other": "This cut removed nothing: the only bodies it reaches, {body} and others ({count} in all), were hidden when you made the cut, so I left them alone. To cut them, delete this cut, show them and make the cut again."
       },
+      "distanceLimited": {
+        "one": "I moved the face by {distance} instead of {asked}. One step moves a round face by at most 90% of its radius, and pushes a flat face in by at most 90% of the body's thickness. Add another step for the rest, or change the sketch.",
+        "other": "I moved {count} of the faces by less than the {asked} you asked for; the one that moved least went {distance}. One step moves a round face by at most 90% of its radius, and pushes a flat face in by at most 90% of the body's thickness. Add another step for the rest, or change the sketch."
+      },
       "draftBroken": "Draft at {angle}° came back broken on {body}: the geometry kernel could not slope the face cleanly where it meets the faces around it, often a fillet. Nothing was changed. Try a smaller angle, or draft before rounding the edges.",
       "engineUnavailable": "the geometry engine is not running; restart SindriCAD",
       "exportCancelled": "export cancelled",
@@ -405,6 +409,8 @@
       "kernelCrashed": "the geometry kernel crashed on this operation",
       "kernelNoShape": "The geometry kernel could not build this step and gave back nothing, so I left the model as it was before it. On a very large step this can mean the computer ran out of memory.",
       "upToLevel": "The face I was pushing up to is already level with the face you picked, so there was nothing to move and I left it as it is.",
+      "loftEmpty": "The shape between these areas has no volume, so there is nothing to make. It may fold back over itself: check which areas you picked, and in what order.",
+      "loftFlat": "These areas all lie in the same plane, so there is no depth between them and no solid to make. Put one of them on a sketch in another plane.",
       "loftHolesDiffer": "These areas do not have the same number of holes, and a loft needs a matching hole in every area. Draw the missing hole, or take the hole out of the sketch and cut it after the loft.",
       "loftTooManyHoles": "These areas have more than one hole each, and I can carry only one through a loft. Take the holes out of the sketches and cut them after the loft.",
       "mergeAllDamaged": {
@@ -431,7 +437,13 @@
       },
       "mirrorNoPlane": "Mirror: the plane it mirrors across does not exist at this point in the timeline. Move the mirror after that plane, or delete it and mirror again.",
       "noMesh": "geometry engine returned no mesh",
+      "patternOverlap": {
+        "one": "All {parts} copies land in the same place, so this pattern adds nothing. Change the angle or the spacing to spread them out.",
+        "other": "Some copies land exactly on top of each other: the {parts} copies stand in only {count} different places. Change the angle or the spacing to spread them out."
+      },
       "replyTooLarge": "the result is too large to display",
+      "revolveFlat": "This axis points straight out of the sketch, so turning the profile around it only spins it flat and makes no solid. Pick an axis that lies in the sketch's plane.",
+      "revolveOverTurn": "A revolve goes around once at most, so I left out the full turns and built {angle}°. For a complete ring, use 360°.",
       "rustImportUnsupported": "geometry import isn't supported by the Rust backend yet — run without VITE_GEOM=rust",
       "rustInterferenceUnsupported": "interference check isn't supported by the Rust backend yet — run without VITE_GEOM=rust",
       "separateDroppedFaces": {
