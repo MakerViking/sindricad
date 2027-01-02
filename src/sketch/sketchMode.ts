@@ -1123,7 +1123,7 @@ export class SketchMode {
     if (!keepSelection && this.selected.size) { this.selected.clear(); this.refreshActive(); }
     if (preselected.length) this.seedDimPicks(preselected);
     if (this.choosingTargets) this.sayWhatToSelect();
-    this.patternFlow.flushPending(); // don't lose an in-progress pattern
+    const keptPattern = this.patternFlow.flushPending(); // don't lose an in-progress pattern
     const keptPath = this.pathFlow?.flush(); // nor a path pattern that can stand
     this.pathPreviewIds = [];
     if (t === "patternPath") this.pathFlow.start();
@@ -1137,7 +1137,7 @@ export class SketchMode {
     const annotationsLive = t === "select" || t === "dimension";
     this.dims.setInteractive(annotationsLive);
     this.glyphs.setInteractive(annotationsLive);
-    if (keptPath) this.requestSolve(); // its undo step
+    if (keptPattern || keptPath) this.requestSolve(); // its undo step
     this.onState?.();
   }
 
@@ -4993,6 +4993,7 @@ export class SketchMode {
       dimAtCursor: (x, y) => this.dimAtCursor(x, y),
       refreshActive: () => this.refreshActive(),
       onState: () => this.onState?.(),
+      changed: () => this.requestSolve(),
     };
   }
 
@@ -5403,8 +5404,8 @@ export class SketchMode {
   }
 
   private onKey(e: KeyboardEvent) {
-    // A dialog over the sketch has the keys. choice.ts holds them back for its
-    // own; Settings and the bug report listen after this does.
+    // A dialog over the sketch has the keys. choice.ts holds them back for the
+    // ones it knows; the welcome screen listens after this does.
     if (isChoiceOpen()) return;
     // Pattern on Path's panel: Enter is OK and Esc is Cancel from anywhere,
     // its own fields included (the panel tools' rule, moveTool.onKey).
@@ -5773,7 +5774,7 @@ export class SketchMode {
     const onPath = this.pathFlow?.pending;
     if (!pending && !onPath) return this.patterns;
     // one being edited is still in the list as it was: drawn in its place
-    const others = onPath ? this.patterns.filter((p) => p.id !== onPath.id) : this.patterns;
+    const others = this.patterns.filter((p) => p.id !== onPath?.id && p.id !== pending?.id);
     return [...others, ...(pending ? [pending] : []), ...(onPath ? [onPath] : [])];
   }
 
@@ -8291,6 +8292,7 @@ export class SketchMode {
     // an open Pattern on Path panel is what the undo takes back: its picks name
     // the geometry an older state may not have
     if (this.pathFlow?.active) { this.pathFlow.cancel(); return true; }
+    if (this.patternFlow.hasPending()) { this.patternFlow.abandon(); return true; } // so is a pattern in hand
     const prev = this.history.undo(this.snapshot());
     if (!prev) { setPrompt(t("sketch.history.nothingToUndo")); return true; }
     this.applyHistory(prev);
@@ -8300,6 +8302,7 @@ export class SketchMode {
   redoEdit(): boolean {
     if (!this.active) return false;
     if (this.pathFlow?.active) this.pathFlow.cancel();
+    if (this.patternFlow.hasPending()) this.patternFlow.abandon();
     const next = this.history.redo(this.snapshot());
     if (!next) { setPrompt(t("sketch.history.nothingToRedo")); return true; }
     this.applyHistory(next);
