@@ -89,6 +89,13 @@
   --bug-btn-inset: 14px;
   --bug-btn-size: 36px;
 
+  /* --- the strip along the bottom of the window ---
+     The timeline's row, and above it the view buttons (ISO, Top, Fit, ...). A
+     toast sits above both: on top of them it left Right, Fit, Auto, Faces and
+     Pivot dead for as long as a failure stayed up. */
+  --timeline-h: 52px;
+  --viewcontrols-h: 46px; /* its height where the window is narrowest (labels on two lines) */
+
   /* --- elevation (soft, layered, low-spread) --- */
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
   --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.35), 0 1px 2px rgba(0, 0, 0, 0.5);
@@ -253,7 +260,7 @@ body {
      visible on the box it was built on, because how much gets cut depends
      entirely on the font. Sizing the row to its content cannot be wrong on a
      font nobody here has. */
-  grid-template-rows: 36px auto minmax(0, 1fr) 52px;
+  grid-template-rows: 36px auto minmax(0, 1fr) var(--timeline-h);
   height: 100vh;
   width: 100%;
   overflow: hidden;
@@ -571,6 +578,11 @@ body {
   animation: pop-in var(--t-fast) var(--ease);
   flex-wrap: wrap;
   max-width: 900px;
+  /* Taller than the window at the app's own default size (1280x800): it ran off
+     both ends, title and Print button with it, and nothing scrolled. */
+  max-height: calc(100vh - 2 * var(--s-5));
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .shortcut-hud-title {
   flex-basis: 100%;
@@ -607,6 +619,13 @@ body {
   text-align: center;
 }
 .docname {
+  /* One line, always: a long status message squeezed it until "● Untitled"
+     broke in two and was cut by the bar. .status is what gives up width. */
+  flex: 0 0 auto;
+  max-width: 24vw;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-mute);
   font-size: 12px;
   letter-spacing: 0.2px;
@@ -2353,11 +2372,11 @@ button.finish:hover {
   background: var(--error-tint);
 }
 
-/* ---- toast notifications (bottom-center, above the timeline) ---- */
+/* ---- toast notifications (bottom-center, above the timeline and the view buttons) ---- */
 .toast-stack {
   position: fixed;
   left: 50%;
-  bottom: 64px;
+  bottom: calc(var(--timeline-h) + var(--s-4) + var(--viewcontrols-h) + var(--s-3));
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;
@@ -2968,6 +2987,7 @@ button.finish:hover {
   min-width: 280px;
 }
 .choice-title {
+  max-width: 560px; /* a question that names several features wraps */
   font-size: 13px;
   font-weight: 600;
   color: var(--text);
@@ -4255,6 +4275,12 @@ button.finish:hover {
   margin-top: var(--s-4);
   font-size: 10.5px;
   color: var(--text-mute);
+  /* stays in reach while the list scrolls under it, over the card's padding */
+  position: sticky;
+  bottom: calc(-1 * var(--s-6));
+  margin-bottom: calc(-1 * var(--s-6));
+  padding: var(--s-3) 0;
+  background: var(--panel-2);
 }
 .shortcut-hud-print {
   padding: 4px 12px;

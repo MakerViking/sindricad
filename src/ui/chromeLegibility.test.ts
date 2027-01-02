@@ -30,6 +30,30 @@ function rule(selector: string): string | null {
   return css.slice(at + selector.length, css.indexOf("}", at));
 }
 
+/** A `--name: 12px` from :root. */
+const px = (name: string) => Number(new RegExp(`--${name}:\\s*(\\d+)px`).exec(css)?.[1]);
+
+// At 1366x768 (and at the app's own 1280x800) a failure's toast lay on the view
+// bar, the "?" list ran off both ends of the window, and a long status message
+// broke the document's name in two. The layout itself is checked in a browser.
+describe("chrome that has to fit a small window", () => {
+  it("toasts stack above the view buttons, which sit above the timeline", () => {
+    expect(rule(".toast-stack")).toContain("bottom: calc(var(--timeline-h) + var(--s-4) + var(--viewcontrols-h) + var(--s-3));");
+    expect(rule("#viewcontrols")).toContain("bottom: var(--s-4);");
+    expect(rule("#app")).toContain("minmax(0, 1fr) var(--timeline-h);");
+    expect(px("viewcontrols-h")).toBeGreaterThanOrEqual(46); // measured with its labels on two lines
+  });
+
+  it("the shortcut list scrolls inside the window, with its footer in reach", () => {
+    expect(rule(".shortcut-hud-card")).toMatch(/max-height: calc\(100vh[^;]*;\s*overflow-y: auto;/);
+    expect(rule(".shortcut-hud-foot")).toContain("position: sticky;");
+  });
+
+  it("the document name stays on one line and gives up no width to the status", () => {
+    expect(rule(".docname")).toMatch(/flex: 0 0 auto;[\s\S]*white-space: nowrap;/);
+  });
+});
+
 /** A `--name: #rrggbb` custom property from :root. */
 function cssVar(name: string): [number, number, number] {
   const m = new RegExp(`--${name}:\\s*#([0-9a-f]{6})`, "i").exec(css);
