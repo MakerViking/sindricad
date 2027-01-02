@@ -91,12 +91,13 @@ def test_a_mirror_still_builds():
 
 
 def test_a_native_mirror_pays_no_check():
-    """Guard: a body the predicate calls native pays no check FACE BY FACE (the
-    measured +5% budget): the stub calls the face on the mirror plane broken,
-    and nothing asks it. Since round 0101 every Mirror pays one check of the
-    whole joined body, which the stub calls sound (test_copies_join_checked.py
-    has the native Mirror that is refused). The predicate is stubbed: edge
-    tolerance is a stand-in, and some native bodies (curved-intersection
+    """Guard: a body the predicate calls native is not checked by BRepCheck
+    at all (the measured +5% budget): the stub calls the face on the mirror
+    plane broken, and nothing asks it. Since round 0101 every Mirror has its
+    shells and solids read and its volume measured instead
+    (`builder._structure_sound`, `_union_lost`; the native Mirror that is
+    refused is in test_copies_join_checked.py). The predicate is stubbed:
+    edge tolerance is a stand-in, and some native bodies (curved-intersection
     fillets, threads) read as imported; see `builder._IMPORT_EDGE_TOL`."""
     _p, err, bodies = _rebuild_with(True, False)
     assert not err, err

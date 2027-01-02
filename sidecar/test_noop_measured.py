@@ -17,6 +17,12 @@ Under its share, each guard now measures the change itself before it refuses.
 A boolean that really changes nothing is still refused, and the second half
 of every test here says so.
 
+Nothing is also what the app cannot show: lengths read to three decimals of a
+millimetre, so an overlap under half a micron is a depth of "0 mm" and stays
+contact (`_NOOP_SKIN`), while 0.001 mm, a number that can be typed and read,
+cuts. The first skin was 0.1 micron, and a tool resting 0.2 micron into a
+plate was consumed for a pocket nobody can see.
+
 Run:  uv run python test_noop_measured.py
 """
 
@@ -95,15 +101,21 @@ def test_combine_cut_with_a_small_tool_in_a_big_target():
 
 
 def test_combine_cut_that_shaves_a_thin_layer():
-    """RED before: a 10 x 10 block sunk 0.05 mm into the plate (5 mm3)."""
-    z = 1.5 - 0.05
-    _built([PLATE, _rect("s", _top(z), 10, 10, 0), _extrude("x", "s", 5, "new", [0, 0, z]), _combine("cut")],
-           [PLATE_VOL - 5.0], "Combine Cut of a block sunk 0.05 mm into the plate")
+    """RED before: a 10 x 10 block sunk 0.05 mm into the plate (5 mm3), and
+    one sunk 0.001 mm, the smallest depth the app shows."""
+    for depth in (0.05, 0.001):
+        z = 1.5 - depth
+        _built([PLATE, _rect("s", _top(z), 10, 10, 0), _extrude("x", "s", 5, "new", [0, 0, z]), _combine("cut")],
+               [PLATE_VOL - 100 * depth], f"Combine Cut of a block sunk {depth:g} mm into the plate")
 
 
 def test_combine_cut_that_removes_nothing_is_still_refused():
+    """The 0.2 micron case is RED on the reviewed fix: its 0.1 micron skin let
+    the cut through, the tool was consumed and the plate kept a pocket 0.0002
+    mm deep (119999.98 mm3, 11 faces) under a green chip."""
     for what, z, x in (("apart from the plate", 20, 0), ("resting on the plate", 1.5, 0),
-                       ("1e-5 mm into the plate", 1.5 - 1e-5, 0), ("beside the plate", 0, 150)):
+                       ("1e-5 mm into the plate", 1.5 - 1e-5, 0),
+                       ("0.2 micron into the plate", 1.5 - 2e-4, 0), ("beside the plate", 0, 150)):
         _refused([PLATE, _rect("s", _top(z), 10, 10, x), _extrude("x", "s", 5, "new", [x, 0, z]), _combine("cut")],
                  "removed nothing", [PLATE_VOL, 500.0], f"Combine Cut with the tool {what}")
 
@@ -148,7 +160,8 @@ def test_intersect_keeps_a_small_piece_of_a_big_body():
 
 
 def test_intersect_that_leaves_nothing_is_still_refused():
-    for what, cx in (("apart", 50), ("touching face to face", 20), ("1e-5 mm into each other", 20 - 1e-5)):
+    for what, cx in (("apart", 50), ("touching face to face", 20), ("1e-5 mm into each other", 20 - 1e-5),
+                     ("0.2 micron into each other", 20 - 2e-4)):
         errors, got = _build(_block(1, 0) + _block(2, cx) + [_combine("intersect")])
         assert errors and "would leave the target empty" in errors[0]["message"], (what, errors, got)
         assert abs(got[0] - 4000.0) < 1e-6, (what, got)
@@ -172,6 +185,31 @@ def test_extrude_cut_that_removes_nothing_is_still_refused():
                           ("dragged away, drawn 1e-5 mm under the face", 1.5 - 1e-5, 10, 0)):
         _refused([PLATE, _rect("s", _top(z), 10, 10, x), _extrude("x", "s", d, "cut", [x, 0, z])],
                  "Cut removed nothing", [PLATE_VOL], f"extrude Cut {what}")
+
+
+def test_extrude_cut_that_only_nicks_a_hidden_body_says_so():
+    """RED before: "Cut removed nothing — the extrude doesn't reach any body",
+    for a big prism that takes 0.05 mm off a body that was hidden when the cut
+    was made (10 mm3, against 0.01% of the prism = 400). It does reach a body;
+    the body was hidden. Now it gets the note every hidden-only cut gets, which
+    names the body and says how to cut it, and the body is left alone."""
+    def cut_at(cx):
+        feats = _block(1, 0) + [_rect("s", "XY", 200, 200, cx),
+                                _extrude("x", "s", 100, "cut", [cx, 0, 0], hiddenBodies=["body1"])]
+        diag = []
+        _part, errors, bodies = rebuild({"parameters": {}, "features": feats}, diagnostics=diag)
+        assert abs(bodies[0]["shape"].volume - 4000.0) < 1e-6, bodies[0]["shape"].volume
+        return errors, [d for d in diag if d.get("kind") == "cutOnlyHidden"]
+
+    errors, notes = cut_at(10 - 0.05 + 100)
+    assert not errors, errors
+    assert len(notes) == 1 and notes[0]["feature_id"] == "x" and notes[0]["body_id"] == "body1", notes
+    assert "hidden when you made the cut" in notes[0]["reason"], notes[0]
+    print(f"{PASS} extrude Cut that only nicks a hidden body: the hidden-body note, the body as it was")
+    for what, cx in (("resting against", 110), ("1e-5 mm into", 110 - 1e-5), ("beside", 111)):
+        errors, notes = cut_at(cx)
+        assert errors and "Cut removed nothing" in errors[0]["message"] and not notes, (what, errors, notes)
+        print(f"{PASS} extrude Cut {what} a hidden body: refused as removing nothing, no note")
 
 
 # --- Join across bodies that overlap each other ----------------------------------
@@ -214,6 +252,7 @@ def test_no_material_reads_thickness_not_size():
 
     assert builder._no_material(Compound([])), "an empty shape is nothing"
     assert builder._no_material(Box(100, 100, 1e-5)), "a 1e-5 mm skin is contact, whatever its area"
+    assert builder._no_material(Box(100, 100, 2e-4)), "a skin the app shows as 0.000 mm thick is contact"
     assert not builder._no_material(Box(100, 100, 1e-3)), "a 1 micron layer is material"
     assert not builder._no_material(Box(0.05, 0.05, 0.05)), "a small cube is material"
     assert builder._no_material(Box(0.005, 0.005, 0.005)), "under the absolute floor is nothing"
@@ -231,6 +270,7 @@ if __name__ == "__main__":
     test_intersect_that_leaves_nothing_is_still_refused()
     test_extrude_cut_by_a_big_prism_that_takes_little()
     test_extrude_cut_that_removes_nothing_is_still_refused()
+    test_extrude_cut_that_only_nicks_a_hidden_body_says_so()
     test_join_across_two_bodies_that_overlap_each_other()
     test_join_that_adds_nothing_is_still_refused()
     print("\nall measured no-op guard tests passed")

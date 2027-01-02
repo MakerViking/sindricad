@@ -15,13 +15,21 @@ import's tolerances. On a body made here nothing looked at the result:
    sound and the tidy-up after it broke it, green.
 
 Now each step of a pattern is refused when it holds less than went into it,
-the finished pattern and every Mirror get a whole-body check, and a tidy-up
-that breaks a sound join is not taken. The documents are the fuzz chains that
-found them, with round numbers where they survive it.
+the finished pattern and every Mirror have their shells and solids checked
+(`_structure_sound`), and a tidy-up that breaks a sound join is not taken. The
+documents are the fuzz chains that found them, with round numbers where they
+survive it.
+
+All three were broken in their shells and solids with every face valid, so
+that is what is looked at, and not a BRepCheck of the whole body: one of
+those per Mirror and per pattern, with three volumes measured per join, made
+a Mirror or an overlapping pattern of a 1,786-face body 30% to 120% slower.
+The tests at the end hold the price down: no whole-body check on a join that
+is sound, and each shape's volume measured once.
 
 The real kernel decides the first three tests, so they accept the correct
 union as well as the refusal (another OCCT build may get the join right);
-what they never accept is the broken body. The last three inject the kernel's
+what they never accept is the broken body. The next three inject the kernel's
 verdict and are exact.
 
 Run:  uv run python test_copies_join_checked.py
@@ -180,8 +188,9 @@ _MIRROR_AT_THE_END = {"id": "m", "type": "mirror",
 
 
 class _JoinedIsInvalid:
-    """BRepCheck calling every shape that reaches past the box's own end
-    (x = 20) invalid: the box is sound and no join of it with a copy is."""
+    """The kernel's checks calling every shape that reaches past the box's own
+    end (x = 20) broken, in its shells and solids (`_structure_sound`) and as
+    a whole (BRepCheck): the box is sound and no join of it with a copy is."""
 
     def __enter__(self):
         import OCP.BRepCheck as bc
@@ -189,21 +198,27 @@ class _JoinedIsInvalid:
         from OCP.BRepBndLib import BRepBndLib
 
         self.bc, self.real = bc, bc.BRepCheck_Analyzer
+        self.real_structure = getattr(builder, "_structure_sound", None)
+
+        def inside(shape):
+            box = Bnd_Box()
+            BRepBndLib.Add_s(shape, box)
+            return box.Get()[3] < 20 + 1e-3
 
         class Checker:
             def __init__(self, shape, *a):
                 self.shape = shape
 
             def IsValid(self):
-                box = Bnd_Box()
-                BRepBndLib.Add_s(self.shape, box)
-                return box.Get()[3] < 20 + 1e-3
+                return inside(self.shape)
 
         bc.BRepCheck_Analyzer = Checker
+        builder._structure_sound = inside
         return self
 
     def __exit__(self, *exc):
         self.bc.BRepCheck_Analyzer = self.real
+        builder._structure_sound = self.real_structure
 
 
 def test_a_native_pattern_the_kernel_joined_wrong_is_refused():
@@ -258,6 +273,81 @@ def test_a_join_of_copies_that_comes_back_with_nothing_is_refused():
     print(f"{PASS} a Pattern or Mirror that comes back with no solid is refused, the body kept")
 
 
+# --- what the checks cost ----------------------------------------------------------
+
+class _Counted:
+    """Counts the whole-body BRepChecks (an analyzer built on anything but one
+    face) and the volumes measured while it is open."""
+
+    def __enter__(self):
+        import OCP.BRepCheck as bc
+        from OCP.TopAbs import TopAbs_FACE
+
+        self.bc, self.real, self.real_vol = bc, bc.BRepCheck_Analyzer, builder._try_vol
+        self.whole, self.volumes = 0, 0
+        counted = self
+
+        class Checker(self.real):
+            def __init__(self, shape, *a):
+                if shape.ShapeType() != TopAbs_FACE:
+                    counted.whole += 1
+                super().__init__(shape, *a)
+
+        def vol(shape):
+            counted.volumes += 1
+            return counted.real_vol(shape)
+
+        bc.BRepCheck_Analyzer = Checker
+        builder._try_vol = vol
+        return self
+
+    def __exit__(self, *exc):
+        self.bc.BRepCheck_Analyzer = self.real
+        builder._try_vol = self.real_vol
+
+
+def test_a_sound_join_of_copies_pays_no_whole_body_check():
+    """RED before (the reviewed fix): every Mirror and every overlapping
+    pattern ran a BRepCheck of the whole joined body, 111 ms of a Mirror and
+    224 ms of a pattern of a 1,786-face body. The body's shells and solids are
+    read instead, and a whole-body check is paid only on the way to a refusal."""
+    for last, volume in ((_OVERLAPPING, 30000), (_MIRROR_AT_THE_END, 24000)):
+        with _Counted() as n:
+            _p, errors, bodies = rebuild(_plain_box(last))
+        assert not errors and abs(bodies[0]["shape"].volume - volume) < 1e-6, (errors, bodies[0]["shape"].volume)
+        assert n.whole == 0, f"{last['type']}: {n.whole} whole-body checks on a sound join"
+    print(f"{PASS} a sound Pattern or Mirror pays no whole-body check")
+
+
+def test_each_volume_of_a_join_of_copies_is_measured_once():
+    """RED before (the reviewed fix): three volumes per join, the result, the
+    body and the copy, each afresh: 6 for a pattern of three and 3 for a
+    Mirror (101 of 232 ms on a small imported bracket). A copy is no bigger
+    than the body, and a step's result is the next step's body."""
+    for last, most in ((_OVERLAPPING, 3), (dict(_OVERLAPPING, countX=5, spacingX=8), 5), (_MIRROR_AT_THE_END, 2)):
+        with _Counted() as n:
+            _p, errors, _bodies = rebuild(_plain_box(last))
+        assert not errors, errors
+        assert 0 < n.volumes <= most, f"{last['type']}: {n.volumes} volumes measured, {most} shapes to measure"
+    print(f"{PASS} a Pattern of n copies measures n volumes, a Mirror two")
+
+
+def test_structure_sound_reads_shells_and_solids():
+    from build123d import Box, Compound, Pos, Shell, Solid
+
+    box = Box(10, 10, 10)
+    assert builder._structure_sound(box.wrapped), "a box is sound"
+    assert builder._structure_sound(Compound([box, Pos(30, 0, 0) * Box(10, 10, 10)]).wrapped), \
+        "two boxes standing apart are sound"
+    open_box = Solid(Shell(box.faces()[:-1]))
+    assert not builder._structure_sound(open_box.wrapped), "a solid whose shell is open is not sound"
+    assert not BRepCheck_Analyzer(open_box.wrapped, True).IsValid(), "and BRepCheck agrees"
+    # Nothing in it is nothing wrong in it, as BRepCheck has it too: an empty
+    # join is refused for what it lost (the test above), not here.
+    assert builder._structure_sound(Compound([]).wrapped)
+    print(f"{PASS} shells and solids: a box is sound, a solid with an open shell is not")
+
+
 def test_a_grid_of_copies_standing_apart_runs_no_boolean():
     """Guard: copies whose boxes stand apart are their compound, as before."""
     apart = dict(_OVERLAPPING, spacingX=50)
@@ -277,4 +367,7 @@ if __name__ == "__main__":
     test_a_pattern_whose_copies_touch_along_a_line()
     test_a_circular_pattern_never_leaves_an_empty_body()
     test_a_mirror_the_tidy_up_broke_comes_back_sound()
+    test_structure_sound_reads_shells_and_solids()
+    test_a_sound_join_of_copies_pays_no_whole_body_check()
+    test_each_volume_of_a_join_of_copies_is_measured_once()
     print("\nall checked joins of copies passed")
