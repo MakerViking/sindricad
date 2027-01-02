@@ -139,8 +139,30 @@ conscious rather than accidental:
   `splitOnFace`, `splitDamaged`, `splitMissedAll`). When it cuts some of several
   bodies, the ones it missed are named in a warning, unless the choice was "All
   visible bodies".
-- **Self-intersecting sketch profile** (figure-eight) — extrudes without comment.
-  Detecting this cheaply is not obvious, and OCCT produces *a* result.
+- **Self-intersecting sketch profile** (figure-eight): decided since (round
+  0101). "OCCT produces *a* result" turned out to be an area-0 or inside-out
+  face, and for a spline a ruined edge. A closed wire that is not one simple
+  loop (a bow tie of lines, a spline pulled into a loop, lines run back along
+  each other) now gives the areas it really encloses, in the sketch and in the
+  build alike, or none. See `_faces_from_edges` and `_loop_face` in
+  `sidecar/builder.py`, `selfCuts` in `src/sketch/region.ts`. What the review
+  of that round added, all of it only for a sketch that holds such a curve:
+  - A figure 8 that crosses at a **shared corner** of its lines is its two
+    lobes too (`_wire_pinched`). Wound the same way round it keeps the single
+    face it always built.
+  - The kernel can find a crossing and cut it on one edge only. That is looked
+    for (`_arrangement_sound`, `_uncut_crossing`) and the arrangement is made
+    again with the loops cut elsewhere; if it never comes out sound the sketch
+    has no areas rather than wrong ones.
+  - The whole-sketch profile and several areas picked at once are joins of
+    cells, and a join can lose an area quietly. Both are checked against the
+    exact areas of their cells (`_self_cut_profile`, `_self_cut_join`,
+    `_exact_area`; `.area` is up to 1% off on a spline-bounded face) and
+    refused with a message when nothing adds up.
+  - An extrude or loft whose areas were picked before the curve was cut at its
+    own crossings builds what its reference finds now and says so when that
+    area touches a crossing (`regionRecut`, amber). Features written since
+    carry `regionModel: 2` and are not second-guessed.
 - **`revolve` with `angle: 720`** — accepts a self-overlapping sweep.
 - **`scale` with a negative factor** — mirrors through the origin. Probably
   intended; noted in case it is not.

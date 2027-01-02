@@ -33,6 +33,7 @@ import { lineOperand, refPoint } from "../sketch/entityDims";
 import { distToSeg, paramOnSeg } from "../sketch/geom2d";
 import type { SketchPlane } from "../sketch/plane";
 import type { ResolvedEntity } from "../sketch/snap";
+import { REGION_MODEL } from "../sketch/region";
 import { lastClickAt, regionKey, regionUnderCursor, type LastClick } from "../sketch/regionUnderCursor";
 import { DimInput, type TypedRead } from "../sketch/dimInput";
 import { round } from "../ui/units";
@@ -309,6 +310,10 @@ export class ExtrudeTool {
    *  startEdit: without this, editing the depth of a feature whose sketch has
    *  partly changed DELETES the areas the tool could not draw. */
   private editCarried: CarriedRegion[] = [];
+  /** `regionModel` of the feature being edited (types.ts), kept for the areas
+   *  this tool carries without resolving: they are still the references the
+   *  document had, whatever the areas drawn now were picked against. */
+  private editRegionModel: number | undefined;
   // --- end condition: "extrude UP TO that face / plane" (issue #41) ---------
   // The same three-field vocabulary press/pull uses, and set through the same
   // one-way door (`setUpTo`), because the sidecar REFUSES a feature carrying
@@ -459,6 +464,7 @@ export class ExtrudeTool {
     this.onDone = onDone;
     this.editId = featureId;
     this.editHiddenBodies = f.hiddenBodies;
+    this.editRegionModel = f.regionModel;
     this.editSeparateBodies = f.separateBodies;
     this.editJoinTouchingOnly = f.joinTouchingOnly;
     // Carry the saved end condition through the edit. Not restoring it here is
@@ -2259,6 +2265,12 @@ export class ExtrudeTool {
 
   /** The feature as the tool and the panel describe it right now: what commit
    *  writes, and what the live preview builds. Null without a sketch to name. */
+  /** `regionModel` for the feature being written (see buildFeature). */
+  private regionModelNow(): number | undefined {
+    if (this.editCarried.length) return this.editRegionModel;
+    return this.selected.some((wr) => wr.region.selfCut) ? REGION_MODEL : undefined;
+  }
+
   private buildFeature(id: string): Feature | null {
     const first = this.selected[0];
     // `forcedSketchId` is the same field the selection fence uses, set from the
@@ -2268,6 +2280,7 @@ export class ExtrudeTool {
     if (!sketchId) return null;
     const hiddenBodies = this.editId ? this.editHiddenBodies : this.store.hiddenBodyIds();
     const kept = this.panelValues();
+    const regionModel = this.regionModelNow();
     const areas: CarriedRegion[] = [
       ...this.selected.map((wr) => ({
         point: [wr.interior3D.x, wr.interior3D.y, wr.interior3D.z] as [number, number, number],
@@ -2316,6 +2329,11 @@ export class ExtrudeTool {
       regions: areas.map((a) => a.point),
       regionEntities: areas.map((a) => a.entityIds),
       regionHoleEntities: areas.map((a) => a.holeEntityIds),
+      // Which area model the references above were picked against, when one
+      // of them is bounded by a curve that crosses itself (types.ts). The
+      // areas drawn now are this build's. Carried ones are the document's as
+      // they were, so while any is carried the feature keeps what it said.
+      ...(regionModel !== undefined ? { regionModel } : {}),
       // End condition, when one was picked. Written only when set, so a plain
       // extrude's feature object is unchanged — and never both, which the
       // sidecar refuses (`setUpTo` is the one door that guarantees it).
@@ -2435,6 +2453,7 @@ export class ExtrudeTool {
     this.active = false;
     this.selected = [];
     this.editCarried = [];
+    this.editRegionModel = undefined;
     if (this.editId !== null || this.forcedSketchId !== null) {
       this.editId = null;
       this.editHiddenBodies = undefined;

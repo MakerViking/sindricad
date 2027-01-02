@@ -690,6 +690,14 @@ export type Feature =
       // one. An empty GROUP inside a non-empty entry is different again and the
       // sidecar refuses the whole anchor on it (`if not grp: return None`).
       regionHoleEntities?: string[][][];
+      // The area model `regions` were picked against (REGION_MODEL in
+      // src/sketch/region.ts). Written only when one of the areas is bounded
+      // by a curve that crosses itself, so every other extrude keeps its exact
+      // bytes. Absent reads as 1: picked before such a curve was cut at its
+      // own crossings, or while the curve did not cross itself. The sidecar
+      // then says so when the reference resolves to an area the cut touched
+      // (`regionRecut`), because that area is not the one that was picked.
+      regionModel?: number;
       // --- start and end conditions (issue #41, field report ffab4ece) --------
       // The SAME vocabulary press-pull uses, resolved by the same sidecar helper
       // (`_up_to_target`), so the two operations cannot drift apart on any of the
@@ -832,7 +840,9 @@ export type Feature =
   // SELECTED profile regions across sketches — each carries its sketch id + a 3D
   // interior anchor (a ring keeps its hole → a tube). `sketches` is the legacy
   // whole-un-consumed-sketch fallback (ribbon). One of the two is present.
-  | { id: string; type: "loft"; profiles?: { sketch: string; region: [number, number, number] }[]; sketches?: string[]; operation?: "new" | "join" | "cut" | "intersect"; hiddenBodies?: string[]; joinTouchingOnly?: boolean }
+  // `regionModel`: as on an extrude, written only when a picked profile is
+  // bounded by a curve that crosses itself.
+  | { id: string; type: "loft"; profiles?: { sketch: string; region: [number, number, number] }[]; sketches?: string[]; regionModel?: number; operation?: "new" | "join" | "cut" | "intersect"; hiddenBodies?: string[]; joinTouchingOnly?: boolean }
   // Sweep a closed profile sketch along an open path sketch (a line/arc/spline).
   // `path` names a sketch whose curve the profile follows. `pathEdges` names
   // BODY EDGES instead (#16: "select an edge of a solid to define the path…
