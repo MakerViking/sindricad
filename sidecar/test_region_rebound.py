@@ -6,6 +6,10 @@ point, the extrude now covers a different area than the one picked, and the
 build used to say nothing. It now carries an amber `regionRebound` diagnostic.
 Which cell is chosen is unchanged, so the oracle for that is the volume.
 
+The same note covers a cell that is only a PIECE of the area picked (a curve
+drawn across it since), and `regionOnEdge` a stored point that sits on the line
+between two areas: round 0101, sketch5 and sketch1.
+
 Run: uv run python test_region_rebound.py
 """
 import math
@@ -19,14 +23,24 @@ import builder  # noqa: E402
 import errors as errors_mod  # noqa: E402
 
 PASS = "  ok"
-BIG, HALF = (3600 - math.pi * 50) * 5, math.pi * 50 * 5
+BIG, DISC = 3600 * 5, math.pi * 100 * 5
+# With the circle ACROSS the rectangle's edge: the rectangle less the half disc
+# inside it, and that half disc.
+CUT, HALF = (3600 - math.pi * 50) * 5, math.pi * 50 * 5
 
 
-def _build(dx, with_ents=True, pt=(15, 0, 0)):
-    """A 60x60 rectangle `p` with an r10 circle `c` straddling its right edge.
-    `dx` is the dimension edit: it moves the rectangle under the stored point."""
+def _build(dx, with_ents=True, pt=(15, 0, 0), across=False):
+    """A 60x60 rectangle `p` and an r10 circle `c` beside it, 5 mm off its
+    right edge. `dx` is the dimension edit: it moves both under the stored
+    point, and at -25 the point is inside the circle.
+
+    `across` puts the circle ON the rectangle's right edge instead. The
+    reference still names the rectangle only, so that is a circle drawn across
+    the area after it was extruded: the cell is now a piece of the area picked.
+    Until round 0101 this was the only fixture here, and that piece was taken
+    in silence (`test_a_curve_drawn_across_the_area_says_so`)."""
     ents = [{"id": "p", "type": "rectangle", "width": 60, "height": 60, "x": dx, "y": 0},
-            {"id": "c", "type": "circle", "radius": 10, "x": dx + 30, "y": 0}]
+            {"id": "c", "type": "circle", "radius": 10, "x": dx + (30 if across else 45), "y": 0}]
     ex = {"id": "ex", "type": "extrude", "sketch": "s1", "distance": 5,
           "operation": "new", "regions": [list(pt)]}
     if with_ents:
@@ -47,9 +61,9 @@ def test_unmoved_sketch_is_silent():
 
 
 def test_moved_sketch_rebinds_and_says_so():
-    part, d = _build(-10)
-    # the choice is unchanged: the entity-named cell, not the point's half-disc
-    assert abs(part.volume - BIG) < 1, f"{part.volume} (half disc is {HALF})"
+    part, d = _build(-25)
+    # the choice is unchanged: the entity-named cell, not the point's disc
+    assert abs(part.volume - BIG) < 1, f"{part.volume} (the disc is {DISC})"
     assert len(d) == 1, d
     assert d[0]["feature_id"] == "ex" and d[0]["code"] == errors_mod.REGION_REBOUND
     assert d[0]["reason"][:1].isupper() and d[0]["reason"].endswith("."), d[0]
@@ -58,9 +72,134 @@ def test_moved_sketch_rebinds_and_says_so():
 
 
 def test_point_only_region_is_not_a_rebound():
-    _part, d = _build(-10, with_ents=False)
+    part, d = _build(-25, with_ents=False)
+    assert abs(part.volume - DISC) < 1, part.volume  # the control: the point is in the disc
     assert not d, d
     print(PASS, "a point-only region keeps its own diagnostics")
+
+
+# --- a curve drawn across the area after it was extruded (round 0101, sketch5) --
+#
+# The pieces it leaves each carry the saved ids plus the new curve's, so no cell
+# has the saved name any more and the anchor (or the stored point) picks one.
+# Which piece was meant cannot be told from the document. It is still built, and
+# it used to be built in silence whenever the stored point was inside it: a line
+# across a 50 x 40 rectangle took its extrude from 10000 mm3 to 8000 with no
+# error, no diagnostic, no toast.
+
+
+def _rect_doc(extra=(), pt=(-35, 0, 0)):
+    """A 50 x 40 rectangle `r` extruded 5 by its own name, plus `extra` curves."""
+    ents = [{"id": "r", "type": "rectangle", "width": 50, "height": 40, "x": -35, "y": 0}, *extra]
+    return {"parameters": {}, "features": [
+        {"id": "s1", "type": "sketch", "plane": "XY", "entities": ents},
+        {"id": "ex", "type": "extrude", "sketch": "s1", "distance": 5, "operation": "new",
+         "regions": [list(pt)], "regionEntities": [["r"]], "regionHoleEntities": [[]]}]}
+
+
+def _built(doc):
+    diag = []
+    part, err, _ = builder.rebuild(doc, diagnostics=diag)
+    assert not err, err
+    return part.volume, diag
+
+
+LINE_ACROSS = {"id": "l", "type": "line", "x1": -20, "y1": -20, "x2": -20, "y2": 20}
+
+
+def test_a_curve_drawn_across_the_area_says_so():
+    vol, diag = _built(_rect_doc())
+    assert abs(vol - 10000) < 1e-6 and not diag, (vol, diag)
+    # the report: one line, 10 mm from the right end
+    vol, diag = _built(_rect_doc([LINE_ACROSS]))
+    assert abs(vol - 8000) < 1e-6, f"which piece is built must not change: {vol}"
+    assert [d.get("code") for d in diag] == [errors_mod.REGION_REBOUND], diag
+    assert diag[0]["feature_id"] == "ex" and diag[0]["at"] == [-35, 0, 0], diag
+    assert diag[0]["lossy"] is False and diag[0]["resolved"] == 0, diag
+    # a circle across the edge, stored point inside the piece that is built
+    part, d = _build(0, across=True)
+    assert abs(part.volume - CUT) < 1, part.volume
+    assert len(d) == 1 and d[0]["code"] == errors_mod.REGION_REBOUND, d
+    # ... and moved as well: still one note, not one for the cut and one for the point
+    part, d = _build(-10, across=True)
+    assert abs(part.volume - CUT) < 1, f"{part.volume} (half disc is {HALF})"
+    assert len(d) == 1, d
+    print(PASS, "an extrude whose area a later curve cuts across is amber, and builds as before")
+
+
+def test_a_cut_area_is_never_offered_a_fresh_point():
+    """A point refresh removes the note it comes with, and a fresher point would
+    not name the area: the amber must stay until the area is picked again."""
+    builder._REFRESH_SEEN.clear()
+    for pt in ((-35, 0, 0), (-70, 0, 0)):  # inside the piece built, and outside the sketch
+        r = _reply(_rect_doc([LINE_ACROSS], pt=pt))
+        assert not _region_refreshes(r), r.get("selectorUpgrades")
+        assert len(_notes(r)) == 1, (pt, _notes(r))
+    print(PASS, "a cut area keeps its amber: no point refresh is offered for it")
+
+
+def test_a_hole_drawn_in_the_area_is_silent():
+    """A hole does not cut the area into pieces: its outline is still drawn by
+    the named curve alone, and the hole set is the part of a reference most
+    likely to change on purpose (`_region_cells_tiered`)."""
+    hole = {"id": "h", "type": "circle", "radius": 5, "x": -20, "y": 10}
+    vol, diag = _built(_rect_doc([hole]))
+    assert abs(vol - (2000 - math.pi * 25) * 5) < 1e-3, vol
+    assert not diag, diag
+    print(PASS, "a hole drawn inside an extruded area follows quietly")
+
+
+# --- a stored point ON the line between two areas (round 0101, sketch1) --------
+#
+# A 40 x 40 square centred on the origin and a 30 x 30 one from the origin to
+# (30, -30). The three areas all carry both ids, so the stored point decides, and
+# the frontend stored the big L by its own reflex corner (0, 0): a point all
+# three share. The smallest was built, the 20 x 20 quarter, with no word.
+
+CORNER = [{"id": "e0", "type": "rectangle", "x": 0, "y": 0, "width": 40, "height": 40},
+          {"id": "e1", "type": "rectangle", "x": 15, "y": -15, "width": 30, "height": 30}]
+
+
+def _corner(pt, ids=True):
+    ex = {"id": "ex", "type": "extrude", "sketch": "s1", "distance": 5, "operation": "new",
+          "regions": [list(pt)]}
+    if ids:
+        ex.update(regionEntities=[["e0", "e1"]], regionHoleEntities=[[]])
+    return _built({"parameters": {}, "features": [
+        {"id": "s1", "type": "sketch", "plane": "XY", "entities": CORNER}, ex]})
+
+
+def test_a_point_on_the_line_between_areas_says_so():
+    for ids in (True, False):
+        vol, diag = _corner((0, 0, 0), ids)
+        assert abs(vol - 2000) < 1e-6, f"a saved document builds what it built: {vol}"
+        assert [d.get("code") for d in diag] == [errors_mod.REGION_ON_EDGE], (ids, diag)
+        assert diag[0]["feature_id"] == "ex" and diag[0]["kind"] == errors_mod.REGION_ON_EDGE, diag
+        assert diag[0]["lossy"] is False and diag[0]["at"] == [0, 0, 0], diag
+        # on an edge two areas share, away from any corner
+        vol, diag = _corner((10, 0, 0), ids)
+        assert [d.get("code") for d in diag] == [errors_mod.REGION_ON_EDGE], (ids, diag)
+    # the point the frontend stores now, inside the L
+    vol, diag = _corner((-18, -18, 0))
+    assert abs(vol - 6000) < 1e-6 and not diag, (vol, diag)
+    print(PASS, "a stored point on the line between two areas is amber; a point inside is quiet")
+
+
+def test_a_point_inside_the_smaller_of_two_overlapping_faces_is_quiet():
+    """Faces that lie over each other (a glyph on a plate: glyphs never enter the
+    arrangement) both hold a point inside the smaller one. That is not a point
+    on a line between areas, and the smallest is the right answer."""
+    from build123d import Pos, Rectangle, Vector
+    plate = Rectangle(40, 40).faces()[0]
+    glyph = (Pos(5, 5) * Rectangle(10, 10)).faces()[0]
+    cells = [(fc, fc.bounding_box()) for fc in (plate, glyph)]
+    diag = []
+    got = builder._region_face_at(cells, Vector(6, 6, 0), diag, "ex")
+    assert got is glyph and not diag, (got is glyph, diag)
+    # on the glyph's own edge it IS between the glyph and the plate around it
+    got = builder._region_face_at(cells, Vector(0, 5, 0), diag, "ex")
+    assert got is glyph and [d["code"] for d in diag] == [errors_mod.REGION_ON_EDGE], diag
+    print(PASS, "a point inside the smaller of two overlapping faces is not on an edge")
 
 
 def test_point_a_fraction_of_a_mm_outside_still_says_so():
@@ -530,6 +669,11 @@ def main():
     test_unmoved_sketch_is_silent()
     test_moved_sketch_rebinds_and_says_so()
     test_point_only_region_is_not_a_rebound()
+    test_a_curve_drawn_across_the_area_says_so()
+    test_a_cut_area_is_never_offered_a_fresh_point()
+    test_a_hole_drawn_in_the_area_is_silent()
+    test_a_point_on_the_line_between_areas_says_so()
+    test_a_point_inside_the_smaller_of_two_overlapping_faces_is_quiet()
     test_circle_sag_sliver_is_silent()
     test_arc_sag_sliver_is_silent()
     test_spline_sag_sliver_is_silent()

@@ -509,6 +509,7 @@
     "warning": {
       "planeCornerUnsure": "An edge it takes a corner from moved or turned so far that I can't tell which of its ends that corner is, so the plane may go through the other end. Check it, and if it is wrong, delete it and make it again.",
       "planeStartUnsure": "Its edge moved or turned so far that I can't tell which end it starts at, so the plane may have moved to the other end. Check it, and if it is at the wrong end, delete it and make it again.",
+      "regionOnEdge": "The spot this sketch area was picked at is on the line between two areas, so I can't tell which of them was meant and this step may use the wrong one. Check the result, or edit the step and pick the area again.",
       "regionRebound": "The sketch area this extrude was made from has changed shape, so it may now cover a different area than the one you picked. Check the result, or edit the extrude and pick the area again.",
       "splitMissed": "The plane does not pass through {body}, so I left it as it was.",
       "textureFaceLost": "A face this texture was put on is no longer on the body, so I left the texture off it. Edit the texture and pick the face again."

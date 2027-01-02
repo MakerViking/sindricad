@@ -536,17 +536,52 @@ function loopAbsArea(loop: THREE.Vector2[]): number {
   return Math.abs(a) / 2;
 }
 
+/** How far inside its area a region's own point must be before it is taken
+ *  (mm). `pointInLoop` is a bare ray cast: a point ON the boundary is inside or
+ *  outside by the luck of the float, and for an L that is a square less one
+ *  quadrant the vertex average IS the reflex corner. Stored as that area's
+ *  point, the corner is shared with the two areas beside it, and the build
+ *  took the smallest of the three: the 20 x 20 quarter for the 1200 mm2 L,
+ *  with no message (round 0101, sketch1). Ten times the tracer's own node
+ *  tolerance, and far above the 1e-6 the kernel's inside test allows. */
+const INTERIOR_CLEAR = 10 * EPS;
+/** The room `interiorPoint` asks for around an area's own point, as shares of
+ *  the square root of the area, tried in this order; the last is
+ *  INTERIOR_CLEAR alone. A square's centre has 0.5 by this measure, and a wall
+ *  a hundredth as wide as it is long still has the first. */
+const INTERIOR_ROOM = [0.05, 0.005, 0];
+
+/** Is `p` at least `clear` from every edge of every ring? */
+function clearOfRings(p: THREE.Vector2, rings: THREE.Vector2[][], clear: number): boolean {
+  const c2 = clear * clear;
+  for (const ring of rings) {
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const a = ring[j], b = ring[i];
+      if (!a || !b) continue;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 > 0 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0;
+      const ex = p.x - (a.x + dx * t), ey = p.y - (a.y + dy * t);
+      if (ex * ex + ey * ey < c2) return false;
+    }
+  }
+  return true;
+}
+
 /** A point guaranteed inside a loop (ignoring holes), for the containment/nesting
  *  test. The centroid works for convex loops (circle/rectangle/triangle); for a
- *  non-convex arrangement cell it can fall outside, so fall back to sampling from
- *  the centroid toward each vertex until a point lands inside. */
+ *  non-convex arrangement cell it can fall outside, or on the loop itself
+ *  (INTERIOR_CLEAR), so fall back to sampling from the centroid toward each
+ *  vertex until a point lands inside. */
 function loopInteriorPoint(loop: THREE.Vector2[]): THREE.Vector2 {
   const c = centroidOf(loop);
-  if (pointInLoop(c, loop)) return c;
+  const inside = (p: THREE.Vector2) => pointInLoop(p, loop);
+  const ok = (p: THREE.Vector2) => inside(p) && clearOfRings(p, [loop], INTERIOR_CLEAR);
+  if (ok(c)) return c;
   for (const t of [0.5, 0.6, 0.75, 0.9]) {
     for (const vtx of loop) {
       const p = new THREE.Vector2(c.x + (vtx.x - c.x) * t, c.y + (vtx.y - c.y) * t);
-      if (pointInLoop(p, loop)) return p;
+      if (ok(p)) return p;
     }
   }
   // A thin curved band (two splines 0.1 mm apart, field report 49ed09fd) has
@@ -555,39 +590,60 @@ function loopInteriorPoint(loop: THREE.Vector2[]): THREE.Vector2 {
   // in, so a neighbouring area claimed it as a hole. Holes that share an edge
   // with their outline also sent the fill triangulation into earcut's
   // quadratic slow path: minutes of freeze on opening the sketch.
-  return scanlineInteriorPoint([loop], (p) => pointInLoop(p, loop)) ?? c;
+  // Clear of the loop first; an area too thin for that takes any point inside.
+  return scanlineInteriorPoint([loop], ok) ?? scanlineInteriorPoint([loop], inside) ?? c;
 }
 
 /** A point inside the region's material (outside all holes), used as the parametric
  *  selection anchor. The outer-loop centroid sits in the hole for a ring, so fall
- *  back to sampling from the centroid toward each vertex. */
+ *  back to sampling from the centroid toward each vertex.
+ *
+ *  WELL inside, as far as the area allows. This point is what an extrude stores
+ *  for the area, and where the ids cannot tell two areas apart it alone decides
+ *  which one is built, by the KERNEL's test on the true curves. So a point on
+ *  the outline is no point at all (INTERIOR_CLEAR), and one a hair inside this
+ *  polygon can be outside the area itself: a slot's cap is traced 0.024 mm
+ *  inside its r5 arc, a point stored 0.01 mm from that chord was inside the
+ *  slot for the kernel, and the area across the arc was extruded (round 0101,
+ *  fuzz 21_19). The clearance asked for is therefore a share of the area's own
+ *  size first (INTERIOR_ROOM), and only an area too thin for that settles for
+ *  less. An area whose centroid has that room keeps its centroid, as before. */
 function interiorPoint(
   loop: THREE.Vector2[],
   holes: THREE.Vector2[][],
   centroid: THREE.Vector2,
 ): THREE.Vector2 {
-  const ok = (p: THREE.Vector2) =>
+  const rings = [loop, ...holes];
+  const inside = (p: THREE.Vector2) =>
     pointInLoop(p, loop) && !holes.some((h) => pointInLoop(p, h));
-  if (ok(centroid)) return centroid;
-  for (const t of [0.9, 0.75, 0.6, 0.5]) {
-    for (const vtx of loop) {
-      const p = new THREE.Vector2(
-        centroid.x + (vtx.x - centroid.x) * t,
-        centroid.y + (vtx.y - centroid.y) * t,
-      );
-      if (ok(p)) return p;
+  const size = Math.sqrt(Math.max(0, loopAbsArea(loop) - holes.reduce((a, h) => a + loopAbsArea(h), 0)));
+  for (const share of INTERIOR_ROOM) {
+    const clear = Math.max(share * size, INTERIOR_CLEAR);
+    const ok = (p: THREE.Vector2) => inside(p) && clearOfRings(p, rings, clear);
+    if (ok(centroid)) return centroid;
+    for (const t of [0.9, 0.75, 0.6, 0.5]) {
+      for (const vtx of loop) {
+        const p = new THREE.Vector2(
+          centroid.x + (vtx.x - centroid.x) * t,
+          centroid.y + (vtx.y - centroid.y) * t,
+        );
+        if (ok(p)) return p;
+      }
     }
+    // Ray-sampling toward the outer vertices can't reach the material of a THIN
+    // ring: every centroid→vertex sample up to t=0.9 still lands inside the hole
+    // (inner_r/outer_r > 0.9). Falling through to `centroid` returned a point in
+    // the HOLE — which then highlighted/extruded the inner disk instead of the
+    // ring (field bug: "selecting the outer ring selects the inner circle").
+    // Scanline fallback: on a horizontal line across the region, the midpoint
+    // between two consecutive boundary crossings that lands outside every hole is
+    // guaranteed to be in the material. Try several heights so a line that only
+    // grazes a hole's extreme isn't the sole chance.
+    const mid = scanlineInteriorPoint(rings, ok);
+    if (mid) return mid;
   }
-  // Ray-sampling toward the outer vertices can't reach the material of a THIN
-  // ring: every centroid→vertex sample up to t=0.9 still lands inside the hole
-  // (inner_r/outer_r > 0.9). Falling through to `centroid` returned a point in
-  // the HOLE — which then highlighted/extruded the inner disk instead of the
-  // ring (field bug: "selecting the outer ring selects the inner circle").
-  // Scanline fallback: on a horizontal line across the region, the midpoint
-  // between two consecutive boundary crossings that lands outside every hole is
-  // guaranteed to be in the material. Try several heights so a line that only
-  // grazes a hole's extreme isn't the sole chance.
-  return scanlineInteriorPoint([loop, ...holes], ok) ?? centroid; // best effort
+  // thinner than twice INTERIOR_CLEAR: any point in the material, best effort
+  return scanlineInteriorPoint(rings, inside) ?? centroid;
 }
 
 /** On a horizontal line across `rings[0]`, the midpoint between two consecutive
@@ -959,6 +1015,14 @@ function traceLoops(segs: Seg[]): TracedLoop[] {
   // `eid` rides along so a traced face can name the entities that bound it. Where
   // two entities lay down a coincident edge the dedupe keeps the first — a shared
   // boundary genuinely belongs to both, and either id re-derives the same point.
+  //
+  // "The first" is a CONTRACT with the sidecar, not an accident to tidy up: the
+  // ids traced here are what every saved extrude names its area by, and the
+  // build reads them back by this very rule (builder.py `_cell_names`: one
+  // owner per edge, the entity the sketch lists first, outer loop only). When
+  // it matched them against its own both-owners label instead, the area beside
+  // a shared edge extruded as its neighbour (round 0101, sketch0). Changing
+  // which owner is kept here changes what saved documents mean there.
   const he: { from: string; to: string; angle: number; curv: number; eid?: string | undefined }[] = [];
   const seen = new Set<string>();
   for (const s of segs) {

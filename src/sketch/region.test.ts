@@ -695,3 +695,103 @@ describe("thin curved band beside a larger area (field report 49ed09fd)", () => 
     expect(pointInRegion(band.interior, band)).toBe(true);
   });
 });
+
+// The ids a traced area carries are what an extrude names it by in the saved
+// document, and the sidecar reads them back by the tracer's own rule
+// (builder.py `_cell_names`; sidecar/test_region_coincident_entities.py quotes
+// these very sets). Round 0101, sketch0.
+describe("detectRegions names a shared edge by the shape the sketch lists first", () => {
+  const idsAt = (regions: ReturnType<typeof detectRegions>, x: number, y: number) =>
+    regions.filter((r) => pointInRegion(new THREE.Vector2(x, y), r)).map((r) => r.entityIds);
+
+  it("two rectangles side by side and a line across the first", () => {
+    const regions = detectRegions("s", [
+      rect("a", -45, 10, 30, 20), rect("b", -20, 10, 20, 20), line("cut", -50, 0, -50, 20),
+    ]);
+    expect(regions).toHaveLength(3);
+    expect(idsAt(regions, -55, 10)).toEqual([["a", "cut"]]);
+    // the part next to the shared side: the side goes to `a`, never to `b` too
+    expect(idsAt(regions, -40, 10)).toEqual([["a", "cut"]]);
+    expect(idsAt(regions, -20, 10)).toEqual([["a", "b"]]);
+  });
+
+  it("with nothing crossing, each rectangle is named by itself alone", () => {
+    const regions = detectRegions("s", [rect("a", -45, 10, 30, 20), rect("b", -20, 10, 20, 20)]);
+    expect(idsAt(regions, -45, 10)).toEqual([["a"]]);
+    expect(idsAt(regions, -20, 10)).toEqual([["b"]]);
+  });
+});
+
+// An area's own point is what an extrude stores for it, and where the ids
+// cannot tell two areas apart it alone decides which one is built. Round 0101.
+describe("a region's own point is well inside it", () => {
+  /** distance from p to the nearest edge of a closed loop */
+  const edgeDistance = (p: THREE.Vector2, loop: readonly THREE.Vector2[]): number => {
+    let best = Infinity;
+    for (let i = 0; i < loop.length; i++) {
+      const a = loop[i]!, b = loop[(i + 1) % loop.length]!;
+      const d = b.clone().sub(a);
+      const t = Math.max(0, Math.min(1, p.clone().sub(a).dot(d) / d.lengthSq()));
+      best = Math.min(best, p.distanceTo(a.clone().addScaledVector(d, t)));
+    }
+    return best;
+  };
+
+  // sketch1: a square centred on the origin and a second one with a corner on
+  // that centre. The three-quarter L's vertex average IS its reflex corner
+  // (0, 0), which the quarter and the other L share; the ray cast called it
+  // inside in three of the four orientations, and the build then took the
+  // smallest area holding it: the 20 x 20 quarter for the 1200 mm2 L.
+  it.each([
+    ["bottom right", 15, -15],
+    ["top left", -15, 15],
+    ["bottom left", -15, -15],
+    ["top right", 15, 15],
+  ])("the L left of a square with its corner on another's centre (%s)", (_name, x, y) => {
+    const regions = detectRegions("s", [rect("e0", 0, 0, 40, 40), rect("e1", x, y, 30, 30)]);
+    expect(regions.map((r) => Math.round(loopArea(r.loop))).sort((a, b) => a - b)).toEqual([400, 500, 1200]);
+    for (const r of regions) {
+      expect(pointInRegion(r.interior, r), `the ${Math.round(loopArea(r.loop))} mm2 area's point is outside it`).toBe(true);
+      expect(edgeDistance(r.interior, r.loop), `the ${Math.round(loopArea(r.loop))} mm2 area's point is on its outline`).toBeGreaterThan(0.5);
+      // and so inside no other area: what the build resolves it to is this one
+      expect(regions.filter((o) => pointInRegion(r.interior, o))).toEqual([r]);
+    }
+  });
+
+  // fuzz 21_19: a slot through a hexagon and a quadrilateral. The area above
+  // the slot's left cap was stored by a point 0.01 mm INSIDE the cap's true r5
+  // arc (its 16 chords run up to 0.024 mm inside that arc), so for the kernel
+  // the point was in the slot and the area across the arc was extruded.
+  it("keeps clear of a curved edge by more than its chords stray from it", () => {
+    const ents: ResolvedEntity[] = [
+      line("a", 40, 10, 45, 0), line("b", 45, 0, 50, 20), line("c", 50, 20, 25, 55), line("d", 25, 55, 40, 10),
+      polygon("hex", 40, 35, 15, 6, 30),
+      slot("slot", 45, 35, 65, 35, 10),
+    ];
+    const regions = detectRegions("s", ents);
+    const above = regions.find((r) => Math.abs(loopArea(r.loop) - 151.62) < 0.5);
+    expect(above, "the 151.6 mm2 area above the slot's left cap was not traced").toBeDefined();
+    const capCentre = new THREE.Vector2(45, 35);
+    expect(above!.interior.distanceTo(capCentre) - 5, "the point is inside the slot's true cap").toBeGreaterThan(0.1);
+    for (const r of regions)
+      expect(edgeDistance(r.interior, r.loop), `area ${loopArea(r.loop).toFixed(1)}`).toBeGreaterThan(Math.min(0.1, 0.04 * Math.sqrt(loopArea(r.loop))));
+  });
+
+  it("a plain area keeps the point it always had: its centroid", () => {
+    const [square] = detectRegions("s", [rect("r", 5, 7, 40, 20)]);
+    expect(square!.interior.x).toBeCloseTo(5, 12);
+    expect(square!.interior.y).toBeCloseTo(7, 12);
+    // the corner L of field d7659f36, whose point a sidecar test quotes
+    const corner = detectRegions("s", [
+      rect("outer", 0, 0, 40, 40), rect("inner", 0, 0, 30, 30), rect("sqA", -15, -15, 10, 10), rect("sqB", 15, 15, 10, 10),
+    ]).find((r) => Math.abs(loopArea(r.loop) - 75) < 1e-6 && r.interior.x < 0);
+    expect([corner!.interior.x, corner!.interior.y]).toEqual([-19.5, -19.5]);
+  });
+
+  it("a band too thin for any room still gets a point inside it", () => {
+    // 0.001 mm wide: thinner than twice the clearance asked for last
+    const [band] = detectRegions("s", [rect("r", 0, 0, 50, 0.001)]);
+    expect(band, "the band was not traced at all").toBeDefined();
+    expect(pointInRegion(band!.interior, band!)).toBe(true);
+  });
+});
