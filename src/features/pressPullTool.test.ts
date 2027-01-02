@@ -99,7 +99,7 @@ function harness(
     behindSurfaceAt: () => () => false,
     pickFaceForPressPull: () => world.face ?? null,
     pickDatumAt: () => world.datum ?? null,
-    selectedFacesForPressPull: () => null, // no pre-selection: start() arms the pick phase
+    selectedFacesOnOneBody: () => null, // no pre-selection: start() arms the pick phase
     projectToScreen: () => ({ x: 0, y: 0 }),
     pixelWorldSize: () => 1,
     addToScene() {},

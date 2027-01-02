@@ -827,9 +827,11 @@ export function createCameraRig(
       // viewport sanitises its boxes before they get here; this is the last
       // line, because a stranded camera is the one failure Fit cannot undo.
       let r = sphere.radius * 1.15; // padding
-      if (!isSaneBox(box) || !(r > 0)) {
+      if (!isSaneBox(box)) {
         r = EMPTY_VIEW_MM;
         center.set(0, 0, 0);
+      } else if (!(r > 0)) {
+        r = EMPTY_VIEW_MM; // a single point, in a sketch: look at IT, from as far
       }
       // The direction is taken from where a transition is HEADED (the end
       // values), not from where the camera is drawn: resetView() is

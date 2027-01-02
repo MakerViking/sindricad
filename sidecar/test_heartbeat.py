@@ -1170,20 +1170,25 @@ def test_the_triangle_count_is_exact_for_every_mesh_encoding():
 
 def _multipart_3mf(path, per_part, items=None):
     """A production-extension 3MF: a manifest root plus one .model part per
-    entry of `per_part` (its triangle count). `items` is the objectid list the
-    root's <build> places, defaulting to one item per part."""
+    entry of `per_part` (its triangle count). `items` is the list of part
+    numbers the root's <build> places (2 is the first part), defaulting to one
+    item per part; each item names its part by `p:path`, as the extension
+    requires."""
     import zipfile
 
     tri = b'<triangle v1="0" v2="1" v3="2"/>'
+    ns = (b' xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"'
+          b' xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06"')
     oids = list(range(2, 2 + len(per_part))) if items is None else items
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("3D/3dmodel.model",
-                   b'<?xml version="1.0"?><model><resources/><build>'
-                   + b"".join(b'<item objectid="%d"/>' % o for o in oids)
+                   b'<?xml version="1.0"?><model' + ns + b'><resources/><build>'
+                   + b"".join(b'<item objectid="%d" p:path="/3D/Objects/object_%d.model"/>' % (o, o)
+                              for o in oids)
                    + b"</build></model>")
         for i, n in enumerate(per_part):
             z.writestr("3D/Objects/object_%d.model" % (i + 2),
-                       b'<?xml version="1.0"?><model><resources><object id="%d">'
+                       b'<?xml version="1.0"?><model' + ns + b'><resources><object id="%d">'
                        % (i + 2) + b"<mesh><vertices/><triangles>" + tri * n
                        + b"</triangles></mesh></object></resources></model>")
     return path
@@ -1193,13 +1198,13 @@ def test_an_instanced_3mf_counts_what_gets_built():
     """Two things the multi-part count must not get wrong.
 
     INSTANCING. The 3MF production extension lets one part be PLACED several
-    times by <build><item>. Those placements are NOT counted, because nothing
-    builds them: build123d's Mesher walks GetMeshObjects() and never reads a
-    build item, so a part placed twice is READ ONCE — measured, one 12-face box
-    placed 1, 2 and 20 times reads back as a single 12-face shape every time.
-    Scaling by the placements was not erring long in a safe direction, it was
-    counting geometry no code path produces; the deadline this number sizes
-    does not scale with placements either.
+    times by <build><item>. Those placements ARE counted, because each one is
+    built: since 2027-01 the reader makes one body per placement
+    (builder._3mf_placements), so a part placed twice is read, sewn and checked
+    twice, and the deadline this number sizes has to cover that. (Before, the
+    reader ignored the build and read every mesh once, and this count rightly
+    did too.) The count is scan3mf.scan's, exact per object;
+    test_3mf_placement.py checks it against what the reader builds.
 
     THE SCAN WINDOW. MAX_IMPORT_SCAN_BYTES is a budget for the WHOLE file, not
     for each part: a bomb split into 100 parts that are each under the window
@@ -1213,24 +1218,22 @@ def test_an_instanced_3mf_counts_what_gets_built():
     d = tempfile.mkdtemp(prefix="sindri-3mf-parts-")
     real = server.MAX_IMPORT_SCAN_BYTES
     try:
-        # one part, placed twice: 2,000 on disk and 2,000 read (+1 container).
-        # Asserted against the SAME part placed once, so the test fails if the
-        # placements ever start moving the number again.
+        # one part, placed twice: 2,000 on disk and 4,000 built. Asserted
+        # against the SAME part placed once, so the test fails if the
+        # placements ever stop moving the number again.
         inst = _multipart_3mf(os.path.join(d, "instanced.3mf"), [2_000],
                               items=[2, 2])
         got = server._mesh_triangle_estimate(inst, "3mf")
         once = _multipart_3mf(os.path.join(d, "once.3mf"), [2_000], items=[2])
         plain = server._mesh_triangle_estimate(once, "3mf")
-        assert got == plain, (
-            "placing a part twice changed the count (%d vs %d) — the reader "
-            "builds one copy either way" % (got, plain))
-        assert 2_000 <= got <= 2_002, (
-            "2 items placing 1 part counted %d, want the ~2,000 that gets "
-            "read" % got)
+        assert plain == 2_000, plain
+        assert got == 4_000, (
+            "2 items placing 1 part of 2,000 triangles counted %d, want the "
+            "4,000 that get built" % got)
 
         four = _multipart_3mf(os.path.join(d, "four.3mf"), [500] * 4)
         exact = server._mesh_triangle_estimate(four, "3mf")
-        assert 2_000 <= exact <= 2_004, exact
+        assert exact == 2_000, exact
         one_part_bytes = 500 * len(b'<triangle v1="0" v2="1" v3="2"/>')
         server.MAX_IMPORT_SCAN_BYTES = one_part_bytes + 512
         # The EXACT count is what the window governs, and giving up is the only
@@ -1252,7 +1255,7 @@ def test_an_instanced_3mf_counts_what_gets_built():
         server.MAX_IMPORT_SCAN_BYTES = real
         shutil.rmtree(d, ignore_errors=True)
     print(f"{PASS} an instanced 3MF counts the {got:,} triangles it actually "
-          f"reads, and the scan window is spent across parts, not per part")
+          f"builds, and the scan window is spent across parts, not per part")
 
 
 def test_an_uncountable_mesh_errs_LONG_rather_than_short():
@@ -1537,6 +1540,67 @@ def test_the_running_feature_is_named_while_it_runs():
     print(f"{PASS} the running feature is published before it runs, not after")
 
 
+def test_a_boolean_inside_a_feature_keeps_it_named():
+    """The index published while a Cut's boolean runs is still the Cut's.
+
+    Field reports 2b166733 and 552af121: the worker died in the boolean of an
+    extrude Cut, and the death was logged as "feature/phase index -1". The
+    boolean helpers tick once per body with a plain `progress_tick()`, which
+    publishes -1 ("no feature is building") over the index the feature had
+    announced. -1 names nothing, so the server could not build the document
+    again without the one feature: the whole rebuild was refused, again on
+    every try, where a Combine (which has no such tick) lost only itself.
+
+    Read at the moment of the boolean, through the REAL hook: that value is
+    what a death there leaves behind for server._run_stall to read. The same
+    goes for the face attribution after the handler. And once the features are
+    done a tick must say -1 again, or the meshing that follows is reported as
+    the last feature (and a death in it blamed on that feature)."""
+    import server
+
+    hb, hb_idx = _StubValue(0), _StubValue(-1)
+    doc = {"parameters": {}, "features": [
+        {"id": "b", "type": "box", "length": 40, "width": 20, "height": 5},
+        {"id": "h", "type": "sketch", "plane": "XY",
+         "entities": [{"type": "circle", "radius": 2, "x": 0, "y": 0}]},
+        {"id": "c", "type": "extrude", "sketch": "h", "distance": 5, "operation": "cut"},
+    ]}
+    in_bool, in_owners = [], []
+    real_bool, real_owners = builder._serial_bool, builder._update_owners
+
+    def _bool_spy(*a, **k):
+        in_bool.append(hb_idx.value)
+        return real_bool(*a, **k)
+
+    def _owners_spy(f, *a, **k):
+        real_owners(f, *a, **k)
+        if f.get("id") == "c":
+            in_owners.append(hb_idx.value)  # after its per-body ticks
+
+    prev = builder.on_feature_tick
+    builder.on_feature_tick = server._heartbeat_hook(hb, hb_idx)
+    builder._serial_bool, builder._update_owners = _bool_spy, _owners_spy
+    try:
+        _part, err, bodies = builder.rebuild(doc)
+        after_features = hb_idx.value
+        builder.progress_tick()  # what the meshing after a rebuild publishes
+        while_meshing = hb_idx.value
+    finally:
+        builder._serial_bool, builder._update_owners = real_bool, real_owners
+        builder.on_feature_tick = prev
+    assert not err, err
+    assert in_bool == [2], (
+        "the heartbeat named feature index %r while the Cut at index 2 ran its boolean: "
+        "a kernel crash there is reported as a crash in nothing, and the whole rebuild "
+        "is refused instead of that one feature" % (in_bool,))
+    assert in_owners == [2], (
+        "after the Cut's face attribution the heartbeat named %r, not 2" % (in_owners,))
+    assert after_features == -1 and while_meshing == -1, (
+        "after the last feature the heartbeat still named feature %r / %r: the meshing "
+        "would be shown, and blamed, as that feature" % (after_features, while_meshing))
+    print(f"{PASS} a Cut's boolean and face attribution keep its index; meshing says -1 again")
+
+
 def test_a_job_starts_from_nothing_in_progress():
     """A job inherits no progress from the job before it.
 
@@ -1764,6 +1828,51 @@ def test_a_quiet_step_with_the_app_watching_is_left_to_the_user():
           f"{len(past)} frame(s) said stalled, last {past[-1]}s")
 
 
+def test_a_measure_sends_frames_and_is_still_reaped_when_it_wedges():
+    """massProperties, with the callback and options its op really installs,
+    driven through the real supervision loop. Its callback had no `stalled`
+    keyword, so every call raised inside _run_stall and no `measuring` frame was
+    ever sent. Once frames do arrive the app counts as listening, and nothing
+    there asks "wait, or Stop?" about a measure: a wedged one must still be
+    reaped, or it holds the only worker for good."""
+    import asyncio
+    import json
+
+    import server
+
+    class _Ws:
+        def __init__(self):
+            self.frames = []
+
+        async def send(self, raw):
+            self.frames.append(json.loads(raw))
+
+    ws, installed = _Ws(), {}
+
+    async def _capture(_loop, fn, *_args, **kw):
+        installed.update(kw, fn=fn)
+        return {"bodies": []}
+
+    real = server._run_stall
+    server._run_stall = _capture
+    try:
+        req = {"id": "m1", "op": "massProperties", "document": {"parameters": {}, "features": []}}
+        asyncio.run(server._dispatch(ws, None, req, "m1", "massProperties"))
+    finally:
+        server._run_stall = real
+    assert installed.pop("fn") is server._mass_properties_job, installed
+    assert "stall" not in installed, "a measure runs under the default stall limit"
+    ws.frames.clear()  # the reply; only progress frames from here on
+
+    res, elapsed = _drive_run_stall(_stalling_job, stall=1.0, **installed)
+    assert ws.frames, "no measuring frame was sent"
+    assert all(f == {"id": "m1", "status": "measuring", "feature": -1} for f in ws.frames), ws.frames
+    assert "stalled" in (res.get("error") or {}).get("message", ""), f"never reaped: {res}"
+    assert elapsed < 4.0, f"reaped at {elapsed:.2f}s, should be ~1s"
+    assert _RECYCLES == ["kill", "new"], _RECYCLES
+    print(f"{PASS} a measure sent {len(ws.frames)} frames and was reaped at {elapsed:.1f}s")
+
+
 def test_a_quiet_step_is_reaped_when_the_app_is_gone():
     """The wait is only safe while somebody can press Cancel. A progress frame
     that cannot be delivered (the app closed, the socket dropped) brings the
@@ -1830,6 +1939,7 @@ if __name__ == "__main__":
     test_long_but_ticking_work_is_never_reaped()
     test_silent_work_is_reaped_with_a_stalled_message()
     test_a_quiet_step_with_the_app_watching_is_left_to_the_user()
+    test_a_measure_sends_frames_and_is_still_reaped_when_it_wedges()
     test_a_quiet_step_is_reaped_when_the_app_is_gone()
     test_a_reaped_stall_names_its_step()
     test_the_building_frame_names_the_step_past_the_limit()
@@ -1857,6 +1967,7 @@ if __name__ == "__main__":
     test_the_import_budget_cannot_be_talked_into_infinity()
     test_the_document_ops_no_longer_use_a_wall_clock()
     test_the_running_feature_is_named_while_it_runs()
+    test_a_boolean_inside_a_feature_keeps_it_named()
     test_a_job_starts_from_nothing_in_progress()
     test_a_blend_probe_costs_one_fork_for_every_size_under_it()
     test_a_slow_blend_probe_keeps_publishing_liveness()

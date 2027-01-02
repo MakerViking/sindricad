@@ -32,6 +32,14 @@ describe("findSelectorAt", () => {
     expect(findSelectorAt(pressPull(near([1, 2, 3])), [9, 9, 9])).toBeNull();
   });
 
+  it("never names an edge, which the repair's face pick would overwrite", () => {
+    const edge = { kind: "edge", by: "nearest", point: [1, 2, 3] } as Selector;
+    const f = { id: "f1", type: "fillet", radius: 1, edges: [edge] } as Feature;
+    expect(findSelectorAt(f, [1, 2, 3])).toBeNull();
+    // nor a face an older version already stored there
+    expect(findSelectorAt({ ...f, edges: [near([1, 2, 3])] } as Feature, [1, 2, 3])).toBeNull();
+  });
+
   it("ignores non-nearest selectors", () => {
     const f = { id: "f1", type: "draft", angle: 3, axis: "Z", faces: [{ kind: "face", by: "normal", dir: [0, 0, 1] }] } as unknown as Feature;
     expect(findSelectorAt(f, [0, 0, 1])).toBeNull();
@@ -95,7 +103,7 @@ describe("repairableDiagFor", () => {
   it("matches the machine-readable code, whatever the prose says", () => {
     // the sidecar is free to reword a message; that must not disable Re-pick
     const coded = [
-      { feature_id: "f9", code: "ambiguousReference", reason: "some entirely new wording", kind: "edge", at: [4, 5, 6] as [number, number, number] },
+      { feature_id: "f9", code: "ambiguousReference", reason: "some entirely new wording", kind: "face", at: [4, 5, 6] as [number, number, number] },
     ];
     expect(repairableDiagFor(coded, "f9")?.at).toEqual([4, 5, 6]);
   });
@@ -109,8 +117,16 @@ describe("repairableDiagFor", () => {
     expect(repairableDiagFor(legacy, "f7")?.at).toEqual([7, 8, 9]);
   });
 
+  it("does not offer a FACE pick for an edge reference", () => {
+    // It did: the picked face went into the fillet's `edges`, where the sidecar
+    // filleted whichever edge was nearest the click.
+    const at = [4, 5, 6] as [number, number, number];
+    expect(repairableDiagFor([{ feature_id: "f9", code: "ambiguousReference", kind: "edge", at }], "f9")).toBeUndefined();
+    expect(repairableDiagFor([{ feature_id: "f9", reason: "ambiguous nearest pick", kind: "edge", at }], "f9")).toBeUndefined();
+  });
+
   it("ignores a coded diagnostic with no point to re-pick at", () => {
-    const noAt = [{ feature_id: "f5", code: "ambiguousReference", kind: "edge" }];
+    const noAt = [{ feature_id: "f5", code: "ambiguousReference", kind: "face" }];
     expect(repairableDiagFor(noAt, "f5")).toBeUndefined();
   });
 

@@ -1,17 +1,19 @@
-# Proving the constraint solver starts under the tightened CSP
+# Re-checking that the constraint solver starts under the shipped CSP
 
-The goal: ship `script-src 'self' 'wasm-unsafe-eval'` — i.e. drop `'unsafe-eval'` —
-without killing the 2D constraint solver.
+The app ships `script-src 'self' 'wasm-unsafe-eval'`, without `'unsafe-eval'`, and has since
+2026-08-17. That works because the 2D constraint solver (planegcs) is a vendored rebuild
+(`vendor/planegcs/`) made with emscripten's `-s DYNAMIC_EXECUTION=0`. The glue npm publishes
+cannot start under this policy. `scripts/vendor-planegcs.mjs` copies the vendored pair over
+the npm one on every install; `vendor/planegcs/PROVENANCE.md` says how it was built and what
+was tested.
 
-**This cannot be verified in `tauri dev`, and no unit test in this repo can verify it
+**Run this procedure again** when any of these change: the vendored glue or the planegcs
+version, the `csp` or `devCsp` line in `src-tauri/tauri.conf.json`, or Tauri's major version.
+
+**It cannot be verified in `tauri dev`, and no unit test in this repo can verify it
 either.** It has to be a packaged build, driven by hand. That is the whole reason the
-bug survived to three Windows reporters and one Linux reporter, one of whom reinstalled
-WebView2 for a bug that was our own configuration file.
-
-Blocked on: a planegcs build with emscripten `-s DYNAMIC_EXECUTION=0` (upstream
-[Salusoft89/planegcs#12](https://github.com/Salusoft89/planegcs/pull/12), open). Until
-that artifact exists, do **not** flip the policy — the sections below are the procedure
-for the day it lands, plus a negative control you can run today.
+original bug survived to three Windows reporters and one Linux reporter, one of whom
+reinstalled WebView2 for a bug that was my own configuration file.
 
 ---
 
@@ -43,8 +45,8 @@ instead, so nothing is injected and no CSP applies at all. `devCsp` still has to
 step with `csp` — `src/security/csp.test.ts` asserts that — because the day the dev setup
 changes, a stale `devCsp` becomes the policy nobody reviewed.
 
-The sink itself: planegcs is an emscripten/embind module, and embind's
-`craftInvokerFunction` builds each invoker by concatenating JavaScript **source text** and
+What the vendored build removes: planegcs is an emscripten/embind module, and in the
+published glue embind's `craftInvokerFunction` builds each invoker by concatenating JavaScript **source text** and
 handing it to the `Function` constructor. `'wasm-unsafe-eval'` permits WebAssembly
 compilation only; the `Function` constructor needs `'unsafe-eval'`. Nothing about this is
 WebAssembly, and nothing about it is the user's webview.
@@ -58,9 +60,9 @@ npm run build
 sh scripts/check-csp-solver.sh
 ```
 
-It prints the policy, the checksum of the installed planegcs glue, and whether the
-Function-constructor sink survives into `dist/`; it exits non-zero on the one combination
-that is always wrong — a tightened policy shipping the stock glue. It **cannot** prove the
+It prints the policy, the checksum of the installed planegcs glue, whether that is the
+vendored build, and whether it still has the Function-constructor sink; it exits non-zero
+on the one combination that is always wrong, this policy with the stock glue. It **cannot** prove the
 solver starts. Treat a green run as permission to continue, not as a result.
 
 ---
@@ -135,14 +137,31 @@ underlying `EvalError`, and the startup breadcrumb `[solver] constraint solver u
 A passing §4 proves nothing on its own: an app that never injected the CSP also passes. You
 need to have seen the same procedure **fail**.
 
-**Runnable today, before the artifact exists** (and worth doing — it converts the whole
-diagnosis from an argument into an observation): tighten both policy lines, build per §2,
-and confirm §4 produces the toast. Then revert. If it does *not* fail, the diagnosis is
-wrong and the vendoring work is pointless — find out now.
+Put the published glue back, rebuild, and confirm §4 fails:
 
-**After vendoring:** with the tightened policy in place and §4 passing, restore the stock
-glue (`npm ci`, or copy the published `planegcs.js` back over the vendored one), rebuild,
-and confirm §4 fails again. One variable, both directions.
+```sh
+tmp=$(mktemp -d)
+npm pack @salusoft89/planegcs@1.1.7 --pack-destination "$tmp"
+tar -xzf "$tmp"/*.tgz -C "$tmp"
+cp "$tmp"/package/dist/planegcs_dist/planegcs.js "$tmp"/package/dist/planegcs_dist/planegcs.wasm \
+  node_modules/@salusoft89/planegcs/dist/planegcs_dist/
+sh scripts/check-csp-solver.sh     # must FAIL now
+```
+
+Then build per §2 and look for the toast. `npm ci` does **not** give you the published glue:
+its postinstall step puts the vendored one back. That is also how you undo this:
+
+```sh
+node scripts/vendor-planegcs.mjs
+```
+
+If §4 does *not* fail with the published glue, the build under test is not applying the
+policy, and the pass you saw proves nothing.
+
+A quicker check without a package: `scripts/check-csp-serve.py` serves both glues under the
+strict policy for any browser, and `scripts/check-csp-webkit.py` loads them in WebKitGTK,
+the engine Tauri uses on Linux. They show that the glue starts under the policy, not that
+the packaged app does.
 
 ---
 
@@ -153,30 +172,31 @@ and confirm §4 fails again. One variable, both directions.
    the page's own code is blocked. Only the app's own behaviour counts.
 2. **Grepping for `new Function(` finds nothing.** Closure minification renamed embind's
    helper; the shipped spelling is `function qb(b){var a=Function; … a.apply(c,b)}`. Grep
-   for `var a=Function` — it is present in `dist/assets/index-*.js` today.
+   the installed glue for `var a=Function`: the published one has it, the vendored one does
+   not. Do not grep `dist/` for it, since vite renames the variable.
 3. **A green `npx vitest run` says nothing about this.** No test in the repo evaluates a
    CSP; `src/security/csp.test.ts` pins the policy TEXT and `src/security/noDynamicEval.test.ts`
    keeps first-party code off the sink. Neither exercises a browser.
-4. **`package.json` declares `^1.1.7`.** A lockfile refresh resolves 1.2.0 and would
-   reinstall unpatched glue over whatever vendoring mechanism is chosen — and bump the
-   solver a minor version at the same time. Pin it exactly when vendoring, and re-run §1.
+4. **The planegcs version is pinned exactly (`1.1.7`) in `package.json`, on purpose.** The
+   vendored pair is a rebuild of that release and is copied over whatever version is
+   installed. Moving to a newer planegcs means rebuilding the pair
+   (`.github/workflows/planegcs-glue.yml`), then this whole procedure.
 5. **A `--no-bundle` binary is not a release build.** It shares the CSP path (same
    `custom-protocol` feature) but tests neither the bundled sidecar runtime nor the updater.
 
 ---
 
-## 7. The change, and the way back
+## 7. If it has to be rolled back
 
-Both lines of `src-tauri/tauri.conf.json` (`app.security.csp` and `app.security.devCsp`),
-identically:
+The policy is on two lines of `src-tauri/tauri.conf.json` (`app.security.csp` and
+`app.security.devCsp`), and `script-src` must be identical on both:
 
 ```diff
--script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval';
-+script-src 'self' 'wasm-unsafe-eval';
+-script-src 'self' 'wasm-unsafe-eval';
++script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval';
 ```
 
-`TARGET_SCRIPT_SRC` in `src/security/csp.test.ts` holds the target string; the pin test in
-that file fails on the flip by design, so the person flipping it has to come back here.
-
-Rollback is the same edit reversed — put `'unsafe-eval'` back on both lines and rebuild. It
-is a config-only change; nothing else in the tree depends on the policy text.
+It is a config-only change. `src/security/csp.test.ts` checks that the two lines agree and
+that the vendored glue has no sink while `'unsafe-eval'` is withheld. It does **not** fail
+when `'unsafe-eval'` is added back, so nothing but a reader will notice a rollback that was
+never undone.

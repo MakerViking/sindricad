@@ -3,9 +3,10 @@
 `import_update.compare_import(document, feature_id, patch)` builds the document
 twice, as it is and with the import feature's fields replaced by `patch`, and
 reports for the import and every feature after it: its error (message and
-code), the bodies, faces and volume after it, how many faces it owns, and the
-low-confidence reference resolutions it logged. Each row carries a verdict the
-app shows: same, changed, broken (worked before, fails after) or fixed.
+code), the bodies, faces and volume after it, WHERE the model sits (its box
+and its centre of mass), how many faces it owns, and the low-confidence
+reference resolutions it logged. Each row carries a verdict the app shows:
+same, changed, broken (worked before, fails after) or fixed.
 
 Entered through the real `compareImport` op (`server._dispatch`) with
 `_run_stall` replaced by a stand-in that runs the job in this process.
@@ -30,16 +31,27 @@ os.environ["SINDRI_IMPORT_CACHE_DIR"] = os.path.join(_ROOT, "import-cache")
 PASS = "PASS"
 
 
-def _box_geom(size):
-    from build123d import Box
-    from builder import import_geometry
+def _stl_of(shape, at=(0.0, 0.0, 0.0), mirror_x=False):
+    """`shape` written as a binary STL, moved by `at`, or mirrored through the
+    plane x = 0 (the winding turned back, so it is still a solid)."""
     from mesh_writers import write_stl
     from tessellate import tessellate
 
     path = os.path.join(tempfile.mkdtemp(dir=_ROOT), "box.stl")
-    positions, indices, _ids = tessellate(Box(size, size, size), tolerance=0.1)
+    positions, indices, _ids = tessellate(shape, tolerance=0.1)
+    positions = [v + at[i % 3] for i, v in enumerate(positions)]
+    if mirror_x:
+        positions = [-v if i % 3 == 0 else v for i, v in enumerate(positions)]
+        indices = [indices[i + k] for i in range(0, len(indices), 3) for k in (0, 2, 1)]
     write_stl(positions, indices, path)
-    return import_geometry(path, "stl")
+    return path
+
+
+def _box_geom(size, at=(0.0, 0.0, 0.0)):
+    from build123d import Box
+    from builder import import_geometry
+
+    return import_geometry(_stl_of(Box(size, size, size), at), "stl")
 
 
 def _doc(geom):
@@ -130,6 +142,76 @@ def test_an_import_that_loses_the_edge_breaks_the_chamfer():
     print(f"{PASS} a silent re-bind reads changed (volume 5% of before); a round that no longer fits reads broken, with its error")
 
 
+def test_an_import_that_only_moves_reads_changed_on_every_row():
+    """The field shape of this: a slicer-plate 3MF imported before the importer
+    honoured build transforms sits at the origin, and its update puts the same
+    parts where the plate has them. Bodies, faces and volume are untouched, so
+    the dialog said "stays the same" for an update that moves everything."""
+    a, b = _box_geom(20.0), _box_geom(20.0, at=(100.0, 0.0, 0.0))
+    assert a["geom"] != b["geom"] and a["faces"] == b["faces"] == 6, (a, b)
+    # the import and a split at z = 0, which cuts the box in two wherever it is in x
+    doc = _doc(a["geom"])
+    doc["features"] = [f for f in doc["features"] if f["id"] != "ch"]
+    rows = _rows(_compare(doc, "imp", {"geom": b["geom"]}))
+    for fid in ("imp", "sp"):
+        r = rows[fid]
+        for k in ("bodies", "faces", "volume"):
+            assert r["before"][k] == r["after"][k] or abs(r["before"][k] - r["after"][k]) < 1e-6, (fid, k, r)
+    imp = rows["imp"]
+    assert imp["verdict"] == "changed", imp
+    assert imp["before"]["box"] == [-10.0, -10.0, -10.0, 10.0, 10.0, 10.0], imp["before"]
+    assert imp["after"]["box"] == [90.0, -10.0, -10.0, 110.0, 10.0, 10.0], imp["after"]
+    assert imp["before"]["centre"] == [0.0, 0.0, 0.0] and imp["after"]["centre"] == [100.0, 0.0, 0.0], imp
+    # the split cuts both at z = 0: two bodies of the same volume, 100 mm away
+    sp = rows["sp"]
+    assert sp["after"]["error"] is None and sp["after"]["bodies"] == 2, sp
+    assert sp["verdict"] == "changed", sp
+    assert abs((sp["after"]["box"][0] - sp["before"]["box"][0]) - 100.0) < 1e-6, sp
+    print(f"{PASS} an import that only moves (same bodies, faces, volume) reads changed, and so does the split after it, with the box that moved")
+
+
+def test_a_part_mirrored_in_place_reads_changed():
+    """The box cannot see this one: a part mirrored through its own middle
+    keeps its box, its volume and its face count. Its centre of mass moves."""
+    from build123d import Box, Pos
+    from builder import import_geometry
+
+    ell = Box(20, 20, 20) - Pos(5, 5, 5) * Box(10, 10, 10)  # a cube less one corner
+    a = import_geometry(_stl_of(ell), "stl")
+    b = import_geometry(_stl_of(ell, mirror_x=True), "stl")
+    assert a["geom"] != b["geom"] and a["faces"] == b["faces"] and a["solid"] and b["solid"], (a, b)
+    doc = {"parameters": {}, "features": [
+        {"id": "imp", "type": "import", "format": "stl", "name": "ell", "geom": a["geom"], "keepCavities": True}]}
+    r = _rows(_compare(doc, "imp", {"geom": b["geom"]}))["imp"]
+    assert r["before"]["faces"] == r["after"]["faces"] and abs(r["before"]["volume"] - r["after"]["volume"]) < 1e-6, r
+    assert abs(r["before"]["volume"] - 7000.0) < 1e-6, r
+    assert r["verdict"] == "changed", r
+    assert r["before"]["box"] == r["after"]["box"] == [-10.0, -10.0, -10.0, 10.0, 10.0, 10.0], r
+    ca, cb = r["before"]["centre"], r["after"]["centre"]
+    assert abs(ca[0] + cb[0]) < 1e-6 and abs(ca[0]) > 0.5 and ca[1:] == cb[1:], (ca, cb)
+    print(f"{PASS} a part mirrored in place (same box, faces and volume) reads changed: its centre of mass moved {abs(ca[0] - cb[0]):.3f} mm")
+
+
+def test_a_reference_scan_that_moves_reads_changed():
+    """A scan has no faces and no volume to compare, only where it is."""
+    import builder
+    from build123d import Box
+
+    a = builder._import_mesh_reference(_stl_of(Box(20, 20, 20)), "stl")
+    b = builder._import_mesh_reference(_stl_of(Box(20, 20, 20), at=(0.0, 50.0, 0.0)), "stl")
+    assert a.get("meshOnly") and b.get("meshOnly") and a["geom"] != b["geom"], (a, b)
+    doc = {"parameters": {}, "features": [
+        {"id": "imp", "type": "import", "format": "stl", "name": "scan", "geom": a["geom"], "solid": False, "meshOnly": True}]}
+    r = _rows(_compare(doc, "imp", {"geom": b["geom"]}))["imp"]
+    assert r["before"]["bodies"] == r["after"]["bodies"] == 1 and r["after"]["volume"] == 0.0, r
+    assert r["verdict"] == "changed", r
+    assert r["after"]["box"] == [-10.0, 40.0, -10.0, 10.0, 60.0, 10.0], r
+    same = _rows(_compare(doc, "imp", {"geom": a["geom"]}))["imp"]
+    assert same["verdict"] == "same" and same["after"]["bodies"] == 1, same
+    assert same["after"]["box"] == [-10.0, -10.0, -10.0, 10.0, 10.0, 10.0] and same["after"]["centre"] is None, same
+    print(f"{PASS} a reference scan that moves reads changed, by the box of its triangles")
+
+
 def test_a_patch_field_set_to_null_is_removed():
     import import_update
 
@@ -154,6 +236,9 @@ if __name__ == "__main__":
         test_the_same_geometry_is_the_same_everywhere()
         test_a_slightly_different_import_keeps_working_but_changes()
         test_an_import_that_loses_the_edge_breaks_the_chamfer()
+        test_an_import_that_only_moves_reads_changed_on_every_row()
+        test_a_part_mirrored_in_place_reads_changed()
+        test_a_reference_scan_that_moves_reads_changed()
         test_an_unknown_feature_is_refused_in_words()
     finally:
         shutil.rmtree(_ROOT, ignore_errors=True)

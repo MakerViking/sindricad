@@ -412,7 +412,10 @@ describe("File ▸ Open asks to save only when a document will replace this one"
     vi.doMock("./recentFiles", () => ({ noteRecent: () => {} })); // localStorage
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    // Opening a document loads its notices in the background (files.ts). Let
+    // them land while the stubs are up, not after this file is done.
+    await vi.dynamicImportSettled();
     vi.doUnmock("@tauri-apps/plugin-dialog");
     vi.doUnmock("@tauri-apps/api/core");
     vi.doUnmock("./recentFiles");

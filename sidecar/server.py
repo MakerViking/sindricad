@@ -43,6 +43,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.parse
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -271,6 +272,18 @@ _HB_IDX = None  # feature index the worker last started (Value 'q'; -1 = meshing
 # Both are -1 when no meshing is in flight.
 _HB_MESH = None       # bodies meshed so far (Value 'q')
 _HB_MESH_TOTAL = None  # bodies to mesh in this pass (Value 'q')
+# A deadline for the ONE kernel call the worker is inside, in seconds (0.0 =
+# none). The stall watchdog cannot tell a long call from a wedged one and waits
+# STALL_TIMEOUT before it even asks; some calls know better. A Shell of a
+# 5-face body takes milliseconds, so one still running after 20 s is not going
+# to be worth the wait, and the one measured (126 s, fuzz round 2027-01) sat
+# under the watchdog's 180 s the whole time. The worker publishes the budget
+# around such a call (builder._kernel_deadline) with a heartbeat tick, so the
+# supervisor's own clock restarts there; _run_stall stops the worker when the
+# clock passes it. A raw double, no lock: one writer (the worker), one reader
+# (the server), and a locked Value could deadlock the read when the worker is
+# killed mid-write (the _INIT_ERR reasoning).
+_HB_LIMIT = None
 
 # --- pool bring-up health --------------------------------------------------
 # A worker that dies DURING startup is a different failure from one that
@@ -301,7 +314,7 @@ _INIT_FAIL_MSG = (
 # --- worker process (separate interpreter) ---------------------------------
 
 
-def _worker_init(hb=None, hb_idx=None, err_buf=None, mesh=None, mesh_total=None):
+def _worker_init(hb=None, hb_idx=None, err_buf=None, mesh=None, mesh_total=None, limit=None):
     """Runs once when a worker process starts: die with the server (anti-orphan),
     pin OCCT to all cores, and warm the heavy imports so the first real rebuild
     isn't paying build123d's import cost. `hb` is the shared heartbeat counter;
@@ -322,9 +335,10 @@ def _worker_init(hb=None, hb_idx=None, err_buf=None, mesh=None, mesh_total=None)
         # anything else running in this process needs the error buffer, and the
         # parent's _HB/_HB_IDX are set in main(), which never runs in a spawned
         # worker (so these are None here without this).
-        global _WORKER_ERR_BUF, _HB, _HB_IDX, _HB_MESH, _HB_MESH_TOTAL
+        global _WORKER_ERR_BUF, _HB, _HB_IDX, _HB_MESH, _HB_MESH_TOTAL, _HB_LIMIT
         _WORKER_ERR_BUF, _HB, _HB_IDX = err_buf, hb, hb_idx
         _HB_MESH, _HB_MESH_TOTAL = mesh, mesh_total
+        _HB_LIMIT = limit
         occt_smp.configure()
         # MUST precede `import builder`, which pulls in build123d. build123d
         # scans the system font folders at import time and one unreadable file
@@ -377,6 +391,8 @@ def _worker_init(hb=None, hb_idx=None, err_buf=None, mesh=None, mesh_total=None)
 
         if hb is not None:
             builder.on_feature_tick = _heartbeat_hook(hb, hb_idx)
+            if limit is not None:
+                builder.on_kernel_deadline = _deadline_hook(hb, limit)
     except BaseException:
         _publish_init_error(err_buf)
         # MUST re-raise: this is what breaks the pool. Swallowing it would leave
@@ -409,6 +425,21 @@ def _heartbeat_hook(hb, hb_idx):
             hb_idx.value = i
 
     return _tick
+
+
+def _deadline_hook(hb, limit):
+    """The worker's `builder.on_kernel_deadline`: publish how long the kernel
+    call starting now may run (0.0 when it is over), and tick. The tick is what
+    starts the supervisor's clock at the call: _run_stall measures the silence
+    since the counter last moved against the published limit, with its own
+    clock, so the two processes never compare clocks. Module level for the
+    reason _heartbeat_hook is: a test drives the real hook over stub Values."""
+
+    def _arm(seconds):
+        limit.value = float(seconds) if seconds and seconds > 0 else 0.0
+        hb.value += 1  # single writer (this worker), like _heartbeat_hook
+
+    return _arm
 
 
 def _publish_init_error(err_buf):
@@ -675,10 +706,14 @@ def _export_mesh(b, tol=None):
 # "Aux" is not exotic in mechanical CAD ("auxiliary bracket"), and the failure
 # is an opaque OS error at write time on one platform only.
 _WINDOWS_RESERVED = {
-    "con", "prn", "aux", "nul",
-    *(f"com{i}" for i in range(1, 10)),
-    *(f"lpt{i}" for i in range(1, 10)),
+    "con", "prn", "aux", "nul", "conin$", "conout$",
+    *(f"com{i}" for i in "123456789\u00b9\u00b2\u00b3"),
+    *(f"lpt{i}" for i in "123456789\u00b9\u00b2\u00b3"),
 }
+
+# What a file name may not hold on Windows, macOS or Linux. Everything else is
+# kept, spaces and brackets included, so "Hinge pin (2)" is exported as it reads.
+_UNSAFE_IN_NAME = re.compile(r'[<>:"/\\|?*]+')
 
 # Filesystems cap a name in BYTES, not characters: ext4 and APFS both stop at
 # 255 bytes. `\w` is Unicode-aware, so a CJK or emoji body name survives
@@ -692,17 +727,37 @@ def _safe_part_filename(label, fallback):
     Refuses nothing and raises nothing: every input yields SOME usable name, so
     an awkwardly-named body can never block an export of the others.
     """
-    name = re.sub(r"[^\w.-]+", "_", str(label)).strip("_")
-    if not name or set(name) <= {"."}:  # empty or dot-only → no dotfiles
+    # clean() takes out control and bidi characters and lone surrogates. No
+    # leading dot (a hidden file), no trailing dot or space (Windows drops them).
+    name = _UNSAFE_IN_NAME.sub("_", untrusted.clean("" if label is None else label)).strip("_. ")
+    if not name:
         name = str(fallback)
     # Byte budget, trimmed on a CHARACTER boundary so the result stays valid
     # UTF-8 — truncating the bytes directly can split a multi-byte codepoint.
     while len(name.encode("utf-8")) > _MAX_NAME_BYTES and len(name) > 1:
         name = name[:-1]
-    name = name.rstrip("_.") or str(fallback)
-    if name.split(".")[0].lower() in _WINDOWS_RESERVED:
-        name = f"{name}_"
+    name = name.rstrip("_. ") or str(fallback)
+    if name.split(".")[0].rstrip().lower() in _WINDOWS_RESERVED:
+        name = f"_{name}"  # in front: "con.x_" would still be read as "con"
     return name
+
+
+def _name_key(name):
+    """Equal for two names a file system may take for one: Windows and macOS
+    ignore case, and macOS also ignores how an accent is composed."""
+    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", name).casefold())
+
+
+def _named(bodies, *name_maps):
+    """`bodies` under the names the user gave them. Copies, because these are the
+    rebuild cache's own dicts. The names are document text and may come from
+    anyone's file, so they are cleaned, and anything that is not text is ignored."""
+    names = {}
+    for m in name_maps:
+        if isinstance(m, dict):
+            names.update({k: untrusted.clean(v, untrusted.MAX_SUBJECT)
+                          for k, v in m.items() if isinstance(v, str)})
+    return [{**b, "name": names[b["id"]]} if names.get(b["id"]) else b for b in bodies]
 
 
 def _budget_refusal(ntri):
@@ -1038,9 +1093,16 @@ def _body_payload(b, tolerance, profile):
                 payload = pickle.loads(rawp)  # trusted local cache, worker-only
         except Exception:
             payload = None
+    # Which of this body's texture picks found their faces, and what the others
+    # had to say (resolve_body_textures' `report`). Kept on the cache entry so
+    # _rebuild_job can say it on every reply, not only the one that meshed.
+    tex_report = {}
+    if payload is not None and b.get("_textures"):
+        # the mesh came off the disk, so nothing resolved the picks: ask once
+        resolve_body_textures(b, report=tex_report)
     if payload is None:
         t0 = time.monotonic()
-        textures = resolve_body_textures(b) if b.get("_textures") else None
+        textures = resolve_body_textures(b, report=tex_report) if b.get("_textures") else None
         norm_chunks = [] if textures else None
         pos, idx, fids = tessellate(sh, tolerance, angular_tolerance=ang_tol,
                                     textures=textures,
@@ -1100,7 +1162,8 @@ def _body_payload(b, tolerance, profile):
     # unchanged body — walking the merged compound was neither.
     ent = {"shape": sh, "requested": requested, "tolerance": tolerance,
            "profile": profile, "bbox": payload.get("bbox"),
-           "etag": _uuid.uuid4().hex, "payload": payload, "texture_key": texture_key}
+           "etag": _uuid.uuid4().hex, "payload": payload, "texture_key": texture_key,
+           "texture_report": tex_report}
     _MESH_CACHE[bid] = ent
     if on_feature_tick is not None:
         try:
@@ -1190,6 +1253,26 @@ def _apply_doc_ops(payload, state=None):
     return updated
 
 
+def _lost_texture_notes(reports):
+    """The notes to show for texture picks that found no face, from every
+    body's `texture_report` (texture.resolve_body_textures).
+
+    A texture is resolved after the build, on each body that carries it, so a
+    pick a later feature buried has no feature error to land in: the texture is
+    left off and this note is all that says so (amber on the Texture, with
+    Re-pick when the note carries the point). A pick that found its face on ANY
+    body is not lost: Split and Separate hand every piece the same textures,
+    and the pieces that do not hold the face have nothing to report."""
+    landed = {key for rep in reports for key, notes in rep.items() if not notes}
+    out = []
+    for rep in reports:
+        for key, notes in rep.items():
+            if key in landed:
+                continue
+            out.extend(n for n in notes if n not in out)
+    return out
+
+
 def _rebuild_job(document, tolerance, known=None):
     """Worker: rebuild the document and tessellate. Returns a result dict; a
     feature failure comes back INSIDE the result as "featureError" (with the
@@ -1240,6 +1323,7 @@ def _rebuild_job(document, tolerance, known=None):
     live_ids = set()
     out = []
     body_boxes = []
+    tex_reports = []
     t0 = time.monotonic()
     # One profile for the whole document: a big assembly is meshed coarser so its
     # reply fits the frame cap (see _VIEWPORT_SIZE_TIERS). Computed once, outside
@@ -1258,6 +1342,8 @@ def _rebuild_job(document, tolerance, known=None):
             continue
         live_ids.add(b["id"])
         ent = _body_payload(b, tolerance, profile)
+        if ent.get("texture_report"):
+            tex_reports.append(ent["texture_report"])
         n_meshed += 1
         _set_mesh_progress(n_meshed, n_to_mesh)
         body_boxes.append(ent.get("bbox"))
@@ -1271,6 +1357,11 @@ def _rebuild_job(document, tolerance, known=None):
         # it names the piece in the Browser, and it changes without the mesh.
         if b.get("piece_of"):
             node_ref["pieceOf"] = list(b["piece_of"])
+        # Where the body comes from (builder._body_by_lineage), for the tools
+        # that are made on a picked body. Envelope: it changes without the mesh
+        # (a Join rebuilt to the same shape by another feature id).
+        if b.get("lineage"):
+            node_ref["lineage"] = list(b["lineage"])
         # Envelope, not payload, for the same reason as nodeRef: the frontend
         # needs it on the stub branch too, to keep refusing tools on the scan.
         if b.get("mesh"):
@@ -1309,6 +1400,9 @@ def _rebuild_job(document, tolerance, known=None):
     # chips on a model that built clean. The marked entries stay in `diag` itself,
     # which the worker's RAM snapshots index by count.
     shown = [d for d in diag if not (isinstance(d, dict) and d.get("refreshed"))]
+    # Not appended to `diag` itself, for the reason above: these were found
+    # while meshing, after the build, and belong to no snapshot.
+    shown += _lost_texture_notes(tex_reports)
     if shown:  # only attach when a selector resolved with low confidence
         result["diagnostics"] = shown
     if planes:  # only when the document has a face-anchored sketch / datum plane
@@ -1340,17 +1434,29 @@ def _rebuild_delta_job(payload, tolerance, known=None):
     return _rebuild_job(doc, tolerance, known)
 
 
-def _rebuild_retry_job(payload, tolerance, known, crashed):
-    """Worker: the rebuild again after a worker death, with the features at the
-    indices in `crashed` marked so the builder records each as a failed feature
-    (builder._feature_crash_gate) instead of running it. The held document is the
-    UNMARKED one, so the client's next delta patches onto the real document; the
-    marked copy lives for this build only."""
-    doc = _apply_doc_ops(payload)
+def _marked_crashed(doc, crashed, slow=None):
+    """`doc` with the features at the indices in `crashed` marked, so the builder
+    records each as a failed feature (builder._feature_crash_gate) instead of
+    running it. An index in `slow` (index -> seconds) did not kill the worker:
+    the worker was stopped when one kernel call of that feature ran past its
+    deadline, and the mark says so. ONE function for every build of a marked
+    document, because the mark is part of the feature's signature: a read-only
+    op that marked differently would miss the retry build's cache and run the
+    feature after all."""
     feats = list(doc.get("features") or [])
     for i in crashed:
-        feats[i] = {**feats[i], "_crashed": True}
-    return _rebuild_job({**doc, "features": feats}, tolerance, known)
+        secs = (slow or {}).get(i)
+        feats[i] = {**feats[i], "_crashed": {"deadline": secs} if secs else True}
+    return {**doc, "features": feats}
+
+
+def _rebuild_retry_job(payload, tolerance, known, crashed, slow=None):
+    """Worker: the rebuild again after a worker death (or a kernel call stopped
+    at its deadline, `slow`), with those features marked (_marked_crashed). The
+    held document is the UNMARKED one, so the client's next delta patches onto
+    the real document; the marked copy lives for this build only."""
+    doc = _apply_doc_ops(payload)
+    return _rebuild_job(_marked_crashed(doc, crashed, slow), tolerance, known)
 
 
 # A worker death in one feature costs that feature, not the model. Three deaths
@@ -1417,7 +1523,8 @@ def _prefix_sig_fn(doc):
 
 
 def _known_crashed_indices(doc):
-    """Indices of `doc`'s features whose signature already killed a worker."""
+    """Indices of `doc`'s features whose signature already killed a worker (or
+    ran past a kernel deadline, _known_deadlines)."""
     feats = (doc or {}).get("features") if isinstance(doc, dict) else None
     if not _CRASHED_SIGS or not feats:
         return []
@@ -1425,14 +1532,56 @@ def _known_crashed_indices(doc):
     return [i for i in range(len(feats)) if at(i) in _CRASHED_SIGS]
 
 
-def _remember_crash(sig):
-    _CRASHED_SIGS[sig] = True
+def _known_deadlines(doc, indices):
+    """index -> seconds for those of `indices` (from _known_crashed_indices)
+    that were stopped at a kernel deadline rather than died."""
+    if not indices:
+        return {}
+    at = _prefix_sig_fn(doc)
+    out = {}
+    for i in indices:
+        secs = _CRASHED_SIGS.get(at(i))
+        if secs is not True and secs:
+            out[i] = secs
+    return out
+
+
+def _with_known_crashes(doc):
+    """`doc` as the last rebuild built it: the features that killed a worker, or
+    ran past a deadline, marked. For every op that rebuilds a document it is
+    handed (export, mass properties, queries): unmarked, its rebuild ran the
+    feature the rebuild had just left out, so an export of a model with one red
+    crashed feature took the worker down again and exported nothing. The very
+    same marks as the retry build (_marked_crashed), so the worker's cache
+    answers. `doc` itself when nothing is known, which is nearly always."""
+    try:
+        idxs = _known_crashed_indices(doc)[:_MAX_CRASH_RETRIES]
+        if not idxs:
+            return doc
+        return _marked_crashed(doc, idxs, _known_deadlines(doc, idxs))
+    except Exception:
+        return doc  # a malformed document is the job's to refuse, in its own words
+
+
+def _remember_crash(sig, deadline=None):
+    """`deadline`: the seconds of the kernel deadline the feature ran past, when
+    that and not a death is what stopped the worker."""
+    _CRASHED_SIGS[sig] = float(deadline) if deadline else True
     _CRASHED_SIGS.move_to_end(sig)
     while len(_CRASHED_SIGS) > _CRASHED_SIGS_MAX:
         _CRASHED_SIGS.popitem(last=False)
 
 
-async def _survive_crashes(loop, ws, req_id, res, req, tol, crashed=None, *, doc):
+def _is_kernel_deadline(res):
+    """True iff `res` is _run_stall's reply for a kernel call stopped at the
+    deadline its worker published (`deadline` seconds, internal: _reply_for
+    does not forward it)."""
+    err = (res or {}).get("error")
+    secs = err.get("deadline") if isinstance(err, dict) else None
+    return isinstance(secs, (int, float)) and not isinstance(secs, bool) and secs > 0
+
+
+async def _survive_crashes(loop, ws, req_id, res, req, tol, crashed=None, *, doc, slow=None):
     """When the worker died during a rebuild and the heartbeat named the feature
     it died on, run the rebuild again with that feature marked crashed, up to
     _MAX_CRASH_RETRIES times (the disk checkpoints make each run start at the
@@ -1441,28 +1590,40 @@ async def _survive_crashes(loop, ws, req_id, res, req, tol, crashed=None, *, doc
     environment failure, a death that names no feature) is returned untouched.
     The caller still runs _crash_feature on the result.
 
+    A kernel call stopped at its deadline (_is_kernel_deadline) is survived the
+    same way, and the feature says that instead: `slow` maps such an index to
+    the seconds it was given.
+
     `doc` is the effective document of THIS request (the full document, or what
     the parent's mirror returned for the delta), None when there is none: then a
     crash is reported, not retried. Not looked up from the mirror by revision
     here, for the reason in _dispatch's rebuild branch."""
     feats = (doc or {}).get("features") if isinstance(doc, dict) else None
     crashed = list(crashed or [])
+    slow = dict(slow or {})
     sig_at = _prefix_sig_fn(doc) if feats else None
-    while feats and _is_worker_crash(res) and len(crashed) < _MAX_CRASH_RETRIES:
+    while (feats and (_is_worker_crash(res) or _is_kernel_deadline(res))
+           and len(crashed) < _MAX_CRASH_RETRIES):
         idx = res["error"].get("feature_index")
         if (not isinstance(idx, int) or isinstance(idx, bool) or not 0 <= idx < len(feats)
                 or idx in crashed):
             break
         crashed.append(idx)
-        _remember_crash(sig_at(idx))
+        secs = res["error"]["deadline"] if _is_kernel_deadline(res) else None
+        if secs:
+            slow[idx] = secs
+        _remember_crash(sig_at(idx), secs)
         f = feats[idx] or {}
-        print(f"[crash] worker died building feature {f.get('id')} ({f.get('type')}) at "
-              f"index {idx}; rebuilding with it marked crashed "
+        what = (f"a kernel call of feature {f.get('id')} ({f.get('type')}) ran past its "
+                f"{secs:g} s deadline" if secs else
+                f"worker died building feature {f.get('id')} ({f.get('type')})")
+        print(f"[crash] {what} at index {idx}; rebuilding with it marked "
+              f"{'stopped' if secs else 'crashed'} "
               f"(retry {len(crashed)} of {_MAX_CRASH_RETRIES})", file=sys.stderr, flush=True)
         res = await _run_stall(
             loop, _rebuild_retry_job,
             {"document": doc, "revision": req.get("revision")}, tol, req.get("known"),
-            list(crashed), on_progress=_building_frame(ws, req_id, doc),
+            list(crashed), dict(slow), on_progress=_building_frame(ws, req_id, doc),
         )
     return res
 
@@ -1490,10 +1651,10 @@ def _compute_all_job(payload, tolerance):
 
 
 def _export_job(document, fmt, path, body=None, separate=False,
-                palette=None, body_colors=None, appearance=None):
+                palette=None, body_colors=None, appearance=None, body_names=None):
     """Worker: rebuild + export. Default exports the merged part to `path`; `body`
     (a body id) exports just that body; `separate` writes EACH body to its own
-    '<base>-<name>.<ext>'. Returns {"path"} (+ {"paths"} for separate) or {"error"}.
+    '<base>/<name>.<ext>'. Returns {"path"} (+ {"paths"} for separate) or {"error"}.
 
     Textured bodies can't go through build123d's BRep-native exporters.export()
     (texture is mesh-only, applied at tessellation time — see texture.py), so an
@@ -1506,7 +1667,9 @@ def _export_job(document, fmt, path, body=None, separate=False,
     import re
     from builder import rebuild_cached
     from exporters import export
-    from tessellate import collapse_micro_edges, open_edge_count, orient_consistently, weld_vertices
+    from tessellate import (collapse_micro_edges, open_edge_count, orient_consistently,
+                            orient_unwelded, weld_vertices)
+    import export_tree
     import mesh_writers
 
     # rebuild_cached, not rebuild: export runs in the SAME long-lived worker as
@@ -1531,6 +1694,9 @@ def _export_job(document, fmt, path, body=None, separate=False,
         live = _visible(document, live)
         if not live:
             return {"error": {"message": _ALL_HIDDEN}}
+    # Part files, STEP products and GLB nodes all carry the name on screen. The
+    # app sends the renames beside the document; a saved file has them inside.
+    live = _named(live, document.get("bodyNames"), body_names)
     solid_live = [b for b in live if not b.get("mesh")]
     warnings = [_err_entry(e) for e in errors]
     any_textured = any(b.get("_textures") for b in live)
@@ -1636,7 +1802,9 @@ def _export_job(document, fmt, path, body=None, separate=False,
             entries.append({
                 "name": b.get("name") or b["id"],
                 "positions": pos,
-                "indices": idx,
+                # Same winding repair as STL and 3MF: glTF viewers cull back
+                # faces, so a triangle turned the wrong way is a hole.
+                "indices": orient_unwelded(pos, idx),
                 "color": color or (_norm_color(entry.get("color")) if entry else None),
                 "look": look,
             })
@@ -1657,15 +1825,13 @@ def _export_job(document, fmt, path, body=None, separate=False,
             return _glb_export([b], p)
         if fmt in ("stl", "3mf"):
             return _mesh_export([b], p)  # textured or not: caps, cache, tolerance
-        return export(b["shape"], fmt, p)
+        # A tree of one: the same shape, labelled. Unlabelled, the product was
+        # called "COMPOUND" or "=>[0:1:1:2]".
+        return export(export_tree.build_export_tree({}, [b]), fmt, p)
 
     if separate:
         if not live:
             return {"error": {"message": "nothing to export — no bodies"}}
-        # Prefer the user's sidebar rename (display-only override carried on the
-        # document) over the positional default ("Body1"), so exported part files
-        # are named the way the user named the bodies.
-        names = document.get("bodyNames") or {}
         base, ext = os.path.splitext(path)
         # Into a DIRECTORY of our own, created with exist_ok=False.
         #
@@ -1688,12 +1854,11 @@ def _export_job(document, fmt, path, body=None, separate=False,
             return {"error": {"message": f"could not create {outdir}: {e}"}}
         written, used = [], set()
         for b in (solid_live if fmt == "step" else live):
-            label = names.get(b["id"]) or b["name"]
-            name = _safe_part_filename(label, b["id"])
+            name = _safe_part_filename(b["name"], b["id"])
             cand, i = name, 2
-            while cand.lower() in used:  # case-insensitive: Windows and macOS
+            while _name_key(cand) in used:
                 cand, i = f"{name}_{i}", i + 1
-            used.add(cand.lower())
+            used.add(_name_key(cand))
             written.append(_write_one_body(b, os.path.join(outdir, f"{cand}{ext}")))
         return _done({"path": outdir, "paths": written})
 
@@ -1735,8 +1900,6 @@ def _export_job(document, fmt, path, body=None, separate=False,
     # to supply the tree. Whole-document exports only: `body=` and `separate=True`
     # each write a single body, which has no tree.
     if fmt == "step" and body is None and not separate:
-        import export_tree
-
         tree = export_tree.build_export_tree(
             document, solid_live, root_name=os.path.splitext(os.path.basename(path))[0] or "Model"
         )
@@ -2158,13 +2321,18 @@ def _err_entry(e):
     return {k: e[k] for k in _ERR_FIELDS if k in e}
 
 
-def _err(req_id, message, feature_id=None, code=None):
+def _err(req_id, message, feature_id=None, code=None, more=None):
+    """An error reply. `more` is a feature-error dict whose other wire fields ride
+    along: without them a document in which nothing built could not name the
+    sketch or the body its error is about, where a partial build could."""
     error = {"message": untrusted.clean(message, untrusted.MAX_MESSAGE)
              or "internal error (no message)"}
     if feature_id is not None:
         error["feature_id"] = feature_id
     if code:
         error["code"] = code
+    for k, v in _err_entry(more or {}).items():
+        error.setdefault(k, v)
     return json.dumps({"id": req_id, "ok": False, "error": error})
 
 
@@ -2208,11 +2376,10 @@ def _reply_for(req_id, res):
             "error": {"message": "cancelled", "code": errors_mod.CANCELLED},
         })
     if "error" in res:
-        # NOTE: forward `code` by name. Anything this function does not name is
-        # silently dropped, which is what made the field inert on its first
-        # three attempts.
+        # The whole dict goes along: what was not named here used to be dropped
+        # in silence, first `code`, then `feature_ref` and `body_id`.
         return _err(req_id, res["error"]["message"], res["error"].get("feature_id"),
-                    res["error"].get("code"))
+                    res["error"].get("code"), res["error"])
     return _ok(req_id, res)
 
 
@@ -2441,6 +2608,8 @@ def _manifest_entry(b):
         e["nodeRef"] = b["nodeRef"]
     if b.get("pieceOf") is not None:
         e["pieceOf"] = b["pieceOf"]
+    if b.get("lineage") is not None:
+        e["lineage"] = b["lineage"]
     if b.get("meshOnly"):
         e["meshOnly"] = True
     if b.get("unchanged"):
@@ -2620,10 +2789,17 @@ def _new_pool():
             _INIT_ERR.value = b""  # drop the previous generation's traceback
         except Exception:
             pass
+    if _HB_LIMIT is not None:
+        try:
+            # a worker killed inside a kernel call leaves its deadline armed;
+            # the next generation starts with none (its writer is dead)
+            _HB_LIMIT.value = 0.0
+        except Exception:
+            pass
     pool = ProcessPoolExecutor(
         max_workers=1, mp_context=_mp_ctx,
         initializer=_worker_init,
-        initargs=(_HB, _HB_IDX, _INIT_ERR, _HB_MESH, _HB_MESH_TOTAL),
+        initargs=(_HB, _HB_IDX, _INIT_ERR, _HB_MESH, _HB_MESH_TOTAL, _HB_LIMIT),
     )
     try:
         # Submitted at creation to force the lazy spawn — and KEPT, because this
@@ -3073,6 +3249,11 @@ def _job_entry(fn, *args):
         except Exception:
             pass  # progress bookkeeping must never fail the job
     _set_mesh_progress(-1, -1)
+    if _HB_LIMIT is not None:
+        try:
+            _HB_LIMIT.value = 0.0  # no kernel call of THIS job is under a deadline yet
+        except Exception:
+            pass
     return fn(*args)
 
 
@@ -3176,6 +3357,39 @@ async def _run_stall(loop, fn, *args, stall=STALL_TIMEOUT, on_progress=None, ask
             if warm is not None and not warm.done():
                 last_t = loop.time()
                 continue
+            limit = 0.0
+            if _HB_LIMIT is not None:
+                try:
+                    limit = float(_HB_LIMIT.value)
+                except Exception:
+                    limit = 0.0
+            if limit > 0 and loop.time() - last_t > limit:
+                # The worker is inside ONE kernel call it gave `limit` seconds
+                # (builder._kernel_deadline; the tick that armed it restarted
+                # `last_t`), and the call is still running. Nobody is asked:
+                # the budget is far above what the call takes when it works,
+                # and waiting is what the deadline exists to end. Recovery
+                # first, the line after, as for the stall below.
+                idx = int(_HB_IDX.value) if _HB_IDX is not None else -1
+                line = (f"DEADLINE: a kernel call was still running after the {limit:g}s "
+                        f"it was given, in {getattr(fn, '__name__', fn)!r} (feature index "
+                        f"{idx}); recycling the worker pool")
+                try:
+                    _kill_pool(_pool)
+                    _pool = _new_pool()
+                    fut.cancel()
+                finally:
+                    try:
+                        print(line, flush=True)
+                    except Exception:
+                        pass  # a diagnostic must never be able to fail recovery
+                # STALLED is what it is to a caller that does not retry (an
+                # export, a query); `deadline` is what lets a rebuild run again
+                # with the feature left out (_survive_crashes).
+                return {"error": {"message": (
+                    "one step did not finish in %d s, so it was stopped and the geometry "
+                    "kernel was restarted" % int(round(limit))),
+                    "code": errors_mod.STALLED, "feature_index": idx, "deadline": limit}}
             if loop.time() - last_t > stall and listening and ask_user:
                 # The app saw the `stalled` frame and offers Cancel: leave the
                 # decision to the user. Say so in the log once, so a field
@@ -3741,6 +3955,22 @@ def _mesh_triangle_count(path, fmt):
                                             MAX_IMPORT_SCAN_BYTES)
             return n if (complete and n) else None
         if fmt == "3mf":
+            # What the file PLACES, exactly (scan3mf.scan): the importer builds
+            # one body per build-item placement, so a part placed 20 times is
+            # 20 parts' worth of reading, sewing and checking. Stdlib-only, as
+            # this process requires. It gives up (Unreadable) on a file it
+            # cannot parse or that is past the scan window, and refuses one
+            # whose component graph is too large to build; the worker answers
+            # that file at once, so either way the stream count below sizes
+            # the deadline as it always did.
+            import scan3mf
+
+            try:
+                placed = scan3mf.scan(path, MAX_IMPORT_SCAN_BYTES).triangles
+                if placed:
+                    return placed
+            except (scan3mf.Unreadable, scan3mf.Refused):
+                pass
             # Summed over EVERY .model part, not just the first: the production
             # extension that Bambu, Orca and PrusaSlicer write leaves
             # 3D/3dmodel.model as a manifest of <build><item> references with
@@ -3795,19 +4025,19 @@ def _mesh_triangle_estimate(path, fmt):
         OBJ         corners of every `f` line, minus 2 per line (fan)
         glTF/GLB    accessor counts in the JSON chunk, times node instances
 
-    3MF is the exception, and it errs LONG on purpose: one "<triangle" per
-    triangle summed over EVERY .model part (the production extension that Bambu
-    and Orca write puts each object in its own part under 3D/Objects/), which
-    over-counts by one per part for the <triangles> container element. The
-    direction is deliberate — a count that is short buys a short deadline, and
-    a short deadline reaps a healthy import.
+    3MF counts what the file PLACES (scan3mf.scan): every mesh once per
+    <build><item> and <component> that reaches it, across every .model part
+    (the production extension that Bambu and Orca write puts each object in its
+    own part under 3D/Objects/). The importer builds one body per placement, so
+    that is the work this deadline sizes: a part placed 20 times is read, sewn
+    and checked 20 times. (Until 2027-01 the importer ignored placements, and
+    this count rightly did too.)
 
-    The <build> placements are NOT counted, and scaling by them would not be
-    erring long in a safe direction — it would be counting geometry that is
-    never read. build123d's Mesher walks GetMeshObjects() and ignores build
-    items entirely, so a part placed 20 times is read once (measured: 1, 2 and
-    20 placements of the same part all read back as one 12-face shape). The read
-    work this deadline sizes therefore does not scale with placements either.
+    When the structure cannot be read, the fallback is one "<triangle" per
+    triangle summed over every part, which over-counts by one per part for the
+    <triangles> container element and does not see placements. Erring long
+    there is deliberate: a count that is short buys a short deadline, and a
+    short deadline reaps a healthy import.
 
     Deliberately NOT builder._peek_triangle_count, which is the same idea:
     importing builder pulls build123d — and its import-time system font scan,
@@ -3885,9 +4115,21 @@ async def _import_prelude(ws, loop, req, req_id, op):
         hit = await loop.run_in_executor(None, import_source.cache_get, key)
         if hit is not None:
             hit["cached"] = True
+            if op == "import":
+                # The cache is keyed by the file's BYTES, and the name is not
+                # in them: the same bytes saved as bracket.stl must not arrive
+                # named after whichever copy was imported first. (A reimport
+                # names the feature itself, in _import_finish.)
+                hit["name"] = _import_name(req.get("path"))
             await ws.send(_reply_for(req_id, _import_finish(asked, op, src_from, hit, prov)))
             return None
     return req, prov, key, src_from
+
+
+def _import_name(path):
+    """The name an import of `path` gets: the file's stem, exactly as
+    builder._read_import derives it."""
+    return os.path.splitext(os.path.basename(str(path or "")))[0] or "Imported"
 
 
 def _import_finish(req, op, src_from, res, prov):
@@ -3953,12 +4195,13 @@ async def _dispatch(ws, loop, req, req_id, op):
                 eff = None
             # features that already killed a worker go in marked, not tried again
             pre = _known_crashed_indices(eff)[:_MAX_CRASH_RETRIES]
+            pre_slow = _known_deadlines(eff, pre)
             if pre:
                 print(f"[crash] skipping {len(pre)} feature(s) that crashed a worker before",
                       file=sys.stderr, flush=True)
                 res = await _run_stall(
                     loop, _rebuild_retry_job, {"document": eff, "revision": req.get("revision")},
-                    tol, req.get("known"), list(pre),
+                    tol, req.get("known"), list(pre), dict(pre_slow),
                     on_progress=_building_frame(ws, req_id, req.get("document")),
                 )
             else:
@@ -3966,7 +4209,8 @@ async def _dispatch(ws, loop, req, req_id, op):
                     loop, _rebuild_delta_job, payload, tol, req.get("known"),
                     on_progress=_building_frame(ws, req_id, req.get("document")),
                 )
-            res = await _survive_crashes(loop, ws, req_id, res, req, tol, pre, doc=eff)
+            res = await _survive_crashes(loop, ws, req_id, res, req, tol, pre, doc=eff,
+                                         slow=pre_slow)
             res = _crash_feature(res, eff)
         await _send_reply(ws, req_id, res, bool(req.get("binary")), bool(req.get("chunked")))
 
@@ -3982,7 +4226,7 @@ async def _dispatch(ws, loop, req, req_id, op):
         await _send_reply(ws, req_id, res, bool(req.get("binary")), bool(req.get("chunked")))
 
     elif op == "export":
-        res = await _run_stall(loop, _export_job, req["document"], req["format"], req["path"], req.get("body"), req.get("separate", False), req.get("palette") or [], req.get("bodyColors") or {}, req.get("appearance") or {}, stall=_export_stall_budget(req["document"]))
+        res = await _run_stall(loop, _export_job, _with_known_crashes(req["document"]), req["format"], req["path"], req.get("body"), req.get("separate", False), req.get("palette") or [], req.get("bodyColors") or {}, req.get("appearance") or {}, req.get("bodyNames") or {}, stall=_export_stall_budget(req["document"]))
         await ws.send(_reply_for(req_id, res))
 
     elif op == "exportProject":
@@ -3994,7 +4238,7 @@ async def _dispatch(ws, loop, req, req_id, op):
                                 code=errors_mod.BAD_REQUEST))
             return
         res = await _run_stall(
-            loop, _export_project_job, req["document"], req["path"],
+            loop, _export_project_job, _with_known_crashes(req["document"]), req["path"],
             req.get("palette") or [], req.get("bodyColors") or {},
             req.get("bodyNames") or {}, settings,
             stall=_export_stall_budget(req["document"]),
@@ -4017,7 +4261,9 @@ async def _dispatch(ws, loop, req, req_id, op):
         # A whole-document measure with checks on runs for minutes on a large
         # assembly while holding the dispatch lock. Without a progress frame that
         # is total silence, which reads as a hang.
-        async def _measuring(idx, *_m, _rid=req_id):
+        # `**_kw` takes the `stalled=` that _run_stall passes: without it every
+        # call raised TypeError, which _run_stall swallows, and no frame was sent.
+        async def _measuring(idx, *_m, _rid=req_id, **_kw):
             try:
                 await ws.send(json.dumps({
                     "id": _rid, "status": "measuring", "feature": idx,
@@ -4025,9 +4271,11 @@ async def _dispatch(ws, loop, req, req_id, op):
             except Exception:
                 pass  # a dropped progress frame must never fail the work
 
-        res = await _run_stall(loop, _mass_properties_job, req["document"], ids,
+        res = await _run_stall(loop, _mass_properties_job, _with_known_crashes(req["document"]), ids,
                                bool(req.get("checks")), bool(req.get("prefix")),
-                               on_progress=_measuring)
+                               # The app has no "wait, or Stop?" for a measure,
+                               # so a wedged one is still reaped at the limit.
+                               on_progress=_measuring, ask_user=False)
         await ws.send(_reply_for(req_id, res))
 
     elif op == "query":
@@ -4040,7 +4288,7 @@ async def _dispatch(ws, loop, req, req_id, op):
         ):
             await ws.send(_err(req_id, "query: bad items", code=errors_mod.BAD_REQUEST))
             return
-        res = await _run_stall(loop, _query_job, req["document"], items,
+        res = await _run_stall(loop, _query_job, _with_known_crashes(req["document"]), items,
                                bool(req.get("prefix")),
                                # strict is ON unless the caller opts out: the
                                # lazy reading of a reply must be the correct one.
@@ -4048,7 +4296,7 @@ async def _dispatch(ws, loop, req, req_id, op):
         await ws.send(_reply_for(req_id, res))
 
     elif op == "interference":
-        res = await _run_stall(loop, _interference_job, req["document"])
+        res = await _run_stall(loop, _interference_job, _with_known_crashes(req["document"]))
         await ws.send(_reply_for(req_id, res))
 
     elif op in ("import", "reimport"):
@@ -4080,7 +4328,11 @@ async def _dispatch(ws, loop, req, req_id, op):
             _sz = os.path.getsize(req["path"]) / (1024 * 1024)
         except OSError:
             _sz = 0.0
-        _ntri = _mesh_triangle_estimate(req["path"], req.get("format"))
+        # On a thread: a 3MF's count parses its model XML (a quarter of a
+        # second at the B-rep cap, more past it), and the read loop, and with
+        # it Cancel, must stay responsive meanwhile.
+        _ntri = await loop.run_in_executor(
+            None, _mesh_triangle_estimate, req["path"], req.get("format"))
         if _ntri:
             # A MESH is budgeted by TRIANGLES, not bytes: under the old byte
             # formula a 5.94 MiB / 124,668-triangle STL got 90 s and was reaped
@@ -4145,7 +4397,8 @@ async def _dispatch(ws, loop, req, req_id, op):
             stall=budget, on_progress=_importing,
         )
         # Only the normal path's own result is ever cached: a crash retry's
-        # degraded body must not come back for the same file next time.
+        # degraded body must not come back for the same file next time. (Nor
+        # does a solid build that failed: import_source.cache_put declines it.)
         first_ok = isinstance(res, dict) and "error" not in res and not res.get("cancelled")
         fmt = (req.get("format") or "").lower()
         if _is_worker_crash(res) and fmt in ("step", "stp"):
@@ -4244,7 +4497,7 @@ async def _dispatch(ws, loop, req, req_id, op):
         # prefix like export/interference do — and that replay ticks, so a long
         # one is no longer mistaken for a hang.
         res = await _run_stall(
-            loop, _project_geometry_job, req["document"], req["plane"],
+            loop, _project_geometry_job, _with_known_crashes(req["document"]), req["plane"],
             req.get("sources") or [],
         )
         await ws.send(_reply_for(req_id, res))
@@ -4432,7 +4685,7 @@ async def handle(ws):
 
 
 async def main():
-    global _pool, _mp_ctx, _TOKEN, _HB, _HB_IDX, _INIT_ERR, _HB_MESH, _HB_MESH_TOTAL
+    global _pool, _mp_ctx, _TOKEN, _HB, _HB_IDX, _INIT_ERR, _HB_MESH, _HB_MESH_TOTAL, _HB_LIMIT
     _die_with_parent()
     _TOKEN = os.environ.get("SINDRI_SIDECAR_TOKEN") or _mint_token()
     _mp_ctx = mp.get_context("spawn")
@@ -4441,6 +4694,7 @@ async def main():
     # meshing progress; -1/-1 means "not meshing" (see the _HB_MESH comment above)
     _HB_MESH = _mp_ctx.Value("q", -1)
     _HB_MESH_TOTAL = _mp_ctx.Value("q", -1)
+    _HB_LIMIT = _mp_ctx.Value("d", 0.0, lock=False)  # see the _HB_LIMIT comment
     # lock=False deliberately: a locked Array could deadlock the parent's read if
     # _kill_pool SIGKILLs a worker mid-write. One writer (the dying worker), one
     # reader (us, after it is dead) — the same reasoning as _HB's single-writer

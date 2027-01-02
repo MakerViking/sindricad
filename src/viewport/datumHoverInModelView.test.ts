@@ -81,7 +81,7 @@ function probe(opts: {
   vp.selectionMode = opts.mode ?? "faces";
   vp.model = opts.model ? ({} as never) : null;
   vp.highlighter = opts.model
-    ? ({ clearHover() {}, hoverEdge() {}, hoverFace() {} } as never)
+    ? ({ clearHover() {}, setHover() {} } as never)
     : null;
   vp.picker = { pick: () => opts.hit ?? null };
   vp.bodyIdAt = () => opts.bodyId ?? null;

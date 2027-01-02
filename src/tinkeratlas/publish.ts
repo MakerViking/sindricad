@@ -6,7 +6,7 @@
 import type { DocumentStore } from "../document/store";
 import type { GeometryBackend } from "../geometry/client";
 import type { Viewport } from "../viewport/viewport";
-import { pushModal, popModal, choose, listModal } from "../ui/choice";
+import { ownKeyboard, choose, listModal } from "../ui/choice";
 import { esc } from "../ui/escape";
 import { toast } from "../ui/toast";
 import { t } from "../i18n";
@@ -14,7 +14,7 @@ import { exportReport } from "../io/exportReport";
 import { visibleModel } from "../io/files";
 import { openExternal } from "../ui/welcome";
 import { openSignInDialog } from "./account";
-import { currentAccount, taStagingPath, taPublish, asTaError } from "./client";
+import { currentAccount, taStagingPath, taPublish, asTaError, taReason } from "./client";
 
 const isTauri = () => "__TAURI_INTERNALS__" in window;
 
@@ -92,15 +92,17 @@ export async function publishToTinkerAtlas(
       });
     } else if (ta?.code === "Unreachable") {
       toast(t("tinkeratlas.error.unreachable"), { kind: "error" });
+    } else if (ta?.code === "TimedOut") {
+      // the upload may have gone through with only the answer lost
+      toast(t("tinkeratlas.publish.timedOut"), { kind: "error" });
     } else {
-      toast(t("tinkeratlas.publish.failed", { reason: ta?.message ?? String(e) }), { kind: "error" });
+      toast(t("tinkeratlas.publish.failed", { reason: taReason(e) }), { kind: "error" });
     }
   }
 }
 
-function publishForm(defaultTitle: string): Promise<PublishMeta | null> {
+export function publishForm(defaultTitle: string): Promise<PublishMeta | null> {
   return new Promise((resolve) => {
-    pushModal("the TinkerAtlas publish form"); // i18n-ignore what an agent is told it waits for
     const backdrop = document.createElement("div");
     backdrop.className = "choice-backdrop";
     const card = document.createElement("div");
@@ -150,39 +152,32 @@ function publishForm(defaultTitle: string): Promise<PublishMeta | null> {
 
     const submit = () => {
       const titleText = title.value.trim();
-      if (titleText.length < 3) {
-        err.textContent = t("tinkeratlas.publish.titleTooShort");
+      // Counted the way title_length_ok in tinkeratlas.rs does. The upper bound
+      // matters because maxLength does not apply to a prefilled value.
+      if ([...titleText].length < 3 || titleText.length > 200) {
+        err.textContent = t("tinkeratlas.error.titleLength");
         title.focus();
         return;
       }
       done({ title: titleText, description: desc.value.trim(), publish: pubCb.checked });
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        done(null);
-        return;
-      }
-      if (e.key === "Enter" && document.activeElement !== desc) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        submit();
-        return;
-      }
-      // typing reaches the fields; global shortcuts stay gated by pushModal.
-      e.stopPropagation();
-    };
+    // i18n-ignore what an agent is told it waits for
+    const release = ownKeyboard("the TinkerAtlas publish form", card, (e) => {
+      const at = document.activeElement;
+      if (e.key === "Escape") done(null);
+      // (Enter on Cancel presses Cancel: it used to publish)
+      else if (e.key === "Enter" && at !== desc && at !== cancel) submit();
+      else return false;
+      return true;
+    });
     backdrop.addEventListener("pointerdown", (e) => {
       if (e.target === backdrop) done(null);
     });
-    window.addEventListener("keydown", onKey, true);
     cancel.addEventListener("click", () => done(null));
     ok.addEventListener("click", submit);
 
     function done(value: PublishMeta | null) {
-      window.removeEventListener("keydown", onKey, true);
-      popModal();
+      release();
       backdrop.remove();
       resolve(value);
     }

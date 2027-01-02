@@ -18,6 +18,10 @@ export interface OpContext {
   /** Body ids in the model as built now (a body a batch makes has no id
    *  until the build after it). */
   bodies: ReadonlySet<string>;
+  /** Those bodies as built, in build order, for a tool that stores where its
+   *  body comes from beside the id (document/bodyLineage). Unset: only the
+   *  ids are known, and such a tool stores the id alone. */
+  built?: readonly { id: string; lineage?: string[]; meshOnly?: true }[];
   /** New feature ids go past this (DocumentStore.featureIdFloor), so a
    *  feature deleted and redrawn in one call gets a new id. */
   idFloor: number;
@@ -79,7 +83,7 @@ export interface FacePoint {
 }
 
 type ContextBase = Pick<OpContext, "client" | "session" | "issued" | "bodies" | "solve">
-  & Partial<Pick<OpContext, "facePoints" | "hiddenBodies" | "planes" | "openSketchId" | "idFloor">>;
+  & Partial<Pick<OpContext, "facePoints" | "hiddenBodies" | "planes" | "openSketchId" | "idFloor" | "built">>;
 
 export function newContext(base: ContextBase): OpContext {
   return {

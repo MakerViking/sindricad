@@ -24,6 +24,7 @@
 // SC_URL overrides the dev-server origin; a vite on any port other than 5173
 // also needs that origin in SINDRI_EXTRA_ORIGINS on the sidecar.
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 const { drawn } = require("./lib/frames.cjs");
 
 const TOKEN = process.env.SC_TOKEN;
@@ -64,7 +65,7 @@ const DOC = {
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
 
   await page.goto(`${process.env.SC_URL || "http://localhost:5173"}/?token=${TOKEN}`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.__sindri, null, { timeout: 30000 });

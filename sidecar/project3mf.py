@@ -18,6 +18,8 @@ import os
 import zipfile
 from xml.sax.saxutils import escape, quoteattr
 
+import untrusted
+
 # Orca/BambuStudio treat a 3MF as *their* project format when this marker
 # metadata is present in the model; without it the file risks the plain-3MF
 # import path, which drops extruder assignments.
@@ -73,7 +75,9 @@ def sanitize_inputs(palette, body_colors, body_names):
             continue
         if 0 <= idx < len(pal):
             colors[str(bid)] = idx
-    names = {str(k): str(v)[:MAX_NAME] for k, v in dict(body_names or {}).items()}
+    # cleaned, not just cut: a control character is not allowed in XML at all, so
+    # one in a body name made a file no slicer opens
+    names = {str(k): untrusted.clean(v, MAX_NAME) for k, v in dict(body_names or {}).items()}
     return pal, colors, names
 
 

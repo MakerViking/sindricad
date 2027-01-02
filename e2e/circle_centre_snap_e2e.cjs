@@ -17,6 +17,7 @@
 //   SC_TOKEN=<the sidecar token> SC_URL=http://localhost:5173 node e2e/circle_centre_snap_e2e.cjs
 // SC_CHROME overrides the browser binary (CI uses /usr/bin/google-chrome).
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const TOKEN = process.env.SC_TOKEN;
 const URL = process.env.SC_URL || "http://localhost:5173";
@@ -48,7 +49,7 @@ const DOC = {
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
 
   // a dev server sharing its dependency cache can answer the first load with a
   // 504 while it re-optimises; reload rather than fail
@@ -67,7 +68,9 @@ const DOC = {
   await page.evaluate(() => {
     const s = window.__sindri;
     s.sketch.enter("XY", s.store, "f1");
-    s.viewport.fitView?.();
+    // about the origin (an empty box): Fit frames the drawing itself, which
+    // leaves its rightmost point under the sketch palette
+    s.viewport.rig.fit(s.sketch.drawnBox().makeEmpty(), true);
   });
   await page.waitForTimeout(1500); // camera settle + the first solve
 

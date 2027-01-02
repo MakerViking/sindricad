@@ -432,7 +432,7 @@ describe("the check keeps the cut, and shows it can be removed (1a28cd21)", () =
       "FloatingPanel.anyClosesOnEsc", // Properties, Change Parameters, Interference, printer camera
       "menubar.isOpen", // File, Edit, View... dropdowns
       "viewport.cubeOwnsEscape", // the ViewCube's menu and its face pick
-      '".choice-backdrop"', // the print mapping dialog, not counted by isChoiceOpen
+      '".choice-backdrop"', // any dialog
     ]) {
       expect(body, `Esc that closes what ${term} reports would take the cut too`).toContain(term);
     }

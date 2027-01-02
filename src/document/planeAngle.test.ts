@@ -9,7 +9,7 @@
 // reproduced with: the leaning top edge of a 30 x 20 quad (fingerprint
 // authored at k = +0.2) and a triangle's hypotenuse at 63 degrees.
 import { describe, it, expect } from "vitest";
-import { orientLikeFingerprint, planeAtAngle, planeNormalTo, type V3 } from "./planeAngle";
+import { orientLikeFingerprint, planeAtAngle, planeNormalTo, planeThroughLines, planeThroughPoints, type V3 } from "./planeAngle";
 
 const close = (a: readonly number[], b: readonly number[], tol = 1e-9) =>
   a.every((v, i) => Math.abs(v - b[i]!) <= tol);
@@ -59,3 +59,32 @@ describe("planeNormalTo at the start of a curve", () => {
   });
 });
 
+
+// sidecar/test_plane_points_lines.py checks the same inputs against the kernel.
+describe("a plane through points or lines", () => {
+  const facing = (pts: [V3, V3, V3]) => planeThroughPoints(...pts)!.normal.map((v) => Math.round(v * 1e9) / 1e9 + 0);
+
+  it("faces the way the origin planes do, whatever order the points come in", () => {
+    const o: V3 = [0, 0, 0], x: V3 = [1, 0, 0], y: V3 = [0, 1, 0], z: V3 = [0, 0, 1];
+    expect([facing([o, x, y]), facing([o, y, x])]).toEqual([[0, 0, 1], [0, 0, 1]]);
+    expect([facing([o, x, z]), facing([o, z, x])]).toEqual([[0, -1, 0], [0, -1, 0]]);
+    expect([facing([o, y, z]), facing([o, z, y])]).toEqual([[1, 0, 0], [1, 0, 0]]);
+  });
+
+  it("refuses points in a line and two at one place, at the sidecar's tolerance", () => {
+    for (const c of [[20, 0, 0], [5, 1e-4, 0], [10, 0, 0], [0, 0, 0]] as V3[]) expect(planeThroughPoints([0, 0, 0], [10, 0, 0], c)).toBeNull();
+    expect(planeThroughPoints([0, 0, 0], [10, 0, 0], [5, 0.1, 0])).not.toBeNull();
+  });
+
+  it("takes parallel and meeting lines, and refuses skew and identical ones", () => {
+    const u = { p: [20, 0, 20] as V3, d: [1, 0, 0] as V3 };
+    const diagonal = planeThroughLines(u, { p: [20, 40, 0], d: [-1, 0, 0] });
+    if (typeof diagonal === "string") throw new Error(diagonal);
+    const l = Math.hypot(20, 40);
+    expect(close(diagonal.normal, [0, 20 / l, 40 / l])).toBe(true);
+    expect(close(diagonal.xdir, [1, 0, 0]) && close(diagonal.origin, [20, 0, 20])).toBe(true);
+    expect(planeThroughLines(u, { p: [0, 20, 20], d: [0, 1, 0] })).toMatchObject({ normal: [0, 0, 1] });
+    expect(planeThroughLines(u, { p: [40, 40, 10], d: [0, 0, 1] })).toBe("skew");
+    expect(planeThroughLines(u, { p: [90, 0, 20], d: [-1, 0, 0] })).toBe("sameLine");
+  });
+});

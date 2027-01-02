@@ -56,9 +56,29 @@ SPLIT_DAMAGED_ALL_MORE = "splitDamagedAllMore"  # same, `count` bodies with dama
 SPLIT_FAILED = "splitFailed"                # the kernel failed on {body}; nothing was changed
 SPLIT_NO_PLANE = "splitNoPlane"              # the plane it cuts along is not there at this point in the timeline
 MIRROR_NO_PLANE = "mirrorNoPlane"            # the plane a body Mirror reflects across is not there at this point in the timeline
+SKETCH_PLANE_GONE = "sketchPlaneGone"        # the construction plane a sketch sits on is not in the document sent (deleted, suppressed, rolled back)
+SKETCH_PLANE_LATER = "sketchPlaneLater"      # ...it comes after the sketch in the timeline
+SKETCH_PLANE_FAILED = "sketchPlaneFailed"    # ...it is there and did not build
+SKETCH_GONE = "sketchGone"                   # an extrude, revolve, sweep or loft uses sketch `feature_ref`, which is not in the document sent (deleted, suppressed, rolled back)
+SKETCH_LATER = "sketchLater"                 # ...it comes after the feature in the timeline
+SKETCH_NOT_BUILT = "sketchNotBuilt"          # an extrude, revolve, sweep or loft uses sketch `feature_ref`, which did not build
+LOFT_HOLES_DIFFER = "loftHolesDiffer"        # the areas of a loft have different numbers of holes
+LOFT_TOO_MANY_HOLES = "loftTooManyHoles"     # the areas of a loft have the same number of holes, more than one
+LOFT_FLAT = "loftFlat"                       # the areas of a loft all lie in one plane, so it has no depth
+LOFT_EMPTY = "loftEmpty"                     # a loft came back with no volume (it folds back over itself)
+REVOLVE_FLAT = "revolveFlat"                 # a revolve's axis is square to its sketch, so it sweeps no solid
 SPLIT_FACE_GONE = "splitFaceGone"           # the face its plane is anchored to belongs to a body not there
 SPLIT_CRASHED = "splitCrashed"              # the worker died while a split was cutting
 FEATURE_CRASHED = "featureCrashed"          # the worker died building this feature; the build was rerun without it
+FEATURE_TIMED_OUT = "featureTimedOut"       # one kernel call of this feature ran past its deadline (`count` seconds); the worker was stopped and the build rerun without it
+# Shell. Errors (the feature changed nothing, so it is red):
+SHELL_CRASHED = "shellCrashed"              # the worker died building this Shell; the build was rerun without it
+SHELL_TIMED_OUT = "shellTimedOut"           # this Shell's kernel call ran past its deadline (`count` seconds); the build was rerun without it
+SHELL_NOT_HOLLOW = "shellNotHollow"         # the kernel's result is still solid where a hollow belongs; refused
+SHELL_WALLS_MISSING = "shellWallsMissing"   # the kernel's result has no wall under faces that stay; refused
+SHELL_NOT_OPENED = "shellNotOpened"         # the kernel's result still has material across a picked face; refused
+# Shell warning (amber):
+SHELL_PIECES_LEFT = "shellPiecesLeft"       # `count` separate pieces of {body} have no face picked to open and were left as they were
 KERNEL_NO_SHAPE = "kernelNoShape"           # the kernel finished the step but gave back no shape (out of memory, or input it cannot take)
 SPLIT_NO_BODY = "splitNoBody"               # none of the bodies it names exists at its place in the timeline
 SPLIT_LEGACY_FAILED = "splitLegacyFailed"   # a split saved by an older version, whose way of cutting fails on {body}
@@ -93,14 +113,24 @@ JOIN_ONLY_HIDDEN = "joinOnlyHidden"         # a Join added a new body instead of
 # Join warning (a Combine join, or a join-mode extrude/revolve/sweep/loft/thicken):
 JOIN_PIECES_LEFT_OUT = "joinPiecesLeftOut"  # `count` pieces going into the join do not touch {body} and were left out (the debris rule)
 JOIN_PIECES_APART = "joinPiecesApart"  # `count` pieces of a `joinTouchingOnly` join do not touch the rest of {body} and stay in it as pieces of their own
-# Extrude warning (advisory, amber):
-REGION_REBOUND = "regionRebound"            # an extrude's region ids name a cell that does not hold its stored point (advisory)
+# Extrude, revolve and sweep warning (advisory, amber):
+REGION_REBOUND = "regionRebound"            # a feature's region ids name a cell that does not hold its stored point, or only a piece of the area picked (advisory)
+REGION_RECUT = "regionRecut"                # a region reference resolved to a cell with a corner on a self-crossing it was not picked against (advisory)
+REGION_ON_EDGE = "regionOnEdge"             # a stored region point is on the line between two sketch areas, so which one was picked cannot be told (advisory)
 # Plane warning (advisory, amber):
 PLANE_START_UNSURE = "planeStartUnsure"     # a Plane Normal to Edge's edge moved or turned so far that either end could be its start
+PLANE_CORNER_UNSURE = "planeCornerUnsure"   # a plane through a body corner: that corner's edge moved or turned so far that either end could be it
+# Warnings that a step built something other than what was typed (amber):
+DISTANCE_LIMITED = "distanceLimited"        # a Press/Pull or Offset Face moved `count` faces by `distance` mm at least, not the `asked` mm (the 90% cap)
+REVOLVE_OVER_TURN = "revolveOverTurn"       # a revolve's angle is past a full turn; `angle` degrees were built
+PATTERN_OVERLAP = "patternOverlap"          # a pattern's `parts` copies stand in only `count` different places
+# Texture warning (amber, on the Texture): found after the build, when the body is meshed
+TEXTURE_FACE_LOST = "textureFaceLost"       # a face the texture was put on is not on the body any more; the texture is left off it
 # Fillet/chamfer error (the feature changed nothing, so it is red):
 UP_TO_LEVEL = "upToLevel"  # warning: an up-to target is already level with the face (kept as satisfied, rebuild only)
 BLEND_CORNER_TAKEN = "blendCornerTaken"  # an edge runs into a corner the earlier fillet/chamfer `feature_ref` already shaped
 BLEND_EDGE_NOT_TWO_FACES = "blendEdgeNotTwoFaces"  # a picked edge is where more (or fewer) than two faces of the body meet; refused before the kernel is asked
+FACE_AMONG_EDGES = "faceAmongEdges"  # a stored edge pick is a face (an older version's "Re-pick face" wrote it there), so no edge can be told from it
 # Draft error (the feature changed nothing, so it is red):
 DRAFT_BROKEN = "draftBroken"  # the draft of a face of {body} at `angle` degrees came back as a broken solid; nothing was changed
 
@@ -117,8 +147,16 @@ ALL = frozenset({
     MERGE_DROPPED_SURFACES, MERGE_DAMAGED_LEFT_OUT, MERGE_SEPARATE_PIECES,
     SEPARATE_DROPPED_SURFACES, SEPARATE_DROPPED_FACES, CUT_ONLY_HIDDEN, CUT_LOST_PROJECTION,
     JOIN_ONLY_HIDDEN, JOIN_PIECES_LEFT_OUT, JOIN_PIECES_APART, INSERT_NOTHING_BUILT, INSERT_NO_BODIES,
-    BLEND_CORNER_TAKEN, BLEND_EDGE_NOT_TWO_FACES, MIRROR_NO_PLANE, UP_TO_LEVEL, REGION_REBOUND,
-    PLANE_START_UNSURE, KERNEL_NO_SHAPE, DRAFT_BROKEN,
+    BLEND_CORNER_TAKEN, BLEND_EDGE_NOT_TWO_FACES, MIRROR_NO_PLANE, UP_TO_LEVEL, REGION_REBOUND, REGION_RECUT,
+    REGION_ON_EDGE,
+    SKETCH_PLANE_GONE, SKETCH_PLANE_LATER, SKETCH_PLANE_FAILED, SKETCH_NOT_BUILT, SKETCH_GONE, SKETCH_LATER,
+    LOFT_HOLES_DIFFER, LOFT_TOO_MANY_HOLES, LOFT_FLAT, LOFT_EMPTY, REVOLVE_FLAT,
+    DISTANCE_LIMITED, REVOLVE_OVER_TURN, PATTERN_OVERLAP,
+    PLANE_START_UNSURE, PLANE_CORNER_UNSURE, KERNEL_NO_SHAPE, DRAFT_BROKEN,
+    TEXTURE_FACE_LOST,
+    FACE_AMONG_EDGES,
+    FEATURE_TIMED_OUT, SHELL_CRASHED, SHELL_TIMED_OUT, SHELL_NOT_HOLLOW, SHELL_WALLS_MISSING,
+    SHELL_NOT_OPENED, SHELL_PIECES_LEFT,
 })
 
 # --- import result gate (import_gate.py) --------------------------------------

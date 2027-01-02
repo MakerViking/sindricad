@@ -120,7 +120,7 @@ function mount(opts: { badges?: boolean; more?: SketchConstraint[]; moreEnts?: R
     conflict: false,
     dimsVisible: !!opts.badges,
     glyphsVisible: !!opts.badges,
-    patternFlow: { pending: null },
+    patternFlow: { pending: null, hasPending: () => false },
     viewport,
     overlay: opts.overlay ?? {
       setActiveSketch: () => {

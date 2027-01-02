@@ -105,6 +105,7 @@ const domElement = {
 
 const viewportStub = {
   suspendPicking: false,
+  camera: new THREE.Camera(),
   domElement,
   tiltOffAxis() {},
   addToScene() {},
@@ -198,9 +199,9 @@ describe("thicken", () => {
     const viewport = {
       ...viewportStub,
       // a face picked before the tool: start goes straight to the drag
-      selectedFacesForPressPull: () => ({
+      selectedFacesOnOneBody: () => ({
         selectors: [{ kind: "face", by: "normal", dir: [0, 0, 1] }], faceIds: [0],
-        anchor: new THREE.Vector3(0, 0, 5), normal: new THREE.Vector3(0, 0, 1), bodyId: "body1",
+        anchor: new THREE.Vector3(0, 0, 5), normal: new THREE.Vector3(0, 0, 1), bodyId: "body1", leftOut: [],
       }),
     } as unknown as Viewport;
     new FaceOffsetTool(viewport, store).start("thicken", () => {});
@@ -235,10 +236,11 @@ describe("loft", () => {
 describe("the starters: Combine, Revolve and Sweep", () => {
   function harness(opts: { selectedEdges?: unknown[] } = {}) {
     const written: Feature[] = [];
+    const events: string[] = [];
     const deps = {
       store: {
         nextId: () => "new1",
-        addFeature: (f: Feature) => written.push(f),
+        addFeature: (f: Feature) => { written.push(f); events.push(`add ${f.id}`); },
         document: { features: [{ id: "s1", type: "sketch", entities: [] }, { id: "s2", type: "sketch", entities: [] }] },
         buildState: { result: { bodies: [{ id: "body1", name: "Body1" }, { id: "body2", name: "Body2" }] } },
         bodyName: () => null,
@@ -250,11 +252,16 @@ describe("the starters: Combine, Revolve and Sweep", () => {
         visibleEdgeLines: () => [],
         clearSelection() {},
       },
-      overlay: { selectedRegions: () => [{ sketchId: "s1" }], regions: [{ sketchId: "s1" }] },
+      overlay: {
+        selectedRegions: () => [{ sketchId: "s1", interior3D: { x: 0, y: 0, z: 0 }, region: { entityIds: ["r"] } }],
+        regions: [{ sketchId: "s1" }],
+      },
       toolBusy: () => false,
       setStatus() {},
+      noteCommitted: (id: string | null) => events.push(`note ${id}`),
+      selectFeature: (id: string | null) => events.push(`select ${id}`),
     };
-    return { starters: createFeatureStarters(deps as never), written };
+    return { starters: createFeatureStarters(deps as never), written, events };
   }
 
   it("Combine stamps the feature it makes", async () => {
@@ -280,5 +287,7 @@ describe("the starters: Combine, Revolve and Sweep", () => {
     h = harness({ selectedEdges: [{ kind: "edge", point: [0, 0, 0] }] });
     await h.starters.startSweep();
     expect(h.written[0]).toMatchObject({ type: "sweep", pathEdges: [{ kind: "edge" }], joinTouchingOnly: true });
+    // and it is the user's own commit, so a failure stays up with it selected
+    expect(h.events).toEqual(["add new1", "note new1", "select new1"]);
   });
 });

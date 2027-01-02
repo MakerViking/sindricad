@@ -50,6 +50,7 @@ function harness(pre: Hit[] | null) {
   const added: { type: string; faces?: Selector | Selector[]; thickness?: number }[] = [];
   const listeners: { type: string; fn: (e: PointerEvent) => void; capture: boolean }[] = [];
   const selected = new Set<number>();
+  const events: string[] = [];
   let underCursor: Hit | null = null;
   const deps = {
     store: {
@@ -86,6 +87,8 @@ function harness(pre: Hit[] | null) {
     toolBusy: () => false,
     hasBody: () => true,
     setStatus: () => {},
+    noteCommitted: (id: string | null) => events.push(`note ${id}`),
+    selectFeature: (id: string | null) => events.push(`select ${id}`),
     setPlanePick: () => {},
   };
   const click = (hit: Hit) => {
@@ -93,7 +96,7 @@ function harness(pre: Hit[] | null) {
     const e = { button: 0, clientX: 1, clientY: 1, preventDefault() {}, stopImmediatePropagation() {} };
     for (const l of [...listeners]) if (l.type === "pointerdown") l.fn(e as unknown as PointerEvent);
   };
-  return { starters: createFeatureStarters(deps as never), added, click, selected, listeners };
+  return { starters: createFeatureStarters(deps as never), added, click, selected, listeners, events };
 }
 
 const openings = (f: { faces?: Selector | Selector[] } | undefined): (Selector & { point?: number[] })[] =>
@@ -114,6 +117,16 @@ describe("Shell with several faces already selected", () => {
 });
 
 describe("Shell picking its faces", () => {
+  // so a wall too thick for the body says so until dismissed, like a Fillet's
+  it("commits as the user's own, and selects the shell", () => {
+    const { starters, click, events } = harness(null);
+    starters.startShell();
+    click(face(10, "body1"));
+    expect(events).toEqual([]);
+    box.commit();
+    expect(events).toEqual(["note new1", "select new1"]);
+  });
+
   it("adds a face clicked while the thickness box is open", () => {
     const { starters, added, click } = harness(null);
     starters.startShell();

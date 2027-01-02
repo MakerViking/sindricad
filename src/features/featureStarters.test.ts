@@ -118,6 +118,8 @@ const ARGS: Record<string, unknown[]> = {
   createMidplane: [],
   createPlaneAtAngle: [],
   createPlaneNormal: [],
+  createPlaneThreePoints: [],
+  createPlaneTwoEdges: [],
   offsetPlaneFromFace: [PLANE],
   startSplit: [],
   startCombine: [],
@@ -209,6 +211,10 @@ function harness(world: World) {
       visibleEdgeLines: () => [],
       selectOnlyEdge: () => {},
       getSelectedBodies: () => [] as string[],
+      // no face selected either, so the whole-body tools fall to the newest
+      // body (what the selection does to them is toolTargets.test.ts)
+      getSelectedFaceIds: () => [] as number[],
+      faceIdToBodyId: () => null,
       setSelectedBodies: () => {},
       pickFaceForPressPull: () => null,
     },
@@ -562,6 +568,69 @@ describe("a create tool takes the last feature out of the inspector", () => {
     w.events.length = 0;
     w.dones[0]!("f9");
     expect(w.events).toEqual(["select(f9)"]);
+  });
+});
+
+// A starter with no tool of its own adds its feature outright. Eleven of them
+// did that with a bare store.addFeature, so main.ts never heard it was the
+// user's own commit: when the build failed (a Shell too thick, a Mirror that
+// leaves two pieces) the message timed out and nothing was selected, where an
+// Extrude's stays up with the Extrude selected.
+describe("a starter that adds a feature outright commits it like a tool does", () => {
+  /** Run `name`, answering every chooser with `answer` and every face pick with
+   *  a click on face 3, and log the add, the note and the selection in order. */
+  async function commitsOf(name: string, answer: string | null, args: unknown[] = ARGS[name] ?? []) {
+    const h = harness({
+      busy: false,
+      bodies: [{ id: "b1", name: "Body1" }, { id: "b2", name: "Body2" }],
+      features: [{ id: "s0", type: "sketch", plane: "XY", entities: [] }, { id: "s9", type: "sketch", plane: "XY", entities: [] }],
+      regions: 1,
+    });
+    const events: string[] = [];
+    const deps = h.deps as unknown as Record<string, unknown>;
+    h.deps.store.addFeature = (f: { type: string }) => events.push(`add ${f.type}`);
+    deps.noteCommitted = (id: string | null) => events.push(`note ${id}`);
+    deps.selectFeature = (id: string | null) => events.push(`select ${id}`);
+    h.deps.viewport.pickFaceForPressPull = () => ({ faceId: 3, bodyId: "b1", selector: { kind: "face" } }) as never;
+    let down: ((e: unknown) => void) | null = null;
+    h.deps.canvas.addEventListener = ((type: string, fn: (e: unknown) => void) => { if (type === "pointerdown") down = fn; }) as never;
+    vi.stubGlobal("requestAnimationFrame", (fn: () => void) => { fn(); return 0; });
+    chooseResolution.value = answer;
+    try {
+      const fn = (createFeatureStarters(deps as never) as unknown as Record<string, (...a: unknown[]) => unknown>)[name]!;
+      await fn(...args);
+      (down as ((e: unknown) => void) | null)?.({ button: 0, clientX: 0, clientY: 0, preventDefault() {}, stopImmediatePropagation() {} });
+    } finally {
+      chooseResolution.value = null;
+      vi.unstubAllGlobals();
+    }
+    return events;
+  }
+
+  it.each([
+    ["startMirror", "XY", "mirror"],
+    ["startCombine", "join", "combine"],
+    ["startRevolve", "Z", "revolve"],
+    ["startSweep", "s9", "sweep"],
+    ["startPrimitive", "box", "box"],
+    ["startPrimitive", "cylinder", "cylinder"],
+    ["startPrimitive", "sphere", "sphere"],
+    ["startSimplifyMesh", null, "simplifyMesh"],
+    ["startCleanUp", null, "cleanUp"],
+    ["startScale", null, "scale"],
+    ["startDraft", null, "draft"],
+    ["startPattern", "circular", "patternCircular"],
+    ["startBodyPattern", null, "patternRect"],
+  ] as const)("%s (%s) adds a %s", async (name, answer, type) => {
+    expect(await commitsOf(name, answer)).toEqual([`add ${type}`, "note new1", "select new1"]);
+  });
+});
+
+describe("the refusal of a face pick with no body", () => {
+  it("names the tool that was asked for, not Shell", () => {
+    const h = harness({ busy: false, bodies: [], features: [], regions: 0 });
+    h.starters.startDraft();
+    expect(h.log).toEqual(["status(Draft: create or import a body first)"]);
   });
 });
 

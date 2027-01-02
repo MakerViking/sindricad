@@ -207,6 +207,7 @@ const PROFILES: JsonSchema = {
 };
 
 const BODY_IDS: JsonSchema = { type: "array", items: ID, maxItems: 500 };
+const ON_BODY: JsonSchema = { ...ID, description: "the body to work on, an id from doc_read (stored with where that body comes from, so the feature stays on it when body ids shift); default the ACTIVE body (the last one made)" };
 
 /** The W1 feature vocabulary (plan 2.6). Anything else is `unsupportedFeature`. */
 export const AGENT_FEATURE: JsonSchema = {
@@ -236,12 +237,12 @@ export const AGENT_FEATURE: JsonSchema = {
       name: { type: "string", minLength: 1, maxLength: 80 },
     }, ["from"], "a construction plane: a base plane, or a PLANAR face, offset along its normal. " +
       "From a face it FOLLOWS that face when the model changes (offset stays measured from the face)"),
-    feature("mirror", { plane: { type: "string", minLength: 1, description: "\"XY\", \"XZ\", \"YZ\" or a datumPlane feature id" } }, ["plane"],
-      "mirror the ACTIVE body (the last one made) across a plane and join the reflection"),
-    feature("patternRect", { countX: NUM, countY: NUM, spacingX: NUM, spacingY: NUM }, ["countX", "countY", "spacingX", "spacingY"],
-      "repeat the ACTIVE body in a grid in the XY plane"),
-    feature("patternCircular", { count: NUM, angle: NUM, axis: { enum: ["X", "Y", "Z"] } }, ["count", "axis"],
-      "repeat the ACTIVE body around a world axis through the origin; angle defaults to 360"),
+    feature("mirror", { plane: { type: "string", minLength: 1, description: "\"XY\", \"XZ\", \"YZ\" or a datumPlane feature id" }, body: ON_BODY }, ["plane"],
+      "mirror a body across a plane and join the reflection: `body`, or without it the ACTIVE body (the last one made)"),
+    feature("patternRect", { countX: NUM, countY: NUM, spacingX: NUM, spacingY: NUM, body: ON_BODY }, ["countX", "countY", "spacingX", "spacingY"],
+      "repeat a body in a grid in the XY plane: `body`, or without it the ACTIVE body (the last one made)"),
+    feature("patternCircular", { count: NUM, angle: NUM, axis: { enum: ["X", "Y", "Z"] }, body: ON_BODY }, ["count", "axis"],
+      "repeat a body around a world axis through the origin: `body`, or without it the ACTIVE body (the last one made); angle defaults to 360"),
     feature("extrude", {
       sketch: ID,
       profiles: PROFILES,
@@ -256,11 +257,12 @@ export const AGENT_FEATURE: JsonSchema = {
     }, ["sketch", "profiles"], "extrude closed areas of a sketch. Join/cut act on the bodies the new solid touches"),
     feature("revolve", {
       sketch: ID,
+      profiles: { ...PROFILES, description: "the closed areas to revolve, named as for extrude (an area keeps its holes). Without it: every closed area of the sketch, with the holes filled" },
       axis: { enum: ["X", "Y", "Z"], description: "a WORLD axis through the origin" },
       angle: { ...NUM, description: "degrees, default 360" },
       operation: { enum: ["new", "join", "cut", "intersect"] },
       excludeBodies: BODY_IDS,
-    }, ["sketch", "axis"], "revolve a sketch's closed areas about a world axis"),
+    }, ["sketch", "axis"], "revolve closed areas of a sketch about a world axis"),
     feature("combine", {
       operation: { enum: ["join", "cut", "intersect"] },
       target: ID,
@@ -434,7 +436,7 @@ export const TOOLS: ToolDef[] = [
       "Edit the document: a batch of ops applied in order, checked as a whole first, landing as ONE undo step " +
       "labelled `label`. Answers after the rebuild that includes it: new ids, errors your edit CAUSED " +
       "(newFeatureErrors) and new warnings. If the batch breaks a feature that built before, it is undone again " +
-      "(code `reverted`) unless keepOnError. Ops that change what the user made (their features or parameters, " +
+      "(code `reverted`) unless keepOnError; `revertBlocked` means the user changed the document meanwhile and it may still be there. Ops that change what the user made (their features or parameters, " +
       "an insert mid-timeline, any delete of theirs) need the user's approval: the call answers " +
       "`approvalRequired` with an id; call approval_wait with it. Adding at the end, new parameters, and editing " +
       "what you made since this document was opened are free (a feature's `madeBy` is the saved badge, not proof " +
@@ -567,7 +569,7 @@ export function schemaDoc(): unknown {
       ],
       values: "A dimension's value is a number, or an expression over parameters (it then follows them). sketch.edit values: {dimensionId: value}.",
       solve: "Every sketch is solved before it lands. The answer gives its dof (0 = fully defined; a change request moves what is dimensioned, so dimension what might change), the ids it gave your names, and every named point as solved. Constraints that cannot all hold refuse the batch (sketchConflict) naming them.",
-      profiles: "extrude profiles: \"all\", or a list of {bounded:[entity names]} (the area whose OUTER boundary is those entities: a rectangle with a circle inside is {bounded:[\"base\"]}, and keeps the circle as a hole) or {at:[x, y]} (the area containing that sketch point). sketch_read lists every closed area. revolve takes every closed area of its sketch.",
+      profiles: "extrude profiles: \"all\", or a list of {bounded:[entity names]} (the area whose OUTER boundary is those entities: a rectangle with a circle inside is {bounded:[\"base\"]}, and keeps the circle as a hole) or {at:[x, y]} (the area containing that sketch point). sketch_read lists every closed area. revolve takes the same list in its optional `profiles`; without it, every closed area of its sketch with the holes filled.",
       onFace: "on:{face: ref} takes ONE planar face reference from geom_query. The sketch follows that face when the model changes; its frame's origin is the world origin projected onto the face, so sketch (0, 0) is NOT the face's centre: use the frame to place things.",
     },
     selectors: {

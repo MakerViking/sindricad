@@ -131,14 +131,46 @@ Fixed, because the feature reported success having done nothing:
 - **`revolve` with `angle: 0`** → `Revolve: angle must not be 0 — nothing would be swept`
 - **`patternRect`/`patternCircular` with `count: 0`** → `Pattern: countX must be greater than 0 (got 0)`
 
+- **`revolve` about an axis square to the sketch, and a loft between areas in one
+  plane**: refused (`revolveFlat`, `loftFlat`). Both left a body of volume 0.
+- **A pattern whose copies land on each other** (angle 720, spacing 0): builds as
+  before, in amber (`patternOverlap`). An angle of -360 is a full turn, like 360.
+
 **OPEN, deliberately.** These are judgement calls, listed so the decision is
 conscious rather than accidental:
 
-- **`split` by a plane that misses the body** — silently no-ops. Matches how
-  mainstream MCAD behaves; arguably fine.
-- **Self-intersecting sketch profile** (figure-eight) — extrudes without comment.
-  Detecting this cheaply is not obvious, and OCCT produces *a* result.
-- **`revolve` with `angle: 720`** — accepts a self-overlapping sweep.
+- **`split` by a plane that misses the body**: no longer silent (decided since):
+  a split that cuts nothing is an error that says why (`splitMissed`,
+  `splitOnFace`, `splitDamaged`, `splitMissedAll`). When it cuts some of several
+  bodies, the ones it missed are named in a warning, unless the choice was "All
+  visible bodies".
+- **Self-intersecting sketch profile** (figure-eight): decided since (round
+  0101). "OCCT produces *a* result" turned out to be an area-0 or inside-out
+  face, and for a spline a ruined edge. A closed wire that is not one simple
+  loop (a bow tie of lines, a spline pulled into a loop, lines run back along
+  each other) now gives the areas it really encloses, in the sketch and in the
+  build alike, or none. See `_faces_from_edges` and `_loop_face` in
+  `sidecar/builder.py`, `selfCuts` in `src/sketch/region.ts`. What the review
+  of that round added, all of it only for a sketch that holds such a curve:
+  - A figure 8 that crosses at a **shared corner** of its lines is its two
+    lobes too (`_wire_pinched`). Wound the same way round it keeps the single
+    face it always built.
+  - The kernel can find a crossing and cut it on one edge only. That is looked
+    for (`_arrangement_sound`, `_uncut_crossing`) and the arrangement is made
+    again with the loops cut elsewhere; if it never comes out sound the sketch
+    has no areas rather than wrong ones.
+  - The whole-sketch profile and several areas picked at once are joins of
+    cells, and a join can lose an area quietly. Both are checked against the
+    exact areas of their cells (`_self_cut_profile`, `_self_cut_join`,
+    `_exact_area`; `.area` is up to 1% off on a spline-bounded face) and
+    refused with a message when nothing adds up.
+  - An extrude or loft whose areas were picked before the curve was cut at its
+    own crossings builds what its reference finds now and says so when that
+    area touches a crossing (`regionRecut`, amber). Features written since
+    carry `regionModel: 2` and are not second-guessed.
+- **`revolve` with an angle past a full turn**: still builds (whole turns are
+  left out, so 400 is 40 degrees and 720 a full ring), but says so in amber
+  (`revolveOverTurn`).
 - **`scale` with a negative factor** — mirrors through the origin. Probably
   intended; noted in case it is not.
 
@@ -185,8 +217,12 @@ facts are PREPENDED, so they were dropped as soon as the session got busy: the
 mechanism was defeated one layer down, costing the privacy exposure of collecting
 the inventory while delivering none of its diagnostic value.
 
-Now `trim_breadcrumbs()` keeps every sticky fact (bounded at 24) plus the last 20
-ordinary crumbs. The discriminator is `crumb()`'s `"HH:MM:SS "` prefix, which
+Keeping every sticky fact plus 20 ordinary crumbs was not enough either: the server
+stores only the LAST 20 entries it is sent, so a full trail still pushed every fact
+out. Now `trim_breadcrumbs()` sends at most 20 entries: the facts (bounded at 24)
+packed several to a line, then as many of the latest ordinary crumbs as fit, never
+fewer than 10 when there are that many. The HID interface list is placed last among
+the facts, so it is cut first. The discriminator is `crumb()`'s `"HH:MM:SS "` prefix, which
 sticky facts never carry — a **contract documented in both files**. Three Rust
 tests pin it, including that a sticky fact survives 60 subsequent crumbs.
 
@@ -222,7 +258,7 @@ which names the sketch. Finding the same fault a third and fourth time is what
 turned a local guard into a shared helper — route every sketch fetch through it.
 
 **`loft` leaked `StdFail_NotDone`** when asked to blend coincident/identical
-profiles. Now: *"Loft failed to blend these profiles — they may be coincident,
+profiles. Now: *"Loft failed to blend these profiles. They may be coincident,
 identical, or too dissimilar to connect."*
 
 **`removeBody` ignored unknown ids in silence.** A Remove whose target had been
@@ -243,7 +279,7 @@ silent no-op class as `revolve angle:0` and `pattern count:0`.
   error rather than silently picking a far-away face. The gate working.
 - **A nearest-selector on a cylinder's AXIS** resolves cleanly (every rim point
   is equidistant by construction, which is why `NEAREST_TIE_BAND` is separate
-  from `TIE_BAND` — see the 2026-07-28 round in handoff.md).
+  from `TIE_BAND`; both are explained in `sidecar/geom_select.py`).
 - **`removeBody` of the last body** leaves an empty document. Legitimate.
 
 ### Still OPEN after round 2

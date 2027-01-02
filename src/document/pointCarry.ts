@@ -1,10 +1,11 @@
-// Where an extrude's start or up-to reference goes (types.ts ExtrudeRef) when
+// Where an extrude's start or up-to reference, or a point or line a construction
+// plane is made off, goes (types.ts ExtrudeRef) when
 // an edit renames what it names in a sketch: a shape exploded or trimmed into
 // lines with new ids, or a polygon's corners and sides renumbered by a new side
 // count. Apart from store.ts so that numFields.ts, which re-aims on a side
 // count set from the parameter table, reaches it without importing the store.
 
-import type { CadDocument, ExtrudeStart } from "../types";
+import type { CadDocument, ExtrudeRef, ExtrudeStart, Feature, PlaneHinge } from "../types";
 import { polygonRenumber } from "../sketch/entityDims";
 
 /** What edits inside a sketch renamed: entity id, then what a reference names
@@ -44,11 +45,25 @@ export function composePointCarry(carry: PointCarry, next: PointCarry): PointCar
   return out;
 }
 
-/** Re-point every extrude that starts from or runs up to something `carry`
- *  renamed in sketch `sketchId`. EVERY extrude in the document, not only those
- *  built on that sketch: the profile is usually on another one. */
+/** A reference that names a point or a line of a sketch. */
+export type SketchRef = Extract<ExtrudeRef, { sketch: string }>;
+
+/** Every point and line of a sketch `f` names: what an extrude starts from and
+ *  runs up to, and what a construction plane turns about or goes through. */
+export function sketchRefsOf(f: Feature): SketchRef[] {
+  const refs: (ExtrudeStart | PlaneHinge | undefined)[] =
+    f.type === "extrude" ? [f.startFrom, f.upToRef]
+    : f.type === "datumPlane"
+      ? [...(f.hinge?.kind === "points" ? f.hinge.points : [f.hinge]), ...(f.throughPoints ?? []), ...(f.throughLines ?? [])]
+      : [];
+  return refs.filter((r): r is SketchRef => r?.kind === "sketchPoint" || r?.kind === "sketchLine");
+}
+
+/** Re-point every extrude and construction plane that names something `carry`
+ *  renamed in sketch `sketchId`. EVERY one in the document, not only those
+ *  built on that sketch: an extrude's profile is usually on another one. */
 export function applyPointCarry(d: CadDocument, sketchId: string, carry: PointCarry) {
-  const moved = (ref: ExtrudeStart | undefined) => {
+  const moved = (ref: ExtrudeStart | PlaneHinge | undefined) => {
     if (ref?.kind === "sketchPoint" && ref.sketch === sketchId) {
       const to = carried(carry, ref.entity, ref.pointIndex);
       return to?.pointIndex !== undefined ? { ...ref, entity: to.entity, pointIndex: to.pointIndex } : null;
@@ -59,7 +74,20 @@ export function applyPointCarry(d: CadDocument, sketchId: string, carry: PointCa
     }
     return null;
   };
+  const all = <T extends ExtrudeRef[]>(refs: T): T => refs.map((r) => moved(r) ?? r) as T;
   d.features = d.features.map((f) => {
+    if (f.type === "datumPlane") {
+      if (!sketchRefsOf(f).some((r) => moved(r))) return f;
+      const hinge = f.hinge?.kind === "points"
+        ? { ...f.hinge, points: all(f.hinge.points) }
+        : (moved(f.hinge) as PlaneHinge | null) ?? f.hinge;
+      return {
+        ...f,
+        ...(hinge ? { hinge } : {}),
+        ...(f.throughPoints ? { throughPoints: all(f.throughPoints) } : {}),
+        ...(f.throughLines ? { throughLines: all(f.throughLines) } : {}),
+      };
+    }
     if (f.type !== "extrude") return f;
     const start = moved(f.startFrom), end = moved(f.upToRef);
     if (!start && !end) return f;

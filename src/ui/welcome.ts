@@ -47,6 +47,9 @@ export interface WelcomeCallbacks {
   onSignOut: () => void;
 }
 
+/** The welcome screen's name among the open modals: what an agent is told it waits for. */
+export const WELCOME_MODAL = "the welcome screen"; // i18n-ignore agent-facing
+
 export class WelcomeScreen {
   private overlay: HTMLDivElement | null = null;
   private unsubAccount: (() => void) | null = null;
@@ -72,7 +75,7 @@ export class WelcomeScreen {
 
   open(): void {
     if (this.overlay) return;
-    pushModal("the welcome screen"); // i18n-ignore what an agent is told it waits for
+    pushModal(WELCOME_MODAL);
     this.build();
     window.addEventListener("message", this.onMessage);
     window.addEventListener("keydown", this.onKey, true);

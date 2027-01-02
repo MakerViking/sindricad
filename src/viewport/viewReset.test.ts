@@ -65,6 +65,18 @@ describe("Fit with nothing in the document", () => {
   });
 });
 
+describe("Fit on a sketch that holds one point", () => {
+  it("looks at the point, not at the origin", () => {
+    const { rig } = harness();
+    const p = new THREE.Vector3(300, 40, 0);
+    rig.fit(new THREE.Box3(p.clone(), p.clone()), false);
+    rig.update(0.016);
+    expect(rig.controls.getTarget(new THREE.Vector3()).distanceTo(p)).toBeLessThan(1e-6);
+    expect(rig.viewScale()).toBeGreaterThan(1);
+    expect(rig.viewScale()).toBeLessThan(2000);
+  });
+});
+
 // resetView() is setStandardView("iso"), which only sets where an ANIMATED
 // transition ends, followed in the same tick by Fit. Fit keeps the view
 // direction, so it has to take that direction from where the transition is

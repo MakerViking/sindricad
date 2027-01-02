@@ -13,6 +13,7 @@
 //
 // main.ts's regionPickAt could not cover for it either — it bails on toolBusy().
 
+import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 import { ExtrudeTool } from "./extrudeTool";
 
@@ -50,7 +51,7 @@ function harness(regionUnderCursor: Region | null, selectedNow: Region[]) {
     setHoverRegion: () => {},
     regions: [] as Region[],
   };
-  const viewport = { suspendPicking: false, domElement: { style: {} } };
+  const viewport = { suspendPicking: false, domElement: { style: {} }, camera: new THREE.Camera() };
   const store = {};
 
   const tool = new ExtrudeTool(viewport as never, overlay as never, store as never);

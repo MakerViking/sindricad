@@ -25,6 +25,7 @@
 // SC_CHROME overrides the browser binary (CI uses /usr/bin/google-chrome).
 const fs = require("fs");
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const URL = process.env.SC_URL || "http://localhost:5173";
 const CHROME = process.env.SC_CHROME
@@ -47,7 +48,7 @@ const SENTINEL = "MY LONG REPORT THAT MUST NOT BE LOST";
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
   await page.addInitScript(`localStorage.setItem("sindri.welcomeOnStartup", "false");`);
   await page.goto(URL, { waitUntil: "load" });
   await page.waitForSelector(".bug-report-btn", { timeout: 20000 });

@@ -33,7 +33,25 @@ export interface Region {
    *  The sidecar's `len(faces) != 1` guard does not catch it, because a
    *  rectangle's outer loop alone bounds exactly one (solid) face. */
   holeEntityIds: string[][];
+  /** Set when a curve that crosses ITSELF bounds this region (its outer loop
+   *  or a hole): the curve was cut at its own crossings to trace it (see
+   *  selfCuts). A feature made from such a region says so (REGION_MODEL). */
+  selfCut?: true;
 }
+
+/** The area model a feature's region references were picked against, written
+ *  as `regionModel` on a feature that takes a `selfCut` region and on no
+ *  other, so every other feature keeps the bytes it always had.
+ *
+ *  2: a curve that crosses itself is cut at its own crossings, and each loop
+ *  it makes is an area of its own (field round 0101). Before that the curve
+ *  was one uncut outline and the area beside it took the loop along, so a
+ *  reference saved then names a different area now, with the same ids and a
+ *  point that is still inside. The sidecar cannot tell the two apart from
+ *  the reference, so it reads this: without it, a reference that resolves
+ *  to an area with a corner on a self-crossing gets an amber note
+ *  (`_note_region_recut` in builder.py, REGION_MODEL_SELF_CUT). */
+export const REGION_MODEL = 2;
 
 export const EPS = 1e-4;
 const CIRCLE_SEGS = 64;
@@ -216,7 +234,7 @@ export function detectRegions(
     const segs = entitySegments(e).map(
       ([a, b]) => ({ x1: a.x, y1: a.y, x2: b.x, y2: b.y, eid: e.id, round: roundInfo }) as Seg,
     );
-    return { e, segs, box: segsBBox(segs), round };
+    return { e, segs, box: segsBBox(segs), round, selfCuts: canCrossItself(e) ? selfCuts(segs) : null };
   });
 
   // 1. collect every closed loop. Do any two entities' curves actually CROSS at
@@ -324,6 +342,8 @@ export function detectRegions(
     return best;
   });
 
+  // the curves that were cut at their OWN crossings (see Region.selfCut)
+  const cutIds = new Set(perEntity.filter((p) => p.selfCuts).map((p) => p.e.id));
   const regions: Region[] = [];
   for (let i = 0; i < loops.length; i++) {
     const loop = loops[i];
@@ -333,7 +353,10 @@ export function detectRegions(
     // the holes' OWN bounding entities, so a stored reference can rebuild the
     // face WITH its holes — see holeEntityIds
     const holeEntityIds = holeIdx.map((j) => traced[j]?.eids ?? []);
-    regions.push(mkRegion(sketchId, loop, holes, traced[i]?.eids ?? [], holeEntityIds));
+    const region = mkRegion(sketchId, loop, holes, traced[i]?.eids ?? [], holeEntityIds);
+    if (cutIds.size && [region.entityIds, ...region.holeEntityIds].some((g) => g.some((id) => cutIds.has(id))))
+      region.selfCut = true;
+    regions.push(region);
   }
   return regions;
 }
@@ -536,17 +559,52 @@ function loopAbsArea(loop: THREE.Vector2[]): number {
   return Math.abs(a) / 2;
 }
 
+/** How far inside its area a region's own point must be before it is taken
+ *  (mm). `pointInLoop` is a bare ray cast: a point ON the boundary is inside or
+ *  outside by the luck of the float, and for an L that is a square less one
+ *  quadrant the vertex average IS the reflex corner. Stored as that area's
+ *  point, the corner is shared with the two areas beside it, and the build
+ *  took the smallest of the three: the 20 x 20 quarter for the 1200 mm2 L,
+ *  with no message (round 0101, sketch1). Ten times the tracer's own node
+ *  tolerance, and far above the 1e-6 the kernel's inside test allows. */
+const INTERIOR_CLEAR = 10 * EPS;
+/** The room `interiorPoint` asks for around an area's own point, as shares of
+ *  the square root of the area, tried in this order; the last is
+ *  INTERIOR_CLEAR alone. A square's centre has 0.5 by this measure, and a wall
+ *  a hundredth as wide as it is long still has the first. */
+const INTERIOR_ROOM = [0.05, 0.005, 0];
+
+/** Is `p` at least `clear` from every edge of every ring? */
+function clearOfRings(p: THREE.Vector2, rings: THREE.Vector2[][], clear: number): boolean {
+  const c2 = clear * clear;
+  for (const ring of rings) {
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const a = ring[j], b = ring[i];
+      if (!a || !b) continue;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 > 0 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0;
+      const ex = p.x - (a.x + dx * t), ey = p.y - (a.y + dy * t);
+      if (ex * ex + ey * ey < c2) return false;
+    }
+  }
+  return true;
+}
+
 /** A point guaranteed inside a loop (ignoring holes), for the containment/nesting
  *  test. The centroid works for convex loops (circle/rectangle/triangle); for a
- *  non-convex arrangement cell it can fall outside, so fall back to sampling from
- *  the centroid toward each vertex until a point lands inside. */
+ *  non-convex arrangement cell it can fall outside, or on the loop itself
+ *  (INTERIOR_CLEAR), so fall back to sampling from the centroid toward each
+ *  vertex until a point lands inside. */
 function loopInteriorPoint(loop: THREE.Vector2[]): THREE.Vector2 {
   const c = centroidOf(loop);
-  if (pointInLoop(c, loop)) return c;
+  const inside = (p: THREE.Vector2) => pointInLoop(p, loop);
+  const ok = (p: THREE.Vector2) => inside(p) && clearOfRings(p, [loop], INTERIOR_CLEAR);
+  if (ok(c)) return c;
   for (const t of [0.5, 0.6, 0.75, 0.9]) {
     for (const vtx of loop) {
       const p = new THREE.Vector2(c.x + (vtx.x - c.x) * t, c.y + (vtx.y - c.y) * t);
-      if (pointInLoop(p, loop)) return p;
+      if (ok(p)) return p;
     }
   }
   // A thin curved band (two splines 0.1 mm apart, field report 49ed09fd) has
@@ -555,39 +613,60 @@ function loopInteriorPoint(loop: THREE.Vector2[]): THREE.Vector2 {
   // in, so a neighbouring area claimed it as a hole. Holes that share an edge
   // with their outline also sent the fill triangulation into earcut's
   // quadratic slow path: minutes of freeze on opening the sketch.
-  return scanlineInteriorPoint([loop], (p) => pointInLoop(p, loop)) ?? c;
+  // Clear of the loop first; an area too thin for that takes any point inside.
+  return scanlineInteriorPoint([loop], ok) ?? scanlineInteriorPoint([loop], inside) ?? c;
 }
 
 /** A point inside the region's material (outside all holes), used as the parametric
  *  selection anchor. The outer-loop centroid sits in the hole for a ring, so fall
- *  back to sampling from the centroid toward each vertex. */
+ *  back to sampling from the centroid toward each vertex.
+ *
+ *  WELL inside, as far as the area allows. This point is what an extrude stores
+ *  for the area, and where the ids cannot tell two areas apart it alone decides
+ *  which one is built, by the KERNEL's test on the true curves. So a point on
+ *  the outline is no point at all (INTERIOR_CLEAR), and one a hair inside this
+ *  polygon can be outside the area itself: a slot's cap is traced 0.024 mm
+ *  inside its r5 arc, a point stored 0.01 mm from that chord was inside the
+ *  slot for the kernel, and the area across the arc was extruded (round 0101,
+ *  fuzz 21_19). The clearance asked for is therefore a share of the area's own
+ *  size first (INTERIOR_ROOM), and only an area too thin for that settles for
+ *  less. An area whose centroid has that room keeps its centroid, as before. */
 function interiorPoint(
   loop: THREE.Vector2[],
   holes: THREE.Vector2[][],
   centroid: THREE.Vector2,
 ): THREE.Vector2 {
-  const ok = (p: THREE.Vector2) =>
+  const rings = [loop, ...holes];
+  const inside = (p: THREE.Vector2) =>
     pointInLoop(p, loop) && !holes.some((h) => pointInLoop(p, h));
-  if (ok(centroid)) return centroid;
-  for (const t of [0.9, 0.75, 0.6, 0.5]) {
-    for (const vtx of loop) {
-      const p = new THREE.Vector2(
-        centroid.x + (vtx.x - centroid.x) * t,
-        centroid.y + (vtx.y - centroid.y) * t,
-      );
-      if (ok(p)) return p;
+  const size = Math.sqrt(Math.max(0, loopAbsArea(loop) - holes.reduce((a, h) => a + loopAbsArea(h), 0)));
+  for (const share of INTERIOR_ROOM) {
+    const clear = Math.max(share * size, INTERIOR_CLEAR);
+    const ok = (p: THREE.Vector2) => inside(p) && clearOfRings(p, rings, clear);
+    if (ok(centroid)) return centroid;
+    for (const t of [0.9, 0.75, 0.6, 0.5]) {
+      for (const vtx of loop) {
+        const p = new THREE.Vector2(
+          centroid.x + (vtx.x - centroid.x) * t,
+          centroid.y + (vtx.y - centroid.y) * t,
+        );
+        if (ok(p)) return p;
+      }
     }
+    // Ray-sampling toward the outer vertices can't reach the material of a THIN
+    // ring: every centroid→vertex sample up to t=0.9 still lands inside the hole
+    // (inner_r/outer_r > 0.9). Falling through to `centroid` returned a point in
+    // the HOLE — which then highlighted/extruded the inner disk instead of the
+    // ring (field bug: "selecting the outer ring selects the inner circle").
+    // Scanline fallback: on a horizontal line across the region, the midpoint
+    // between two consecutive boundary crossings that lands outside every hole is
+    // guaranteed to be in the material. Try several heights so a line that only
+    // grazes a hole's extreme isn't the sole chance.
+    const mid = scanlineInteriorPoint(rings, ok);
+    if (mid) return mid;
   }
-  // Ray-sampling toward the outer vertices can't reach the material of a THIN
-  // ring: every centroid→vertex sample up to t=0.9 still lands inside the hole
-  // (inner_r/outer_r > 0.9). Falling through to `centroid` returned a point in
-  // the HOLE — which then highlighted/extruded the inner disk instead of the
-  // ring (field bug: "selecting the outer ring selects the inner circle").
-  // Scanline fallback: on a horizontal line across the region, the midpoint
-  // between two consecutive boundary crossings that lands outside every hole is
-  // guaranteed to be in the material. Try several heights so a line that only
-  // grazes a hole's extreme isn't the sole chance.
-  return scanlineInteriorPoint([loop, ...holes], ok) ?? centroid; // best effort
+  // thinner than twice INTERIOR_CLEAR: any point in the material, best effort
+  return scanlineInteriorPoint(rings, inside) ?? centroid;
 }
 
 /** On a horizontal line across `rings[0]`, the midpoint between two consecutive
@@ -688,7 +767,99 @@ export function pointOnSegInterior(px: number, py: number, s: Seg): number | nul
   return dx * dx + dy * dy > EPS * EPS ? null : t;
 }
 
-type EntSegs = { segs: Seg[]; box: Box; round: RoundGeom | null };
+type EntSegs = {
+  segs: Seg[];
+  box: Box;
+  round: RoundGeom | null;
+  /** Where this entity's own curve crosses ITSELF, per segment index (see
+   *  selfCuts). null for an entity that cannot, and for one that does not. */
+  selfCuts?: Map<number, THREE.Vector2[]> | null;
+};
+
+/** Curves whose vertices the user placed one by one, which are the only ones
+ *  that can cross themselves. A circle, arc, rectangle, polygon or slot outline
+ *  comes from a formula above and cannot, and proving that for a 64-vertex
+ *  circle costs 2016 segment pairs. */
+export const canCrossItself = (e: ResolvedEntity) =>
+  e.type === "spline" || (e.type === "projected" && e.curve.kind === "poly");
+
+/** Every index pair of `segs` whose bounding boxes could possibly touch, once
+ *  each, via a uniform grid.
+ *
+ *  Cell size is the LONGEST segment's bbox extent, which is what makes the grid
+ *  correct AND cheap: no segment's box can then span more than a 2x2 block of
+ *  cells, and two boxes that overlap must contain a common point, whose cell
+ *  both of them registered in. Missing a pair is therefore impossible.
+ *
+ *  Without this, one 1000-fit-point spline was 499,500 segment-pair tests
+ *  (measured 554 ms, on its own, freezing the UI while the panel opened).
+ *  Curves are locally connected, so nearly all of those pairs are nowhere near
+ *  each other. */
+export function forEachNearbyPair(
+  segs: { x1: number; y1: number; x2: number; y2: number }[],
+  visit: (i: number, j: number) => void,
+): void {
+  const n = segs.length;
+  if (n < 2) return;
+  let cell = 0;
+  for (const s of segs)
+    cell = Math.max(cell, Math.abs(s.x2 - s.x1), Math.abs(s.y2 - s.y1));
+  if (!(cell > 0)) return; // every segment is a point: nothing can cross
+
+  const grid = new Map<string, number[]>();
+  segs.forEach((s, i) => {
+    const cx0 = Math.floor(Math.min(s.x1, s.x2) / cell), cx1 = Math.floor(Math.max(s.x1, s.x2) / cell);
+    const cy0 = Math.floor(Math.min(s.y1, s.y2) / cell), cy1 = Math.floor(Math.max(s.y1, s.y2) / cell);
+    for (let cx = cx0; cx <= cx1; cx++)
+      for (let cy = cy0; cy <= cy1; cy++) {
+        const k = `${cx},${cy}`;
+        const bucket = grid.get(k);
+        if (bucket) bucket.push(i);
+        else grid.set(k, [i]);
+      }
+  });
+
+  // A pair sharing more than one cell would otherwise be visited more than once.
+  const seen = new Set<number>();
+  for (const bucket of grid.values())
+    for (let a = 0; a < bucket.length; a++)
+      for (let b = a + 1; b < bucket.length; b++) {
+        const i = bucket[a]!, j = bucket[b]!;
+        const lo = Math.min(i, j), hi = Math.max(i, j);
+        const id = lo * n + hi;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        visit(lo, hi);
+      }
+}
+
+/** Where one entity's own segments cross each other, keyed by the index of
+ *  each segment that has to be split there, or null when they never do.
+ *
+ *  anyCrossing and planarize only ever compared DIFFERENT entities, so a
+ *  spline pulled into a loop was traced as one outline that crosses itself:
+ *  one filled area whose number was the difference of its lobes, while the
+ *  sidecar built something else again (field round 0101: a tangent handle
+ *  dragged past its point, 607 mm2 shown and selected, a 0.7 mm2 sliver
+ *  built). Cut at its own crossings, the curve traces as the areas it really
+ *  encloses, and builder.py cuts the same edge the same way
+ *  (_split_self_crossing), so both sides offer the same areas. */
+function selfCuts(segs: Seg[]): Map<number, THREE.Vector2[]> | null {
+  const cuts = new Map<number, THREE.Vector2[]>();
+  forEachNearbyPair(segs, (i, j) => {
+    const a = segs[i], b = segs[j];
+    if (!a || !b) return;
+    // strict-interior, so the endpoint every consecutive pair shares is no hit
+    const p = segCross(a, b);
+    if (!p) return;
+    for (const k of [i, j]) {
+      const at = cuts.get(k);
+      if (at) at.push(p);
+      else cuts.set(k, [p]);
+    }
+  });
+  return cuts.size ? cuts : null;
+}
 
 /** Is point p (already known to lie on rnd's circle) within rnd's own sweep? A
  *  full circle's sweep is TAU so it always is; an arc's uses the same
@@ -798,6 +969,7 @@ function anyCrossing(per: EntSegs[]): boolean {
   for (let i = 0; i < per.length; i++) {
     const pi = per[i];
     if (!pi) continue;
+    if (pi.selfCuts) return true; // a curve that crosses itself (see selfCuts)
     for (let j = i + 1; j < per.length; j++) {
       const pj = per[j];
       if (!pj || !boxesOverlap(pi.box, pj.box)) continue;
@@ -839,12 +1011,16 @@ function planarize(per: EntSegs[]): Seg[] {
       if (j === i || !pj || !boxesOverlap(pi.box, pj.box)) continue;
       if (pi.round || pj.round) roundPts.push(...roundTouchPoints(pi, pj));
     }
-    for (const a of pi.segs) {
+    for (let k = 0; k < pi.segs.length; k++) {
+      const a = pi.segs[k];
+      if (!a) continue;
       const rx = a.x2 - a.x1, ry = a.y2 - a.y1;
       const len2 = rx * rx + ry * ry;
       const cuts: { x: number; y: number; t: number }[] = [];
       const addCut = (x: number, y: number) =>
         cuts.push({ x, y, t: ((x - a.x1) * rx + (y - a.y1) * ry) / len2 });
+      // where this curve crosses ITSELF on this segment (see selfCuts)
+      for (const p of pi.selfCuts?.get(k) ?? []) addCut(p.x, p.y);
       for (let j = 0; j < per.length; j++) {
         const pj = per[j];
         if (j === i || !pj || !boxesOverlap(pi.box, pj.box)) continue;
@@ -959,6 +1135,16 @@ function traceLoops(segs: Seg[]): TracedLoop[] {
   // `eid` rides along so a traced face can name the entities that bound it. Where
   // two entities lay down a coincident edge the dedupe keeps the first — a shared
   // boundary genuinely belongs to both, and either id re-derives the same point.
+  //
+  // The ids traced here are what every saved extrude names its area by, and the
+  // sidecar labels a shared edge with BOTH owners. When it matched the saved
+  // ids against that label alone, the area beside a shared edge extruded as
+  // its neighbour (round 0101, sketch0). It now takes the area the stored
+  // point is inside when each of that area's edges has SOME owner the
+  // reference names (builder.py `_region_cells_tiered`, HELD), so either owner
+  // may be kept here; it does not work this choice out for itself. What the
+  // build does need is that every edge of an area is named by one of the
+  // shapes that draw it, and that `interior` is well inside the area.
   const he: { from: string; to: string; angle: number; curv: number; eid?: string | undefined }[] = [];
   const seen = new Set<string>();
   for (const s of segs) {

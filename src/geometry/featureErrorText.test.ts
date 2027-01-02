@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { setMissingKeyReporter } from "../i18n";
-import { BODY_SLOT, featureErrorText } from "./featureErrorText";
+import { BODY_SLOT, asSentence, featureErrorText } from "./featureErrorText";
 
 /**
  * The sidecar leaves a `{body}` slot where a body's name belongs, because the
@@ -193,6 +193,41 @@ describe("featureErrorText on a blend into an earlier blend's corner", () => {
   });
 });
 
+// Field report fcf47e8d: a loft on a sketch that had failed said the sketch had
+// no closed area. It names the sketch that failed now, as the Browser lists it.
+describe("featureErrorText on a feature whose sketch did not build", () => {
+  const e = { message: "the sketch this loft depends on (f5) did not build", code: "sketchNotBuilt", feature_id: "f9", feature_ref: "f5" };
+  const two = (name?: string) => [{ id: "f1", type: "sketch" }, { id: "f2", type: "datumPlane" }, { id: "f5", type: "sketch", ...(name ? { name } : {}) }];
+
+  it("names the sketch by its Browser row, or the name it was given", () => {
+    expect(featureErrorText(e, BODIES, two())).toBe("This is made from Sketch2, which did not build. Fix that sketch first.");
+    expect(featureErrorText(e, BODIES, two("Top $&"))).toContain("made from Top $&, which");
+  });
+
+  // Deleting a sketch an extrude used said the sketch "did not build. Fix that
+  // sketch first": it was gone. The engine is sent neither a deleted sketch nor a
+  // suppressed one, so which of the two it is comes from the document.
+  it("tells a deleted sketch from one that is switched off, and never shows an id", () => {
+    const gone = { ...e, message: "The sketch this loft is made from is not in the document: ...", code: "sketchGone" };
+    const deleted = featureErrorText(gone, BODIES, []);
+    expect(deleted).toContain("was deleted");
+    expect(deleted).toContain("Undo");
+    expect(deleted).not.toMatch(/did not build|f5/);
+    expect(featureErrorText(gone, BODIES, two())).toBe("This is made from Sketch2, which is suppressed or rolled back. Turn it back on, or delete this feature too.");
+    expect(featureErrorText(gone, BODIES), "without the document, the engine's own words").toBe(gone.message);
+    expect(featureErrorText({ ...gone, code: "sketchLater" }, BODIES, two())).toContain("Move Sketch2 in front of it");
+  });
+
+  it("closes a message with a full stop before another sentence follows", () => {
+    expect(asSentence("fix it first")).toBe("fix it first.");
+    for (const done of ["Fix it first.", "Really?", "(see below.)"]) expect(asSentence(done)).toBe(done);
+  });
+
+  it("names no id when the sketch is not in the document", () => {
+    expect(featureErrorText(e, BODIES, [])).toContain("made from a sketch, which did not build");
+  });
+});
+
 // Audit 2026-12-11: a draft that comes back broken is refused. The sidecar's
 // prose says "Draft at 30° came back broken..."; the translated sentence that
 // replaces it must name the angle too, which rides beside the code as `angle`.
@@ -214,5 +249,15 @@ describe("featureErrorText on a refused draft", () => {
 
   it("rounds a computed angle the way the sidecar's prose does", () => {
     expect(featureErrorText(broken(0.1 + 0.2), BODIES)).toContain("Draft at 0.3° came back broken");
+  });
+});
+
+// The refusal of a face stored among a fillet's edges first went out as
+// badRequest, whose sentence replaced the advice with "update SindriCAD".
+describe("featureErrorText on a face stored among the edges", () => {
+  it("says how to repair the feature, not to update the app", () => {
+    const text = featureErrorText({ message: "x", code: "faceAmongEdges", feature_id: "f1" }, BODIES);
+    expect(text).toContain("Edit this feature and pick the edge again");
+    expect(text).not.toContain("update");
   });
 });

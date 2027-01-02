@@ -12,7 +12,8 @@ import type { Viewport } from "../viewport/viewport";
 import type { SketchOverlay, WorldRegion } from "../sketch/overlay";
 import type { DocumentStore } from "../document/store";
 import type { Feature } from "../types";
-import { lastClickAt, regionKey, regionUnderCursor, type LastClick } from "../sketch/regionUnderCursor";
+import { REGION_MODEL } from "../sketch/region";
+import { lastClickAt, ProfilePrompt, regionKey, regionUnderCursor, type LastClick } from "../sketch/regionUnderCursor";
 import { setPrompt } from "../ui/prompt";
 import { t } from "../i18n";
 
@@ -20,6 +21,7 @@ interface Profile {
   sketch: string;
   region: [number, number, number]; // interior anchor (world), stable across rebuilds
   key: string; // sketch + anchor, for pick de-dup / toggle
+  selfCut: boolean; // bounded by a curve that crosses itself (Region.selfCut)
 }
 
 export class LoftTool {
@@ -30,6 +32,7 @@ export class LoftTool {
   private lastClick: LastClick | null = null;
   private onDone: ((id: string | null) => void) | null = null;
 
+  private profilePrompt: ProfilePrompt;
   private boundMove: (e: PointerEvent) => void;
   private boundDown: (e: PointerEvent) => void;
   private boundKey: (e: KeyboardEvent) => void;
@@ -39,6 +42,7 @@ export class LoftTool {
     private overlay: SketchOverlay,
     private store: DocumentStore,
   ) {
+    this.profilePrompt = new ProfilePrompt(overlay, viewport, (wr) => this.isPicked(wr));
     this.boundMove = (e) => this.onMove(e);
     this.boundDown = (e) => this.onDown(e);
     this.boundKey = (e) => this.onKey(e);
@@ -64,19 +68,20 @@ export class LoftTool {
   private toProfile(wr: WorldRegion): Profile {
     const p = wr.interior3D;
     const region: [number, number, number] = [p.x, p.y, p.z];
-    return { sketch: wr.sketchId, region, key: `${wr.sketchId}|${p.x.toFixed(3)},${p.y.toFixed(3)},${p.z.toFixed(3)}` };
+    return { sketch: wr.sketchId, region, key: `${wr.sketchId}|${p.x.toFixed(3)},${p.y.toFixed(3)},${p.z.toFixed(3)}`, selfCut: wr.region?.selfCut === true };
   }
 
   private onMove(e: PointerEvent) {
     const r = this.regionUnder(e.clientX, e.clientY);
     this.overlay.setHoverRegion(r);
+    this.profilePrompt.moved(r, e.buttons);
     this.viewport.domElement.style.cursor = r ? "pointer" : "default";
   }
 
   private onDown(e: PointerEvent) {
     if (e.button !== 0) return;
     const r = this.regionUnder(e.clientX, e.clientY);
-    if (!r) return;
+    if (!r) return this.profilePrompt.missed(e.clientX, e.clientY);
     e.preventDefault();
     this.lastClick = { key: regionKey(r), x: e.clientX, y: e.clientY };
     const prof = this.toProfile(r);
@@ -97,10 +102,10 @@ export class LoftTool {
     const n = this.profiles.length;
     if (n >= 2) {
       this.store.setPreview(this.buildFeature());
-      setPrompt(t("feature.loft.profiles", { count: n }));
+      this.profilePrompt.ask(t("feature.loft.profiles", { count: n }), true);
     } else {
       this.store.setPreview(null);
-      setPrompt(t(n === 1 ? "feature.loft.second" : "feature.loft.first"));
+      this.profilePrompt.ask(t(n === 1 ? "feature.loft.second" : "feature.loft.first"));
     }
   }
 
@@ -110,6 +115,8 @@ export class LoftTool {
       type: "loft",
       operation: "new",
       profiles: this.profiles.map((p) => ({ sketch: p.sketch, region: p.region })),
+      // only when it matters, so any other loft keeps its exact bytes (types.ts)
+      ...(this.profiles.some((p) => p.selfCut) ? { regionModel: REGION_MODEL } : {}),
       joinTouchingOnly: true, // a new loft joins only what it touches (types.ts)
     } as Feature;
   }
@@ -153,9 +160,12 @@ export class LoftTool {
    *  picked profile stays pickable behind it: the loft preview stands on it,
    *  and clicking it again is how it is dropped. */
   private regionUnder(cx: number, cy: number): WorldRegion | null {
-    return regionUnderCursor(this.overlay, this.viewport, cx, cy, (wr) => {
-      const key = this.toProfile(wr).key;
-      return lastClickAt(this.lastClick, wr, cx, cy) || this.profiles.some((p) => p.key === key);
-    });
+    return regionUnderCursor(this.overlay, this.viewport, cx, cy, (wr) =>
+      lastClickAt(this.lastClick, wr, cx, cy) || this.isPicked(wr));
+  }
+
+  private isPicked(wr: WorldRegion): boolean {
+    const key = this.toProfile(wr).key;
+    return this.profiles.some((p) => p.key === key);
   }
 }

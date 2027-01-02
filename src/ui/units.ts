@@ -109,7 +109,7 @@ export function snap(v: number, step: number): number {
 // the input-side consumers that historically import it from units.
 import type { FieldKind } from "../document/numFields";
 import { isImeComposing } from "./focus";
-import { UNITS, parseExpr, refsOfNode, tokenize, type ExprNode } from "../params/parse";
+import { UNITS, parseExpr, refsOfNode, spellUnitFractions, tokenize, type ExprNode } from "../params/parse";
 import { evalExpr, evalNode } from "../params/eval";
 import { splitNameValue } from "../params/engine";
 export type { FieldKind };
@@ -384,6 +384,8 @@ export function parseFieldExpr(
  *     does: a parameter's value is already in mm, and converting the literals
  *     around it would scale half the expression and not the other half. So
  *     does arithmetic whose literals carry their own units (`1 in + 2 mm`).
+ *     A fraction in there is still a fraction: `wall + 1/2 in` adds half an
+ *     inch (spellUnitFractions).
  *
  *  What comes back is always something the ENGINE evaluates to that reading,
  *  because a sketch dimension STORES what is typed as a parameter expression
@@ -395,12 +397,13 @@ export function fieldExpr(raw: string, kind: FieldKind = "length"): string | nul
   const s = canonicalDecimal(raw.trim());
   const bare = bareArithmetic(s, kind);
   if (!bare) {
+    const spelled = spellUnitFractions(s);
     try {
-      parseExpr(s);
+      parseExpr(spelled);
     } catch {
       return null;
     }
-    return s;
+    return spelled;
   }
   const unit = bare.unit ?? (kind === "length" ? current : null);
   if (unit === null) return s; // an angle or count: nothing to convert

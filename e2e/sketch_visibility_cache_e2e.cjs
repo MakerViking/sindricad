@@ -21,6 +21,7 @@
 // running against a side-port worktree.
 const fs = require("fs");
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const TOKEN = process.env.SC_TOKEN;
 if (!TOKEN) { console.error("set SC_TOKEN"); process.exit(1); }
@@ -69,7 +70,7 @@ const DOC = {
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
   await page.addInitScript(`localStorage.setItem("sindri.welcomeOnStartup", "false");`);
   await page.goto(`${URL}/?token=${TOKEN}`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.__sindri, null, { timeout: 30000 });

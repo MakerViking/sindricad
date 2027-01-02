@@ -92,7 +92,7 @@ function makeMode(dim: ReturnType<typeof fakeDim>, over: Record<string, unknown>
   ];
   Object.assign(s, {
     entities, constraints: [], patterns: [], trial: null, filletFirst: 0, dim,
-    tool: "select", clickPts: [], base: null, constructionMode: false,
+    tool: "select", clickPts: [], clickSnaps: [], base: null, constructionMode: false,
     polygonSides: 6, selected: new Set<string>(), chainStart: null,
     basePinned: false, lastSnapKind: "free",
     lastCursor: new THREE.Vector2(),
@@ -277,6 +277,7 @@ describe("a hole pattern refuses a count or diameter it cannot read", () => {
       dimAtCursor: () => {},
       refreshActive: () => {},
       onState: () => {},
+      changed: () => {},
     } as never);
     return { flow, patterns, tools };
   }

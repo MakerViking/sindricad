@@ -6,6 +6,7 @@
 import { describe, it, expect } from "vitest";
 import * as THREE from "three";
 import { scheduleRaycastIndex, flushRaycastIndex, disposeRaycastIndex } from "./raycastIndex";
+import { disposeObject } from "./dispose";
 
 function indexedGeo(): THREE.BufferGeometry {
   const g = new THREE.BufferGeometry();
@@ -51,6 +52,22 @@ describe("deferred raycast index", () => {
     disposeRaycastIndex(g);   // body removed before idle ran
     flushRaycastIndex();
     expect(g.boundsTree).toBeUndefined();
+  });
+
+  it("the disposer every rebuild uses drops it from the queue too", () => {
+    const g = indexedGeo();
+    scheduleRaycastIndex(g);
+    disposeObject(new THREE.Mesh(g, new THREE.MeshBasicMaterial()));
+    flushRaycastIndex();
+    expect(g.boundsTree).toBeUndefined();
+  });
+
+  it("and frees a tree that was already built", () => {
+    const g = indexedGeo();
+    scheduleRaycastIndex(g);
+    flushRaycastIndex();
+    disposeObject(new THREE.Mesh(g, new THREE.MeshBasicMaterial()));
+    expect(g.boundsTree).toBeFalsy();
   });
 
   it("keeps the index buffer unreordered (indirect: true is load-bearing)", () => {

@@ -1204,15 +1204,60 @@ mod tests {
         dd.join("OrcaSlicer.conf").is_file().then_some(dd)
     }
 
-    // Integration check against the user's real Orca datadir, through the exact
-    // function the handoff command runs. Confirms the flatten binds the U1:
-    // printer_model set, the print_host present so "Upload & Print" knows where
-    // to send, and a real process + filament (not blanks). On Orca 2.5 the U1's
-    // system parents live only in system/Snapmaker.opc, so this is also the
-    // check that the cache reader feeds the flatten.
+    /// The installed Orca's own system presets with a user side written here: a
+    /// tuned U1, a filament saved under its old parent name, and the U1 active.
+    /// Which printer the developer last picked in Orca, and their own presets,
+    /// play no part (this failed whenever that was not the U1). None on a
+    /// machine without Orca's Snapmaker presets, which includes CI.
+    #[cfg(unix)]
+    fn real_system_datadir(tag: &str) -> Option<PathBuf> {
+        let system = real_datadir()?.join("system");
+        if !system.join("Snapmaker.opc").is_file() && !system.join("Snapmaker").is_dir() {
+            return None;
+        }
+        let dd = std::env::temp_dir().join(format!("sindricad-slicer-real-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dd);
+        let w = |rel: &str, json: &str| {
+            let p = dd.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, json).unwrap();
+        };
+        w(
+            "user/default/machine/tuned.json",
+            r#"{"name":"Snapmaker U1 (0.4 nozzle) - Tuned","inherits":"Snapmaker U1 (0.4 nozzle)","print_host":"192.0.2.1"}"#,
+        );
+        w("user/default/filament/cope.json", r#"{"name":"Panchroma CoPE @U1 - Vtuned","inherits":"Panchroma CoPE @U1"}"#);
+        w("OrcaSlicer.conf", r#"{"presets":{"machine":"Snapmaker U1 (0.4 nozzle) - Tuned"}}"#);
+        std::os::unix::fs::symlink(&system, dd.join("system")).unwrap();
+        Some(dd)
+    }
+
+    // Integration check against the real system presets of the installed Orca,
+    // through the exact function the handoff command runs. Confirms the flatten
+    // binds the U1: printer_model set, the print_host present so "Upload &
+    // Print" knows where to send, and a real process + filament (not blanks).
+    // On Orca 2.5 the U1's system parents live only in system/Snapmaker.opc, so
+    // this is also the check that the cache reader feeds the flatten.
+    // What Orca remembers for a printer: the_printers_remembered_selections_win.
+    #[cfg(unix)]
     #[test]
-    fn flatten_binds_u1_from_real_datadir() {
-        let Some(dd) = real_datadir() else { return };
+    fn flatten_binds_u1_from_real_system_presets() {
+        let Some(dd) = real_system_datadir("u1") else { return };
+        // Snapmaker renamed "Panchroma CoPE @U1" to "... @Snapmaker U1"
+        // (renamed_from). Orca follows the rename; so must we, or the user's
+        // filament silently drops out. With nothing remembered for the
+        // printer, the picker prefers it. An Orca without that filament leaves
+        // nothing to check here.
+        let p = load_presets(&dd);
+        let vt = "Panchroma CoPE @U1 - Vtuned";
+        if p.filament.contains_key("Panchroma CoPE @Snapmaker U1") {
+            let flat = resolve_chain(&p.filament, vt).expect("a renamed parent must still resolve");
+            assert!(flat.chain.contains("Panchroma CoPE @Snapmaker U1"), "{:?}", flat.chain);
+            let out = project_settings_from(&dd, 1).unwrap();
+            assert_eq!(out.settings["filament_settings_id"], serde_json::json!([vt]));
+        }
+
+        std::fs::remove_file(dd.join("user/default/filament/cope.json")).unwrap();
         let out = project_settings_from(&dd, 4).expect("the handoff settings must build");
         assert!(out.notes.is_empty(), "everything should bind: {:?}", out.notes);
         let cfg = out.settings.as_object().unwrap();
@@ -1223,7 +1268,7 @@ mod tests {
         // presets must resolve their parents in the library, not in whichever
         // vendor also has a base of the same name (Snapmaker's says 0).
         assert_eq!(cfg["textured_plate_temp"][0].as_str(), Some("55"));
-        assert!(s("print_host").is_some(), "print_host must survive the flatten");
+        assert_eq!(s("print_host").as_deref(), Some("192.0.2.1"), "print_host must survive the flatten");
         for k in META_KEYS {
             assert!(!cfg.contains_key(*k), "meta key {k} must be stripped");
         }
@@ -1240,46 +1285,12 @@ mod tests {
         let fil = cfg["filament_settings_id"].as_array().unwrap();
         assert_eq!(fil.len(), 4, "one filament per palette slot");
         assert!(cfg.get("nozzle_temperature").and_then(|v| v.as_array()).map(|a| a.len() == 4).unwrap_or(false));
-
-        // What Orca itself opens this printer on: the process, per-slot
-        // filaments and plate it remembers for it in OrcaSlicer.conf
-        // (`orca_presets`), read here independently of `remembered()`.
-        let conf: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dd.join("OrcaSlicer.conf")).unwrap()).unwrap();
-        let machine = s("printer_settings_id").unwrap();
-        if let Some(mem) = conf["orca_presets"].as_array().and_then(|a| a.iter().find(|e| e["machine"] == machine.as_str())) {
-            if let Some(p) = mem["process"].as_str().filter(|p| *p != "Default Setting") {
-                assert_eq!(proc, p, "the process Orca remembers for this printer");
-            }
-            let mut want: Vec<&str> = mem["filament"].as_str().into_iter().collect();
-            for i in 1..4 {
-                if let Some(f) = mem[format!("filament_{i:02}")].as_str() {
-                    want.push(f);
-                }
-            }
-            for (slot, f) in fil.iter().enumerate() {
-                assert_eq!(f.as_str(), Some(*want.get(slot).unwrap_or(&want[0])), "slot {slot}");
-            }
-        }
-
-        // His tuned filament inherits "Panchroma CoPE @U1", which Snapmaker has
-        // since renamed "Panchroma CoPE @Snapmaker U1" (renamed_from). Orca
-        // follows the rename; so must we, or the filament silently drops out.
-        let p = load_presets(&dd);
-        let vt = "Panchroma CoPE @U1 - Vtuned";
-        if dd.join("user/default/filament").join(format!("{vt}.json")).is_file() {
-            let flat = resolve_chain(&p.filament, vt).expect("a renamed parent must still resolve");
-            assert!(flat.chain.contains("Panchroma CoPE @Snapmaker U1"), "{:?}", flat.chain);
-            let family = machine_family(&p.machine, &cfg_machine(&p, &machine), &resolve_chain(&p.machine, &machine).unwrap().chain);
-            assert!(is_compatible(&flat.cfg, &family), "his U1 filament is compatible with his U1");
-            // With nothing remembered for the printer, the picker prefers the
-            // user's own compatible filament.
-            assert_eq!(pick(&p, &p.filament, &family, &["PLA"]).as_deref(), Some(vt));
-        }
-        eprintln!("machine={machine:?} process={proc:?} filaments={fil:?} keys={}", cfg.len());
+        eprintln!("process={proc:?} filaments={fil:?} keys={}", cfg.len());
         // The end-to-end harness (see the PR notes) slices this with Orca's CLI.
         if let Some(out_path) = std::env::var_os("SINDRI_ORCA_SETTINGS_OUT") {
             std::fs::write(out_path, serde_json::to_string_pretty(&out.settings).unwrap()).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dd);
     }
 
     /// The negative control on the same datadir: a printer whose parent is
@@ -1843,10 +1854,6 @@ mod tests {
         assert_eq!(bed_type_name("1"), Some("Cool Plate"));
         assert_eq!(bed_type_name("0"), None);
         assert_eq!(bed_type_name("Glass"), None);
-    }
-
-    fn cfg_machine(p: &Presets, name: &str) -> serde_json::Map<String, serde_json::Value> {
-        resolve_chain(&p.machine, name).unwrap().cfg
     }
 
     /// `pick_preset` without the notes plumbing, for the fixture tests.

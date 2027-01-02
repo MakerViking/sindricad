@@ -8,7 +8,7 @@ import { isDriven, TRIMMED_AWAY } from "../types";
 import type { AgentProvenance, CadDocument, CanvasRef, DimField, Feature, ParamDef, ParamTarget, PlaneCacheRefresh, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, RegionPointRefresh, Selector, SelectorUpgrade, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
 import { highestFeatureNumber, nextFeatureId } from "./featureIds";
 import type { BuildStall, GeometryBackend, ImportPreview, ImportStall, ProjectionRequest, ProjectionResult, QueryResult } from "../geometry/client";
-import { featureErrorText } from "../geometry/featureErrorText";
+import { asSentence, featureErrorText } from "../geometry/featureErrorText";
 import { migrateDocument, savedVersion } from "./migrate";
 import { applyDrivingDimsDirect, dimBindingFor, planDimEdit, upsertDrivingDim, type DimBinding } from "../sketch/directDims";
 import { rowConstraintAt, type SketchDimRow } from "../sketch/dimRows";
@@ -24,16 +24,18 @@ import type { FieldKind } from "./numFields";
 import { sketchHealthMessage } from "../sketch/sketchHealth";
 
 const SKETCH_HEALTH_MIN_GAP_MS = 150;
-import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, fieldRangeError, hasUpToTarget, paramValueOfDim, releaseFromGrid, restOnGrid, unitKind, writeTarget } from "./numFields";
+import { DEFAULT_EXTRUDE_DISTANCE, boundShapeFields, dimValueFromParam, fieldRangeError, hasUpToTarget, paramValueOfDim, refusesWrite, releaseFromGrid, restOnGrid, unitKind, writeTarget } from "./numFields";
 import { p2lSideFlipped, paramStep, paramSteps, refreshStep, refreshSteps } from "./projectionWalk";
 import { applyPointCarry, type PointCarry } from "./pointCarry";
 import { sketchLabel } from "./sketchLabel";
-import { copySketch, moveSketchPlane, ownDatumOf, type SketchPlaneMove, type SketchTarget } from "./sketchPlaneEdits";
+import { areaSketchOf, isAreaFeature } from "./profileAreas";
+import { copySketch, deleteKeepingSketches, moveSketchPlane, ownDatumOf, type SketchPlaneMove, type SketchTarget } from "./sketchPlaneEdits";
 import { t } from "../i18n";
 import { sanitizeCanvases, type CanvasPatch } from "./canvas";
 
-/** Area references of the extrudes built on a sketch, re-pointed by an edit
- *  inside it (SketchMode.carryRegionRefs): extrude id, then index into its
+/** Area references of the features built on a sketch's areas (extrudes,
+ *  revolves and sweeps, profileAreas.ts), re-pointed by an edit
+ *  inside it (SketchMode.carryRegionRefs): feature id, then index into its
  *  `regions`, then what that reference reads now. Travels with the sketch's
  *  commit (replaceFeature) and lands in the same mutate, so one undo takes
  *  back both. */
@@ -44,7 +46,7 @@ export interface CarriedRegionRef {
   point: [number, number, number];
 }
 
-/** Write `carry` into the extrudes on sketch `sketchId`. A reference keeps the
+/** Write `carry` into the extrudes, revolves and sweeps on sketch `sketchId`. A reference keeps the
  *  shape its feature already has: hole ids only where the feature records
  *  them (absent and `[]` read differently, see types.ts), and nothing for an
  *  index the feature does not have. */
@@ -52,7 +54,7 @@ export function applyRegionCarry(d: CadDocument, sketchId: string, carry: Region
   for (const [id, refs] of Object.entries(carry)) {
     const i = d.features.findIndex((f) => f.id === id);
     const f = d.features[i];
-    if (!f || f.type !== "extrude" || f.sketch !== sketchId || !f.regionEntities) continue;
+    if (!isAreaFeature(f) || areaSketchOf(f) !== sketchId || !f.regionEntities) continue;
     const next = {
       ...f,
       regionEntities: [...f.regionEntities],
@@ -66,7 +68,7 @@ export function applyRegionCarry(d: CadDocument, sketchId: string, carry: Region
       if (next.regionHoleEntities) next.regionHoleEntities[n] = ref.holeEntityIds.map((g) => [...g]);
       if (next.regions && n < next.regions.length) next.regions[n] = [...ref.point];
     }
-    d.features[i] = next;
+    d.features[i] = next as Feature;
   }
 }
 
@@ -206,6 +208,19 @@ const USER_STEP: UndoMeta = { label: null, actor: "user" };
 export interface UndoStep {
   readonly doc: CadDocument;
   readonly meta: UndoMeta;
+  /** The timeline that goes with `doc`: undo and redo put it back with the
+   *  document. It is not part of the document (the store keeps it beside it),
+   *  and a step that deletes or adds a feature moves the marker and drops the
+   *  feature's suppression, so swapping only `doc` brought a deleted
+   *  suppressed feature back unsuppressed and left the marker one off. */
+  readonly timeline: TimelineState;
+}
+
+/** The rollback marker (`rollback`, the number of features built, null = all)
+ *  and the ids of the suppressed features. */
+interface TimelineState {
+  rollback: number | null;
+  suppressed: Set<string>;
 }
 
 /** How a transaction ended. Nothing is written unless `committed`:
@@ -502,6 +517,13 @@ export class DocumentStore {
   get generation(): number {
     return this.gen;
   }
+  /** How many times New or Open has replaced the document. Work that waits (an
+   *  agent's batch) compares it to tell an edit, which it may follow, from
+   *  another document, which it must not touch. */
+  private replaced = 0;
+  get replacements(): number {
+    return this.replaced;
+  }
   private docListeners = new Set<DocListener>();
   private buildListeners = new Set<BuildListener>();
   private busyListeners = new Set<BusyListener>();
@@ -536,6 +558,9 @@ export class DocumentStore {
   private rebuildTimer: number | null = null;
   private rebuilding = false; // a rebuild round-trip is in flight
   private rebuildQueued = false; // a newer rebuild was requested while one was in flight
+  /** Compute All was asked for and no build has taken it yet: the next one the
+   *  rebuild loop sends bypasses every cache (computeAllNow). */
+  private bypassCaches = false;
   /** Bumped on every rebuild start. Chunk installments carry it so a late one
    *  from an abandoned reply can be recognised and dropped. */
   private epoch = 0;
@@ -547,6 +572,15 @@ export class DocumentStore {
   get rebuildDue(): boolean {
     return this.rebuilding || this.rebuildTimer !== null;
   }
+  /** The model on screen is the saved document's own build. False while one is
+   *  due, after one that was cancelled or failed outright (the screen keeps the
+   *  model from before it, and nothing is scheduled to catch up), and under a
+   *  live preview. Until then a sidecar answer about the document is not an
+   *  answer about what the user sees. */
+  get screenIsCurrent(): boolean {
+    return this.lastBuildLanded && !this.rebuildDue && !this.hasPreview;
+  }
+  private lastBuildLanded = false;
   get buildEpoch(): number {
     return this.epoch;
   }
@@ -812,9 +846,16 @@ export class DocumentStore {
     const strip = (d: CadDocument) => {
       d.features = d.features.filter((f) => f.id !== id);
     };
+    // out of a snapshot's timeline too, as it goes out of the live one above
+    const forget = (e: UndoStep) => {
+      const i = e.doc.features.findIndex((f) => f.id === id);
+      if (e.timeline.rollback !== null && i >= 0 && i < e.timeline.rollback) e.timeline.rollback -= 1;
+      e.timeline.suppressed.delete(id);
+      strip(e.doc);
+    };
     this.undoStack.splice(at, 1);
-    for (const e of this.undoStack.slice(at)) strip(e.doc);
-    for (const e of this.redoStack) strip(e.doc);
+    for (const e of this.undoStack.slice(at)) forget(e);
+    for (const e of this.redoStack) forget(e);
     // Debounced, not immediate: this runs inside the cancelled rebuild's
     // settle, with its rebuild loop and runBusy still to unwind.
     this.applyDerived(strip, false);
@@ -894,6 +935,7 @@ export class DocumentStore {
    *  old rebuild; cancelling alone would leave the stale model up until the
    *  replacement's rebuild returned. */
   private discardModelForReplacement() {
+    this.replaced++;
     this.build = {
       ...this.build,
       building: false,
@@ -908,6 +950,8 @@ export class DocumentStore {
       stalled: null,
     };
     this.emitBuild();
+    // a Compute All still waiting its turn was asked of the document that is going
+    this.bypassCaches = false;
     // No-op when nothing is running. Cancel kills the pool worker, which is the
     // only way to interrupt an OCCT call already under way.
     void this.cancelBusy();
@@ -1031,8 +1075,21 @@ export class DocumentStore {
   private static readonly UNDO_CAP = 50;
 
   private pushUndo(meta: UndoMeta = USER_STEP) {
-    this.undoStack.push({ doc: clone(this.doc), meta });
+    this.undoStack.push({ doc: clone(this.doc), meta, timeline: this.timelineNow() });
     if (this.undoStack.length > DocumentStore.UNDO_CAP) this.undoStack.shift();
+  }
+
+  private timelineNow(): TimelineState {
+    return { rollback: this.rollback, suppressed: new Set(this.suppressed) };
+  }
+  /** Put back the timeline an undo or redo snapshot holds. True when that
+   *  changed it, which changes what is built even between equal documents. */
+  private restoreTimeline(to: TimelineState): boolean {
+    const same = to.rollback === this.rollback && to.suppressed.size === this.suppressed.size
+      && [...to.suppressed].every((id) => this.suppressed.has(id));
+    this.rollback = to.rollback;
+    this.suppressed = new Set(to.suppressed);
+    return !same;
   }
 
   mutate(fn: (doc: CadDocument) => void, immediate = false, meta: UndoMeta = USER_STEP) {
@@ -1125,6 +1182,7 @@ export class DocumentStore {
     meta: UndoMeta,
     fn: (draft: CadDocument) => void | Promise<void>,
     ifGeneration?: number,
+    retries = 2,
   ): Promise<TransactResult> {
     if (ifGeneration !== undefined && ifGeneration !== this.gen) {
       return { committed: false, reason: "staleGeneration", generation: this.gen };
@@ -1154,7 +1212,9 @@ export class DocumentStore {
     let blocked = false;
     const issues: string[] = [];
     const notes: string[] = [];
-    const warn = (m: string) => (meta.actor === "user" ? this.onWarning?.(m) : void notes.push(m));
+    // the user's are said once this attempt is the one that stands (see below)
+    const toSay: string[] = [];
+    const warn = (m: string) => void (meta.actor === "user" ? toSay : notes).push(m);
     for (const sid of r.affectedSketches) {
       if (sid === open) continue;
       const f = draft.features.find((x): x is Extract<Feature, { type: "sketch" }> => isSketch(x) && x.id === sid);
@@ -1174,12 +1234,19 @@ export class DocumentStore {
         blocked = true;
       }
     }
-    if (blocked) return { committed: false, reason: "blocked", generation: this.gen, ...(notes.length ? { notes } : {}) };
     // The draft is a copy of the document as it was when this started, and the
     // solves above awaited. A plain mutate is not serialized on this chain, so
     // the human may have edited since; landing the draft would quietly take
-    // that edit back. An agent never does that to the human. (The user's own
-    // parameter commit keeps landing, as it always has.)
+    // that edit back. The user's own parameter commit is worked out again on
+    // the document as it is now, before anything above is said or refused
+    // (`fn` only writes to the draft it is handed). Should the document keep
+    // moving, the last attempt lands, as every attempt used to.
+    if (meta.actor === "user" && this.gen !== startGen && retries > 0) {
+      return this.commitDraft(meta, fn, ifGeneration, retries - 1);
+    }
+    for (const m of toSay) this.onWarning?.(m);
+    if (blocked) return { committed: false, reason: "blocked", generation: this.gen, ...(notes.length ? { notes } : {}) };
+    // An agent never takes the human's edit back: it is told, and asks again.
     if (meta.actor !== "user" && this.gen !== startGen) {
       return { committed: false, reason: "documentMoved", generation: this.gen };
     }
@@ -1404,7 +1471,7 @@ export class DocumentStore {
         : sel.by === "nearest" && !!sel.point && !!u.point && same(sel.point, u.point));
     // the selector an offer names: at `path` when nested, else field[index]
     const selAt = (f: Record<string, unknown> | undefined, u: SelectorUpgrade) => {
-      if (u.path) return u.path.reduce<unknown>((o, k) => (o as Record<string, unknown> | undefined)?.[k], f);
+      if (u.path) return u.path.reduce<unknown>((o, k) => (o as Record<string | number, unknown> | undefined)?.[k], f);
       const v = f?.[u.field];
       return u.index != null ? (v as unknown[] | undefined)?.[u.index] : v;
     };
@@ -1434,8 +1501,12 @@ export class DocumentStore {
             : { kind: u.kind, by: "match", fp: u.fp, ...(body ? { body } : {}) };
           if (u.path) {
             // copy every object on the way down: the delta wire protocol diffs by reference
-            const put = (o: unknown, keys: string[]): unknown =>
-              keys.length ? { ...(o as Record<string, unknown>), [keys[0]!]: put((o as Record<string, unknown>)[keys[0]!], keys.slice(1)) } : next;
+            const put = (o: unknown, [key, ...rest]: (string | number)[]): unknown => {
+              if (key === undefined) return next;
+              // a list stays a list: spread as an object it would be saved as one
+              if (Array.isArray(o)) return o.map((x, i) => (i === key ? put(x, rest) : x));
+              return { ...(o as Record<string, unknown>), [key]: put((o as Record<string, unknown>)[key], rest) };
+            };
             nf[u.field] = put(v, u.path.slice(1));
           } else if (u.index != null) {
             const arr = [...(v as unknown[])];
@@ -1480,11 +1551,11 @@ export class DocumentStore {
     const slot = (f: Record<string, unknown> | undefined, u: RegionPointRefresh): unknown =>
       u.field === "regions" ? (f?.regions as unknown[] | undefined)?.[u.index ?? -1] : f?.region;
     const find = (d: CadDocument, u: RegionPointRefresh) =>
-      d.features.find((x) => x.id === u.feature && x.type === "extrude") as unknown as Record<string, unknown> | undefined;
+      d.features.find((x) => x.id === u.feature && isAreaFeature(x)) as unknown as Record<string, unknown> | undefined;
     if (!ups.some((u) => same(slot(find(this.doc, u), u), u.old))) return null;
     return (d) => {
       for (const u of ups) {
-        const i = d.features.findIndex((x) => x.id === u.feature && x.type === "extrude");
+        const i = d.features.findIndex((x) => x.id === u.feature && isAreaFeature(x));
         if (i < 0 || !same(slot(d.features[i] as unknown as Record<string, unknown>, u), u.old)) continue;
         // replace the objects: the delta wire protocol diffs features by reference
         const nf = { ...d.features[i] } as unknown as Record<string, unknown>;
@@ -2335,7 +2406,7 @@ export class DocumentStore {
     const bound = params.boundParam(this.doc, target);
     const c = params.classifyExprInput(this.doc, raw, kind, bound);
     if (!c.ok) return c.error;
-    const range = fieldRangeError(this.doc, target, c.value);
+    const range = fieldRangeError(this.doc, target, c.value) ?? refusesWrite(this.doc, target, c.value);
     if (range) return range;
     this.queueParamCommit((d) => {
       releaseFromGrid(d, target);
@@ -2347,8 +2418,10 @@ export class DocumentStore {
 
   /** Commit a plain CANONICAL number into a field. A bound field keeps its
    *  model param (the expression becomes the literal — Fusion behavior); an
-   *  unbound field is written directly, no param is created. */
+   *  unbound field is written directly, no param is created. A number that
+   *  would only do harm (refusesWrite) is not written. */
   setTargetValue(target: ParamTarget, canonical: number, kind: FieldKind): void {
+    if (refusesWrite(this.doc, target, canonical)) return;
     if (params.boundParam(this.doc, target)) {
       void this.setTargetExpr(target, String(canonical), kind);
     } else {
@@ -2409,9 +2482,12 @@ export class DocumentStore {
   addFeature(feature: Feature, atIndex?: number, bindings?: SketchBinding[]) {
     // new features land at the rollback marker (mainstream MCAD), which then advances past it
     const at = atIndex ?? this.rollbackIndex;
-    if (this.rollback !== null && at <= this.rollback) this.rollback += 1;
     const made = this.withCapturedHidden(feature);
     this.mutate((d) => {
+      // Inside the step, here and in the three below: mutate has taken its undo
+      // snapshot by now, so that holds the timeline from BEFORE the step, and
+      // the rebuild it starts after this reads the marker where it belongs.
+      if (this.rollback !== null && at <= this.rollback) this.rollback += 1;
       d.features.splice(at, 0, made);
       this.applyBindings(d, bindings);
     }, true);
@@ -2425,8 +2501,10 @@ export class DocumentStore {
     if (!this.doc.features.some((f) => f.id === srcId && f.type === "sketch")) return null;
     const id = this.nextId();
     const at = this.rollbackIndex;
-    if (this.rollback !== null && at <= this.rollback) this.rollback += 1;
-    this.mutate((d) => void copySketch(d, srcId, id, target, at), true);
+    this.mutate((d) => {
+      if (this.rollback !== null && at <= this.rollback) this.rollback += 1;
+      copySketch(d, srcId, id, target, at);
+    }, true);
     return id;
   }
 
@@ -2440,9 +2518,12 @@ export class DocumentStore {
     const datumId = this.nextId();
     // Decided before the edit, like addFeature: the rebuild the mutate starts
     // reads the marker, and a datum spliced in below it shifts the sketch up one.
-    if (!ownDatumOf(this.doc.features, sketchId) && this.rollback !== null && at < this.rollback) this.rollback += 1;
+    const shifts = !ownDatumOf(this.doc.features, sketchId) && this.rollback !== null && at < this.rollback;
     let out: SketchPlaneMove | null = null;
-    this.mutate((d) => { out = moveSketchPlane(d, sketchId, delta, from, datumId); }, true);
+    this.mutate((d) => {
+      if (shifts && this.rollback !== null) this.rollback += 1;
+      out = moveSketchPlane(d, sketchId, delta, from, datumId);
+    }, true);
     return out;
   }
 
@@ -2554,6 +2635,16 @@ export class DocumentStore {
    *  or lines (applyPointCarry). `trimmed`: the curves it trimmed, for the
    *  projections of them (applyTrimmedProjections). */
   replaceFeature(id: string, feature: Feature, bindings?: SketchBinding[], regionCarry?: RegionCarry, pointCarry?: PointCarry, trimmed?: readonly string[]) {
+    if (!this.doc.features.some((f) => f.id === id)) {
+      // The feature was deleted while its tool was open (the timeline and the
+      // browser still allow that). There is nothing to write the edit to, and
+      // it used to vanish without a word, behind an undo step that undid
+      // nothing. The rebuild is the one the tool left to this commit: it has
+      // ended its preview without one.
+      this.onWarning?.(t("status.editTargetGone"));
+      this.scheduleRebuild(true);
+      return;
+    }
     this.mutate((d) => {
       const i = d.features.findIndex((f) => f.id === id);
       if (i >= 0) d.features[i] = feature;
@@ -2581,11 +2672,12 @@ export class DocumentStore {
   }
 
   removeFeature(id: string) {
-    const idx = this.doc.features.findIndex((f) => f.id === id);
-    if (this.rollback !== null && idx >= 0 && idx < this.rollback) this.rollback -= 1;
-    this.suppressed.delete(id);
+    const planes = this.buildState.result?.planes;
     this.mutate((d) => {
-      d.features = d.features.filter((f) => f.id !== id);
+      const idx = d.features.findIndex((f) => f.id === id);
+      if (this.rollback !== null && idx >= 0 && idx < this.rollback) this.rollback -= 1;
+      this.suppressed.delete(id);
+      deleteKeepingSketches(d, id, planes);
     }, true);
   }
 
@@ -2604,15 +2696,50 @@ export class DocumentStore {
     // the marker is saved in the file (toObject), so a move is an unsaved change
     if (next !== this.rollback) {
       this.rollback = next;
+      this.carryRollback();
       this.markDirty();
     }
     this.emitDoc();
     this.scheduleRebuild(true);
   }
+  /** A marker move is not an undo step, so it is not an undo's to take back:
+   *  the move is made in every undo and redo snapshot too, each in its own
+   *  numbering. The marker stays between the same two features, and a feature
+   *  a snapshot holds that is gone from the document keeps the side it had. */
+  private carryRollback() {
+    const at = this.rollback;
+    const now = new Map(this.doc.features.map((f, i) => [f.id, i]));
+    for (const e of [...this.undoStack, ...this.redoStack]) {
+      if (at === null) {
+        e.timeline.rollback = null;
+        continue;
+      }
+      // as the snapshot numbers them: one past the last feature still built,
+      // and the first feature rolled past
+      let lo = 0;
+      let hi = e.doc.features.length;
+      e.doc.features.forEach((f, i) => {
+        const j = now.get(f.id);
+        if (j === undefined) return;
+        if (j < at) lo = Math.max(lo, i + 1);
+        else hi = Math.min(hi, i);
+      });
+      const had = e.timeline.rollback ?? e.doc.features.length;
+      // (a reorder between the two can put them the other way round)
+      e.timeline.rollback = lo > hi ? hi : Math.min(Math.max(had, lo), hi);
+    }
+  }
   /** skip/unskip a feature on rebuild without deleting it. */
   toggleSuppress(id: string) {
-    if (this.suppressed.has(id)) this.suppressed.delete(id);
-    else this.suppressed.add(id);
+    const on = !this.suppressed.has(id);
+    if (on) this.suppressed.add(id);
+    else this.suppressed.delete(id);
+    // Not an undo step either: it holds in every snapshot that has the feature.
+    for (const e of [...this.undoStack, ...this.redoStack]) {
+      if (!e.doc.features.some((f) => f.id === id)) continue;
+      if (on) e.timeline.suppressed.add(id);
+      else e.timeline.suppressed.delete(id);
+    }
     this.markDirty();
     this.emitDoc();
     this.scheduleRebuild(true);
@@ -2791,12 +2918,13 @@ export class DocumentStore {
     const prev = this.undoStack.pop();
     if (!prev) return;
     const was = this.doc;
-    this.redoStack.push({ doc: clone(this.doc), meta: prev.meta });
+    this.redoStack.push({ doc: clone(this.doc), meta: prev.meta, timeline: this.timelineNow() });
     this.doc = prev.doc;
+    const retimed = this.restoreTimeline(prev.timeline);
     this.rearmProjectionValve();
     this.markDirty();
     this.emitDoc();
-    if (!this.sameBuildInputs(was, prev.doc)) this.scheduleRebuild(true);
+    if (retimed || !this.sameBuildInputs(was, prev.doc)) this.scheduleRebuild(true);
   }
   redo() {
     const next = this.redoStack.pop();
@@ -2804,10 +2932,11 @@ export class DocumentStore {
     const was = this.doc;
     this.pushUndo(next.meta);
     this.doc = next.doc;
+    const retimed = this.restoreTimeline(next.timeline);
     this.rearmProjectionValve();
     this.markDirty();
     this.emitDoc();
-    if (!this.sameBuildInputs(was, next.doc)) this.scheduleRebuild(true);
+    if (retimed || !this.sameBuildInputs(was, next.doc)) this.scheduleRebuild(true);
   }
   get canUndo() {
     return this.undoStack.length > 0;
@@ -3176,8 +3305,19 @@ export class DocumentStore {
   bodyColorsMap(): Record<string, number> {
     return Object.fromEntries(this.bodyColors.entries());
   }
-  /** body id → display-name override, as a plain object. Threaded through the
-   *  export call so exported objects carry the sidebar names. */
+  /** body id → the name the Browser shows, for every built body shown under
+   *  something other than its built name. Exports thread this through so files,
+   *  products and objects carry the names on screen, a split piece's derived
+   *  "Bracket (2)" included, which bodyNamesMap (the user's own renames) lacks. */
+  shownBodyNames(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const b of this.build.result?.bodies ?? []) {
+      const name = this.bodyName(b.id);
+      if (name !== undefined) out[b.id] = name;
+    }
+    return out;
+  }
+  /** body id → the user's own display-name override, as a plain object. */
   bodyNamesMap(): Record<string, string> {
     return Object.fromEntries(this.bodyNames.entries());
   }
@@ -3223,7 +3363,10 @@ export class DocumentStore {
     this.rearmProjectionValve(); // valve state must never cross documents
     // split persisted project state back out of the document; keep `this.doc`
     // pure geometry (+ viewOverrides) so undo/rebuild stay unaffected by it.
-    this.suppressed = new Set(parsed.suppressed ?? []);
+    // Only ids of features the file has: an id nothing has yet goes to the next
+    // feature made, which was then born suppressed.
+    const live = new Set((parsed.features ?? []).map((f) => f.id));
+    this.suppressed = new Set([...(parsed.suppressed ?? [])].filter((id) => live.has(id)));
     this.rollback = parsed.rollback ?? null;
     this.carried.clear(); // before the overlay is replaced: see `carried`
     for (const { overlay, mapValue } of this.overlays) overlay.loadFrom(parsed as unknown as Record<string, unknown>, mapValue);
@@ -3331,6 +3474,7 @@ export class DocumentStore {
   private emitBuildStarted() {
     // A new rebuild invalidates any stream still in flight for the old one.
     this.epoch++;
+    this.lastBuildLanded = false;
     this.build = {
       ...this.build, building: true,
       progress: null, meshed: null, meshTotal: null, stalled: null, streamed: null, streamTotal: null,
@@ -3338,11 +3482,6 @@ export class DocumentStore {
     this.emitBuild();
   }
 
-  /** The state a FINISHED rebuild round-trip publishes. A partial build carries
-   *  its failing feature inside the result, so the surviving geometry renders
-   *  AND the error surfaces; an outright failure keeps the last good mesh on
-   *  screen instead of blanking the viewport. Shared by rebuildNow and
-   *  computeAllNow, which settle identically. */
   /** Tell the viewport to drop a partial model. Called when a build settles
    *  without the stream having completed — the reply failed, was cancelled, or
    *  came back by some path that never produced a final chunk. */
@@ -3362,7 +3501,12 @@ export class DocumentStore {
     return !this.accounted.has(id);
   }
 
+  /** The state a FINISHED rebuild round-trip publishes. A partial build carries
+   *  its failing feature inside the result, so the surviving geometry renders
+   *  AND the error surfaces; an outright failure keeps the last good mesh on
+   *  screen instead of blanking the viewport. A Compute All settles the same. */
   private settledBuild(reply: RebuildReply, generation: number): RebuildState {
+    this.lastBuildLanded = reply.ok;
     const done = {
       building: false, progress: null, meshed: null, meshTotal: null, stalled: null,
       streamed: null, streamTotal: null, cancelled: false, generation,
@@ -3388,7 +3532,7 @@ export class DocumentStore {
         errorFeatureId: reply.error.feature_id ?? null,
         // This reply carries no model, so the screen keeps the previous build:
         // say so, or the model on screen reads as the result of this edit.
-        errorMessage: this.build.result ? t("status.buildErrorKept", { message: text }) : text,
+        errorMessage: this.build.result ? t("status.buildErrorKept", { message: asSentence(text) }) : text,
       };
     }
     const fe = reply.result.featureError;
@@ -3421,8 +3565,11 @@ export class DocumentStore {
         try {
           do {
             this.rebuildQueued = false;
+            // taken by THIS build; one asked for while it runs queues the next
+            const computeAll = this.bypassCaches ? this.geometry.computeAll?.bind(this.geometry) : undefined;
+            this.bypassCaches = false;
             this.emitBuildStarted();
-            this.relabelBusy(this.buildLabel ?? t("status.rebuilding"));
+            this.relabelBusy(computeAll ? t("tool.computeAll") : this.buildLabel ?? t("status.rebuilding"));
             // a build of a preview / edit-preview timeline describes a document that
             // is not the saved one: it never hardens or refreshes a selector
             const previewBuild = this.hasPreview;
@@ -3430,7 +3577,8 @@ export class DocumentStore {
             // objects (the delta wire protocol diffs them by reference)
             const sentFeatures = this.doc.features.slice();
             const sent = this.gen;
-            const reply = await this.geometry.rebuild(this.effectiveDoc());
+            const building = this.effectiveDoc();
+            const reply = await (computeAll ? computeAll(building) : this.geometry.rebuild(building));
             // A stream that was in flight but never completed has left a PARTIAL
             // model on screen. Tell the viewport to drop it before this result —
             // which on a failure is the PREVIOUS document — renders over the top.
@@ -3454,6 +3602,10 @@ export class DocumentStore {
               const staleReply = this.rebuildQueued || this.rebuildTimer != null
                 || sentFeatures.length !== this.doc.features.length
                 || sentFeatures.some((f, i) => f !== this.doc.features[i]);
+              // Compute All is the explicit retry gesture the valve toast promises:
+              // re-arm the valve, so its freshly recomputed projection updates go
+              // through the normal refresh path below instead of being dropped.
+              if (computeAll) this.rearmProjectionValve();
               this.maybeQueueProjectionRefresh(reply.result.projectionUpdates);
               if (!staleReply && !previewBuild) this.maybeStampUpToLevelOk(reply.result);
               if (!staleReply && !previewBuild) this.maybeApplySelectorUpgrades(reply.result.selectorUpgrades);
@@ -3476,35 +3628,22 @@ export class DocumentStore {
 
   /** MCAD-style "Compute All": bypass and rebuild EVERY cache layer (worker
    *  RAM prefix, mesh cache, this document's disk checkpoints) — the escape
-   *  hatch when a cached result is suspected stale. Falls back to a plain
-   *  immediate rebuild on backends without the op. */
+   *  hatch when a cached result is suspected stale. A plain immediate rebuild
+   *  on backends without the op.
+   *
+   *  It is one turn of the rebuild loop, not a round trip of its own. On its
+   *  own it took the `rebuilding` flag and never drained: an edit made while
+   *  it ran was queued behind it and then not built until the NEXT edit, so
+   *  the screen showed a model without the latest change. It also had no busy
+   *  op, and so no Cancel, for the longest build there is; and asked for
+   *  during a rebuild, it became an ordinary cached one. */
   async computeAllNow() {
-    const ca = this.geometry.computeAll?.bind(this.geometry);
-    if (!ca) return this.scheduleRebuild(true);
-    if (this.rebuilding) {
-      this.rebuildQueued = true;
-      return;
+    this.bypassCaches = true;
+    // a debounced rebuild still waiting is this one
+    if (this.rebuildTimer != null) {
+      clearTimeout(this.rebuildTimer);
+      this.rebuildTimer = null;
     }
-    this.rebuilding = true;
-    try {
-      this.emitBuildStarted();
-      const sent = this.gen;
-      const sentFeatures = this.doc.features.slice();
-      const reply = await ca(this.effectiveDoc());
-      if (this.build.streamed !== null && !reply.ok) this.emitBuildAbort();
-      if (reply.ok) this.accountFor(sentFeatures);
-      this.build = this.settledBuild(reply, sent);
-      if (this.placeCarriedColors()) this.markDirty();
-      this.emitBuild();
-      // Compute All is the explicit retry gesture the valve toast promises:
-      // re-arm the valve and route the (freshly recomputed) projection updates
-      // through the normal refresh path instead of dropping them.
-      if (reply.ok) {
-        this.rearmProjectionValve();
-        this.maybeQueueProjectionRefresh(reply.result.projectionUpdates);
-      }
-    } finally {
-      this.rebuilding = false;
-    }
+    await this.rebuildNow();
   }
 }

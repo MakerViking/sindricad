@@ -31,6 +31,10 @@ interface Envelope {
   doc: unknown; // the full store.toObject() payload
 }
 
+/** Slots this session's autosave wrote, and the write under way, if any. */
+const written = new Set<string>();
+let writeUnderWay: Promise<unknown> = Promise.resolve();
+
 export function installAutosave(store: DocumentStore) {
   if (!isTauri()) return;
   let idleTimer: number | null = null;
@@ -57,7 +61,10 @@ export function installAutosave(store: DocumentStore) {
       };
       const json = JSON.stringify(env);
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("recovery_write", { slot: slotFor(store.filePath), json });
+      written.add(slotFor(env.source));
+      const landed = invoke("recovery_write", { slot: slotFor(env.source), json });
+      writeUnderWay = landed.catch(() => {});
+      await landed;
       failCount = 0;
       warned = false;
     } catch (e) {
@@ -97,6 +104,23 @@ export async function clearRecovery(path: string | null) {
     const { invoke } = await import("@tauri-apps/api/core");
     await invoke("recovery_clear", { slot: slotFor(path) });
     await invoke("recovery_clear", { slot: "untitled" });
+  } catch {
+    /* best-effort */
+  }
+}
+
+/** Drop the snapshot the autosave kept under the path a document had BEFORE a
+ *  Save As: its work is in the new file now. Only one this session wrote. A
+ *  snapshot left by a crash that the user kept for later (Esc at the prompt)
+ *  holds work that is in neither file, so it stays. */
+export async function clearMovedRecovery(from: string | null) {
+  const slot = slotFor(from);
+  if (!isTauri() || !written.has(slot)) return;
+  await writeUnderWay; // or it would land after the clear
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("recovery_clear", { slot });
+    written.delete(slot);
   } catch {
     /* best-effort */
   }

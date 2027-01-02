@@ -27,6 +27,7 @@
 //   SC_URL=http://localhost:5199 node e2e/sketch_palette_e2e.cjs
 // SC_CHROME overrides the browser binary (CI uses /usr/bin/google-chrome).
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 const fs = require("fs");
 
 const URL = process.env.SC_URL || "http://localhost:5173";
@@ -53,14 +54,14 @@ const S2 = Math.SQRT1_2;
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  page.on("pageerror", (e) => console.log("PAGEERROR:", e.message));
+  guardPage(page);
   await page.addInitScript(() => localStorage.setItem("sindri.welcomeOnStartup", "false"));
   await page.goto(URL, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.__sindri, null, { timeout: 30000 });
   await page.keyboard.press("Escape"); // dismiss the welcome modal if it came up anyway
   await page.waitForTimeout(300);
 
-  /** load `doc` and open its sketch, framed on its geometry */
+  /** load `doc` and open its sketch */
   const openSketch = async (doc) => {
     await page.evaluate((d) => {
       const s = window.__sindri;
@@ -73,7 +74,12 @@ const S2 = Math.SQRT1_2;
       const p = document.getElementById("palette");
       return p && !p.classList.contains("hidden");
     }, null, { timeout: 20000 });
-    await page.evaluate(() => window.__sindri.viewport.fitView());
+    // about the ORIGIN, which the clips below are measured from: an empty box
+    // does that, where the Fit command frames the drawing
+    await page.evaluate(() => {
+      const s = window.__sindri;
+      s.viewport.rig.fit(s.sketch.drawnBox().makeEmpty(), true);
+    });
     await page.waitForTimeout(900); // rig.fit() transitions
     await page.evaluate(() => { window.__sindri.viewport.rig.zoomBy(1.6); window.__sindri.viewport.requestRender(); });
     await page.waitForTimeout(700);

@@ -16,7 +16,7 @@
 import * as THREE from "three";
 import type { CadDocument, Feature, PlaneDef } from "../types";
 import { planeOf } from "../document/planeOf";
-import { pointInRegion, regionsByEntities, type Region } from "../sketch/region";
+import { pointInRegion, regionsByEntities, REGION_MODEL, type Region } from "../sketch/region";
 import { SketchPlane } from "../sketch/plane";
 import { regionsOf, regionSummary } from "./sketch";
 import type { OpContext } from "./context";
@@ -29,6 +29,9 @@ export interface Areas {
   regions: [number, number, number][];
   regionEntities: string[][];
   regionHoleEntities: string[][][];
+  /** REGION_MODEL, present only when one of the areas is bounded by a curve
+   *  that crosses itself (see Region.selfCut) */
+  regionModel?: number;
 }
 
 const listed = (rs: readonly Region[]) => rs.slice(0, 50).map(regionSummary);
@@ -85,6 +88,7 @@ export function resolveProfiles(draft: CadDocument, sk: SketchFeature, profiles:
     regions: areas.map((a) => a.point),
     regionEntities: areas.map((a) => a.entityIds),
     regionHoleEntities: areas.map((a) => a.holeEntityIds),
+    ...(chosen.some((r) => r.selfCut) ? { regionModel: REGION_MODEL } : {}),
   };
 }
 

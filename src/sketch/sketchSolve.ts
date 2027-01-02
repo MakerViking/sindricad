@@ -19,7 +19,7 @@
 
 import { t } from "../i18n";
 import type { ResolvedEntity } from "./snap";
-import { solveSketch, type SConstraint, type SPoint, type SLine, type SCircle, type SArc, type SolveInput, type SolveResult } from "./solver";
+import { isSolverFailure, solveSketch, type SConstraint, type SPoint, type SLine, type SCircle, type SArc, type SolveInput, type SolveResult } from "./solver";
 import { circumcenter } from "./arc";
 import { splineHandleOf } from "./spline";
 import { polygonPoints, rectCorners } from "./region";
@@ -281,7 +281,8 @@ export async function compileAndSolve(
   let wide: SolvePass;
   try {
     wide = await compileAndSolveOnce(entities, constraints, drag, { moves: [...group] }, pins, bound, fixAt);
-  } catch {
+  } catch (err) {
+    if (!isSolverFailure(err)) throw err;
     return pass; // the heap: the first answer stands
   }
   const clean = wide.ok && wide.conflicts.length === 0;
@@ -1854,7 +1855,8 @@ async function compileAndSolveOnce(
           if (tries <= 0) break;
         }
       }
-    } catch {
+    } catch (err) {
+      if (!isSolverFailure(err)) throw err;
       return null; // the heap: the plain solve stands
     }
     return seed ? startedAt(model, seed) : null;
@@ -2412,7 +2414,7 @@ async function compileAndSolveOnce(
   try {
     plain = await solveSketch(biased ? { ...model, anchors, radiusAnchors } : model);
   } catch (err) {
-    if (!biased) throw err;
+    if (!biased || !isSolverFailure(err)) throw err;
     return { ...finish(await solveSketch(model)), ...(bias ? { biasAnchors: anchors.length } : {}) };
   }
   // The shapes' holds (above), when the plain solve changed a shape. Not on a
@@ -2461,7 +2463,8 @@ async function compileAndSolveOnce(
         const alt = finish(await solveSketch(startedAt(model, held)));
         if (alt.ok && alt.conflicts.length === 0) pass = alt;
       }
-    } catch {
+    } catch (err) {
+      if (!isSolverFailure(err)) throw err;
       // the heap: the soft answer stands
     }
   }
@@ -2579,7 +2582,8 @@ async function compileAndSolveOnce(
           }),
         };
       }
-    } catch {
+    } catch (err) {
+      if (!isSolverFailure(err)) throw err;
       // the heap: the plain refusal stands
     }
   }
@@ -2638,7 +2642,8 @@ async function reseed(model: SolveInput): Promise<SolveInput | null> {
         : { ...p, x: p.x + NUDGE * ((i % 5) + 1), y: p.y - NUDGE * ((i % 3) + 1) }),
       constraints: [...model.constraints, ...pins],
     });
-  } catch {
+  } catch (err) {
+    if (!isSolverFailure(err)) throw err;
     return null;
   }
   return startedAt(model, held);
@@ -2663,7 +2668,8 @@ async function pinnedSeed(model: SolveInput, centres: string[]): Promise<SolveIn
       ...model,
       points: model.points.map((p) => (pin.has(p.id) ? { ...p, fixed: true } : p)),
     });
-  } catch {
+  } catch (err) {
+    if (!isSolverFailure(err)) throw err;
     return null;
   }
   return startedAt(model, held);

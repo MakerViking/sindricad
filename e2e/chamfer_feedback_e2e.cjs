@@ -27,6 +27,7 @@
 //   SC_TOKEN=<token> node e2e/chamfer_feedback_e2e.cjs
 // SC_URL (or SC_BASE) overrides the dev-server origin, for a side-port worktree.
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 
 const TOKEN = process.env.SC_TOKEN || "";
 if (!TOKEN) { console.error("set SC_TOKEN"); process.exit(1); }
@@ -59,8 +60,7 @@ const DOC = {
     args: ["--use-angle=swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  const errors = [];
-  page.on("pageerror", (e) => errors.push(String(e)));
+  const errors = guardPage(page);
 
   const busy = () => page.evaluate(() => window.__sindri.busyWhy());
   const featureCount = () => page.evaluate(() => window.__sindri.store.document.features.length);
@@ -82,6 +82,23 @@ const DOC = {
     return { x: Math.round(p.x), y: Math.round(p.y), tops: tops.length };
   }, skip);
 
+  /** The same point once the view has stopped moving. The load fit animates the
+   *  camera for about half a second after the edges appear, so a point read
+   *  straight away is a few pixels off by the time a slow runner clicks it, and
+   *  the click misses the edge. Still = unchanged for 300 ms. */
+  const stillEdgePoint = async (skip) => {
+    let p = await topEdgePoint(skip);
+    let since = Date.now();
+    const end = since + 15000;
+    while (Date.now() < end && Date.now() - since < 300) {
+      await page.waitForTimeout(50);
+      const q = await topEdgePoint(skip);
+      if (q?.x !== p?.x || q?.y !== p?.y) since = Date.now();
+      p = q;
+    }
+    return p;
+  };
+
   const clickAt = async (p) => {
     await page.mouse.move(p.x, p.y);
     await page.mouse.down();
@@ -98,7 +115,7 @@ const DOC = {
   await page.waitForFunction(
     () => window.__sindri.viewport.visibleEdgeLines().length > 0, null, { timeout: 120000 },
   ).catch(() => {});
-  const edge = await topEdgePoint(0);
+  const edge = await stillEdgePoint(0);
   check("the plate built and its top edges are on screen", !!edge && edge.tops >= 4,
     edge ? `${edge.tops} top edge(s)` : "no edges");
   if (!edge) { await page.screenshot({ path: `${OUT}/setup-failed.png` }); await browser.close(); process.exit(1); }
@@ -149,7 +166,7 @@ const DOC = {
   check("the tool stood down", (await busy()).edgeFeature === false);
 
   // --- 2. Ctrl+Z reaches the app while the tool is open ---------------------
-  const edge2 = await topEdgePoint(1);
+  const edge2 = await stillEdgePoint(1);
   await page.evaluate(() => window.__sindri.handleAction("chamfer"));
   await clickAt(edge2);
   await settled();

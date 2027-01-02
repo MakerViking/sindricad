@@ -229,7 +229,12 @@ function sketchWithLengthDim() {
   const badge = byClass(body, "sketch-dim")[0]!;
   /** the driving length the edit placed on the line */
   const length = () => own.constraints.find((c) => c.type === "distance" && c.line === "e1");
-  return { s, store, badge, length };
+  /** draw the labels again, as the sketch does after every commit */
+  const redraw = () => {
+    labels.show(own.entities, own.plane);
+    return byClass(body, "sketch-dim sketch-dim-fx").at(-1)!;
+  };
+  return { s, store, badge, length, redraw };
 }
 
 describe("the sketch dimension editor in inch mode (click a dimension, type, Enter)", () => {
@@ -267,6 +272,21 @@ describe("the sketch dimension editor in inch mode (click a dimension, type, Ent
       expect(bound.map((d) => [d.expr, d.value])).toEqual([["(1/16)*1 in", SIXTEENTH]]);
     });
   }
+
+  it("Enter on a saved formula nobody touched keeps it, whatever it would read as now", () => {
+    const { s, badge, length, redraw } = sketchWithLengthDim();
+    type(badge, "5 mm");
+    // as an older version stored it: 1/(2 in)
+    const pending = (s as unknown as { pendingBindings: Map<string, { expr: string }> }).pendingBindings;
+    for (const b of pending.values()) b.expr = "1/2 in";
+    const fresh = redraw();
+    fresh.dispatch("click", { stopPropagation() {} });
+    const input = fresh.querySelector("input")!;
+    expect(input.value).toBe("1/2 in");
+    input.dispatch("keydown", key("Enter"));
+    expect([...pending.values()].map((b) => b.expr)).toEqual(["1/2 in"]);
+    expect(length()?.value).toBe(5);
+  });
 
   it("a named parameter in the expression stays canonical", async () => {
     const { store, badge, length } = sketchWithLengthDim();

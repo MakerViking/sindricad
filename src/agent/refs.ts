@@ -40,6 +40,20 @@ export function canonical(v: unknown): string {
 
 export class IssuedRefs {
   private keys = new Set<string>();
+  private era = 0;
+
+  /** Which document the references are of: clear() moves it on, so a reply
+   *  that was asked for before is not noted after. */
+  get epoch(): number {
+    return this.era;
+  }
+
+  /** The document was replaced: what was handed out named the old one's
+   *  geometry, and would resolve to something on the new one. */
+  clear(): void {
+    this.keys.clear();
+    this.era++;
+  }
 
   private static key(kind: unknown, body: unknown, fp: unknown): string {
     return canonical({ kind, body, fp });
@@ -83,6 +97,20 @@ function innerFp(v: unknown): unknown {
   const o = v as { by?: unknown; fp?: unknown; sel?: unknown } | null;
   if (o && typeof o === "object" && o.sel && typeof o.sel === "object") return innerFp(o.sel); // the whole entity
   return o && typeof o === "object" && o.by === "match" && o.fp ? o.fp : v;
+}
+
+/** The part of a reference that carries a fingerprint this app did not hand
+ *  out ("sel", "sel.face", "sel.seed"), or null when it carries none: the same
+ *  forms toSelector judges, for a reference that is shown and not stored. */
+export function unissuedPart(ref: { body?: string; sel: Record<string, unknown> }, issued: IssuedRefs): string | null {
+  const { sel } = ref;
+  const body = ref.body ?? "";
+  switch (sel.by) {
+    case "match": return issued.has(sel.kind as "face" | "edge", body, sel.fp) ? null : "sel";
+    case "ofFace": return issued.has("face", body, innerFp(sel.face)) ? null : "sel.face";
+    case "tangentChain": return issued.has("edge", body, innerFp(sel.seed)) ? null : "sel.seed";
+  }
+  return null;
 }
 
 /**
@@ -169,6 +197,7 @@ export async function preflight(
     const { body, ...sel } = u.sel as Selector & { body?: string };
     return { id: `r${i}`, kind: sel.kind, ...(body ? { body } : {}), sel };
   });
+  const epoch = issued.epoch;
   const r = await geometry.queryForAgent(doc, items);
   if (!r.ok) {
     return refuse(r.code ?? "queryFailed", `a reference could not be checked: ${r.message ?? "query failed"}`, { fix: FIX_QUERY });
@@ -193,7 +222,7 @@ export async function preflight(
         at, fix: "call geom_query again and pass the reference it returns now", details: { diagnostics: res!.diagnostics },
       });
     }
-    for (const e of res!.entities ?? []) issued.noteEntity(e);
+    if (issued.epoch === epoch) for (const e of res!.entities ?? []) issued.noteEntity(e);
     return { op: u.op, field: u.field, count: res!.count!, refs: res!.entities ?? [] };
   });
 }

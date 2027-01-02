@@ -174,7 +174,7 @@ describe("the yellow toast", () => {
     // main.ts cannot be imported in a test. Before, it passed `type === "split"`
     // and titled every warning toast "Split Body".
     const at = mainSrc.indexOf("splitWarningsToShow(");
-    const block = mainSrc.slice(at - 400, mainSrc.indexOf("prevSplitWarnings = warned", at));
+    const block = mainSrc.slice(at - 400, mainSrc.indexOf("of failureToasts)", at));
     expect(block, "main.ts does not ask toastsWarnings which features to toast").toContain("toastsWarnings(");
     expect(block, "main.ts toasts only splits again").not.toMatch(/===\s*"split"/);
     expect(block, "main.ts titles every warning toast with Split's label").not.toContain("FEATURE_META.split.label");

@@ -191,6 +191,23 @@ describe("inspector: a split saved before the Split Body panel", () => {
     offsetOf(root).dispatch("change");
     expect(writes).toEqual(["field offset=3", "field offset=0"]);
   });
+
+  it("a formula that comes to 0 turns the row red and says why, on the real store", () => {
+    const store = new DocumentStore({ onStatus: () => () => {} } as unknown as GeometryBackend,
+      { parameters: {}, paramDefs: { gap: { expr: "0", value: 0, unit: "mm" } }, features: [old] } as unknown as CadDocument);
+    const root = new FakeEl("div");
+    new Inspector(root as unknown as HTMLElement, store).select("s1");
+    const before = store.toJSON();
+    for (const raw of ["gap", "5 - 5", "0 mm"]) {
+      offsetOf(root).value = raw;
+      offsetOf(root).dispatch("change");
+      expect(offsetOf(root).title).toBe(t("inspector.field.oldSplitZero"));
+    }
+    // and the setters themselves, whoever calls them
+    store.setTargetValue({ kind: "feature", feature: "s1", field: "offset" }, 0, "length");
+    expect(store.toJSON()).toBe(before);
+    expect(store.canUndo).toBe(false);
+  });
 });
 
 describe("inspector: rows that don't apply are not offered", () => {
@@ -1060,5 +1077,99 @@ describe("inspector: Enter still leaves the field", () => {
     } finally {
       delete (document as unknown as { activeElement?: unknown }).activeElement;
     }
+  });
+});
+
+describe("inspector: what a feature was made on or from", () => {
+  // Mirror, Pattern, Scale and Simplify Mesh took the newest body whatever was
+  // selected, and Revolve and Sweep took every profile of the sketch, and
+  // nothing in the app said so. They now store the selection (`body`, and the
+  // areas an Extrude stores); the panel shows it, and says what a feature
+  // without it falls back on.
+  const text = (root: FakeEl, label: string) =>
+    findRow(root, label)?.children.find((c) => c.className === "param-target")?.children[0]?.textContent;
+
+  function mountWithBodies(features: Feature[], bodies?: { id: string; name: string; lineage?: string[] }[]) {
+    const root = new FakeEl("div");
+    const { store } = makeStore(features);
+    Object.assign(store, {
+      bodyName: (id: string) => (!bodies && id === "body1" ? "Bracket" : undefined),
+      buildState: { result: { bodies: bodies ?? [{ id: "body1", name: "Body1" }, { id: "body2", name: "Body2" }] } },
+    });
+    return { root, inspector: new Inspector(root as unknown as HTMLElement, store) };
+  }
+
+  // A body id is a counter: once an earlier body is deleted, "body2" is the
+  // next body along. The row finds the body the way the build does, by where
+  // it comes from, so it never shows that other body's name.
+  it("names the body by where it comes from, not by an id that now belongs to another body", () => {
+    const mirror = { id: "f9", type: "mirror", plane: "YZ", body: "body2", bodyLineage: ["f4/0"] } as unknown as Feature;
+    // built when the mirror was made: body2 is the one from f4
+    const then = mountWithBodies([mirror], [{ id: "body1", name: "Base", lineage: ["f2/0"] }, { id: "body2", name: "Lid", lineage: ["f4/0"] }, { id: "body3", name: "Knob", lineage: ["f6/0"] }]);
+    then.inspector.select("f9");
+    expect(text(then.root, t("inspector.onBody.label"))).toBe("Lid");
+    // the first body deleted: the lid is body1 now, and body2 is the knob
+    const shifted = mountWithBodies([mirror], [{ id: "body1", name: "Lid", lineage: ["f4/0"] }, { id: "body2", name: "Knob", lineage: ["f6/0"] }]);
+    shifted.inspector.select("f9");
+    expect(text(shifted.root, t("inspector.onBody.label"))).toBe("Lid");
+    // a boss joined on: a new id, the same body
+    const joined = mountWithBodies([mirror], [{ id: "body1", name: "Base", lineage: ["f2/0"] }, { id: "body3", name: "Knob", lineage: ["f6/0"] }, { id: "body4", name: "Lid", lineage: ["f4/0", "f8/0"] }]);
+    joined.inspector.select("f9");
+    expect(text(joined.root, t("inspector.onBody.label"))).toBe("Lid");
+    // gone: no name to show, and never the name of whatever has the id now
+    const gone = mountWithBodies([mirror], [{ id: "body1", name: "Base", lineage: ["f2/0"] }, { id: "body2", name: "Knob", lineage: ["f6/0"] }]);
+    gone.inspector.select("f9");
+    expect(text(gone.root, t("inspector.onBody.label"))).toBe(t("inspector.onBody.picked"));
+  });
+
+  it.each([
+    ["mirror", { plane: "YZ" }],
+    ["patternRect", { countX: 3, countY: 1, spacingX: 30, spacingY: 30 }],
+    ["patternCircular", { count: 4, angle: 360, axis: "Z" }],
+    ["scale", { factor: 2 }],
+    ["simplifyMesh", { tolerance: 1 }],
+  ])("a %s names the body it works on, by the Browser's name", (type, rest) => {
+    const { root, inspector } = mountWithBodies([{ id: "f1", type, ...rest, body: "body1" } as unknown as Feature]);
+    inspector.select("f1");
+    expect(text(root, t("inspector.onBody.label"))).toBe("Bracket");
+
+    const other = mountWithBodies([{ id: "f1", type, ...rest, body: "body2" } as unknown as Feature]);
+    other.inspector.select("f1");
+    expect(text(other.root, t("inspector.onBody.label")), "no Browser name: the build's own").toBe("Body2");
+
+    const old = mountWithBodies([{ id: "f1", type, ...rest } as unknown as Feature]);
+    old.inspector.select("f1");
+    expect(text(old.root, t("inspector.onBody.label")), "made with nothing selected, or before the field").toBe(t("inspector.onBody.newest"));
+    expect(findRow(old.root, t("inspector.onBody.label"))!.title).toBe(t("inspector.onBody.newestTitle"));
+  });
+
+  it("a mirror has no number to edit, and still says which body", () => {
+    const { root, inspector } = mountWithBodies([{ id: "f1", type: "mirror", plane: "YZ", body: "body1" } as unknown as Feature]);
+    inspector.select("f1");
+    expect(text(root, t("inspector.onBody.label"))).toBe("Bracket");
+    expect(texts(root)).toContain(t("inspector.noFields"));
+  });
+
+  it("a revolve and a sweep say how many areas they take, or the whole sketch", () => {
+    const areas = { regions: [[1, 0, 0], [5, 0, 0]], regionEntities: [["a"], ["b"]], regionHoleEntities: [[], []] };
+    const rev = { id: "f1", type: "revolve", sketch: "s1", axis: "Z", angle: 360 };
+    const sweep = { id: "f1", type: "sweep", profile: "s1", path: "s2", operation: "new" };
+    for (const f of [rev, sweep]) {
+      const picked = mountWithBodies([{ ...f, ...areas } as unknown as Feature]);
+      picked.inspector.select("f1");
+      expect(text(picked.root, t("inspector.profile.label"))).toBe(t("inspector.profile.areas", { count: 2 }));
+      const whole = mountWithBodies([f as unknown as Feature]);
+      whole.inspector.select("f1");
+      expect(text(whole.root, t("inspector.profile.label"))).toBe(t("inspector.profile.whole"));
+    }
+  });
+
+  it("an extrude, which picks its areas in its own tool, gets no such row", () => {
+    const { root, inspector } = mountWithBodies([
+      { id: "f1", type: "extrude", sketch: "s1", distance: 5, operation: "new", regions: [[1, 0, 0]] } as unknown as Feature,
+    ]);
+    inspector.select("f1");
+    expect(findRow(root, t("inspector.profile.label"))).toBeUndefined();
+    expect(findRow(root, t("inspector.onBody.label"))).toBeUndefined();
   });
 });

@@ -42,6 +42,7 @@ import { makeZebraMaterial, buildCurvatureCombs } from "./overlays";
 import { Picker, throughCut, type Hit, type EdgeHit, type PickClip } from "./picking";
 import { PickRaycaster } from "./pickRaycaster";
 import { ViewCube, FACE_VIEWS } from "./viewCube";
+import { noteFrameError } from "./frameErrors";
 import {
   loadPivotMode,
   mountPivotButton,
@@ -207,6 +208,10 @@ export function datumQuadGeometry(box: THREE.Box3 | null): THREE.PlaneGeometry {
   return new THREE.PlaneGeometry(size, size);
 }
 
+/** Under one degree between the line of sight and a plane, a pixel covers more
+ *  than 57 times its flat-on length of it: no cursor can mean a place there. */
+const EDGE_ON_SIN = Math.sin(Math.PI / 180);
+
 /** Body i's colour under Component analysis, one hue per body. Shared by the
  *  overlay and the section caps, so a cut body's cap matches what it shows. */
 function componentHue(i: number): THREE.Color {
@@ -271,6 +276,13 @@ export class Viewport {
   // so face/body picking is skipped). regionHoverAt: hover-highlight it.
   regionPickAt: ((clientX: number, clientY: number, additive: boolean) => boolean) | null = null;
   regionHoverAt: ((clientX: number, clientY: number) => boolean) | null = null;
+  /** No sketch area is under the cursor any more: the pointer left the view. */
+  regionHoverClear: (() => void) | null = null;
+  /** The eye hid a body and these selected faces went out of the selection
+   *  with it (ids of the model on screen). Fired before onSelectionChange.
+   *  A face click selects more than the face (main.ts selects the feature
+   *  that made it), and that has to go when the face does. */
+  onSelectionHidden: ((faceIds: number[]) => void) | null = null;
   onBodySelectionChange: (() => void) | null = null; // fired when the body selection changes
   /** Every rendered frame: the world mm covered by one screen pixel at the camera
    *  target, plus that target. For plane-aligned geometry that has to rescale with
@@ -514,18 +526,24 @@ export class Viewport {
     this.canvas.style.backgroundColor = this.wakeFlip ? "rgba(0, 0, 1, 0)" : "rgba(0, 0, 0, 0)";
   }
 
-  // The document store is wired lazily (the Viewport is constructed before the
-  // store in main.ts). Persisted ViewCube overrides live on the document.
-  private storeSubscribed = false;
-  private get store(): DocumentStore | undefined {
-    const s = (window as any).store as DocumentStore | undefined;
-    if (s && !this.storeSubscribed) {
-      this.storeSubscribed = true;
-      // refresh the cube's redefined-side markers whenever the document changes
-      // (open file, undo/redo, override set/reset).
-      s.onDocChange(() => this.cube.refreshOverrideMarks());
-    }
-    return s;
+  // Persisted ViewCube overrides live on the document. main.ts hands the store
+  // over right after construction; this used to read the DEV-only window.store,
+  // so redefining a cube side did nothing in an installed build.
+  private store: DocumentStore | undefined;
+
+  attachStore(store: DocumentStore) {
+    this.store = store;
+    // Refresh the cube's redefined-side markers when the document brings other
+    // ones (open file, undo/redo). Most changes do not, and each refresh paints
+    // and uploads six label textures.
+    let marked = "";
+    store.onDocChange(() => {
+      const sides = Object.keys(store.viewOverrides).sort().join();
+      if (sides === marked) return;
+      marked = sides;
+      this.cube.refreshOverrideMarks();
+      this.requestRender();
+    });
   }
 
   private installPointer() {
@@ -549,6 +567,16 @@ export class Viewport {
       // model, suspended picking, bodies-selection mode, etc).
       this.requestRender();
       this.queueHover(e);
+    });
+    // The pointer left the 3D view: nothing in it is under the cursor any
+    // more. Crossing empty canvas on the way out clears the hover by itself,
+    // but a model that runs under the view bar or the canvas border is left
+    // straight from a face, and that face stayed lit while the pointer was on
+    // a button. The move still queued for this frame goes too, or it would
+    // light the face again a moment later.
+    c.addEventListener("pointerleave", () => {
+      this.hoverPending = null;
+      this.dropHover();
     });
     c.addEventListener("pointerup", (e) => {
       // The drag suppressed hover (see queueHover); re-establish it for wherever
@@ -679,6 +707,15 @@ export class Viewport {
     });
   }
 
+  /** Nothing is hovered: the face or edge, a lit construction plane and a
+   *  sketch area all go dark. */
+  private dropHover() {
+    this.highlighter?.clearHover();
+    this.hoverDatum(null);
+    this.regionHoverClear?.();
+    this.requestRender();
+  }
+
   private handleHover(e: PointerEvent) {
     // while redefining a cube side, hover-highlight the model face under the
     // cursor (so the user sees which face they'll capture).
@@ -715,6 +752,9 @@ export class Viewport {
     // (main.ts calls viewport.clearModel() whenever a build's mesh carries no
     // positions), which is exactly the reporter's document.
     if (this.selectionMode === "bodies" || !this.model || !this.highlighter) {
+      // Bodies mode lights no face or edge, so one lit before the switch
+      // (setSelectionMode clears it too) must not sit there through the mode.
+      this.highlighter?.clearHover();
       this.hoverDatum(this.datumUnderCursor(e.clientX, e.clientY));
       return;
     }
@@ -733,13 +773,11 @@ export class Viewport {
     // raycast against the quads, only on frames that hit nothing solid, and
     // pickDatumAt returns immediately when the document has no planes.
     this.hoverDatum(hit ? null : this.pickDatumAt(e.clientX, e.clientY));
-    this.highlighter.clearHover();
     this.requestRender();
-    if (hit?.kind === "edge") { this.highlighter.hoverEdge(hit.edge); this.regionHoverAt?.(-1, -1); return; }
+    if (hit?.kind === "edge") { this.highlighter.setHover(hit); this.regionHoverAt?.(-1, -1); return; }
     // Sketch has PRIORITY over the body: hover a visible sketch's region if one is
     // under the cursor; only fall back to the solid face when no region is there.
-    if (this.regionHoverAt?.(e.clientX, e.clientY)) return;
-    if (hit?.kind === "face") { this.highlighter.hoverFace(hit.faceId); return; }
+    this.highlighter.setHover(this.regionHoverAt?.(e.clientX, e.clientY) ? null : hit);
   }
 
   private handleClick(e: PointerEvent) {
@@ -838,6 +876,9 @@ export class Viewport {
   setSelectionMode(m: "faces" | "bodies") {
     if (this.selectionMode === m) return;
     this.selectionMode = m;
+    // The hover belongs to the mode that lit it: the chip is clicked with the
+    // pointer off the canvas, and Bodies mode never repaints a face hover.
+    this.highlighter?.clearHover();
     // switching clears the other kind of selection so paint never mixes
     if (m === "bodies") this.highlighter?.clearSelection();
     else {
@@ -1423,10 +1464,35 @@ export class Viewport {
 
   /** Pre-selection for Press/Pull: return a selector for EACH selected face (one
    *  by:"nearest" per face so refs survive renumbering), plus the normal/centroid
-   *  of the first face to anchor the drag arrow. Null if nothing is selected. */
+   *  of the first face to anchor the drag arrow. Null if nothing is selected.
+   *  `bodyId` is the FIRST face's body only, and the selection may span
+   *  several: a tool that works on one body reads selectedFacesOnOneBody(). */
   selectedFacesForPressPull(): { selectors: Selector[]; faceIds: number[]; normal: THREE.Vector3; anchor: THREE.Vector3; bodyId: string | null } | null {
     if (!this.highlighter || !this.model) return null;
     return this.selectorsForFaceIds(this.highlighter.getSelectedFaces());
+  }
+
+  /** selectedFacesForPressPull() for a tool that works on ONE body (Press/Pull,
+   *  Offset Face, Thicken, Delete Face): the selected faces on the body of the
+   *  first one, and `leftOut`, the selected faces on every other body.
+   *
+   *  selectedFacesForPressPull returns every selected face with the body of
+   *  the FIRST, and these tools stamped that one body on the whole list. The
+   *  sidecar then looked for the second body's face on the first body and
+   *  refused with "several faces are equally close" or "the face has moved",
+   *  about a selection in which nothing was ambiguous and nothing had moved.
+   *  The caller says what it left out (features/oneBodyFaces.ts). */
+  selectedFacesOnOneBody(): { selectors: Selector[]; faceIds: number[]; normal: THREE.Vector3; anchor: THREE.Vector3; bodyId: string | null; leftOut: number[] } | null {
+    if (!this.highlighter || !this.model) return null;
+    const ids = this.highlighter.getSelectedFaces();
+    const first = ids[0];
+    if (first === undefined) return null;
+    const body = this.faceIdToBodyId(first);
+    const kept: number[] = [];
+    const leftOut: number[] = [];
+    for (const f of ids) (this.faceIdToBodyId(f) === body ? kept : leftOut).push(f);
+    const sel = this.selectorsForFaceIds(kept);
+    return sel && { ...sel, leftOut };
   }
 
   /** Same selectors as selectedFacesForPressPull(), but for an explicit list of
@@ -1607,6 +1673,17 @@ export class Viewport {
         // fast path exists for.
         if (anyShown) this.hideFlushSeams();
         for (const d of edgeObjects(this.model)) d.flush();
+        // This path keeps the Highlighter, and with it whatever was selected
+        // on a body it has just hidden: Delete then removed a face nobody
+        // could see. (The edge pick needs nothing here: Picker.edgeTargets
+        // asks which bodies are shown on every pick.)
+        const gone = this.highlighter?.dropHidden();
+        if (gone) {
+          // before the news, so whoever hears it finds everything that hung
+          // on those faces already gone (see onSelectionHidden)
+          if (gone.length) this.onSelectionHidden?.(gone);
+          this.onSelectionChange?.();
+        }
         // Render-on-demand: flipping `visible` dirties nothing the loop can
         // see. Without this line the eye toggle repaints only because main.ts
         // happens to call setErrorEdgeMids next, which requests a frame (a
@@ -2001,7 +2078,7 @@ export class Viewport {
   }
 
   /** More for the Fit command to frame beside the visible bodies: the visible
-   *  canvases' box (main.ts wires it to the canvas layer). Only the command
+   *  canvases and the open sketch's drawing (main.ts wires it). Only the command
    *  reads it, not the load fit or the resize re-fit, which frame the model. */
   fitExtra: (() => THREE.Box3 | null) | null = null;
 
@@ -2206,21 +2283,33 @@ export class Viewport {
     };
   }
 
-  /** Edge-only pick for the fillet/chamfer edge-selection tools. */
+  /** Edge-only pick for the fillet/chamfer edge-selection tools: the wide grab
+   *  radius, over the edges that are drawn. One behind a body is left out
+   *  (Picker.hiddenAt), as the ordinary selection already left it out. */
   pickEdgeAt(clientX: number, clientY: number): EdgeHit | null {
     if (!this.model) return null;
     const rect = this.canvas.getBoundingClientRect();
-    return this.picker.pickEdge(clientX, clientY, rect, this.rig.active, this.model, undefined, this.pickClip());
+    const clip = this.pickClip();
+    const hidden = this.picker.hiddenAt(clientX, clientY, rect, this.rig.active, this.model, clip);
+    return this.picker.pickEdge(clientX, clientY, rect, this.rig.active, this.model, undefined, clip, hidden);
   }
 
   /** pickEdgeAt over an edge set the caller drew itself (addEdgeOverlay)
    *  rather than the model on screen: the fillet/chamfer tool's snapshot of
-   *  its input edges, taken before its own live preview replaced them. */
+   *  its input edges, taken before its own live preview replaced them.
+   *
+   *  The overlay is drawn depth-tested against the model on screen, so that
+   *  model is what hides an edge of it here too. This passed no test at all:
+   *  Fillet lit an edge on the far side of the body from the middle of the
+   *  face in front of it, in a colour that is depth-tested and so showed
+   *  nothing, and the click filleted it. */
   pickEdgeOn(clientX: number, clientY: number, overlay: BodyEdges[]): EdgeHit | null {
     const targets = overlay.filter((d) => d.pickable).map((d) => d.object);
     if (!targets.length) return null;
     const rect = this.canvas.getBoundingClientRect();
-    return this.picker.pickEdgeOn(clientX, clientY, rect, this.rig.active, targets, undefined, this.pickClip());
+    const clip = this.pickClip();
+    const hidden = this.model ? this.picker.hiddenAt(clientX, clientY, rect, this.rig.active, this.model, clip) : undefined;
+    return this.picker.pickEdgeOn(clientX, clientY, rect, this.rig.active, targets, undefined, clip, hidden);
   }
 
   /** Show a caller-owned edge set over the model, cut by the section plane
@@ -2350,10 +2439,7 @@ export class Viewport {
 
   /** Hover-highlight whatever a pick returned (Measure aiming feedback). */
   hoverEntity(hit: import("./picking").Hit | null) {
-    this.highlighter?.clearHover();
-    if (!hit) { this.requestRender(); return; }
-    if (hit.kind === "edge") this.highlighter?.hoverEdge(hit.edge);
-    else this.highlighter?.hoverFace(hit.faceId);
+    this.highlighter?.setHover(hit);
     this.requestRender();
   }
 
@@ -2608,8 +2694,7 @@ export class Viewport {
 
   /** Hover-highlight a specific edge line (or clear with null). */
   hoverEdge(line: EdgeRef | null) {
-    this.highlighter?.clearHover();
-    if (line) this.highlighter?.hoverEdge(line);
+    this.highlighter?.setHover(line && { kind: "edge", edge: line });
     this.requestRender();
   }
 
@@ -2627,13 +2712,10 @@ export class Viewport {
   /** Raycast the solid and hover-highlight the face under the cursor; returns
    *  the faceId (for plane/offset face selection feedback). */
   hoverFaceAt(clientX: number, clientY: number): number | null {
-    this.highlighter?.clearHover();
     this.requestRender();
-    if (!this.model) return null;
-    const hit = this.modelHitsAt(clientX, clientY).hits[0];
-    if (!hit || isScanHit(hit)) return null;
-    const faceId = faceIdOfHit(hit);
-    this.highlighter?.hoverFace(faceId);
+    const hit = this.model ? this.modelHitsAt(clientX, clientY).hits[0] : undefined;
+    const faceId = !hit || isScanHit(hit) ? null : faceIdOfHit(hit);
+    this.highlighter?.setHover(faceId === null ? null : { kind: "face", faceId });
     return faceId;
   }
 
@@ -2771,10 +2853,16 @@ export class Viewport {
   }
 
   cycleProjection(): ProjectionMode {
-    const mode = this.rig.projectionMode();
+    // A sketch forces ortho over the user's own mode and puts that back on the
+    // way out, so in a sketch the button steps the user's mode: the one its
+    // label shows, and the one the sketch must leave behind.
+    const mode = this.sketchOrtho ? this.sketchPrevMode : this.rig.projectionMode();
     const next: ProjectionMode =
       mode === "persp" ? "ortho" : mode === "ortho" ? "auto" : "persp";
-    this.rig.setProjectionMode(next);
+    if (this.sketchOrtho) this.sketchPrevMode = next;
+    // Auto means flat when straight-on, and a sketch is, on any plane: the rig's
+    // own Auto only knows the world axes and would tip a slanted one into persp.
+    this.rig.setProjectionMode(this.sketchOrtho && next === "auto" ? "ortho" : next);
     this.requestRender();
     return next;
   }
@@ -2819,17 +2907,18 @@ export class Viewport {
   private beginSetOverride(side: ViewCubeSide) {
     this.setOverrideSide = side;
     setPrompt(t("viewport.cube.pickFace", { side: FACE_VIEWS[side].label }));
-    // listen once for Escape to cancel
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        this.cancelSetOverride();
-        window.removeEventListener("keydown", onKey);
-      }
-    };
-    window.addEventListener("keydown", onKey);
+    // one listener, added once however often the mode is entered, and gone with
+    // it: left behind after a capture it would clear the prompt of whatever
+    // tool the next Escape was meant for
+    window.addEventListener("keydown", this.onOverrideKey);
   }
 
+  private onOverrideKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") this.cancelSetOverride();
+  };
+
   private cancelSetOverride() {
+    window.removeEventListener("keydown", this.onOverrideKey);
     this.setOverrideSide = null;
     this.clearHover();
     setPrompt(null);
@@ -3106,13 +3195,17 @@ export class Viewport {
     return { x: p.x, y: p.y, width: size.width, height: size.height };
   }
 
-  /** unproject screen (client) coords onto a plane; null if no hit */
+  /** unproject screen (client) coords onto a plane; null if no hit, and null
+   *  when the plane is seen edge-on (EDGE_ON_SIN): with Front pressed in an XY
+   *  sketch the two are parallel but for float noise, and the "hit" that
+   *  divides by it was stored as a point 1e15 mm away. */
   screenToPlane(
     clientX: number,
     clientY: number,
     plane: THREE.Plane,
   ): THREE.Vector3 | null {
     const ray = this.rayFrom(clientX, clientY).ray;
+    if (Math.abs(ray.direction.dot(plane.normal)) < EDGE_ON_SIN) return null;
     const out = new THREE.Vector3();
     return ray.intersectPlane(plane, out) ? out : null;
   }
@@ -3124,8 +3217,19 @@ export class Viewport {
     // the one closest to the camera's current visual up — entering a sketch
     // keeps your bearings instead of snapping to the plane's canonical v
     // (which could be 90°/180° off and forced Q/E view-rolling to fix it).
-    const camUp = new THREE.Vector3().setFromMatrixColumn(
-      this.rig.active.matrixWorld, 1);
+    //
+    // Refresh the world matrix first: only a render writes it, and SketchMode
+    // squares up twice on entry with no frame between. The second pass reads the
+    // ortho camera the first one switched to, whose matrix is still from
+    // whenever ortho was last drawn, which opened sketches upside down.
+    const cam = this.rig.active;
+    cam.updateMatrixWorld();
+    const camUp = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1);
+    // A hair of world +Z, then +Y, so float noise never decides a tie. Ties are
+    // ordinary: ISO onto a top face (+Y against -X), or Top onto a wall, which
+    // the camera's up is square to (all four). Not the plane's own v: a picked
+    // face's frame can lie on its side.
+    camUp.add(new THREE.Vector3(0, 0.5e-3, 1e-3));
     const n = normal.clone().normalize();
     const v = up.clone().normalize();
     const u = new THREE.Vector3().crossVectors(n, v).normalize();
@@ -3375,7 +3479,6 @@ export class Viewport {
       // sets needsRender, so this same frame draws at the new size.
       this.flushResize();
       const dt = this.clock.getDelta();
-      void this.store; // lazily wire the store subscription once it exists
       // The ViewCube drives the camera through camera-controls' own animated
       // setLookAt, so we just always advance the controls — no busy/adopt dance.
       // Always run this (needed for damping/transitions to progress); its
@@ -3403,7 +3506,7 @@ export class Viewport {
         if (this.lingerFrames > 0) this.lingerFrames--;
       }
     } catch (e) {
-      console.error("[viewport] render loop frame error (continuing):", e);
+      noteFrameError("render loop", e); // i18n-ignore diagnostic
     }
     // Two callbacks, in this order, for beforeNextDraw: the pre-draw work runs
     // first, the browser drains its microtasks, then the draw.
@@ -3421,7 +3524,7 @@ export class Viewport {
       try {
         fn();
       } catch (e) {
-        console.error("[viewport] pre-draw callback error (continuing):", e);
+        noteFrameError("pre-draw callback", e); // i18n-ignore diagnostic
       }
     }
   }

@@ -181,7 +181,7 @@
       "translation": "A translation is wrong or missing",
       "other": "Something else"
     },
-    "copied": " A copy is on your clipboard — paste it in the SindriCAD Discord.",
+    "copied": " A copy is on your clipboard. Paste it in the SindriCAD Discord.",
     "failed": "Couldn't send the report{reason}.",
     "includeDoc": "Include current document (contains your design)",
     "includeLog": "Include geometry-engine log (recommended — usernames are removed)",
@@ -242,6 +242,7 @@
   },
   "common": {
     "add": "Add",
+    "aSketch": "a sketch",
     "anEarlierBlend": "an earlier fillet or chamfer",
     "angle": "Angle",
     "apply": "Apply",
@@ -382,6 +383,10 @@
         "one": "This cut removed nothing: the only body it reaches is {body}, which was hidden when you made the cut, so I left it alone. To cut it, delete this cut, show {body} and make the cut again.",
         "other": "This cut removed nothing: the only bodies it reaches, {body} and others ({count} in all), were hidden when you made the cut, so I left them alone. To cut them, delete this cut, show them and make the cut again."
       },
+      "distanceLimited": {
+        "one": "I moved the face by {distance} instead of {asked}. One step moves a round face by at most 90% of its radius, and pushes a flat face in by at most 90% of the body's thickness. Add another step for the rest, or change the sketch.",
+        "other": "I moved {count} of the faces by less than the {asked} you asked for; the one that moved least went {distance}. One step moves a round face by at most 90% of its radius, and pushes a flat face in by at most 90% of the body's thickness. Add another step for the rest, or change the sketch."
+      },
       "draftBroken": "Draft at {angle}° came back broken on {body}: the geometry kernel could not slope the face cleanly where it meets the faces around it, often a fillet. Nothing was changed. Try a smaller angle, or draft before rounding the edges.",
       "engineUnavailable": "the geometry engine is not running; restart SindriCAD",
       "exportCancelled": "export cancelled",
@@ -404,6 +409,10 @@
       "kernelCrashed": "the geometry kernel crashed on this operation",
       "kernelNoShape": "The geometry kernel could not build this step and gave back nothing, so I left the model as it was before it. On a very large step this can mean the computer ran out of memory.",
       "upToLevel": "The face I was pushing up to is already level with the face you picked, so there was nothing to move and I left it as it is.",
+      "loftEmpty": "The shape between these areas has no volume, so there is nothing to make. It may fold back over itself: check which areas you picked, and in what order.",
+      "loftFlat": "These areas all lie in the same plane, so there is no depth between them and no solid to make. Put one of them on a sketch in another plane.",
+      "loftHolesDiffer": "These areas do not have the same number of holes, and a loft needs a matching hole in every area. Draw the missing hole, or take the hole out of the sketch and cut it after the loft.",
+      "loftTooManyHoles": "These areas have more than one hole each, and I can carry only one through a loft. Take the holes out of the sketches and cut them after the loft.",
       "mergeAllDamaged": {
         "one": "Merge changed nothing: the only solid part of {body} is damaged, and I leave damaged parts out rather than repair them.",
         "other": "Merge changed nothing: all {count} solid parts of {body} are damaged, and I leave damaged parts out rather than repair them."
@@ -428,7 +437,13 @@
       },
       "mirrorNoPlane": "Mirror: the plane it mirrors across does not exist at this point in the timeline. Move the mirror after that plane, or delete it and mirror again.",
       "noMesh": "geometry engine returned no mesh",
+      "patternOverlap": {
+        "one": "All {parts} copies land in the same place, so this pattern adds nothing. Change the angle or the spacing to spread them out.",
+        "other": "Some copies land exactly on top of each other: the {parts} copies stand in only {count} different places. Change the angle or the spacing to spread them out."
+      },
       "replyTooLarge": "the result is too large to display",
+      "revolveFlat": "This axis points straight out of the sketch, so turning the profile around it only spins it flat and makes no solid. Pick an axis that lies in the sketch's plane.",
+      "revolveOverTurn": "A revolve goes around once at most, so I left out the full turns and built {angle}°. For a complete ring, use 360°.",
       "rustImportUnsupported": "geometry import isn't supported by the Rust backend yet — run without VITE_GEOM=rust",
       "rustInterferenceUnsupported": "interference check isn't supported by the Rust backend yet — run without VITE_GEOM=rust",
       "separateDroppedFaces": {
@@ -439,11 +454,35 @@
         "one": "I left out {count} loose surface of {body}: it has no thickness, so it did not become a body. If part of the shape existed only as that surface, it is now open or missing.",
         "other": "I left out {count} loose surfaces of {body}: they have no thickness, so they did not become bodies. If part of the shape existed only as those surfaces, it is now open or missing."
       },
+      "sketchGone": "The sketch this is made from was deleted. If you deleted it just now, Undo brings it back. Otherwise delete this feature and make it again from another sketch.",
+      "sketchLater": "This is made from {feature}, which comes after it in the timeline. Move {feature} in front of it.",
+      "sketchNotBuilt": "This is made from {feature}, which did not build. Fix that sketch first.",
+      "sketchOff": "This is made from {feature}, which is suppressed or rolled back. Turn it back on, or delete this feature too.",
+      "sketchPlaneFailed": "The plane this sketch sits on did not build. Fix that plane first.",
+      "sketchPlaneGone": "The plane this sketch sits on is gone. If you deleted it, open this sketch and press Finish to keep it where it is drawn. If it is suppressed or rolled back, turn it back on.",
+      "sketchPlaneLater": "The plane this sketch sits on comes after it in the timeline. Move the plane in front of this sketch.",
       "splitBodiesGone": {
         "one": "{count} of the bodies this split was made on does not exist at this point in the timeline, so I cut only the others.",
         "other": "{count} of the bodies this split was made on do not exist at this point in the timeline, so I cut only the others."
       },
+      "faceAmongEdges": "One of the picks here is a face where an edge belongs, so I can't tell which edge was meant. Edit this feature and pick the edge again. If its size comes from a parameter, delete it and make it again instead.",
       "featureCrashed": "I crashed building this feature, so I left it out and built the rest. Try a slightly different value.",
+      "featureTimedOut": {
+        "one": "This step did not finish in {count} second, so I stopped it, left it out and built the rest.",
+        "other": "This step did not finish in {count} seconds, so I stopped it, left it out and built the rest."
+      },
+      "shellCrashed": "Shell crashed the geometry kernel, so I left it out and built the rest. A thinner wall or another face to open may work.",
+      "shellNotHollow": "Shell did not hollow all of this shape: part of the result is still solid, so I did not keep it. Another wall thickness or another face to open may work.",
+      "shellNotOpened": "Shell did not open the face you picked: the result still has material across it, so I did not keep it. Another wall thickness or another face to open may work.",
+      "shellPiecesLeft": {
+        "one": "I left {count} piece of {body} as it was: it has no face picked to open, and Shell hollows only the pieces that do. To hollow it too, edit this Shell and pick a face on it.",
+        "other": "I left {count} pieces of {body} as they were: they have no face picked to open, and Shell hollows only the pieces that do. To hollow them too, edit this Shell and pick a face on each."
+      },
+      "shellTimedOut": {
+        "one": "Shell did not finish in {count} second, so I stopped it, left it out and built the rest. A thinner wall or another face to open may work.",
+        "other": "Shell did not finish in {count} seconds, so I stopped it, left it out and built the rest. A thinner wall or another face to open may work."
+      },
+      "shellWallsMissing": "Shell came back with walls missing: the result has no wall in places where the body has a face, so I did not keep it. Another wall thickness or another face to open may work.",
       "splitCrashed": "Split crashed the geometry kernel, so nothing was split. Moving the plane slightly with an offset may help.",
       "splitDamaged": "Split changed nothing: every part of {body} that the plane crosses is damaged, and I leave damaged parts whole rather than cut them.",
       "splitDamagedAll": {
@@ -499,9 +538,13 @@
     },
     "reportHere": "click the bug button in the bottom-right corner so I get the log",
     "warning": {
+      "planeCornerUnsure": "An edge it takes a corner from moved or turned so far that I can't tell which of its ends that corner is, so the plane may go through the other end. Check it, and if it is wrong, delete it and make it again.",
       "planeStartUnsure": "Its edge moved or turned so far that I can't tell which end it starts at, so the plane may have moved to the other end. Check it, and if it is at the wrong end, delete it and make it again.",
-      "regionRebound": "The sketch area this extrude was made from has changed shape, so it may now cover a different area than the one you picked. Check the result, or edit the extrude and pick the area again.",
-      "splitMissed": "The plane does not pass through {body}, so I left it as it was."
+      "regionRebound": "The sketch area this was made from has changed shape, so it may now cover a different area than the one you picked. Check the result. To pick the area again, edit an extrude, or delete a revolve or sweep and make it again.",
+      "regionOnEdge": "The spot this sketch area was picked at is on the line between two areas, so I can't tell which of them was meant and this step may use the wrong one. Check the result, or edit the step and pick the area again.",
+      "regionRecut": "A curve in this sketch crosses itself, and each loop it makes is an area of its own. This feature may not cover the area it was made for. Check the result, or edit it and pick the areas again.",
+      "splitMissed": "The plane does not pass through {body}, so I left it as it was.",
+      "textureFaceLost": "A face this texture was put on is no longer on the body, so I left the texture off it. Edit the texture and pick the face again."
     },
     "wire": {
       "incomplete": "the geometry engine's reply was incomplete",
@@ -702,12 +745,14 @@
       "at": "At",
       "centers": "Centers",
       "delta": "ΔX ΔY ΔZ",
+      "diameter": "Diameter",
       "distance": "Distance",
       "escToExit": "Esc to exit",
       "length": "Length",
       "pick": "Pick a face or edge",
       "prompt": "Measure: click a face or edge · click a second to measure between them · Esc to exit",
-      "promptSecond": "Measure: click a second face or edge for the distance · Esc to exit"
+      "promptSecond": "Measure: click a second face or edge for the distance · Esc to exit",
+      "radius": "Radius"
     },
     "move": {
       "editPrompt": "Editing the move: drag an axis arrow, or change a distance or an angle in the panel · Enter or OK to apply · Esc to cancel (later features are hidden while editing)",
@@ -725,6 +770,10 @@
       "prompt": "Drag an axis arrow, or type a distance or an angle in the panel · Enter or OK to commit · Esc to cancel"
     },
     "nothingToCommit": "Nothing to commit — drag the arrow or type a distance first",
+    "oneBodyFaces": {
+      "one": "{tool} works on one body at a time. I left out the face you selected on another body.",
+      "other": "{tool} works on one body at a time. I left out the {count} faces you selected on other bodies."
+    },
     "op": {
       "cut": "Cut",
       "intersect": "Intersect",
@@ -745,6 +794,8 @@
       },
       "pickPrompt": "Click a face to Press/Pull · a sketch profile to Extrude · an edge to Fillet"
     },
+    "profileHidden": "The sketch profile is behind a body, so it can't be clicked from here. Orbit around to it, or hide the body in the Browser, then click it · Esc to cancel",
+    "profileHiddenToo": "The area you clicked is behind a body. Orbit around to it, or hide the body in the Browser · {prompt}",
     "repickFace": "Re-pick face",
     "rollingBack": "Rolling back to edit… (later features are hidden while editing)",
     "section": {
@@ -856,8 +907,9 @@
         "made": "Plane made at 90°. Change its Angle, Flip direction or Offset in the inspector.",
         "noBody": "I can't tell which body that edge belongs to. Pick another edge.",
         "notStraight": "That curve isn't straight. Plane at Angle turns about a straight line: pick a line, a straight edge, or press X, Y or Z for an axis.",
-        "pickLine": "Plane at Angle: select a straight edge or sketch line to turn the plane about, or press X, Y or Z for an origin axis",
+        "pickLine": "Plane at Angle: select a straight edge or sketch line to turn the plane about, or a corner or sketch point to turn about the line between two points, or press X, Y or Z for an origin axis",
         "pickReference": "Plane at Angle: select the flat face, plane or sketch to measure the angle from (the line has to lie along it)",
+        "pickSecondPoint": "Plane at Angle: select the second corner or sketch point of the line to turn the plane about",
         "pierces": "That line doesn't lie along this face or plane, so there is no single angle to it. Pick one the line lies on or runs parallel to.",
         "reading": "Reading the edge…"
       },
@@ -867,8 +919,26 @@
         "pickASide": "Pick one straight side of that shape, or a line, arc or spline.",
         "pickPath": "Plane Normal to Edge: select an edge or a sketch curve to stand the plane across"
       },
+      "planePoint": {
+        "notAPoint": "That isn't a point. Pick a corner of a body, the end or centre of a sketch curve, or a sketch point.",
+        "samePoint": "That is the same place as a point you already picked. Pick another one."
+      },
+      "planeThreePoints": {
+        "inLine": "Those three points are in one line, so they don't say which plane. Pick a third point off that line.",
+        "made": "Plane made through the three points. Change its Offset in the inspector.",
+        "pick1": "Plane Through 3 Points: select the first corner or sketch point (the plane's origin)",
+        "pick2": "Plane Through 3 Points: select the second corner or sketch point",
+        "pick3": "Plane Through 3 Points: select the third corner or sketch point, off the line of the first two"
+      },
+      "planeTwoEdges": {
+        "made": "Plane made through the two edges. Change its Offset in the inspector.",
+        "notStraight": "That isn't straight. Pick a straight edge or a sketch line.",
+        "pickFirst": "Plane Through 2 Edges: select the first straight edge or sketch line",
+        "pickSecond": "Plane Through 2 Edges: select the second straight edge or sketch line, parallel to the first or meeting it",
+        "sameLine": "Those two are on the same line, so they don't say which plane. Pick an edge beside the first one.",
+        "skew": "No single plane goes through those two: they are not parallel, and they would not meet however long they were. Pick an edge parallel to the first, or one that meets it."
+      },
       "mirror": {
-        "needsBody": "Mirror: create a body first",
         "title": "Mirror across plane"
       },
       "move": {
@@ -894,6 +964,7 @@
         "sphereHint": "r",
         "title": "Create primitive"
       },
+      "profileOneSketch": "{tool} is made from the areas of one sketch, so I left out the areas selected in other sketches.",
       "repick": {
         "featureGone": "That feature is gone, so there is nothing to re-pick",
         "otherBody": "That face is on another body. Pick a face of the body this step changes",
@@ -939,7 +1010,8 @@
         "pickPathOrEdges": "What should the profile sweep along?",
         "sketchLabel": "Sketch {n}"
       },
-      "toolBusy": "Finish or cancel the current tool first (Esc)"
+      "toolBusy": "Finish or cancel the current tool first (Esc)",
+      "whichBody": "{tool}: several bodies are selected. Which one?"
     },
     "text": {
       "across": "Across",
@@ -1227,9 +1299,12 @@
       "current": "{name} is already what the current importer makes, so nothing changed.",
       "detail": {
         "bodies": "bodies {from} → {to}",
+        "centre": "center of mass moved by {distance}",
         "error": "({message})",
         "faces": "faces {from} → {to}",
+        "moved": "position moved by {distance}",
         "owned": "its faces {from} → {to}",
+        "size": "size {from} → {to} {unit}",
         "volume": "volume {from} → {to} mm³"
       },
       "failed": "I couldn't update {name}: {reason}",
@@ -1272,6 +1347,12 @@
       "self": "I can't insert the document you have open into itself. To repeat bodies inside it, use Pattern or Mirror."
     },
     "newDocument": "New Document",
+    "patternCopies": {
+      "notice": {
+        "one": "{names}: the pattern copies of polygons, slots and text now build as they're drawn. Earlier versions left them out of the model, or failed to build the sketch.",
+        "other": "{names}: the pattern copies of polygons, slots and text now build as they're drawn. Earlier versions left them out of the model, or failed to build those sketches."
+      }
+    },
     "warning": {
       "newerVersion": "This file was made by a newer version of SindriCAD — unknown data (e.g. parameter expressions) may be lost if you save it here."
     }
@@ -1323,6 +1404,7 @@
       "across": "Across",
       "along": "Position along (0 to 1)",
       "alongRange": "Position along goes from 0 (the start) to 1 (the end).",
+      "oldSplitZero": "This split was saved by an older version. An offset of 0 would leave the cut where it is but change the order of its pieces, so nothing was changed.",
       "angle": "Angle",
       "angleTol": "Angle tol",
       "bevel": "Bevel",
@@ -1367,7 +1449,24 @@
     },
     "lockedDuringTool": "Finish or cancel the current tool (Esc) to change these values.",
     "noFields": "No editable values on this feature.",
+    "onBody": {
+      "label": "Body",
+      "newest": "Newest body",
+      "newestTitle": "This works on the newest body at this point in the timeline: no other body was selected when it was made. To use another body, delete it, select that body and make it again.",
+      "picked": "Selected body",
+      "pickedTitle": "The body that was selected when this was made."
+    },
     "parametersTitle": "Parameters",
+    "profile": {
+      "areas": {
+        "one": "{count} picked area",
+        "other": "{count} picked areas"
+      },
+      "areasTitle": "Made from the sketch areas that were selected, with their holes. To use other areas, delete it, select them and make it again.",
+      "label": "Profile",
+      "whole": "Whole sketch",
+      "wholeTitle": "No area was picked for this, so it takes every closed area of its sketch, with the holes filled. To use one area, delete it, select that area and make it again."
+    },
     "ref": {
       "edge": "Edge",
       "sketchLine": "Sketch line",
@@ -1629,7 +1728,7 @@
       "name": "Name",
       "value": "Value"
     },
-    "hint": "Expressions are in mm / degrees; suffixes mm cm in deg rad allowed · in an expression the decimal separator is always \".\" and arguments are separated by \";\", even though other fields accept a comma · Esc to close",
+    "hint": "Expressions are in mm / degrees; suffixes mm cm in deg rad allowed, and 1/2 in is half an inch · in an expression the decimal separator is always \".\" and arguments are separated by \";\", even though other fields accept a comma · Esc to close",
     "issue": {
       "circular": "circular reference",
       "invalid": "invalid expression",
@@ -1642,6 +1741,7 @@
       "invalid": "names are letters, digits and _ (not starting with a digit)",
       "reserved": "\"{name}\" is a reserved name"
     },
+    "oldReading": "{name} was saved when I read {expr} another way, so it keeps its value of {value}. To get the fraction you see, type {spelled}",
     "placeholder": {
       "expression": "expression",
       "name": "name"
@@ -1711,6 +1811,7 @@
   "ribbon": {
     "abbrev": {
       "patternCircular": "Circular Pat.",
+      "patternPath": "Path Pat.",
       "perpendicular": "Perpendic."
     },
     "alsoHere": "Also here: {tools}",
@@ -1740,8 +1841,10 @@
       "insertPart": "Copies the visible bodies of another SindriCAD document into this one. Later changes to that file do not follow.",
       "join": "Makes two lines that meet end to end in a straight line one line again, for example after Break.",
       "midplane": "Creates a plane halfway between two parallel planes, faces or sketches. It moves when they do.",
-      "planeAngle": "Creates a plane through a line, at an angle to a face or plane (90° to start with). It moves when they do.",
+      "planeAngle": "Creates a plane through a line or two points, at an angle to a face or plane (90° to start with). It moves when they do.",
       "planeNormal": "Creates a plane square to an edge or sketch curve, at its start or anywhere along it. Draw a sweep profile on it.",
+      "planeThreePoints": "Creates a plane through three corners or sketch points. It moves when they do.",
+      "planeTwoEdges": "Creates a plane through two straight edges or sketch lines that are parallel or meet. It moves when they do.",
       "offsetPlane": "Creates the plane AND starts a sketch on it.",
       "project": "Brings edges of bodies and other sketches into this sketch, linked so they follow their source."
     },
@@ -2234,6 +2337,7 @@
       },
       "nothing": "Nothing to lock: every dimension on that geometry is already held, or it has none"
     },
+    "offPlane": "From this angle I can't tell where on the sketch you are pointing. Press Look At in the Sketch Palette to face it.",
     "originDim": {
       "allHeld": {
         "one": "Not added: that point is already held in that direction",
@@ -2335,6 +2439,45 @@
       },
       "selectFirst": "Select entities first, then choose a pattern tool"
     },
+    "pathPattern": {
+      "clearObjects": "Clear the objects",
+      "clearPath": "Clear the path",
+      "distribution": "Distribution",
+      "fit": "Fit to path",
+      "fitTitle": "Spread the count evenly over the whole path, its ends included",
+      "needPath": "Pick a path: a line, arc, circle, spline, or a chain of them joined end to end",
+      "needSources": "Pick at least one object to copy",
+      "objectCount": {
+        "one": "{count} object",
+        "other": "{count} objects"
+      },
+      "objects": "Objects",
+      "onlyFit": {
+        "one": "Only {count} fits on the path at this spacing",
+        "other": "Only {count} fit on the path at this spacing"
+      },
+      "orient": "Follow path",
+      "orientTitle": "Turn each copy with the direction of the path, as the object sits to it",
+      "orientation": "Orientation",
+      "path": "Path",
+      "pathClosed": {
+        "one": "{count} curve, closed loop, {length}",
+        "other": "{count} curves, closed loop, {length}"
+      },
+      "pathOpen": {
+        "one": "{count} curve, {length}",
+        "other": "{count} curves, {length}"
+      },
+      "pickObjects": "Click the objects to copy",
+      "pickPath": "Click a curve of the path",
+      "projectedSource": "Projected geometry stays linked where it is, so it cannot be copied",
+      "promptObjects": "Pattern on Path: click the objects to copy, then click the Path box",
+      "promptPath": "Pattern on Path: click a curve to take it and every curve joined to it · Shift-click adds or removes one curve · Enter or OK to apply · Esc to cancel",
+      "sourceNotPath": "That curve is one of the objects being copied. Pick another curve for the path.",
+      "spacing": "Spacing",
+      "spacingMode": "Spacing",
+      "spacingTitle": "One copy every set distance along the path, starting at the object"
+    },
     "polygonEdit": {
       "badValue": "I can't use that value ({error}). Fix it, or press Esc to leave the polygon as it was.",
       "sidesRange": "a polygon has 3 to 64 sides"
@@ -2414,7 +2557,7 @@
     "solver": {
       "cspBlocked": "The 2D constraint solver could not start: this build's security policy blocks the code it needs to initialise. That is a bug in SindriCAD, not a problem with your system, so updating your webview or graphics drivers will not help. Sketching still works, but without constraints, dimensions or point dragging.",
       "failed": "The 2D constraint solver could not start: {detail}",
-      "stopped": "The 2D constraint solver stopped responding — sketching continues without constraints",
+      "crashed": "Something went wrong inside the constraint solver, so this sketch's constraints were not applied this time. Your drawing is kept and you can keep editing: I try again after every change. If your last edit set this off, undoing it should help.",
       "tooLarge": "This sketch has a connected part too big for the constraint solver to solve in one go, so its constraints were not applied this time. Your drawing is kept and you can keep editing: I try again after every change, and dragging a point still solves the shapes around it. Moving part of that drawing into a second sketch keeps every solve within reach."
     },
     "text": {
@@ -2484,9 +2627,11 @@
       "one": "{count} edge selected — Fillet or Chamfer to apply · Esc to clear",
       "other": "{count} edges selected — Fillet or Chamfer to apply · Esc to clear"
     },
+    "editTargetGone": "That edit was not saved: the feature it changed has been deleted.",
     "engineStarting": "starting the geometry engine…",
     "enterSketchToCheck": "Enter a sketch to check it",
     "enterSketchToModify": "Enter a sketch to use modify tools",
+    "patternPathNeedsSketch": "Open a sketch that holds the objects and the path, then choose Pattern on Path",
     "enterSketchToSelect": "Enter a sketch to select sketch geometry",
     "faceHit": "Del to delete this face (removes it + heals) · Extrude to push/cut it",
     "hideSelectFirst": "Hide: select bodies first (press 2 for body select)",
@@ -2540,6 +2685,7 @@
     "agentBadge": "AI",
     "failingFeatures": "Failing features — click to jump to the next one",
     "markerTitle": "Drag to roll the model back / forward",
+    "lockedDuringSketch": "Finish or cancel the sketch before changing the history.",
     "madeBy": "Made by {client}",
     "meshingProgress": "meshing {done}/{total}",
     "moreNotes": {
@@ -2555,13 +2701,30 @@
     "stepForward": "Step one feature forward",
     "stopOperation": "Stop the running operation",
     "suppress": "Suppress",
-    "unsuppress": "Unsuppress"
+    "unsuppress": "Unsuppress",
+    "deleteSketch": {
+      "confirm": "Delete sketch",
+      "hint": "Undo brings it back",
+      "more": {
+        "one": "{count} more",
+        "other": "{count} more"
+      },
+      "question": {
+        "one": "{users} is made from {name} or follows it. Without {name} it will fail or stop updating. Delete {name} anyway?",
+        "other": "{users} are made from {name} or follow it. Without {name} they will fail or stop updating. Delete {name} anyway?"
+      }
+    },
+    "featureStep": "{name} (step {index})"
   },
   "tinkeratlas": {
     "error": {
+      "documentTooLarge": "this document is too large to attach, so untick it and send again",
       "expired": "TinkerAtlas sign-in expired or was revoked",
-      "unreachable": "Can't reach TinkerAtlas — check your connection",
-      "unreachableRetry": "Can't reach TinkerAtlas — check your connection and retry."
+      "rateLimited": "too many requests to TinkerAtlas from this connection in a short time, try again in an hour",
+      "timedOut": "TinkerAtlas took too long to answer",
+      "titleLength": "The title must be 3 to 200 characters long",
+      "unreachable": "Can't reach TinkerAtlas, check your connection",
+      "unreachableRetry": "Can't reach TinkerAtlas. Check your connection and retry."
     },
     "publish": {
       "allHidden": "Every body is hidden, so there is nothing on screen to publish. Show a body first.",
@@ -2579,8 +2742,8 @@
       "savedDraft": "Saved to TinkerAtlas as a draft",
       "submit": "Publish",
       "title": "Publish to TinkerAtlas",
+      "timedOut": "TinkerAtlas took too long to answer, so the upload may or may not have arrived. Look at your models on TinkerAtlas before publishing again.",
       "titlePlaceholder": "Title",
-      "titleTooShort": "Title needs at least 3 characters.",
       "toolOpen": "Finish or cancel the current tool first (Esc). Publishing uploads the committed model, not a tool's preview.",
       "untitled": "Untitled design",
       "view": "View on TinkerAtlas",
@@ -2593,6 +2756,7 @@
       "hint": "Publish your designs straight from SindriCAD with your TinkerAtlas account.",
       "pasteFirst": "Paste the token first.",
       "register": "Create a free account",
+      "timedOut": "The sign-in took too long. Try again.",
       "title": "Connect to TinkerAtlas",
       "tokenToggle": "Have a desktop token? Paste it instead",
       "unauthorized": "TinkerAtlas didn't accept the sign-in — try again.",
@@ -2666,6 +2830,8 @@
     "midplane": "Midplane",
     "planeAngle": "Plane at Angle",
     "planeNormal": "Plane Normal to Edge",
+    "planeThreePoints": "Plane Through 3 Points",
+    "planeTwoEdges": "Plane Through 2 Edges",
     "midpoint": "Midpoint",
     "mirror": "Mirror",
     "move": "Move",
@@ -2678,6 +2844,7 @@
     "parameters": "Parameters",
     "pattern": "Pattern",
     "patternCircular": "Circular Pattern",
+    "patternPath": "Pattern on Path",
     "patternRect": "Rect Pattern",
     "point": "Point",
     "polygon": "Polygon",

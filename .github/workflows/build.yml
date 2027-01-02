@@ -126,6 +126,11 @@ jobs:
           uv run python test_projected.py
           uv run python test_val_guard.py
           uv run python test_body_binding.py
+          # Revolve and Sweep build from the sketch areas that were picked (a
+          # ring sweeps a tube, not a rod), and Mirror, Pattern, Scale and
+          # Simplify Mesh work on the body they name, not the newest one.
+          # Features with neither field build as they always did.
+          uv run python test_tool_targets.py
           uv run python test_shell_unchanged.py
           # A Shell that hands back no solid (or a broken one) is an error, not
           # a green chip on a body that is not there.
@@ -143,9 +148,17 @@ jobs:
           # A refused Shell names what the part measures (no room for the wall,
           # or a face narrower than it), and the words are no screen.
           uv run python test_shell_room.py
+          # A Shell is what was asked for or it is refused: pieces with no face
+          # picked are left alone, results that are not shells are not kept,
+          # and none of the Shells in fixtures/shell_good.json is refused
+          # except the ones the test names, each with its reason.
+          uv run python test_shell_result.py
           # Press/Pull that moved almost nothing, and Mirror of an imported
           # body that came back broken, are refused instead of going green.
           uv run python test_press_pull_too_little.py
+          # A distance cut short by the 90% cap, a revolve or loft that encloses
+          # nothing, copies on top of each other: said or refused, never green.
+          uv run python test_says_what_it_built.py
           uv run python test_mirror_checked.py
           uv run python test_selector_ambiguity.py
           uv run python test_error_codes.py
@@ -157,6 +170,7 @@ jobs:
           # TA 848b5ed1: a spline drawn since 2026-10 builds as the curve the
           # sketch draws, a closed one with no kink; an older one as it did.
           uv run python test_spline_as_drawn.py
+          uv run python test_pattern_path.py
           # Ratchet, not cases: it enumerates the ops server.py dispatches and
           # sends each one every malformed shape it derives from the request
           # fields server.py reads. An op added without a _REQUIRED_FIELDS row
@@ -193,6 +207,9 @@ jobs:
           uv run python test_cancel.py
           # A worker death costs the one feature it died on, not the model.
           uv run python test_crash_one_feature.py
+          # A kernel call that never returns is stopped at its deadline and
+          # costs that one feature, with the time said.
+          uv run python test_shell_deadline.py
           # After a fatal crash reply the next document (File > New) is the one built.
           uv run python test_crash_stale_doc.py
           uv run python test_blobstore.py
@@ -212,6 +229,11 @@ jobs:
           # TA 995a4717: a Join the kernel returned EMPTY deleted the body, and a
           # failed tidy-up damaged the body BEFORE the boolean.
           uv run python test_join_lost_material.py
+          # Round 0101: a boolean is refused as "did nothing" only when the
+          # change itself measures as nothing (a 2 mm hole in a big plate was
+          # refused), and a native Pattern or Mirror is checked like an import.
+          uv run python test_noop_measured.py
+          uv run python test_copies_join_checked.py
           # The tidy-up after a boolean merges only what the edit touched: the
           # whole-body pass re-merged an imported body's kept-apart facets
           # into an invalid face (and took minutes), and erased a flat text.
@@ -219,6 +241,15 @@ jobs:
           # A merge the tidy-up gave up on left a face beside it broken in
           # place: three Press/Pulls on a native plate went invalid, green.
           uv run python test_native_tidy_valid.py
+          # A flat face with a degenerated edge (a chamfer's corner patch) no
+          # longer kills the worker in the face merge every boolean tidies with.
+          uv run python test_plane_degenerate_edge.py
+          # TA 97bdf89d: a chamfer left a null edge on a tip face and every
+          # later boolean on the body killed the worker in the face merge;
+          # two half cones sharing an apex did the same on a Join. So did the
+          # merge after a Join that leaves two solids, which also handed back
+          # a mirrored cone invalid with half its volume gone.
+          uv run python test_degenerate_edge_merge.py
           # An edit never writes into the body it reads (a refused Press/Pull
           # raised a body's tolerance to 0.28 mm in every cached snapshot),
           # and a result far looser than its inputs is refused.
@@ -227,6 +258,9 @@ jobs:
           uv run python test_join_inputs_untouched.py
           uv run python test_split.py
           uv run python test_mirror_plane.py
+          # A sketch whose plane is gone, and a loft it or a hole stops, each
+          # say which (field report fcf47e8d).
+          uv run python test_loft_refusals.py
           # A step the kernel gives back nothing for is red in words, not
           # "Null TopoDS_Shape object" (field report 6ddd01dc).
           uv run python test_kernel_no_shape.py
@@ -235,6 +269,9 @@ jobs:
           # Plane at Angle and Plane Normal to Edge: the placement the sidecar
           # re-derives on every rebuild, checked to 1e-6 (Doug, GH #64).
           uv run python test_plane_angle_normal.py
+          # Planes through 3 points and through 2 edges, and a Plane at Angle about
+          # the line between two points: each follows, or is refused in words.
+          uv run python test_plane_points_lines.py
           # The edit-chain fuzz's own self-test (2 chains of 3 edits on a box, ~25 s):
           # a broken harness would report a clean product.
           uv run python tools/mesh_eval/test_chain_fuzz.py
@@ -243,6 +280,10 @@ jobs:
           uv run python tools/mesh_eval/test_mesh_eval_math.py
           uv run python tools/test_selector_eval_math.py
           uv run python test_mesh_reference.py
+          # A 3MF imports as the file places it (unit, build items, components,
+          # mirrored winding, bounded against hostile component graphs), and
+          # PART.STL imports like part.stl without a failed read being cached.
+          uv run python test_3mf_placement.py
           uv run python test_heartbeat.py
           # The import op's progress callback must take the stalled= keyword
           # _run_stall passes: without it no import frame reached the app and a
@@ -277,6 +318,9 @@ jobs:
           # A hidden body is left out of STL/3MF/STEP export, and an export with
           # every body hidden refuses instead of writing them all.
           uv run python test_export_visible.py
+          # Files, STEP products and GLB nodes carry the body names on screen, and
+          # STEP names outside ASCII survive being written and read back.
+          uv run python test_export_names.py
           # The glyph-coverage guard: it decides whether text becomes geometry
           # at all, so an unlisted suite here is exactly the "inert regression
           # protection" the comment above warns about. On a runner with no CJK
@@ -397,6 +441,11 @@ jobs:
           # rectangle's corner) must both own it, or the corner area loses its
           # name and the extrude drifts onto a neighbour (field report d7659f36).
           uv run python test_region_coincident_entities.py
+          # A closed wire is not always a loop (round 0101): two rectangles
+          # from one corner, a spline pulled into a loop, three lines on one
+          # straight line. Each was made a Face and kept: the wrong area
+          # extruded, an inside-out solid, a 10 s / 4.5 GB sketch build.
+          uv run python test_sketch_loops.py
           # Field report 780bdbd0: both sweep-path defects were SILENT — a path
           # split by a 1e-6 rounding gap, and a closed path swept to zero volume
           # — so test_smoke's `part.volume > 100` on a smooth arc pipe stayed
@@ -1115,12 +1164,22 @@ jobs:
         run: |
           cd sidecar && SINDRI_SIDECAR_PORT=8765 SINDRI_SIDECAR_TOKEN=citoken \
             uv run python server.py > /tmp/ci_sidecar.log 2>&1 &
-          cd "$GITHUB_WORKSPACE" && npx vite --port 5173 > /tmp/ci_vite.log 2>&1 &
+          # The welcome screen embeds the live tinkeratlas.com page, and that site
+          # allows framing from this port. An exception thrown there would fail
+          # the specs (e2e/lib/page_guard.cjs), so CI frames a blank page instead.
+          cd "$GITHUB_WORKSPACE" && VITE_TA_WELCOME_URL=about:blank npx vite --port 5173 > /tmp/ci_vite.log 2>&1 &
           for i in $(seq 1 60); do
             grep -q "LISTENING 8765" /tmp/ci_sidecar.log 2>/dev/null && break
             sleep 2
           done
           grep -q "LISTENING 8765" /tmp/ci_sidecar.log || { echo "sidecar never listened"; cat /tmp/ci_sidecar.log; exit 1; }
+
+      # Every spec below goes red when the page throws, even if its own checks
+      # pass (e2e/lib/page_guard.cjs). This proves that gate works, first.
+      - name: Page-exception gate self-test
+        env:
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/page_guard_e2e.cjs
 
       # e2e/browser_tree_perf.cjs is deliberately NOT run here: it is a
       # benchmark whose verdict compares two medians, and a shared runner's
@@ -1176,6 +1235,26 @@ jobs:
           SC_TOKEN: citoken
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/shortcut_print_e2e.cjs
+
+      # A failure of the step the user just made is selected and its message
+      # stays up; any other feature's is not. The rule is unit-tested, but who
+      # notes a commit and when it is let go is decided in main.ts.
+      - name: Own-commit failures end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/own_commit_e2e.cjs
+
+      # Clicking a face also selects the feature that made it, and Delete takes
+      # the selected feature when no face is selected. Delete on a face and
+      # Delete again, or a face selected and its body then hidden, removed that
+      # whole feature. The rule is unit-tested; that main.ts applies it to a
+      # real Delete and a real hide is only seen here.
+      - name: A face click's feature selection end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/face_owner_selection_e2e.cjs
 
       # Field report 9ee3fb35. The unit test pins the selection function; this is
       # the only oracle for the seam — that the repaint actually re-runs when the
@@ -1360,6 +1439,14 @@ jobs:
           SC_TOKEN: citoken
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/sketch_spline_handles_e2e.cjs
+      # Pattern on Path, through the real ribbon, canvas and panel: the copies
+      # have to be in the MODEL, on the path, a spline bent by its tangent
+      # handles included, and survive an edit, an undo and a save.
+      - name: Sketch pattern on path end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/sketch_path_pattern_e2e.cjs
       # GitHub #85: a circle drawn with its centre snapped onto a point must be
       # joined to it. The join is decided from what the cursor snapped to, so
       # only real clicks can show it, and the check is that the circle follows.
@@ -1501,6 +1588,14 @@ jobs:
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/funding_pill_e2e.cjs
 
+      # A sidecar that could not be launched fails before the page can hear about
+      # it. The app must ask the shell and say so, not stay at "connecting". The
+      # fake IPC floor plays the shell; this one needs no sidecar.
+      - name: Engine start failure end-to-end
+        env:
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/engine_start_failure_e2e.cjs
+
       # Canvas (a reference image on a plane): calibrated by two clicks and a typed
       # length, the picture's size is measured in world mm AND in a screenshot, a
       # locked canvas does not move, and Save/Open brings it back at the same
@@ -1529,6 +1624,15 @@ jobs:
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/midplane_e2e.cjs
 
+      # GH #64: Plane Through 3 Points, Plane Through 2 Edges and a Plane at Angle
+      # about two points, from the ribbon with real clicks on a box's corners and
+      # edges; each follows when the box grows, and skew edges are refused.
+      - name: Planes through points and edges end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/plane_through_e2e.cjs
+
       # Field report 3ff3dc1b: a new primitive sits on the grid and its centre is
       # typed in the inspector; read back from the rebuilt model's box and the
       # grid's rendered height. A document saved before the fields must still
@@ -1548,6 +1652,23 @@ jobs:
           SC_TOKEN: citoken
           SC_CHROME: /usr/bin/google-chrome
         run: node e2e/sketch_visibility_cache_e2e.cjs
+
+      # Keys under an open dialog, deleting the sketch being edited, and a second
+      # document's failure: what main.ts wires together, which no unit test runs.
+      - name: Dialog and tool gating end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/modal_gating_e2e.cjs
+
+      # Fit, the standard views, the projection and the Faces button closed an
+      # open sketch, and a sketch on a wall opened upside down from ISO. Both are
+      # main.ts and camera timing, which only a running app goes through.
+      - name: View controls inside a sketch end-to-end
+        env:
+          SC_TOKEN: citoken
+          SC_CHROME: /usr/bin/google-chrome
+        run: node e2e/sketch_view_controls_e2e.cjs
 
       - name: Sidecar log on failure
         if: failure()

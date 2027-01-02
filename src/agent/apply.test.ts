@@ -30,7 +30,7 @@ function replyFor(doc: CadDocument, errors: (d: CadDocument) => FeatureError[], 
       mesh: { positions: new Float32Array(0), indices: new Uint32Array(0), faceIds: new Uint32Array(0) },
       edges: [],
       bbox: { min: [0, 0, 0], max: [1, 1, 1] },
-      bodies: prims.map((_, i) => ({ id: `body${i + 1}`, name: `Body${i + 1}`, faceStart: 0, faceCount: 6 })),
+      bodies: prims.map((f, i) => ({ id: `body${i + 1}`, name: `Body${i + 1}`, faceStart: 0, faceCount: 6, lineage: [`${f.id}/0`] })),
       ...(featureErrors.length ? { featureErrors, featureError: featureErrors[featureErrors.length - 1] } : {}),
       ...(diags(doc).length ? { diagnostics: diags(doc) } : {}),
     },
@@ -195,6 +195,18 @@ describe("doc.apply lands a batch as one labelled undo step", () => {
     r.store.undo();
     expect(r.store.document.features.map((f) => f.id)).toEqual(["f1", "f2"]);
     expect(r.store.document.paramDefs!.lid).toBeUndefined();
+  });
+
+  it("a combine joins like one made in the app: only what it touches", async () => {
+    const doc = humanDoc();
+    doc.features.push({ id: "f3", type: "box", length: 5, width: 5, height: 5 } as Feature);
+    const r = rig(doc);
+    await settle();
+    const res = await r.call("doc.apply", { label: "merge", ops: [
+      { op: "feature.add", feature: { type: "combine", operation: "join", target: "body1", tools: ["body2"] } },
+    ] });
+    expect(code(res), JSON.stringify(res)).toBe("ok");
+    expect(r.store.document.features.at(-1)).toMatchObject({ type: "combine", operation: "join", target: "body1", tools: ["body2"], joinTouchingOnly: true });
   });
 
   it("is refused while edits are off or the user is busy, and nothing moves", async () => {
@@ -395,6 +407,7 @@ describe("consent: the user's work needs their approval", () => {
     expect(code(await r.call("approval.wait", { id }))).toBe("approvalUnknown");
     expect(r.audit.map((a) => [a.tool, a.code, a.approval])).toEqual([
       ["doc.apply", "approvalRequired", "required"],
+      ["doc.apply", "ok", "allowed"], // the run itself
       ["approval.wait", "ok", "allowed"],
       ["approval.wait", "approvalUnknown", undefined],
     ]);
@@ -541,6 +554,68 @@ describe("Stop", () => {
     expect(agentState(r.deps).approvals.pending()).toEqual([]);
     expect(code(await r.call("approval.wait", { id }))).toBe("stopped");
     expect(r.store.document.features.length).toBe(2);
+  });
+});
+
+describe("another document opened while a batch waits", () => {
+  const add = { label: "a", ops: [{ op: "feature.add", feature: { type: "sphere", radius: 3 } }] };
+  const other = (): CadDocument => ({ parameters: {}, features: [{ id: "f1", type: "box", length: 5, width: 5, height: 5 }] });
+  /** Open `doc` the way the app does, main.ts's onReplace wiring included. */
+  const open = (r: Rig, doc: CadDocument) => {
+    r.store.loadDocument(doc);
+    agentState(r.deps).documentReplaced();
+  };
+
+  it("a batch waiting for a running build does not land in the new document", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    r.hold = true;
+    void r.store.rebuildNow(); // the build the batch has to wait for
+    const pending = r.call("doc.apply", add);
+    await settle(100);
+    expect(r.store.document.features.length, "it is still waiting").toBe(2);
+    open(r, other());
+    const opened = r.store.toJSON();
+    r.hold = false;
+    r.release();
+    const res = await pending;
+    expect(r.store.toJSON()).toBe(opened);
+    expect(code(res)).toBe("documentReplaced");
+    expect(r.store.undoHistory(50)).toEqual([]);
+  });
+
+  it("nor does one still being checked against its references", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await issue(r);
+    const query = r.deps.geometry.queryForAgent!.bind(r.deps.geometry);
+    let answer!: () => void;
+    const held = new Promise<void>((res) => { answer = res; });
+    r.deps.geometry.queryForAgent = async (...a) => { await held; return query(...a); };
+    const pending = r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "fillet", radius: 1, edges: [{ body: "body1", sel: { kind: "edge", by: "match", fp: FP_EDGE } }] } }] });
+    await settle(50);
+    open(r, humanDoc()); // the same ids and bodies, another file
+    const opened = r.store.toJSON();
+    answer();
+    const res = await pending;
+    expect(r.store.toJSON()).toBe(opened);
+    expect(code(res)).toBe("documentReplaced");
+  });
+
+  it("one that landed just before is not judged by the new document's build", async () => {
+    const r = rig(humanDoc(), { errors: (d) => d.features.length === 1 ? [{ feature_id: "f1", message: "box failed" } as FeatureError] : [] });
+    await settle();
+    r.hold = true;
+    const pending = r.call("doc.apply", add);
+    await settle(200);
+    expect(r.store.document.features.length, "it landed and is building").toBe(3);
+    open(r, other()); // whose own f1 fails
+    const opened = r.store.toJSON();
+    r.hold = false;
+    r.release();
+    const res = await pending;
+    expect(code(res)).toBe("documentReplaced");
+    expect(r.store.toJSON()).toBe(opened);
   });
 });
 
@@ -855,6 +930,41 @@ describe("what the cold agent found (run 4)", () => {
     expect(agentState(r.deps).approvals.pending()).toEqual([]);
   });
 
+  it("a mirror or a body pattern takes the body it names, and the active body without one", async () => {
+    const two = (): CadDocument => ({ parameters: {}, features: [
+      { id: "f1", type: "box", length: 40, width: 30, height: 20, x: 0, y: 0, z: 10 },
+      { id: "f2", type: "box", length: 4, width: 4, height: 4, x: 100, y: 0, z: 2 },
+    ] as Feature[] });
+    const r = rig(two());
+    await settle();
+    const res = await ok(r, [
+      { op: "feature.add", feature: { type: "mirror", plane: "YZ", body: "body1" } },
+      { op: "feature.add", feature: { type: "patternRect", countX: 2, countY: 1, spacingX: 50, spacingY: 50, body: "body1" } },
+      { op: "feature.add", feature: { type: "patternCircular", count: 3, axis: "Z", body: "body1" } },
+      { op: "feature.add", feature: { type: "mirror", plane: "YZ" } },
+    ]);
+    expect(code(res), JSON.stringify(res)).toBe("ok");
+    const made = r.store.document.features.slice(2) as unknown as { type: string; body?: string; bodyLineage?: string[] }[];
+    expect(made.map((f) => [f.type, f.body])).toEqual([["mirror", "body1"], ["patternRect", "body1"], ["patternCircular", "body1"], ["mirror", undefined]]);
+    // with the id, where the body comes from: "body1" is a counter, and names
+    // another body once an earlier feature makes one more or one fewer
+    expect(made.map((f) => f.bodyLineage)).toEqual([["f1/0"], ["f1/0"], ["f1/0"], undefined]);
+    expect("body" in made[3]! || "bodyLineage" in made[3]!, "no body named: the fields are absent, not empty").toBe(false);
+    // The ACTIVE body named outright is stored too (the app's own tools leave
+    // it out): a batch can make another body ahead of the mirror, and the
+    // agent said which one it meant.
+    const named = await ok(r, [{ op: "feature.add", feature: { type: "mirror", plane: "XZ", body: "body2" } }]);
+    expect(code(named), JSON.stringify(named)).toBe("ok");
+    const last = r.store.document.features[r.store.document.features.length - 1] as unknown as { body?: string; bodyLineage?: string[] };
+    expect([last.body, last.bodyLineage]).toEqual(["body2", ["f2/0"]]);
+    // a body that is not in the model is refused by path, with nothing written
+    const before = snapshot(r.store);
+    const bad = await ok(r, [{ op: "feature.add", feature: { type: "mirror", plane: "YZ", body: "body9" } }]);
+    expect(code(bad)).toBe("unknownBody");
+    if (!bad.ok) expect(bad.error.at?.path).toBe("ops[0].feature.body");
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
   it("a count that a parameter makes fractional is refused", async () => {
     const r = rig(humanDoc());
     await settle();
@@ -1155,5 +1265,148 @@ describe("a build that does not offer agent edits (AGENT_WRITES_AVAILABLE false)
   it("the shipped flag is what main.ts hands the bridge and the Settings dialog", async () => {
     const { AGENT_WRITES_AVAILABLE } = await import("./bridge");
     expect(AGENT_WRITES_AVAILABLE, "decision 15: the W2 bar held, so this build offers agent edits (the Settings switch still starts off)").toBe(true);
+  });
+});
+
+describe("a split saved before the Split Body panel", () => {
+  // no `offset` key: its absence is what keeps the sidecar cutting it the old
+  // way, whose piece order every later body id depends on
+  const oldSplit = (): CadDocument => ({
+    parameters: {},
+    paramDefs: { gap: { expr: "0", value: 0, unit: "mm" } },
+    features: [
+      { id: "f1", type: "box", length: 40, width: 30, height: 20 },
+      { id: "f2", type: "split", keep: "both", plane: "XY", body: "body1" },
+    ] as Feature[],
+  });
+  const grant = (r: Rig) => void (agentState(r.deps).sessions.touch("test", true).grant = true);
+
+  it("offset 0 is nothing to do, as a number or as text, and writes no key", async () => {
+    const r = rig(oldSplit());
+    await settle();
+    grant(r);
+    const before = snapshot(r.store);
+    for (const offset of [0, "0"]) {
+      expect(code(await r.call("doc.apply", { label: "x", ops: [{ op: "feature.set", id: "f2", fields: { offset } }] }))).toBe("nothingToDo");
+    }
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
+  it("an expression that comes to 0 is refused, and says why", async () => {
+    const r = rig(oldSplit());
+    await settle();
+    grant(r);
+    const before = snapshot(r.store);
+    for (const offset of ["gap", "5 - 5", "lift = gap"]) {
+      const res = await r.call("doc.apply", { label: "x", ops: [{ op: "feature.set", id: "f2", fields: { offset } }] });
+      expect(code(res)).toBe("badRequest");
+      if (!res.ok) expect(res.error.message).toContain("re-order its pieces");
+    }
+    expect(snapshot(r.store)).toEqual(before);
+  });
+
+  it("a real offset is written", async () => {
+    const r = rig(oldSplit());
+    await settle();
+    grant(r);
+    expect(code(await r.call("doc.apply", { label: "x", ops: [{ op: "feature.set", id: "f2", fields: { offset: 3 } }] }))).toBe("ok");
+    expect(r.store.document.features[1]).toMatchObject({ offset: 3 });
+  });
+});
+
+describe("a batch that breaks the model and cannot be taken back", () => {
+  it("is refused as revertBlocked, not answered ok", async () => {
+    const r = rig(humanDoc(), { errors: (d) => d.features.some((f) => f.type === "sphere") ? [{ feature_id: "f2", message: "fillet failed" } as FeatureError] : [] });
+    await settle();
+    r.hold = true;
+    const pending = r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "sphere", radius: 3 } }] });
+    await settle(200);
+    r.store.addFeature({ id: "f9", type: "box", length: 1, width: 1, height: 1 } as Feature); // the user, meanwhile
+    r.hold = false;
+    r.release();
+    const res = await pending;
+    expect(code(res)).toBe("revertBlocked");
+    if (!res.ok) expect(res.error.details).toMatchObject({ newFeatureErrors: [{ feature_id: "f2" }], created: [{ type: "sphere" }] });
+    expect(r.store.document.features.map((f) => f.type), "the user's edit is untouched").toEqual(["box", "fillet", "sphere", "box"]);
+  });
+});
+
+describe("references belong to the document they were handed out on", () => {
+  const fillet = { label: "x", ops: [{ op: "feature.add", feature: { type: "fillet", radius: 1, edges: [{ body: "body1", sel: { kind: "edge", by: "match", fp: FP_EDGE } }] } }] };
+
+  it("another document opened: the old ones are refused", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await issue(r);
+    agentState(r.deps).documentReplaced();
+    expect(code(await r.call("doc.apply", fillet))).toBe("unknownReference");
+  });
+
+  it("a query still out when it was opened hands out nothing", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const asked = issue(r);
+    agentState(r.deps).documentReplaced();
+    await asked;
+    expect(agentState(r.deps).issued.size).toBe(0);
+  });
+
+  it("view_show judges the fingerprint inside ofFace and tangentChain too", async () => {
+    const r = rig(humanDoc());
+    r.deps.view = { show: () => ({ faces: 0, edges: 1 }) };
+    await settle();
+    const show = (sel: Record<string, unknown>) => r.call("view.show", { refs: [{ body: "body1", sel: { kind: "edge", ...sel } }] });
+    for (const sel of [{ by: "ofFace", face: FP_TOP }, { by: "tangentChain", seed: FP_EDGE }]) expect(code(await show(sel))).toBe("unknownReference");
+    await issue(r);
+    for (const sel of [{ by: "ofFace", face: FP_TOP }, { by: "tangentChain", seed: FP_EDGE }]) expect(code(await show(sel))).not.toBe("unknownReference");
+  });
+});
+
+describe("the audit says what ran", () => {
+  const radius = (n: number) => ({ label: "x", ops: [{ op: "feature.set", id: "f2", fields: { radius: n } }] });
+  const brief = (a: AuditRecord[]) => a.map((x) => [x.tool, x.code, x.approval, x.ops?.join(), x.ids?.join()]);
+
+  it("an approved batch is logged when it runs, with its ops and ids, collected or not", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await r.call("doc.apply", radius(3));
+    await agentState(r.deps).approvals.decide(agentState(r.deps).approvals.pending()[0]!.id, "allow");
+    expect(brief(r.audit)).toEqual([
+      ["doc.apply", "approvalRequired", "required", "feature.set", "f2"],
+      ["doc.apply", "ok", "allowed", "feature.set", "f2"],
+    ]);
+  });
+
+  it("an approved batch that was taken back was still allowed; a grant says so on every call it covers", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    const res = await r.call("doc.apply", radius(30));
+    const id = (res as { error: { details: { approvalId: string } } }).error.details.approvalId;
+    await agentState(r.deps).approvals.decide(id, "session");
+    await r.call("approval.wait", { id });
+    await r.call("doc.apply", radius(3));
+    expect(brief(r.audit).slice(1)).toEqual([
+      ["doc.apply", "reverted", "allowedForSession", "feature.set", "f2"],
+      ["approval.wait", "reverted", "allowedForSession", undefined, undefined],
+      ["doc.apply", "ok", "allowedForSession", "feature.set", "f2"],
+    ]);
+  });
+
+  it("a write that throws is logged", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    r.store.transact = async () => { throw new Error("boom"); };
+    await expect(r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "sphere", radius: 3 } }] })).rejects.toThrow("boom");
+    expect(brief(r.audit)).toEqual([["doc.apply", "toolThrew", undefined, "feature.add:sphere", expect.any(String)]]);
+  });
+});
+
+describe("undo onto a model with an error", () => {
+  it("is partial, and lists the error", async () => {
+    const r = rig(humanDoc(), { errors: () => [{ feature_id: "f2", message: "fillet failed" } as FeatureError] });
+    await settle();
+    await r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "sphere", radius: 3 } }] });
+    const res = await r.call("doc.undo");
+    expect((res as { result: { build: unknown } }).result.build).toMatchObject({ state: "partial", bodies: 1, featureErrors: [{ feature_id: "f2" }] });
   });
 });

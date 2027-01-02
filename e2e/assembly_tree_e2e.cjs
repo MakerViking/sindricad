@@ -10,6 +10,7 @@
 //   SC_TOKEN=<token> node e2e/assembly_tree_e2e.cjs
 // SC_URL overrides the dev-server origin, for a side-port worktree.
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 const path = require("path");
 
 const TOKEN = process.env.SC_TOKEN || "";
@@ -29,7 +30,7 @@ const check = (name, ok, detail) => {
     args: ["--use-angle=swiftshader", "--no-sandbox"],
   });
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  page.on("pageerror", (e) => console.error("PAGE ERROR:", e.message));
+  guardPage(page);
   await page.addInitScript((t) => {
     const N = window.WebSocket;
     class P extends N {

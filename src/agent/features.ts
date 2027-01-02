@@ -10,14 +10,17 @@
  * edits existing features through the same seams the inspector uses.
  */
 
-import type { CadDocument, Feature, ParamTarget, Selector } from "../types";
+import type { BodyPick, CadDocument, Feature, ParamTarget, Selector } from "../types";
 import * as params from "../params/engine";
-import { extractRefs, isNumericLiteral } from "../params/parse";
-import { FEATURE_NUM_FIELDS, INT_FIELDS, releaseFromGrid, writeTarget, type FieldKind } from "../document/numFields";
+import { extractRefs, isNumericLiteral, oldFractionReading, spellUnitFractions } from "../params/parse";
+import { FEATURE_NUM_FIELDS, INT_FIELDS, refusesWrite, releaseFromGrid, writeTarget, type FieldKind } from "../document/numFields";
+import { deleteKeepingSketches } from "../document/sketchPlaneEdits";
+import { bodyPick } from "../document/bodyLineage";
 import { planeFromFace } from "../sketch/plane";
 import { featureAt, featureWords, nextIdIn, noteParamRename, ownsFeature, paramConsent, withMoves, type OpContext } from "./context";
 import { resolveProfiles, type AgentProfile } from "./profiles";
 import { toSelector, type AgentRef } from "./refs";
+import { savedReadingNote } from "./params";
 import { refuse } from "./result";
 import { t } from "../i18n";
 
@@ -112,7 +115,9 @@ function setDimension(draft: CadDocument, f: Feature, field: string, kind: Field
       return { via: bound, theirs, moves };
     }
     const was = (f as unknown as Record<string, unknown>)[field];
-    if (was === n) return false;
+    // 0 on an old split is where its cut already is: nothing to change, and
+    // writing it would re-order the pieces
+    if (was === n || refusesWrite(draft, target, n)) return false;
     releaseFromGrid(draft, target);
     writeTarget(draft, target, n);
     return { via: null, theirs: false, moves: [] };
@@ -129,9 +134,21 @@ function setDimension(draft: CadDocument, f: Feature, field: string, kind: Field
       details: { parameter: bound, expr: params.defsOf(draft)[bound]!.expr },
     });
   }
-  const c = params.classifyExprInput(draft, raw as string, kind, bound);
+  // the text already there keeps its saved reading (parse.spellUnitFractions)
+  if (bound && params.defsOf(draft)[bound]!.expr === raw) {
+    const spelled = oldFractionReading(raw as string);
+    if (spelled) ctx.notes.push(savedReadingNote(bound, params.defsOf(draft)[bound]!.value, spelled));
+    return false;
+  }
+  const c = params.classifyExprInput(draft, spellUnitFractions(raw as string), kind, bound);
   if (!c.ok) refuse("badExpression", `${path}: ${c.error}`, { at: at(op, path) });
   if (c.ok) checkPositive(f.type, field, c.value, op, path);
+  if (c.ok && refusesWrite(draft, target, c.value)) {
+    refuse("badRequest", `${path}: this split was saved by an older version, and an offset that evaluates to 0 would leave the cut where it is but re-order its pieces under every later feature that names a body by id`, {
+      at: at(op, path),
+      fix: "leave the offset alone, or give it a value other than 0",
+    });
+  }
   if (c.ok && !c.name && bound && params.defsOf(draft)[bound]!.expr === c.expr) return false;
   releaseFromGrid(draft, target);
   if (c.ok && c.name && bound) noteParamRename(ctx, bound, c.name);
@@ -204,6 +221,17 @@ function needBodies(ids: unknown, ctx: OpContext, op: number, path: string): str
     }
   }
   return list;
+}
+
+/** The body a mirror or a body pattern is made on, as the fields to spread
+ *  into it: the named body by its id and by where it comes from (`bodyPick`,
+ *  so it is still that body when the batch, or a later edit, makes another
+ *  body ahead of it), or nothing when none is named (the sidecar then takes
+ *  the active body, as these features always did). */
+function onBody(id: unknown, ctx: OpContext, op: number, path: string): BodyPick {
+  if (id === undefined) return {};
+  const body = needBodies(id, ctx, op, path)[0]!;
+  return ctx.built ? bodyPick(ctx.built, body) : { body };
 }
 
 // --- feature.add ----------------------------------------------------------
@@ -300,12 +328,12 @@ function translate(draft: CadDocument, id: string, a: AgentFeature, ctx: OpConte
       if (!["XY", "XZ", "YZ"].includes(plane) && !before.some((f) => f.id === (ctx.aliases.get(plane) ?? plane) && f.type === "datumPlane")) {
         refuse("unknownPlane", `${base}.plane: ${JSON.stringify(plane)} is not XY, XZ, YZ or a construction plane before this point in the timeline`, { at: { op, path: `${base}.plane` } });
       }
-      return { f: { id, type: "mirror", plane: ctx.aliases.get(plane) ?? plane }, pending };
+      return { f: { id, type: "mirror", plane: ctx.aliases.get(plane) ?? plane, ...onBody(a.body, ctx, op, `${base}.body`) }, pending };
     }
     case "patternRect":
-      return { f: { id, type: "patternRect", countX: num("countX")!, countY: num("countY")!, spacingX: num("spacingX")!, spacingY: num("spacingY")! }, pending };
+      return { f: { id, type: "patternRect", countX: num("countX")!, countY: num("countY")!, spacingX: num("spacingX")!, spacingY: num("spacingY")!, ...onBody(a.body, ctx, op, `${base}.body`) }, pending };
     case "patternCircular":
-      return { f: { id, type: "patternCircular", count: num("count")!, angle: num("angle", 360)!, axis: a.axis as "X" | "Y" | "Z" }, pending };
+      return { f: { id, type: "patternCircular", count: num("count")!, angle: num("angle", 360)!, axis: a.axis as "X" | "Y" | "Z", ...onBody(a.body, ctx, op, `${base}.body`) }, pending };
     case "extrude": {
       const sk = sketchBefore(draft, a.sketch, ctx, op, `${base}.sketch`, at0);
       const areas = resolveProfiles(draft, sk, a.profiles as "all" | AgentProfile[], ctx, op, `${base}.profiles`);
@@ -344,10 +372,17 @@ function translate(draft: CadDocument, id: string, a: AgentFeature, ctx: OpConte
     }
     case "revolve": {
       const sk = sketchBefore(draft, a.sketch, ctx, op, `${base}.sketch`, at0);
-      resolveProfiles(draft, sk, "all", ctx, op, `${base}.sketch`); // refuses a sketch with nothing closed
+      // Named areas are stored as an extrude's are (a ring keeps its hole).
+      // Without `profiles` nothing is stored and the sidecar takes the whole
+      // sketch, as every revolve did before it could name areas; the call
+      // still refuses a sketch with nothing closed.
+      const all = resolveProfiles(draft, sk, "all", ctx, op, `${base}.sketch`);
+      const areas = a.profiles === undefined ? {}
+        : a.profiles === "all" ? all
+          : resolveProfiles(draft, sk, a.profiles as AgentProfile[], ctx, op, `${base}.profiles`);
       return {
         f: {
-          id, type: "revolve", sketch: sk.id, axis: a.axis as "X", angle: num("angle", 360)!, operation: (a.operation as "new") ?? "new",
+          id, type: "revolve", sketch: sk.id, ...areas, axis: a.axis as "X", angle: num("angle", 360)!, operation: (a.operation as "new") ?? "new",
           hiddenBodies: leftAlone(a.excludeBodies, ctx, op, `${base}.excludeBodies`),
           joinTouchingOnly: true,
         },
@@ -551,7 +586,7 @@ function deleteFeature(draft: CadDocument, o: Extract<FeatureOp, { op: "feature.
     // reuse it
     refuse("featureSuppressed", `ops[${i}].id: ${f.id} is suppressed; the user can unsuppress or delete it in the timeline`, { at: at(i, `ops[${i}].id`) });
   }
-  draft.features.splice(index, 1);
+  for (const s of deleteKeepingSketches(draft, f.id, ctx.planes)) ctx.touched.add(s);
   // added and deleted in the same call: the pair is nothing at all
   const addedAt = ctx.createdAt.get(f.id);
   if (addedAt !== undefined) {

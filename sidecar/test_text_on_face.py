@@ -572,6 +572,32 @@ def test_flat_text_is_not_unified_away():
     print(PASS, "imprint splits the face, and _serial_bool's unify provably would undo it")
 
 
+def test_flat_text_colour_follows_a_tool_body_into_a_combine_join():
+    """A Combine keeps its target's dict, so the target's glyph colours stayed,
+    and drops its tools, so a coloured text on a TOOL body lost its colour the
+    moment the body was joined into another: the glyph faces were still there
+    (the join keeps them apart from the face around them), unpainted."""
+    feats = _box_and_text(text="Ag", operation="flat", colorSlot=1) + [
+        {"id": "b2", "type": "box", "length": 10, "width": 10, "height": 20},
+        {"id": "m", "type": "move", "bodies": ["body2"], "dx": 25, "dy": 0, "dz": 0},
+    ]
+    _p, errors, bodies = _rebuild(feats)
+    assert not errors, errors
+    glyphs = len(_flat_glyph_faces(bodies[0]))
+    assert glyphs, "the text should have painted its glyphs"
+
+    for target, tool in (("body1", "body2"), ("body2", "body1")):
+        _p, errors, bodies = _rebuild(feats + [
+            {"id": "cj", "type": "combine", "operation": "join", "target": target, "tools": [tool]}])
+        assert not errors, errors
+        assert [b["id"] for b in bodies] == [target], [b["id"] for b in bodies]
+        slots = _flat_glyph_faces(bodies[0])
+        painted = [fc for fc in bodies[0]["shape"].faces() if builder._face_fp(fc) in slots]
+        assert len(painted) == glyphs and set(slots.values()) == {1}, \
+            f"joined into {target}: {len(painted)} of {glyphs} glyph faces still painted"
+    print(PASS, f"flat text colour follows its body into a combine join, target or tool ({glyphs} faces)")
+
+
 def test_flat_text_ignores_depth_and_bevel():
     """Both are meaningless flush with the surface. They stay on the feature so
     switching style and back loses nothing, so they must not be validated —
@@ -614,6 +640,7 @@ def main():
     test_flat_text_survives_on_a_curved_face()
     test_flat_text_running_off_the_face_raises()
     test_flat_text_is_not_unified_away()
+    test_flat_text_colour_follows_a_tool_body_into_a_combine_join()
     test_flat_text_ignores_depth_and_bevel()
     print("ALL PASS")
 

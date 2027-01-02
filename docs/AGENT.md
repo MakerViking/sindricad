@@ -62,11 +62,11 @@ With the app closed the shim lists the five read tools.
 | `sindri_schema` | the operations, the selector vocabulary, and the traps. Call it first. |
 | `build_status` | rebuild in flight, errors, features that act on nothing, body count, `generation`, `revision`, and `userBusy` (what the user has open); `waitFor` blocks up to 45 s |
 | `doc_read` | features, parameters, bodies; `detail:"full"` adds each feature's fields, what `feature.set` takes on it, what drives each dimension, and which agent made it |
-| `sketch_read` | one sketch: frame, entities, constraints, degrees of freedom (read only) |
+| `sketch_read` | one sketch: frame, entities, constraints, closed areas, degrees of freedom, in the shapes `sketch.create` and `sketch.edit` take |
 | `geom_measure` | exact kernel volume, area, centre of mass, bbox, entity counts |
 | `geom_query` | which faces or edges match a description, as references to pass on verbatim |
 | `view_show` | selects and frames references on the user's screen; changes nothing |
-| `doc_apply` | a batch of ops (`param.set/delete/rename`, `feature.add/set/rename/move/delete`), one undo step |
+| `doc_apply` | a batch of ops (`param.set/delete/rename`, `sketch.create/edit`, `feature.add/set/rename/move/delete`), one undo step |
 | `doc_undo`, `doc_redo` | free across the agent's own steps, asked across the user's |
 | `approval_wait` | waits up to 45 s for the user's answer to an `approvalRequired` |
 | `doc_save` | saves to the document's current file only; always asked |
@@ -96,7 +96,14 @@ body by up to 1.4%.
    credited to the agent; features it made carry a "made by" badge.
 6. The answer comes after the build that includes it, with the errors and
    warnings the batch CAUSED. A batch that leaves a feature failing, or acting
-   on nothing, is taken back unless `keepOnError`.
+   on nothing, is taken back unless `keepOnError`. When the user changed the
+   document while it was building, it cannot be taken back: the answer is the
+   refusal `revertBlocked`, with the errors.
+
+Step 5 waits for a build already running (up to 45 s), and an approval can wait
+for minutes. A batch never follows the user into another document: when they
+open one meanwhile, the answer is `documentReplaced` and the document now open
+is untouched.
 
 **Stop** (on the connected-agent chip) turns agent edits off and saved off,
 rotates the token, ends every pending approval, and takes back a batch that is
@@ -104,7 +111,8 @@ still building. The shim re-reads the handshake on every call, so a new token
 alone would disconnect nobody; turning edits off is what stops an agent. Every
 write call is logged to `<app data>/agent/audit.jsonl` (0600, rotated at 5 MiB:
 time, client, tool, op kinds, ids, result code, approval; never a name, a value
-or a path).
+or a path). A call that had to ask is logged when it asks and again when the
+user allows it and it runs.
 
 ## How it fits together
 
@@ -265,11 +273,15 @@ the shim needs nothing. With no such folder it stays off and says why on stderr.
 
 ## Not done yet
 
-- Sketches, extrudes and the other sketch-based features cannot be authored by
-  an agent (W2), and a construction plane made from a face is placed where the
-  face is, not tied to it (the face-following resolver needs a picked point).
+- An agent can make and change sketches, and extrude, revolve and combine from
+  them. It cannot add a loft, a sweep, text, a thread, a texture or an import:
+  the feature types `feature.add` takes are `AGENT_FEATURE` in
+  `src/agent/schema.ts`, and anything else answers `unsupportedFeature`.
 - Suppressing a feature is not exposed: suppression lives outside the document
   and outside undo, so it could not be one undo step with the rest.
 - Body ids are positional, so an insert or delete before other features can
   re-aim a later feature that names a body by id; the answer warns and lists the
-  ids that changed, but cannot stop it.
+  ids that changed, but cannot stop it. A mirror or a body pattern is the
+  exception: its `body` is stored with where that body comes from
+  (`bodyLineage`, docs/PROTOCOL.md "Body lineage"), so it stays on that body or
+  fails in words.

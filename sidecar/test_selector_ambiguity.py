@@ -21,6 +21,9 @@ and it still refuses everything that is genuinely undetermined.
 Run: uv run python test_selector_ambiguity.py
 """
 
+import json
+import os
+
 from build123d import Box, Cylinder, Pos
 from geom_select import resolve_faces, resolve_edges
 
@@ -420,7 +423,42 @@ def test_a_press_pull_keeps_its_up_to_plane_when_the_sketch_moves():
     print(PASS, "a press/pull keeps its up-to plane when the sketch moves")
 
 
+def test_a_face_stored_among_the_edges_is_refused():
+    """A face selector in an edge list is refused with a code and plain words.
+    RED before: the point form bound the edge nearest the click and the fillet
+    built green on it, the fingerprint form was a KeyError."""
+    import builder
+    import errors
+    from geom_select import face_fingerprint
+
+    top = max(BOX.faces(), key=lambda f: f.center().Z)
+    edge = edge_sel([10.0, 10.0, 0.0])
+    by_point = face_sel([9.0, 1.0, 10.0])
+    by_fp = {"kind": "face", "by": "match", "fp": face_fingerprint(top, BOX)}
+    for sel in (by_point, by_fp, [edge, by_point], [edge, by_fp]):
+        try:
+            got = resolve_edges(BOX, sel, diag=[], feature_id="f1")
+        except errors.GeomError as ex:
+            assert ex.code == errors.FACE_AMONG_EDGES and "pick the edge again" in str(ex), (ex.code, str(ex))
+        else:
+            raise AssertionError(f"a face bound {len(got)} edges")
+    doc = {"parameters": {}, "features": [
+        {"id": "b1", "type": "box", "length": 20, "width": 20, "height": 20},
+        {"id": "f1", "type": "fillet", "radius": 1, "edges": [edge, by_point]}]}
+    _, err, bodies = builder.rebuild(doc)
+    assert [e["feature_id"] for e in err] == ["f1"] and err[0].get("code") == errors.FACE_AMONG_EDGES, err
+    assert abs(bodies[0]["shape"].volume - 8000) < 1e-6, bodies[0]["shape"].volume
+    # The app shows the code's own sentence in place of this one (featureErrorText),
+    # so it has to give the same way out. RED before: badRequest's says to update.
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "locales", "en.json"),
+              encoding="utf-8") as fh:
+        shown = json.load(fh)["engine"]["error"].get(err[0]["code"])
+    assert shown == err[0]["message"], (shown, err[0]["message"])
+    print(PASS, "a face stored among a fillet's edges is refused, not filleted")
+
+
 def main():
+    test_a_face_stored_among_the_edges_is_refused()
     test_equidistant_faces_raise_instead_of_guessing()
     test_point_on_a_shared_edge_raises()
     test_clear_winner_still_resolves()

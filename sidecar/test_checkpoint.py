@@ -430,6 +430,61 @@ def test_textures_survive_disk_resume():
     print(PASS, "textures survive a DISK-checkpoint resume")
 
 
+def test_a_disk_resume_keeps_everything_a_body_carries_beside_its_shape():
+    """The checkpoint writes a body out key by key, so state added to the body
+    dict is lost on a disk resume until someone lists it there too. That has
+    now happened four times (`_textures`, `node_ref`, `_intact`, `_threads`),
+    each one silent: the resumed build is wrong and reports nothing.
+
+    So compare the whole dict, not one key: every key a body holds when the
+    checkpoint is written must come back from it with the same value. A new
+    kind of body state put on this document's bodies fails here the day it is
+    added, instead of on a user's reopened file."""
+    import geomstore
+    import thread_standards
+
+    rec = thread_standards.lookup("M6x1")
+    doc = {"parameters": {}, "features": [
+        {"id": "k1", "type": "sketch", "plane": "XY",
+         "entities": [{"id": "r", "type": "rectangle", "width": 24, "height": 24}]},
+        {"id": "k2", "type": "extrude", "sketch": "k1", "distance": 8, "operation": "new"},
+        {"id": "k3", "type": "sketch", "plane": "XY", "entities": [
+            {"id": "c", "type": "circle", "radius": thread_standards.minor_diameter(rec) / 2}]},
+        {"id": "k4", "type": "extrude", "sketch": "k3", "distance": 8, "operation": "cut"},
+        {"id": "k5", "type": "thread", "standard": "M6x1",
+         "face": {"kind": "face", "by": "nearest",
+                  "point": [thread_standards.minor_diameter(rec) / 2, 0, 4], "body": "body1"}},
+        {"id": "k6", "type": "texture", "kind": "knurl", "depth": 0.4, "scale": 2.0,
+         "body": "body1", "faces": {"kind": "face", "by": "nearest", "point": [12, 0, 4]}},
+    ]}
+    tmp = tempfile.mkdtemp(prefix="sindri_keys_ckpt_")
+    try:
+        store = geomstore.Store(root=tmp)
+        keys = builder._chain_keys_scoped(doc, builder._feature_sigs(doc["features"]))
+        snaps = []
+        _p, errors, _b = builder.rebuild(
+            doc, snapshots_out=snaps,
+            persist={"store": store, "keys": keys, "mod": {}, "acc_ms": 0.0, "budget_ms": 0.0},
+        )
+        assert not errors, errors
+        live = snaps[-1][1]["bodies"]
+        assert len(live) == 1 and live[0].get("_threads") and live[0].get("_textures"), \
+            f"the document should leave a threaded, textured body: {sorted(live[0])}"
+        hit = builder._restore_from_disk(store, keys)
+        assert hit is not None and hit[0] == len(doc["features"]), "no checkpoint was written"
+        back = hit[1]["bodies"]
+        assert [b["id"] for b in back] == [b["id"] for b in live]
+        for was, now in zip(live, back):
+            assert sorted(now) == sorted(was), \
+                f"the checkpoint dropped {sorted(set(was) - set(now))} from {was['id']}"
+            for key in was:
+                if key != "shape":
+                    assert now[key] == was[key], f"{key} came back changed: {now[key]!r}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(PASS, "a disk resume keeps every key a body carries beside its shape")
+
+
 def test_deeper_disk_checkpoint_wins_without_losing_ram_fallback():
     """Undo should reuse a saved tip even when an earlier RAM prefix matches.
 
@@ -686,7 +741,7 @@ def test_every_module_builder_imports_is_in_env_sig():
     imported = (imported & local) - {"builder"}
     body = src[src.index("def _env_sig("):]
     body = body[:body.index("\ndef ", 1)]
-    hashed = {n[:-3] for n in re.findall(r'"([a-z_]+\.py)"', body)}
+    hashed = {n[:-3] for n in re.findall(r'"([a-z0-9_]+\.py)"', body)}
     missing = sorted((imported | _ENV_SIG_EXTRA) - hashed - set(_ENV_SIG_EXEMPT))
     assert not missing, f"builder imports {missing} but _env_sig does not hash them"
     stale = sorted(set(_ENV_SIG_EXEMPT) - imported)
@@ -737,6 +792,7 @@ def main():
     test_diagnostics_survive_resume()
     test_diagnostics_survive_disk_resume()
     test_textures_survive_disk_resume()
+    test_a_disk_resume_keeps_everything_a_body_carries_beside_its_shape()
     test_deeper_disk_checkpoint_wins_without_losing_ram_fallback()
     test_a_ram_resume_keeps_the_mesh_keys_of_bodies_it_does_not_touch()
     test_a_warm_move_of_a_body_whose_chip_was_dropped_lands_where_a_cold_one_does()

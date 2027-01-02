@@ -187,11 +187,18 @@ export class TextureTool {
     this.viewport.setSelectionMode(this.mode === "body" ? "bodies" : "faces");
     setPrompt(t("feature.rollingBack"));
 
+    // A build already in flight when the edit opens settles FIRST, with this
+    // texture still in it: seeded from that one, the saved faces were looked up
+    // on the displaced mesh and their points re-minted off it. So the roll-back
+    // is told apart by its epoch, read before it is asked for, as in
+    // edgeFeatureTool.
+    const from = this.store.buildEpoch;
     this.store.beginEditPreview(featureId);
     this.listenForEscape();
     this.unsubBuild = this.store.onBuild((s) => {
       if (s.building || !s.result) return;
       if (this.awaitingRollback) {
+        if (this.store.buildEpoch === from) return;
         this.awaitingRollback = false;
         this.seedSelectionFromSaved();
         this.openPanel(true);

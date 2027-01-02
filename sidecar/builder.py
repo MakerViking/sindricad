@@ -265,6 +265,7 @@ def _maybe_unify(shape):
         from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 
         up = ShapeUpgrade_UnifySameDomain(shape.wrapped, True, True, True)
+        _keep_degenerate_faces_apart(up, shape.wrapped)
         up.Build()
         merged = _wrap_topods(up.Shape())
         if merged is not None and len(merged.faces()) > 0:
@@ -407,6 +408,7 @@ def _unify_keeping(shape, keep):
                 ex.Next()
         up = ShapeUpgrade_UnifySameDomain(copier.Shape(), True, True, True)
         up.KeepShapes(edges)
+        _keep_degenerate_faces_apart(up, copier.Shape())
         up.Build()
         merged = _wrap_topods(up.Shape())
     except Exception:
@@ -437,6 +439,175 @@ def _list_shapes(lst):
     if n == 2:
         return (lst.First(), lst.Last())
     return tuple(lst)  # non-manifold: rare, and correctness beats the microseconds
+
+
+def _degenerate_face_borders(shape, e2f=None):
+    """The edges of the TopoDS `shape` that a face merge must not cross, as a
+    list for `ShapeUpgrade_UnifySameDomain.KeepShapes`: every edge between a
+    face that carries a DEGENERATED edge and another face. `e2f` is the
+    shape's edge -> faces map (MapShapesAndUniqueAncestors) when the caller
+    has one already.
+
+    UnifySameDomain dies on such a face when it merges it into a neighbour: a
+    native crash, so nothing catches it and the worker goes down with it. While
+    it rebuilds the merged outline it asks for each edge's curve on the surface
+    of the group's first face and dereferences what comes back. A degenerated
+    edge has no 3D curve to project onto a plane, and on a cone or sphere whose
+    frame differs from the first face's its curve is deliberately not carried
+    over, so what comes back is null (OCCT 7.9.3, IntUnifyFaces). BRepCheck
+    calls every one of these shapes valid. Measured:
+
+      - field report 97bdf89d: two one-edge chamfers meeting at a reentrant
+        corner leave a triangular tip face, coplanar with the chamfer beside
+        it, whose fourth side is a zero-length degenerated edge. Every later
+        boolean on that body killed the worker ("I crashed building this
+        feature"), a Combine first.
+      - two half cones sharing an apex, frames half a turn apart (two
+        half-turn revolves): the same crash on a plain Join.
+      - two half spheres: no crash, but a "merged" sphere of volume 0.
+
+    Kept apart, the face is the only one in its merge group and OCCT leaves
+    its outline alone. The price is a seam the merge would have removed, on
+    those faces only, and no face of the body moves. That is every face that
+    holds a cone's apex or a sphere's pole, wherever the seam runs: a cone
+    split at z = 1 and joined back has 3 faces where it had 2, and a sphere
+    with a notch cut and refilled has 2 where it had 1. Volumes are the same.
+
+    Not narrowed to the faces whose frames differ, though that is the only
+    case OCCT's source skips the degenerated edge in (TransformPCurves) and a
+    cone or sphere split and rejoined in one frame did merge without a crash.
+    Tried, on 90 documents: it brought back what the merge did before on a
+    sphere split twice, joined back once and joined to a pin across the second
+    split: an invalid body of volume -4234.97, no error, where keeping every
+    such face apart gives 2199.0122 (2199.0121 by hand;
+    test_degenerate_edge_merge pins it).
+
+    Most bodies have none, and that is settled without a Python loop: OCCT
+    counts the edges that are NOT degenerated (BRepTools.Map3DEdges), and a
+    count equal to the number of edges ends it (one or two passes in C++; a
+    call per edge from Python was 12 ms on a 1,527-face plate). A body with
+    filleted corners does have them (8 on a box with every edge filleted, one
+    per corner patch) and pays the loop; nothing merges across a corner patch
+    anyway."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepTools import BRepTools
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import (TopTools_IndexedDataMapOfShapeListOfShape,
+                              TopTools_IndexedMapOfShape, TopTools_MapOfShape)
+
+    real = TopTools_IndexedMapOfShape()
+    BRepTools.Map3DEdges_s(shape, real)
+    if e2f is None:
+        edges = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(shape, TopAbs_EDGE, edges)
+        if edges.Extent() == real.Extent():
+            return []
+        e2f = TopTools_IndexedDataMapOfShapeListOfShape()
+        TopExp.MapShapesAndUniqueAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, e2f)
+    elif e2f.Extent() == real.Extent():
+        return []
+    out, seen = [], TopTools_MapOfShape()
+    for i in range(1, e2f.Extent() + 1):
+        if not BRep_Tool.Degenerated_s(TopoDS.Edge_s(e2f.FindKey(i))):
+            continue
+        for face in _list_shapes(e2f.FindFromIndex(i)):
+            if not seen.Add(face):
+                continue
+            ex = TopExp_Explorer(face, TopAbs_EDGE)
+            while ex.More():
+                e = ex.Current()
+                if e2f.FindFromKey(e).Extent() > 1:
+                    out.append(e)
+                ex.Next()
+    return out
+
+
+def _keep_degenerate_faces_apart(up, shape):
+    """Tell the UnifySameDomain `up`, about to run on the TopoDS `shape`, to
+    leave every face with a degenerated edge unmerged
+    (`_degenerate_face_borders`). KeepShapes adds to what `up` already keeps."""
+    from OCP.TopTools import TopTools_MapOfShape
+
+    edges = _degenerate_face_borders(shape)
+    if edges:
+        keep = TopTools_MapOfShape()
+        for e in edges:
+            keep.Add(e)
+        up.KeepShapes(keep)
+
+
+def _without_null_edges(shape):
+    """`shape` (a build123d solid or compound) without its NULL edges: the
+    degenerated edges that are a single point on their face's surface as well
+    as in space, so they bound nothing.
+
+    OCCT's chamfer leaves one where a chamfer strip runs out to a point against
+    an earlier chamfer (field report 97bdf89d: two of them after 29 one-edge
+    chamfers, one on a plane and one on a cone, 3.6e-15 and 8.9e-16 long in
+    the surface's own coordinates). A real degenerated edge, a cone's apex or
+    a sphere's pole, spans the face's whole angle there and is never touched.
+    Taking a null edge out of its wire changes no geometry: the wire passes
+    through the same vertex either way. It does let the face merge with its
+    neighbour again (`_degenerate_face_borders` keeps it apart otherwise), and
+    it stops the edge travelling on into an export.
+
+    The result is taken only when it is valid, has the faces and solids it had
+    and the volume it had; anything else returns `shape` as it was."""
+    from build123d.topology.shape_core import downcast
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve2d
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.BRepTools import BRepTools, BRepTools_ReShape
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SOLID
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import (TopTools_IndexedDataMapOfShapeListOfShape,
+                              TopTools_IndexedMapOfShape)
+
+    def count(topods, kind):
+        m = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(topods, kind, m)
+        return m.Extent()
+
+    try:
+        topods = shape.wrapped
+        real = TopTools_IndexedMapOfShape()
+        BRepTools.Map3DEdges_s(topods, real)
+        if count(topods, TopAbs_EDGE) == real.Extent():
+            return shape  # no degenerated edge at all: nearly every blend
+        e2f = TopTools_IndexedDataMapOfShapeListOfShape()
+        TopExp.MapShapesAndUniqueAncestors_s(topods, TopAbs_EDGE, TopAbs_FACE, e2f)
+        null = []
+        for i in range(1, e2f.Extent() + 1):
+            faces = e2f.FindFromIndex(i)
+            if faces.Extent() != 1:
+                continue
+            e = TopoDS.Edge_s(e2f.FindKey(i))
+            if not BRep_Tool.Degenerated_s(e):
+                continue
+            c = BRepAdaptor_Curve2d(e, TopoDS.Face_s(faces.First()))
+            a, b = c.FirstParameter(), c.LastParameter()
+            start = c.Value(a)
+            if max(start.Distance(c.Value(b)), start.Distance(c.Value((a + b) / 2))) <= 1e-9:
+                null.append(e)
+        if not null:
+            return shape
+        reshape = BRepTools_ReShape()
+        for e in null:
+            reshape.Remove(e)
+        fixed = reshape.Apply(topods)
+        before = _topods_volume(topods)
+        if (fixed is None or fixed.IsNull()
+                or count(fixed, TopAbs_FACE) != count(topods, TopAbs_FACE)
+                or count(fixed, TopAbs_SOLID) != count(topods, TopAbs_SOLID)
+                or abs(_topods_volume(fixed) - before) > 1e-9 * max(1.0, abs(before))
+                or not BRepCheck_Analyzer(fixed).IsValid()):
+            return shape
+        return type(shape)(downcast(fixed))
+    except Exception:
+        return shape  # a tidy-up: never the reason a blend fails
 
 
 class _PastDeadline(Exception):
@@ -6699,6 +6870,48 @@ def _drop_debris(shape, debug=False, dropped=None):
         return shape
 
 
+def _merge_fuse_splits(raw):
+    """The fused TopoDS `raw` with the coplanar splits the fuse left merged
+    away, or `raw` itself when the merge gives nothing. Cosmetic: the caller
+    validates what comes back.
+
+    This was `BRepAlgoAPI_Fuse.SimplifyResult()`, which is the same
+    UnifySameDomain with two things wrong for `_unify_body`:
+
+      - nothing kept a face with a degenerated edge out of the merge
+        (`_degenerate_face_borders`). Two half cones sharing an apex, joined,
+        and then a Join of a pin that does not touch them: the worker died
+        here, one step after the join that field report 97bdf89d's fix made
+        build. A body still carrying a chamfer's null edge died the same way.
+      - it ran on the fuse result itself, and a solid the fuse did not touch
+        comes through it as the very faces and edges of the body that went in.
+        A half cone mirrored to a whole one and joined to a pin 20 mm away:
+        the merge rewrote the cone's faces in place and came out invalid,
+        `_unify_body` refused it and returned "the original, unchanged", which
+        by then was an invalid body of 68.07 mm3 where 146.61 went in, with no
+        error on the feature. UnifySameDomain's safe input mode does not
+        prevent it (measured: the same damage with it on), so the merge works
+        on a copy, as every boolean tidy-up does (`_tidy_and_check`). The copy
+        takes the faces' triangulations and memos along, so a face the merge
+        left alone is neither re-meshed nor fingerprinted again."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+
+    try:
+        copier = BRepBuilderAPI_Copy(raw, True, True)
+        work = copier.Shape()
+        up = ShapeUpgrade_UnifySameDomain(work, True, True, True)
+        up.AllowInternalEdges(False)
+        _keep_degenerate_faces_apart(up, work)
+        up.Build()
+        out = up.Shape()
+        if out is None or out.IsNull():
+            return raw
+        return _carry_face_memos(raw, copier, out)
+    except Exception:
+        return raw
+
+
 def _unify_body(shape, debug=False, dropped=None, drop_debris=True):
     """Fuse a body's glued/overlapping constituent solids into unified material.
 
@@ -6710,8 +6923,8 @@ def _unify_body(shape, debug=False, dropped=None, drop_debris=True):
     point classification. All of that lives BETWEEN solids, so the per-solid
     _refacet_clean is structurally unable to see it. Repair (measured on the
     DDR document — proving-ground/membrane/): right inside-out solids with
-    ShapeFix_Solid, then ONE N-ary fuse of all constituents + SimplifyResult
-    (merges the coplanar splits the fuse leaves). Genuinely-disjoint pieces
+    ShapeFix_Solid, then ONE N-ary fuse of all constituents + a face merge
+    (`_merge_fuse_splits`: the coplanar splits the fuse leaves). Genuinely-disjoint pieces
     stay separate solids — fuse never merges non-touching or zero-measure
     (vertex/edge) contact, so grouped split bodies and separate physical
     pieces keep their identity. Best-effort, hard-validated: any doubt → the
@@ -6769,13 +6982,10 @@ def _unify_body(shape, debug=False, dropped=None, drop_debris=True):
             op.Build()
             if not op.IsDone():
                 return shape
-            try:
-                op.SimplifyResult()  # cosmetic: merge coplanar fuse splits
-            except Exception:
-                pass
             merged = op.Shape()
             if merged.IsNull():
                 return shape
+            merged = _merge_fuse_splits(merged)  # cosmetic
 
         cleaned = _wrap_topods(merged)
         if cleaned is None:
@@ -7074,20 +7284,31 @@ def _peek_triangle_count(path, fmt):
     for the whole file (GH #49). The sum errs LONG by one per part, for that
     part's <triangles> container element.
 
-    The placements in <build> are deliberately NOT counted. build123d's Mesher
-    reads GetMeshObjects() and never looks at a build item, so a part placed 20
-    times is read ONCE: measured, a production-extension 3MF placing one 12-face
-    box 1, 2 and 20 times reads back as one shape of 12 faces and volume 1000
-    every time. Scaling the sum by the placements charged this gate for geometry
-    that is never built, and because the gate is a HARD REFUSAL (see
-    import_geometry) erring long here means rejecting a healthy plate with a
-    fabricated number in the message: one 40,000-triangle part placed 4 times
-    was refused as "~160,004 triangles"."""
+    The placements in <build> ARE counted, each for what it places, because
+    they are what gets built: a part placed 20 times is 20 bodies
+    (`_3mf_placements`). The count is `scan3mf.scan`'s, exact per object, never
+    an average over the file: this gate is a HARD REFUSAL (see import_geometry),
+    and a placement factor averaged over a plate once charged its one big part
+    for a small part's copies and refused 31,000 triangles as 155,010. (Until
+    2027-01 the reader ignored placements altogether, and so did this count.)
+    The scan also REFUSES a component graph too large to build
+    (`scan3mf.Refused`), which is raised from here, not swallowed: it is the
+    answer for the file, not a count that could not be had. When the scan cannot
+    read the structure, the stream count below is the fallback it always was."""
     # Counts up to the MESH REFERENCE ceiling, not the B-rep one: past
     # MAX_IMPORT_TRIANGLES the import takes the mesh-body path, which needs a real
     # count to judge against its own cap. Every caller still only compares this
     # against a cap, so a sub-cap count is exact exactly as before.
     cap = MAX_MESH_REFERENCE_TRIANGLES
+    if fmt == "3mf":
+        import scan3mf
+
+        try:
+            n = scan3mf.scan(path, MAX_IMPORT_SCAN_BYTES).triangles
+        except scan3mf.Unreadable:
+            n = None
+        if n is not None:
+            return n
     try:
         if fmt == "stl":
             with open(path, "rb") as fh:
@@ -8142,7 +8363,15 @@ def _has_curved_face(shape):
     return False
 
 
-def _mesh_fmt(path):
+def _mesh_fmt(path, fmt=None):
+    """The mesh format to read `path` as: the one the caller ASKED for when it
+    names one, else the extension's, lower-cased. The request wins because the
+    extension is only a guess at it: a 3MF at `plate.dat`, imported as "3mf",
+    was read as an STL (and before that refused as "Unknown file format .dat"),
+    and either way the blanket handler made a reference scan of it."""
+    asked = (fmt or "").lower()
+    if asked in ("stl", "3mf", "obj"):
+        return asked
     ext = os.path.splitext(path)[1].lower().lstrip(".")
     return ext if ext in ("stl", "3mf", "obj") else "stl"
 
@@ -8294,8 +8523,177 @@ _SEW_TOL = 1e-6                 # Mesher's BRepBuilderAPI_Sewing() default toler
 _SEWN_VERTEX_TOL = 1.0000000000000002e-07   # what that sewing leaves on every vertex it merges
 
 
-def _mesh_read(path):
-    """`Mesher().read(path)`, the same shapes, much faster on a big closed mesh.
+class _MeshTooDense(ValueError):
+    """More triangles than the caller's ceiling, found only once the file was
+    read (`ntri`). Its text is `_too_dense_error`'s."""
+
+    def __init__(self, ntri):
+        super().__init__(str(_too_dense_error(ntri)))
+        self.ntri = ntri
+
+
+# millimetres per lib3mf model unit, by the enum's name
+_3MF_UNIT_MM = {"MicroMeter": 0.001, "MilliMeter": 1.0, "CentiMeter": 10.0,
+                "Inch": 25.4, "Foot": 304.8, "Meter": 1000.0}
+
+
+def _3mf_open(path):
+    """lib3mf's model of the 3MF at `path` (inside a Mesher), read only after
+    `scan3mf.guard` has bounded its component graph: lib3mf's own read walks
+    every path from a build item and cannot be interrupted, so a 2 kB file of
+    nested components would hold the worker until the watchdog killed it."""
+    import scan3mf
+
+    scan3mf.guard(path, MAX_IMPORT_SCAN_BYTES)
+    m = Mesher()
+    reader = m.model.QueryReader("3mf")
+    reader.ReadFromFile(os.fsdecode(path))
+    return m
+
+
+def _3mf_placements(m, max_triangles=None):
+    """What the 3MF in `m` builds: [(mesh object, T)], one entry per PLACEMENT.
+
+    `T` is None for a mesh used exactly as stored, else (A, t) with
+    p' = p @ A + t in MILLIMETRES (3MF writes row vectors, translation last).
+    It is the build item's transform, every component transform on the way
+    down, and the model's unit, in that order. Until 2027-01 none of the three
+    was read: `GetMeshObjects()` was iterated and every mesh landed once, at
+    its own origin, in file units. So a slicer plate (every object stored round
+    its own origin and placed by its build item) imported as a pile at the
+    origin, an inch file at 1/25.4 size, and a part placed five times once.
+
+    - A mesh object that no build item reaches is NOT built: the build is what
+      the file says to make (3MF core spec 3.4), and it is what every slicer
+      shows. When the build places nothing at all, every mesh object is taken
+      once, so a file with an empty build still imports.
+    - One entry, and so one body, per placement, in the order of the mesh
+      objects in the file and then of the build: a file that places each of
+      its objects once comes back in the order it always did.
+    - The walk is bounded by the same two limits as `scan3mf.scan`, which ran
+      before lib3mf read the file; they are repeated here because this walk is
+      the one that builds, and it must not depend on two parsers agreeing.
+    - Past `max_triangles` placed triangles it raises `_MeshTooDense`.
+
+    Colour is not placement's business: `_3mf_material_colour` reads it off the
+    file, and `_mesh_read` off the mesh object, exactly as before."""
+    import numpy as np
+
+    import scan3mf
+
+    model = m.model
+    meshes = []
+    it = model.GetMeshObjects()
+    for _i in range(it.Count()):
+        it.MoveNext()
+        meshes.append(it.GetCurrentMeshObject())
+    rank = {mesh.GetResourceID(): k for k, mesh in enumerate(meshes)}
+    unit = getattr(model.GetUnit(), "name", "MilliMeter")
+    scale = _3MF_UNIT_MM.get(unit, 1.0)
+    eye = np.eye(3)
+    zero = np.zeros(3)
+
+    def _matrix(tr):
+        f = tr.Fields
+        a = np.array([[float(f[r][c]) for c in range(3)] for r in range(3)], np.float64)
+        t = np.array([float(f[3][c]) for c in range(3)], np.float64)
+        if not (np.isfinite(a).all() and np.isfinite(t).all()) or np.linalg.det(a) == 0.0:
+            raise ValueError("This 3MF places a part with a transform that flattens "
+                             "it, so there is nothing solid to build from it.")
+        return a, t
+
+    placed = []
+    nodes = [0]
+
+    def _walk(obj, a, t, depth):
+        nodes[0] += 1
+        if nodes[0] > scan3mf.MAX_NODES:
+            raise scan3mf.Refused(
+                f"This 3MF places its parts more than {scan3mf.MAX_NODES:,} times, "
+                f"which is more than I can import. Export fewer copies from the "
+                f"program that made it.")
+        if depth > scan3mf.MAX_DEPTH:
+            raise scan3mf.Refused(
+                f"This 3MF nests its parts more than {scan3mf.MAX_DEPTH} levels "
+                f"deep, which I do not import.")
+        if obj.IsMeshObject():
+            k = rank.get(obj.GetResourceID())
+            if k is not None:
+                placed.append((k, len(placed), a, t))
+        elif obj.IsComponentsObject():
+            for i in range(obj.GetComponentCount()):
+                comp = obj.GetComponent(i)
+                ca, ct = _matrix(comp.GetTransform()) if comp.HasTransform() else (eye, zero)
+                _walk(comp.GetObjectResource(), ca @ a, ct @ a + t, depth + 1)
+
+    items = model.GetBuildItems()
+    while items.MoveNext():
+        item = items.GetCurrent()
+        a, t = _matrix(item.GetObjectTransform()) if item.HasObjectTransform() else (eye, zero)
+        _walk(item.GetObjectResource(), a, t, 1)
+    if not placed:
+        placed = [(k, k, eye, zero) for k in range(len(meshes))]
+    placed.sort(key=lambda p: (p[0], p[1]))
+    total = 0
+    out = []
+    for k, _seq, a, t in placed:
+        total += int(meshes[k].GetTriangleCount())
+        a, t = a * scale, t * scale
+        as_stored = bool((a == eye).all() and (t == zero).all())
+        out.append((meshes[k], None if as_stored else (a, t)))
+    if max_triangles is not None and total > max_triangles:
+        raise _MeshTooDense(total)
+    return out
+
+
+def _placed_arrays(V, F, T):
+    """Vertices and triangles of one placement `T` (see `_3mf_placements`) of
+    the mesh (V, F). A transform that mirrors (negative determinant) turns
+    every triangle inside out, so its winding is turned back: without that a
+    mirrored part is a solid of negative volume."""
+    import numpy as np
+
+    if T is None:
+        return V, F
+    a, t = T
+    V2 = np.asarray(V, np.float64) @ a + t
+    if np.linalg.det(a) < 0.0:
+        F = np.ascontiguousarray(F[:, ::-1])
+    return V2, F
+
+
+class _PlacedMesh:
+    """One placement of a lib3mf mesh object, as much of it as
+    `Mesher._get_shape` reads: the vertices where the placement puts them."""
+
+    class _Item:
+        __slots__ = ("Coordinates", "Indices")
+
+    def __init__(self, V, F):
+        self._v = [tuple(float(c) for c in p) for p in V]
+        self._f = [tuple(int(i) for i in tri) for tri in F]
+
+    def GetVertices(self):
+        out = []
+        for p in self._v:
+            it = self._Item()
+            it.Coordinates = p
+            out.append(it)
+        return out
+
+    def GetTriangleCount(self):
+        return len(self._f)
+
+    def GetTriangle(self, i):
+        it = self._Item()
+        it.Indices = self._f[i]
+        return it
+
+
+def _mesh_read(path, fmt=None):
+    """`Mesher().read(path)`, the same shapes, much faster on a big closed mesh,
+    and for a 3MF one shape per PLACEMENT, where the file puts it
+    (`_3mf_placements`), instead of one per mesh object at its own origin.
 
     Mesher builds one face per triangle and SEWS them (BRepBuilderAPI_Sewing),
     and the sew is super-linear: 6.7 s at 25k triangles, ~250 s at 94k
@@ -8309,34 +8707,54 @@ def _mesh_read(path):
     (`_quilt_order`, the order BRepTools_Quilt gives the sewn shells), checked
     byte for byte against the sewn shape's binary BRep (test_import_speed).
     Anything else is sewn exactly as before. Labels and colours as
-    `Mesher.read` sets them."""
+    `Mesher.read` sets them.
+
+    The reader is picked by `_mesh_fmt`: the format the caller asked for
+    (`fmt`), else the lower-cased extension. build123d's own `Mesher.read`
+    compares the extension case-sensitively, and so did this, so PART.STL
+    raised "Unknown file format .STL" and the import's blanket handler made a
+    read-only reference scan of a 12-triangle cube."""
     from build123d import Color
     from build123d.mesher import Mesher as _M
 
-    m = Mesher()
     file_name = os.fsdecode(path)
-    ext = os.path.splitext(file_name)[1]
-    if ext not in (".3mf", ".stl"):
-        raise ValueError(f"Unknown file format {ext}")
-    reader = m.model.QueryReader(ext[1:])
-    reader.ReadFromFile(file_name)
+    fmt = _mesh_fmt(file_name, fmt)
+    if fmt not in ("3mf", "stl"):
+        raise ValueError(f"Unknown file format {os.path.splitext(file_name)[1]}")
+    if fmt == "3mf":
+        m = _3mf_open(file_name)
+        placed = _3mf_placements(m, MAX_IMPORT_TRIANGLES)
+    else:
+        m = Mesher()
+        reader = m.model.QueryReader(fmt)
+        reader.ReadFromFile(file_name)
+        placed = []
+        it = m.model.GetMeshObjects()
+        for _i in range(it.Count()):
+            it.MoveNext()
+            placed.append((it.GetCurrentMeshObject(), None))
     m.unit = _M._map_3mf_to_b3d_unit[m.model.GetUnit()]
-    it = m.model.GetMeshObjects()
-    for _i in range(it.Count()):
-        it.MoveNext()
-        m.meshes.append(it.GetCurrentMeshObject())
+    arrays = {}
     shapes = []
-    for mesh in m.meshes:
+    for mesh, T in placed:
         shape = None
+        src = mesh
         try:
-            V, F = _mesh_object_arrays(mesh)
+            rid = mesh.GetResourceID()
+            if rid not in arrays:
+                arrays[rid] = _mesh_object_arrays(mesh)
+            V, F = _placed_arrays(*arrays[rid], T)
+            if T is not None:
+                src = _PlacedMesh(V, F)
             if _sewing_is_indexing(V, F):
                 shape = _sewn_by_index(V, F)
         except Exception:  # noqa: BLE001 - any doubt: sew, exactly as before
+            if T is not None and src is mesh:
+                raise     # never sew a placed part where the file does not put it
             traceback.print_exc()
             shape = None
         if shape is None:
-            shape = m._get_shape(mesh)
+            shape = m._get_shape(src)
         shape.label = mesh.GetName()
         base_mat_id, color_index, has_prop = mesh.GetObjectLevelProperty()
         if has_prop:
@@ -8642,7 +9060,7 @@ def _one_shell_solid(body):
     return n == 1
 
 
-def _sew_mesh_file(path, report=None, recognise=True):
+def _sew_mesh_file(path, report=None, recognise=True, fmt=None):
     """Read a triangle-mesh file (STL/3MF/OBJ) into a sewn, editable B-rep body,
     climbing the import ladder (M2 design 3.1, 3.2): every result is judged by
     the import gate (import_gate.py) against the file's own triangles before
@@ -8663,7 +9081,11 @@ def _sew_mesh_file(path, report=None, recognise=True):
 
     `recognise=False` is the crash retry (server `_import_safe_job`): R3 only,
     no unify anywhere, the light gate, then R4. The first attempt crashed the
-    worker somewhere after the read, and this repeats none of it."""
+    worker somewhere after the read, and this repeats none of it.
+
+    `fmt` is the format the import asked for; it picks the reader for the gate
+    and for the build alike (`_mesh_fmt`). Without it the extension decides,
+    which is right for the temporary .stl the OBJ and glTF paths hand in."""
     import import_gate
 
     t_start = _recog_clock()   # the recognition deadline counts from here (S3)
@@ -8692,7 +9114,8 @@ def _sew_mesh_file(path, report=None, recognise=True):
     # bar opened at RECOGNISE (65%) and a refused replane then said "Reading
     # file" at 65% or more.
     _import_phase(IMPORT_PHASE_READ)
-    mesh = import_gate.load_mesh(path, _mesh_fmt(path), tick=lambda: progress_tick(keep_index=True))
+    fmt = _mesh_fmt(path, fmt)
+    mesh = import_gate.load_mesh(path, fmt, tick=lambda: progress_tick(keep_index=True))
     lad = _Ladder(report, mesh, recognise)
     nn = _stl_distinct_normals(path)
     too_detailed_to_fit = nn is not None and nn > MAX_IMPORT_FACET_DIRECTIONS
@@ -8724,7 +9147,7 @@ def _sew_mesh_file(path, report=None, recognise=True):
     # this read is still a READ crash, which is what the server's crash retry
     # reads from the heartbeat (the scan retry, not the safe one).
     _import_phase(IMPORT_PHASE_READ)
-    shapes = _mesh_read(path)
+    shapes = _mesh_read(path, fmt)
     if not shapes:
         raise ValueError("no geometry found in the mesh file")
     raw = shapes[0] if len(shapes) == 1 else Compound(list(shapes))
@@ -9644,7 +10067,7 @@ def _read_import(path, fmt, canonicalize=True, recognise=True):
                 shape = _sew_triangles(pos, idx, report=fit_report, recognise=recognise)
             else:
                 try:
-                    shape = _sew_mesh_file(path, report=fit_report, recognise=recognise)
+                    shape = _sew_mesh_file(path, report=fit_report, recognise=recognise, fmt=fmt)
                 except ImportCheckRefused:
                     raise
                 except Exception as e:
@@ -9684,7 +10107,20 @@ def _read_import(path, fmt, canonicalize=True, recognise=True):
             # failedToBuildSolid; a gate that raises never gets here (it is a
             # refused attempt, `checkError`, inside the ladder).
             return _import_mesh_reference(path, fmt, why="failedCheck", check=e.record)
+        except _MeshTooDense as e:
+            # The peek above counted fewer triangles than the read then placed
+            # (it is a count of the XML, the read is lib3mf's model). The read
+            # is the one that builds, so it decides: the same two answers the
+            # peek would have given.
+            if e.ntri > MAX_MESH_REFERENCE_TRIANGLES:
+                raise
+            return _import_mesh_reference(path, fmt)
         except Exception:
+            # Said in the log, because the reply will not say it: the reference
+            # scan below carries "failedToBuildSolid" and nothing else, and for
+            # a year that hid a plain bug in the reader (an upper-case
+            # extension) behind "too heavy to turn into solid geometry".
+            traceback.print_exc()
             # The mesh is UNDER the triangle screen above but still defeated the
             # solid build: a real scan (degenerate/self-intersecting triangles,
             # near-but-not-exactly-coincident "same" points from separate scan
@@ -9961,13 +10397,71 @@ def progress_tick(keep_index=False):
 
     `keep_index=True` publishes HB_KEEP_INDEX instead: use it from a stretch that
     runs INSIDE a phase or a feature that has already announced itself, so the
-    liveness signal does not overwrite the name of what is running."""
+    liveness signal does not overwrite the name of what is running.
+
+    While a feature is building (`_FEATURE_BUILDING`) every tick keeps the
+    index, whatever the caller asked for: the helper that ticks cannot know
+    whether a feature called it."""
     cb = globals().get("on_feature_tick")
     if cb is not None:
         try:
-            cb(HB_KEEP_INDEX if keep_index else -1)
+            cb(HB_KEEP_INDEX if keep_index or _FEATURE_BUILDING[0] else -1)
         except Exception:
             pass  # a dropped progress frame must never fail the work
+
+
+# Set by server._worker_init: `on_kernel_deadline(seconds)` tells the supervisor
+# that the kernel call starting now may run for `seconds` (0.0: it is over).
+# None outside the server (tests, tools), where a call simply runs.
+on_kernel_deadline = None
+
+
+class _kernel_deadline:
+    """`with _kernel_deadline(seconds):` around ONE kernel call that can run for
+    minutes on a shape it cannot do.
+
+    OCP holds the GIL for the whole call, so nothing in this process can stop
+    it, and the heartbeat cannot tick from inside it. The supervisor's stall
+    watchdog waits STALL_TIMEOUT (180 s) before it even asks the user, and a
+    Shell of an 8-face body that ran for 126 s came in under that: the app sat
+    on "building" for two minutes. Here the worker says how long THIS call may
+    take; server._run_stall kills the worker when the call is still running
+    after that, and the build is run again with the feature left out and said
+    so (`_feature_crash_gate`), as for a crash. A call that returns in time
+    costs two writes to shared memory. `seconds` None or <= 0 arms nothing."""
+
+    def __init__(self, seconds):
+        self.seconds = float(seconds) if seconds and seconds > 0 else 0.0
+
+    def _say(self, seconds):
+        cb = globals().get("on_kernel_deadline")
+        if cb is not None:
+            try:
+                cb(seconds)
+            except Exception:
+                pass  # the deadline is a safety net: it must never fail the work
+
+    def __enter__(self):
+        if self.seconds:
+            self._say(self.seconds)
+        return self
+
+    def __exit__(self, *_exc):
+        if self.seconds:
+            self._say(0.0)
+        return False
+
+
+# True while `rebuild` runs one feature: its handler, the checks on its result
+# and its face attribution. The index that feature announced is all that names
+# it when the worker dies (server._run_stall reads it after the death, and
+# _survive_crashes builds the document again without that one feature), so
+# nothing the feature calls may put -1 over it. The boolean helpers did, with a
+# plain `progress_tick()` per body: a Cut, Join or Intersect that crashed the
+# kernel was reported as "feature index -1", which names nothing, so the whole
+# rebuild was refused where a Combine (no such tick) lost only itself (field
+# reports 2b166733 and 552af121). It also showed "meshing" for a slow boolean.
+_FEATURE_BUILDING = [False]
 
 
 def _feature_crash_gate(f):
@@ -9976,18 +10470,48 @@ def _feature_crash_gate(f):
     `_crashed` is set by the SERVER on a retry copy of the document (never by the
     app, never stored): a worker died building this feature, so it is recorded as
     a failed feature (the build carries on past it) instead of being run again.
+    `{"deadline": seconds}` in place of True says the worker did not die: it was
+    stopped because one kernel call of this feature ran past that many seconds.
     Part of the feature's sig, so no cache or checkpoint of the normal build is
     ever reused for it, and the next unmarked rebuild runs it afresh.
 
     SINDRI_TEST_CRASH_FEATURE (comma-separated feature ids) aborts the worker at
-    those features, for the crash tests; honoured only when the variable is set."""
-    if f.get("_crashed"):
+    those features, for the crash tests; SINDRI_TEST_STALL_FEATURE hangs it there
+    under a kernel deadline. Both are honoured only when the variable is set."""
+    mark = f.get("_crashed")
+    if isinstance(mark, dict) and mark.get("deadline"):
+        # Not a crash: one kernel call ran past the time it was given
+        # (`_kernel_deadline`) and the supervisor stopped the worker.
+        secs = int(round(float(mark["deadline"])))
+        if f.get("type") == "shell":
+            raise errors_mod.GeomError(
+                f"Shell did not finish in {secs} s, so I stopped it, left it out and "
+                "built the rest. A thinner wall or another face to open may work.",
+                code=errors_mod.SHELL_TIMED_OUT, count=secs)
+        raise errors_mod.GeomError(
+            f"This step did not finish in {secs} s, so I stopped it, left it out and "
+            "built the rest.", code=errors_mod.FEATURE_TIMED_OUT, count=secs)
+    if mark:
+        if f.get("type") == "shell":
+            # "Try a slightly different value" named nothing a Shell has two
+            # of: the wall and the faces to open are what the user can change.
+            raise errors_mod.GeomError(
+                "Shell crashed the geometry kernel, so I left it out and built the "
+                "rest. A thinner wall or another face to open may work.",
+                code=errors_mod.SHELL_CRASHED)
         raise errors_mod.GeomError(
             "I crashed building this feature, so I left it out and built the rest. "
             "Try a slightly different value.", code=errors_mod.FEATURE_CRASHED)
     ids = os.environ.get("SINDRI_TEST_CRASH_FEATURE")
     if ids and f.get("id") in ids.split(","):
         os.abort()
+    ids = os.environ.get("SINDRI_TEST_STALL_FEATURE")
+    if ids and f.get("id") in ids.split(","):
+        # A kernel call that never returns, under the deadline it was given
+        # (SINDRI_TEST_STALL_SECONDS, 2 by default), for the deadline tests.
+        with _kernel_deadline(float(os.environ.get("SINDRI_TEST_STALL_SECONDS", "2"))):
+            while True:
+                time.sleep(0.05)
 
 
 # build123d's words when an OCCT operation finished without a shape: its
@@ -10060,12 +10584,44 @@ def _handle_sketch(f, ctx):
     # registers something, resolved or cached, so the sketch always builds.
     if f.get("face"):
         ctx.datums[f["id"]] = _face_anchored_plane(f, ctx, "Sketch")
+    else:
+        pid = f.get("planeId")
+        if pid and pid not in ctx.datums and pid not in PLANES:
+            raise _bad_sketch_plane(pid, f, ctx)
     ctx.sketches[f["id"]] = _build_sketch(f, ctx.val, ctx.datums)
     # Associative projection refresh (opt-in, like diagnostics): re-resolve
     # projected entities against the timeline-prefix state we're sitting on
     # right now (ctx.bodies holds exactly the bodies built BEFORE this sketch).
     if ctx.projections is not None:
         _recompute_projections(f, ctx)
+
+
+def _bad_sketch_plane(plane_id, f, ctx):
+    """Why the construction plane a sketch sits on is not there when the sketch
+    builds. _plane_of's own "unknown plane reference: f13" put an internal id in
+    front of the user (field report fcf47e8d).
+
+    It is refused rather than built at the cached `plane`: a suppressed or
+    rolled back plane is left out of the document this sees, so it cannot be told
+    apart from a deleted one, and the cache is only where the plane sat when the
+    sketch was last closed. The app cuts the link itself when a plane is deleted
+    (sketchPlaneEdits.deleteKeepingSketches), so what lands here as deleted is a
+    file from before it did."""
+    feats = list(ctx.features or ())
+    ids = [g.get("id") for g in feats]
+    here = _feature_place(f, ids)
+    at = next((i for i, gid in enumerate(ids) if gid == plane_id), None)
+    if at is None:
+        return GeomError(
+            "The plane this sketch sits on is gone. If you deleted it, open this sketch "
+            "and press Finish to keep it where it is drawn. If it is suppressed or "
+            "rolled back, turn it back on.", errors_mod.SKETCH_PLANE_GONE)
+    if at > here:
+        return GeomError(
+            "The plane this sketch sits on comes after it in the timeline. Move the "
+            "plane in front of this sketch.", errors_mod.SKETCH_PLANE_LATER)
+    return GeomError("The plane this sketch sits on did not build. Fix that plane first.",
+                     errors_mod.SKETCH_PLANE_FAILED)
 
 
 def _handle_datum_plane(f, ctx):
@@ -10086,13 +10642,19 @@ def _handle_datum_plane(f, ctx):
     #
     # `hinge` (Plane at Angle) and `normalTo` (Plane Normal to Edge) re-derive
     # the source plane the same way, from a line or a curve (_angle_plane,
-    # _normal_plane). Absent on every datum saved before them.
+    # _normal_plane), and `throughPoints` (Plane Through 3 Points) and
+    # `throughLines` (Plane Through 2 Edges) from what they name
+    # (_points_plane, _lines_plane). Absent on every datum saved before them.
     if f.get("between") is not None:
         base = _midplane(f, ctx)
     elif f.get("hinge") is not None:
         base = _angle_plane(f, ctx)
     elif f.get("normalTo") is not None:
         base = _normal_plane(f, ctx)
+    elif f.get("throughPoints") is not None:
+        base = _points_plane(f, ctx)
+    elif f.get("throughLines") is not None:
+        base = _lines_plane(f, ctx)
     else:
         base = _plane_of(_face_anchored_plane(f, ctx, "Plane") if f.get("face")
                          else f["plane"], ctx.datums)
@@ -10200,6 +10762,8 @@ def _midplane(f, ctx):
 
 _LABEL_ANGLE = "Plane at angle"
 _LABEL_NORMAL = "Plane normal to edge"
+_LABEL_POINTS = "Plane through 3 points"
+_LABEL_LINES = "Plane through 2 edges"
 _AXIS_DIRS = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
 
 
@@ -10241,9 +10805,97 @@ def _plane_edge(sel, f, ctx, label, what):
     return found[0]
 
 
-def _hinge_line(hinge, f, ctx):
-    """The line a Plane at Angle turns about: a point on it (its middle) and its
-    unit direction, in the world.
+# A body corner's end of its edge (_edge_corner): how much better one end has to
+# score before the plane trusts it, out of a possible 3. Below this it still
+# takes the better one and says so on the plane. The same quarter of a full
+# reversal _NORMAL_START_SURE uses.
+_CORNER_SURE = 0.5
+
+
+def _edge_corner(e, end, fp):
+    """The corner a {kind: "vertex"} reference names, end `end` of body edge `e`
+    along the direction its fingerprint was SAVED with, and how much better that
+    end scored than the other.
+
+    Not _edge_end: that reads the end off the edge's direction as it is now,
+    which is sign-normalised (first component positive), so an edge leaning a
+    hair the other way across an axis reverses it and the same index then names
+    the OTHER corner, with no error. Here both ends are scored against the saved
+    fingerprint, lower is better: how far the end is from where that corner was,
+    over the edge's length, plus 1 minus how well it lies the saved way along
+    the edge. An edge that only slid or grew keeps the full 2 of the direction
+    term; one turned a quarter turn about the corner keeps the distance term."""
+    a, b = e.position_at(0), e.position_at(1)
+    chord = b - a
+    import geom_select as _gs
+    mid0 = _gs._finite3(fp.get("mid"), want=3) if isinstance(fp, dict) else None
+    d0 = _gs._finite3(fp.get("dir"), want=3) if isinstance(fp, dict) else None
+    if chord.length < 1e-9:
+        return a, math.inf  # a closed edge: both ends are its seam
+    if mid0 is None or d0 is None or Vector(*d0).length < 1e-9:
+        return _edge_end(e, end), math.inf
+    way = _unit(Vector(*d0)) * (1.0 if end == 1 else -1.0)
+    length = max(e.length, 1e-9)
+    old = Vector(*mid0) + way * (float(fp.get("length") or length) / 2)
+    along = _unit(chord).dot(way)
+    c_a = (a - old).length / length + 1.0 + along
+    c_b = (b - old).length / length + 1.0 - along
+    return (a if c_a < c_b else b), abs(c_a - c_b)
+
+
+def _note_plane_corner_unsure(f, ctx, at):
+    """Amber on a plane made off a body corner whose edge moved or turned so far
+    that either end could be that corner (_edge_corner). Like
+    _note_plane_start_unsure: built at the likelier one, and its references are
+    not refreshed while it says this (_nested_upgrades)."""
+    if ctx.diagnostics is None:
+        return
+    ctx.diagnostics.append({
+        "feature_id": f.get("id"),
+        "kind": errors_mod.PLANE_CORNER_UNSURE,
+        "code": errors_mod.PLANE_CORNER_UNSURE,
+        "resolved": 1,
+        "confidence": 0.0,
+        "lossy": False,
+        "reason": ("An edge it takes a corner from moved or turned so far that I can't "
+                   "tell which of its ends that corner is, so the plane may go through "
+                   "the other end. Check it, and if it is wrong, delete it and make it "
+                   "again."),
+        "at": [round(float(at.X), 6), round(float(at.Y), 6), round(float(at.Z), 6)],
+    })
+
+
+def _plane_point(ref, f, ctx, label, what):
+    """A point a plane was made off, in the world: a sketch point by its sketch,
+    entity and point index, or a body corner as one end of a body edge (the
+    ExtrudeRef forms). Refused in this plane's words when it is gone."""
+    kind = ref.get("kind") if isinstance(ref, dict) else None
+    if kind == "sketchPoint":
+        sk, entry = _plane_sketch(ref.get("sketch"), f, ctx, label, "with a point " + what)
+        e = _ref_entity(sk, ref.get("entity"), ctx.val)
+        xy = _sketch_ref_xy(e, ref.get("pointIndex"), ctx.val) if e is not None else None
+        if xy is None:
+            raise GeomError(f"{label}: a sketch point {what} was deleted from its sketch. "
+                            "Delete this plane and make it again.",
+                            errors_mod.REFERENCE_NOT_FOUND, subject=ref.get("sketch"))
+        return entry["plane"].from_local_coords(xy)
+    if kind == "vertex" and ref.get("end") in (0, 1):
+        sel = ref.get("edge")
+        e = _plane_edge(sel, f, ctx, label, "with a corner " + what)
+        p, margin = _edge_corner(e, ref["end"], sel.get("fp"))
+        if margin < _CORNER_SURE:
+            _note_plane_corner_unsure(f, ctx, p)
+        return p
+    raise GeomError(f"{label}: a point {what} isn't a sketch point or a corner this "
+                    "version can read.", errors_mod.BAD_REQUEST)
+
+
+def _hinge_line(hinge, f, ctx, label=_LABEL_ANGLE, what="it turns about"):
+    """The line a Plane at Angle turns about, or one of the two a Plane Through 2
+    Edges goes through (`label` and `what` are for the words): a point on it (its
+    middle) and its unit direction, in the world.
+
+    Two points ({"kind": "points"}) are the line from the first to the second.
 
     The direction is the one the frontend wrote the cache with: a sketch line
     runs from its first end to its second, an axis along +X, +Y or +Z, and a
@@ -10257,8 +10909,18 @@ def _hinge_line(hinge, f, ctx):
     Against the cache it holds for any edit that turns the edge less than 90
     degrees, the way _face_anchored_plane keeps a face's normal on its cached
     side."""
-    label, what = _LABEL_ANGLE, "it turns about"
     kind = hinge.get("kind") if isinstance(hinge, dict) else None
+    if kind == "points":
+        pts = hinge.get("points")
+        if not isinstance(pts, list) or len(pts) != 2:
+            raise GeomError(f"{label}: the line {what} needs exactly two points. Delete "
+                            "this plane and make it again.", errors_mod.BAD_REQUEST)
+        a, b = (_plane_point(q, f, ctx, label, what) for q in pts)
+        if (b - a).length < _THROUGH_TOL:
+            raise ValueError(f"{label}: the two points {what} are at the same place now, so "
+                             "there is no line between them. Move one of them, or delete "
+                             "this plane.")
+        return (a + b) * 0.5, _unit(b - a)
     if kind == "axis":
         d = _AXIS_DIRS.get(hinge.get("axis"))
         if d is None:
@@ -10373,6 +11035,90 @@ def _angle_plane(f, ctx):
     return Plane(origin=p, x_dir=d, z_dir=z)
 
 
+# How far (mm) a line may sit off the plane through the other and still count as
+# lying in it, and the least distance two points or two parallel lines need to
+# be told apart. Well above float noise on a large part, well below a print.
+_THROUGH_TOL = 1e-3
+# Of a 3-point plane: how far the points have to be from lying in a line, as the
+# triangle's height over its longest side. 0.006 degrees, _REF_PARALLEL_TOL.
+_IN_LINE_TOL = 1e-4
+
+
+def _cached_side(f, ctx, n, label):
+    """Unit normal `n` of a plane through points or lines, turned to the side
+    the cache faces.
+
+    Points and lines say where such a plane is, not which way it faces. Reading
+    that off their order turned the plane over when one point crossed the line
+    of the other two (or a line crossed the other) although the plane had not
+    moved, and everything sketched on it with it. Against the cache it holds for
+    any one edit that turns the plane less than 90 degrees; the cache is
+    refreshed after each (_plane_cache_refresh).
+
+    The app always writes the cache. A document without it (written by hand or by
+    an agent) is REFUSED: either side would be a guess."""
+    if not f.get("plane"):
+        raise GeomError(f"{label}: it has no saved plane, so it doesn't say which side it "
+                        "faces. Delete this plane and make it again.", errors_mod.BAD_REQUEST)
+    return n * -1.0 if n.dot(_plane_of(f["plane"], ctx.datums).z_dir) < -1e-9 else n
+
+
+def _points_plane(f, ctx):
+    """Plane Through 3 Points: origin at the first, X toward the second, facing
+    the side it was made facing (_cached_side).
+
+    Points in a line, or two at one place, are REFUSED: every plane through the
+    line fits them, and picking one would be a guess."""
+    label = _LABEL_POINTS
+    refs = f.get("throughPoints")
+    if not isinstance(refs, list) or len(refs) != 3:
+        raise GeomError(f"{label}: it needs exactly three points. Delete this plane and "
+                        "make it again.", errors_mod.BAD_REQUEST)
+    a, b, c = (_plane_point(r, f, ctx, label, "it goes through") for r in refs)
+    sides = [(b - a).length, (c - b).length, (a - c).length]
+    n = (b - a).cross(c - a)
+    if min(sides) < _THROUGH_TOL or n.length < _IN_LINE_TOL * max(sides) ** 2:
+        raise ValueError(f"{label}: its three points are in one line now, or two of them "
+                         "are at the same place, so they don't say which plane. Move one "
+                         "of them, or delete this plane.")
+    x, z = _unit(b - a), _cached_side(f, ctx, _unit(n), label)
+    _plane_cache_refresh(f, _plane_spec(a, x, z))
+    return Plane(origin=a, x_dir=x, z_dir=z)
+
+
+def _lines_plane(f, ctx):
+    """Plane Through 2 Edges: the plane two straight lines lie in, parallel or
+    crossing (the lines, not only the edges: two edges that would meet if they
+    were longer do). Origin at the middle of the first, X along it, facing the
+    side it was made facing (_cached_side).
+
+    Lines that are SKEW (neither parallel nor meeting) lie in no one plane, and
+    that is refused: a plane through one of them and merely near the other is
+    not what was asked for. So is the same line twice."""
+    label = _LABEL_LINES
+    refs = f.get("throughLines")
+    if not isinstance(refs, list) or len(refs) != 2:
+        raise GeomError(f"{label}: it needs exactly two edges. Delete this plane and make "
+                        "it again.", errors_mod.BAD_REQUEST)
+    (p, d), (q, e) = (_hinge_line(r, f, ctx, label, "it goes through") for r in refs)
+    n = d.cross(e)
+    if n.length > _REF_PARALLEL_TOL:
+        n = _unit(n)
+        if abs((q - p).dot(n)) > _THROUGH_TOL:
+            raise ValueError(f"{label}: its two edges don't lie in one plane any more: they "
+                             "are neither parallel nor do they meet. Make them parallel or "
+                             "crossing again, or delete this plane.")
+    else:
+        w = (q - p) - d * (q - p).dot(d)
+        if w.length < _THROUGH_TOL:
+            raise ValueError(f"{label}: its two edges are on the same line now, so they don't "
+                             "say which plane. Move one of them, or delete this plane.")
+        n = _unit(d.cross(w))
+    z = _cached_side(f, ctx, n, label)
+    _plane_cache_refresh(f, _plane_spec(p, d, z))
+    return Plane(origin=p, x_dir=d, z_dir=z)
+
+
 def _sketch_curve_frame(path, f, ctx, s):
     """Point, unit tangent and the sketch's normal at fraction `s` of a sketch
     curve's length, in the world, running the way the curve was drawn: a line
@@ -10418,8 +11164,9 @@ def _plane_cache_refresh(f, spec):
     plane bound the way the fingerprint does, and only one edit's turn counts.
 
     For a normal plane `spec` is the plane at the start (along 0), what the app
-    wrote: the start is what the cache says. Only for picks on body edges, the
-    only ones that read the cache. A face the angle is measured from
+    wrote: the start is what the cache says. For a plane on a line or a curve only
+    when that is a body edge, the only pick that reads the cache; a plane through
+    points or lines reads it whatever they are (_cached_side). A face the angle is measured from
     (angleFrom.face) keeps its pick point and plane, like a sketch on a face:
     it binds only faces facing the cached way, in-plane nearest the point, so a
     face that slid along its normal is still the one found."""
@@ -10654,6 +11401,101 @@ def _normal_plane(f, ctx):
     return Plane(origin=p, x_dir=_unit(y.cross(t)), z_dir=t)
 
 
+def _region_points(f):
+    """The interior points of the sketch areas feature `f` was made from: its
+    `regions`, or the legacy single `region`. Falsy for a feature that takes
+    the whole sketch."""
+    pts = f.get("regions")
+    if not pts and f.get("region"):
+        pts = [f["region"]]
+    return pts
+
+
+def _picked_profile_faces(f, entry, ctx):
+    """The sketch areas feature `f` was made from, as faces of sketch `entry`,
+    holes included: one per entry of `regions`. None for a feature that names
+    no area, which takes the whole sketch.
+
+    ONE resolver for every feature that stores picked areas (Extrude, Revolve,
+    Sweep), so they read `regions` / `regionEntities` / `regionHoleEntities`
+    the same way and say the same things about a reference that went stale.
+    Revolve and Sweep read no area at all before this was shared: they took
+    every profile of the sketch and filled the holes of the one clicked."""
+    pts = _region_points(f)
+    if not pts:
+        return None
+    # precompute cell bboxes ONCE (region picking is per-point)
+    cells = [(fc, fc.bounding_box()) for fc in entry.get("faces") or []]
+    if not cells:
+        raise ValueError("no profile found under the selected area")
+    # Entity ids recorded when each area was picked. They outlive the point:
+    # see _region_anchor_from_entities and field report a20cca53. Absent on
+    # every document written before this existed, which is why the point stays
+    # the fallback rather than being replaced.
+    ents = f.get("regionEntities") or []
+    # Each area's HOLE loops, parallel to `ents`. Without them the anchor is
+    # derived from the outer loop alone, which rebuilds a SOLID face whose
+    # centre sits inside the hole — field report 19314fdc, "extrude the shell
+    # wall ... the result is never the shell, but the inside loop extrusion".
+    hole_ents = f.get("regionHoleEntities") or []
+    # a reference from before self-crossing curves were cut, in a sketch that
+    # has one (see `_note_region_recut`)
+    recut = bool(entry.get("selfCutAt")) and _regions_predate_self_cut(f)
+    sel = []
+    for i, p in enumerate(pts):
+        # `_region_face_from_entities`, never the raw anchor: the check that
+        # the rebuilt profile IS the cell the anchor landed in lives inside it,
+        # and a caller that skips it inherits field 19314fdc. The stored point
+        # goes in too — it is the tie-break when the ids name several cells,
+        # and it is only ever consulted there among the cells the ids permit.
+        rf = (
+            _region_face_from_entities(
+                entry, cells, ents[i],
+                hole_ents[i] if i < len(hole_ents) else None,
+                Vector(*p), ctx.diagnostics, f.get("id"),
+                refresh_key=p,
+            )
+            if i < len(ents)
+            else None
+        )
+        if rf is None:
+            rf = _region_face_at(
+                cells, Vector(*p), ctx.diagnostics, f.get("id"),
+            )
+        if rf is not None:
+            sel.append(rf)
+            if recut:
+                _note_region_recut(entry, rf, Vector(*p), ctx.diagnostics, f.get("id"))
+    if not sel:
+        raise ValueError("no profile found under the selected area")
+    return sel
+
+
+def _picked_profile(f, entry, ctx):
+    """What a Revolve or Sweep is made from: the areas it names, joined into
+    one profile the way an Extrude joins them, or the whole sketch (`entry`'s
+    own compound, exactly as before) when it names none. Absent on every
+    revolve and sweep saved before they stored areas."""
+    faces = _picked_profile_faces(f, entry, ctx)
+    if faces is None:
+        if entry["sketch"] is None and entry.get("profileRefused"):
+            raise ValueError(entry["profileRefused"])
+        return entry["sketch"]
+    return _joined_areas(faces, entry)
+
+
+def _joined_areas(faces, entry):
+    """Several picked areas of one sketch as one profile."""
+    target = faces[0]
+    for s in faces[1:]:
+        target = target + s
+    if len(faces) > 1 and entry.get("selfCutAt"):
+        # areas that share pieces of a self-crossing spline: the fuse
+        # can go wrong quietly, so it is checked (`_self_cut_join`)
+        target = _self_cut_join(faces, target)
+    return target
+
+
 def _handle_extrude(f, ctx):
     # A missing sketch is almost always an UPSTREAM failure, not a broken
     # reference: the sketch feature raised (bad profile, non-planar wires) and so
@@ -10661,10 +11503,14 @@ def _handle_extrude(f, ctx):
     # 'f1'`, which the generic handler surfaced as "extrude failed (KeyError)" —
     # burying the real cause behind an internal error and making the user chase
     # the wrong feature. Name the sketch instead and say it didn't build.
-    entry = _require_sketch(ctx, f.get("sketch"), "extrude")
+    entry = _require_sketch(f, ctx, f.get("sketch"), "extrude")
     sk = entry["sketch"]
     if sk is None:
-        raise ValueError("sketch has no closed profile to extrude")
+        # A sketch whose whole profile was REFUSED (`_self_cut_profile`) still
+        # has its areas, and an extrude of picked areas never reads `sk`.
+        refused = entry.get("profileRefused")
+        if not (refused and entry.get("faces") and (f.get("regions") or f.get("region"))):
+            raise ValueError(refused or "sketch has no closed profile to extrude")
     # `upTo` / `upToPlane` / `upToOffset` — the SAME vocabulary press/pull uses,
     # through the same helper, so the two operations cannot drift apart on any of
     # the refusals it enforces. `sel_shape` is None because an extrude has no body
@@ -10701,48 +11547,9 @@ def _handle_extrude(f, ctx):
     start_off = ctx.val(f.get("startOffset") or 0)
     # region points (one per selected area) pick + combine specific
     # profiles; a ring (annulus) keeps its hole, several areas union.
-    pts = f.get("regions")
-    if not pts and f.get("region"):
-        pts = [f["region"]]
+    pts = _region_points(f)
     if pts:
-        # precompute cell bboxes ONCE (region picking is per-point)
-        cells = [(fc, fc.bounding_box()) for fc in entry["faces"]]
-        # Entity ids recorded when each area was picked. They outlive the point:
-        # see _region_anchor_from_entities and field report a20cca53. Absent on
-        # every document written before this existed, which is why the point stays
-        # the fallback rather than being replaced.
-        ents = f.get("regionEntities") or []
-        # Each area's HOLE loops, parallel to `ents`. Without them the anchor is
-        # derived from the outer loop alone, which rebuilds a SOLID face whose
-        # centre sits inside the hole — field report 19314fdc, "extrude the shell
-        # wall ... the result is never the shell, but the inside loop extrusion".
-        hole_ents = f.get("regionHoleEntities") or []
-        sel = []
-        for i, p in enumerate(pts):
-            # `_region_face_from_entities`, never the raw anchor: the check that
-            # the rebuilt profile IS the cell the anchor landed in lives inside it,
-            # and a caller that skips it inherits field 19314fdc. The stored point
-            # goes in too — it is the tie-break when the ids name several cells,
-            # and it is only ever consulted there among the cells the ids permit.
-            rf = (
-                _region_face_from_entities(
-                    entry, cells, ents[i],
-                    hole_ents[i] if i < len(hole_ents) else None,
-                    Vector(*p), ctx.diagnostics, f.get("id"),
-                    refresh_key=p,
-                )
-                if i < len(ents)
-                else None
-            )
-            if rf is None:
-                rf = _region_face_at(
-                    cells, Vector(*p), ctx.diagnostics, f.get("id"),
-                )
-            if rf is not None:
-                sel.append(rf)
-        if not sel:
-            raise ValueError("no profile found under the selected area")
-        prof_faces = sel
+        prof_faces = _picked_profile_faces(f, entry, ctx)
     else:
         # whole sketch: every cell it built. The plain path still extrudes `sk`
         # itself (unchanged behaviour); the face list is what the up-to and
@@ -10789,9 +11596,7 @@ def _handle_extrude(f, ctx):
         shift = Pos(sn.X * shift_by, sn.Y * shift_by, sn.Z * shift_by)
         prof_faces = [shift * fc for fc in prof_faces]
     if pts or shift_by or resnapped:
-        target = prof_faces[0]
-        for s in prof_faces[1:]:
-            target = target + s
+        target = _joined_areas(prof_faces, entry)
     else:
         target = sk  # whole sketch, unmoved — the original path, byte for byte
     if up_any:
@@ -12096,7 +12901,10 @@ def _blend_edges(f, ctx, label, combined, one_edge, blend_size):
                 raise GeomError(f"{label} failed on {BODY_SLOT}: {combined_err}",
                                 body_id=body["id"],
                                 subject=body.get("name")) from combined_err
-        staged.append((body, new_shape))
+        # A chamfer strip that runs out to a point can leave a null edge on
+        # its tip face, which killed the worker in every later boolean on the
+        # body (field report 97bdf89d).
+        staged.append((body, _without_null_edges(new_shape)))
     for body, shape in staged:
         body["shape"] = shape
 
@@ -12864,7 +13672,7 @@ def _bad_start_plane(plane_id, f, ctx, label):
     STARTS from."""
     feats = list(ctx.features or ())
     ids = [g.get("id") for g in feats]
-    here = ids.index(f.get("id")) if f.get("id") in ids else len(feats)
+    here = _feature_place(f, ids)
     at = next((i for i, gid in enumerate(ids) if gid == plane_id), None)
     if at is None:
         msg = f"{label}: the plane it starts from was deleted. Pick a new start."
@@ -12950,6 +13758,7 @@ def _handle_press_pull(f, ctx):
     # click, an unreachable up-to) used to leave the faces before it pushed in
     # the body, so a red step still changed the model (+4562 mm3 on a field doc).
     shape = act["shape"]
+    limited = []
     for sel in sels:
         found = resolve_faces(shape, sel, diag=ctx.diagnostics, feature_id=f.get("id"))
         if not found:
@@ -13024,8 +13833,36 @@ def _handle_press_pull(f, ctx):
         # up-to distances are exact by construction — the inward
         # clamp would silently stop short of the chosen target
         shape = _press_pull(shape, src, d, clamp=(not up_any), trim=trim,
-                            keep=frozenset(act.get("_faceSlots") or ()))
+                            keep=frozenset(act.get("_faceSlots") or ()), limited=limited)
     act["shape"] = shape
+    _note_distance_limited(f, ctx, dist, limited)
+
+
+def _note_distance_limited(f, ctx, asked, limited):
+    """Amber on a Press/Pull or Offset Face whose distance `_clamp_cylinder` or
+    `_clamp_planar` cut short. `limited` is the distance each such face really
+    moved. The cap itself stays (a saved document builds what it always built),
+    but it used to be silent: a 4 mm hole widened by 3 came out 7.6 mm across
+    under a green chip. One note per feature, naming the face that moved least."""
+    if not limited or ctx.diagnostics is None:
+        return
+    built = min(limited, key=abs)
+    moved, typed = f"{round(built, 3):.12g}", f"{round(asked, 3):.12g}"
+    what = (f"The face moved {moved} mm instead of {typed} mm." if len(limited) == 1
+            else f"{len(limited)} of the faces moved less than the {typed} mm asked for, "
+                 f"the one that moved least by {moved} mm.")
+    ctx.diagnostics.append({
+        "feature_id": f.get("id"),
+        "kind": errors_mod.DISTANCE_LIMITED,
+        "code": errors_mod.DISTANCE_LIMITED,
+        "resolved": 0, "confidence": 0.0, "lossy": False,  # a note on the RESULT
+        "count": len(limited),
+        "distance": float(built),
+        "asked": float(asked),
+        "reason": (f"{what} One step moves a round face by at most 90% of its radius, and pushes "
+                   "a flat face in by at most 90% of the body's thickness. Add another step "
+                   "for the rest, or change the sketch."),
+    })
 
 
 def _handle_delete_face(f, ctx):
@@ -13115,8 +13952,122 @@ _PATTERN_BROKEN = (
 )
 
 
+# The whole-body tools that can say which body they work on (`_own_body`), and
+# what each is called in a sentence.
+_OWN_BODY_TOOLS = {"mirror": "Mirror", "patternRect": "Pattern", "patternCircular": "Pattern",
+                   "scale": "Scale", "simplifyMesh": "Simplify Mesh"}
+
+
+def _lineage(*bodies):
+    """The lineage keys (`lineage`) of `bodies` as one list, in order, each
+    once: what a body joined from them carries. A new list every time, because
+    snapshots share the ones on the bodies."""
+    out = []
+    for b in bodies:
+        for k in b.get("lineage") or ():
+            if k not in out:
+                out.append(k)
+    return out
+
+
+def _lineage_pieces(target, pieces, fid):
+    """Give the pieces feature `fid` (a Split, a Separate) cut body `target`
+    into their lineage: each keeps every key the whole body had and gains one
+    of its own, "<the body's first key>><fid>/<n>". `target` is piece 1 (it
+    stays the body it was), `pieces` are the new bodies, 2 and up.
+
+    The key names the body that was cut, not only the feature and a number: one
+    Split cuts several bodies, and "piece 2" of one must never be taken for
+    "piece 2" of another when the first is gone. A tool made on the whole body
+    finds every piece holding its keys equally, which is a refusal
+    (`_body_by_lineage`), not a guess at the piece."""
+    whole = list(target.get("lineage") or ())
+    if not whole or not pieces:
+        return
+    for k, b in enumerate([target, *pieces], start=1):
+        b["lineage"] = whole + [f"{whole[0]}>{fid}/{k}"]
+
+
+def _body_by_lineage(bodies, keys):
+    """(body, 1) for the one body that holds more of the lineage `keys` than
+    any other, else (None, how many bodies tie for it); (None, 0) when no body
+    holds any.
+
+    `keys` is a body's `lineage` as it was when a tool was made on it. The body
+    is then found again by where it comes from, not by its id, which is a
+    creation counter: add a Join boss to the part earlier in the timeline and
+    the part is a new body with a new id; delete an earlier body and every id
+    after it names the next body along (review of r0101/w2-target: a Mirror made
+    on the only body failed after a boss was joined on, and with three bodies a
+    Mirror moved from one to another without a word). A joined body holds the
+    keys of everything joined into it, so it is still found; a body cut into
+    pieces leaves several bodies holding the same keys, and a tie is not
+    guessed at."""
+    want = {k for k in keys if isinstance(k, str)}
+    best, tied = 0, []
+    for b in bodies:
+        n = len(want.intersection(b.get("lineage") or ()))
+        if n > best:
+            best, tied = n, [b]
+        elif n and n == best:
+            tied.append(b)
+    return (tied[0], 1) if len(tied) == 1 else (None, len(tied))
+
+
+def _aimed(f, bodies):
+    """Feature `f` as its handler is to see it: itself, or, for a whole-body
+    tool that carries `bodyLineage`, a copy whose `body` is the id that body has
+    in THIS build (`_body_by_lineage`). `body` alone, on a feature written by
+    hand, is the plain id it always was for every feature that names a body.
+
+    Done once, ahead of the handler, so that everything reading `body` (the
+    private copies, `_own_body`) is aimed at the same body. Raises in words
+    when the body is gone or has become several: falling back to the id, or to
+    the newest body, would change a body nobody picked."""
+    label = _OWN_BODY_TOOLS.get(f.get("type"))
+    keys = f.get("bodyLineage")
+    if label is None or not isinstance(keys, list) or not keys:
+        return f
+    body, tied = _body_by_lineage(bodies, keys)
+    if body is None and tied:
+        raise ValueError(
+            f"{label}: the body it was made on is {tied} bodies at this point in the "
+            f"timeline, and I cannot tell which one it should work on. Delete it and "
+            f"make it again on the body you want.")
+    if body is None:
+        raise ValueError(
+            f"{label}: the body it was made on no longer exists at this point in "
+            f"the timeline. Delete it and make it again on the body you want.")
+    return f if f.get("body") == body["id"] else {**f, "body": body["id"]}
+
+
+def _own_body(f, ctx, label):
+    """The body a whole-body tool (Mirror, Pattern, Scale, Simplify Mesh) works
+    on: the one it names in `body`, which the tool stamps from the body that was
+    selected when it was made, else the active (newest) body.
+
+    Without `body` these could only ever reach the newest body, whatever was
+    selected, and said nothing about it. Absent on every such feature saved
+    before the field existed, which keeps the active body and so rebuilds
+    exactly as it did. A named body that is not there any more is refused in
+    words: falling back to the newest one would change a body nobody picked.
+
+    The tool stamps `bodyLineage` beside `body`, and the rebuild loop has
+    already pointed `body` at that body's id in this build (`_aimed`)."""
+    bid = f.get("body")
+    if not bid:
+        return ctx.require_active(label)
+    act = ctx.find_body(bid)
+    if act is None:
+        raise ValueError(
+            f"{label}: the body it was made on no longer exists at this point in "
+            f"the timeline. Delete it and make it again on the body you want.")
+    _refuse_scan(act, label)
+    return act
+
+
 def _handle_mirror(f, ctx):
-    act = ctx.require_active("Mirror")
+    act = _own_body(f, ctx, "Mirror")
     ref = f.get("plane")
     # A datum that is not registered HERE: it comes later in the timeline, it is
     # suppressed, or it failed to build. _plane_of's own "unknown plane
@@ -13146,15 +14097,39 @@ def _handle_mirror(f, ctx):
 
 
 def _handle_revolve(f, ctx):
-    entry = _require_sketch(ctx, f.get("sketch"), "revolve")
-    sk = entry["sketch"]
+    entry = _require_sketch(f, ctx, f.get("sketch"), "revolve")
     angle = ctx.val(f.get("angle", 360))
     # A zero-degree revolve swept nothing yet still produced a body, so the
     # timeline showed a healthy feature that had done nothing at all.
     if angle == 0:
         raise ValueError("Revolve: angle must not be 0 — nothing would be swept")
+    # The areas it was made from (`regions`, stored and resolved as an
+    # Extrude's are), holes and all; the whole sketch for a revolve that names
+    # none, as every revolve saved before it stored them.
+    sk = _picked_profile(f, entry, ctx)
+    axis = AXES[f.get("axis", "Z")]
+    # An axis square to the sketch only spins the profile in its own plane. OCCT
+    # hands that back as a valid two-face "solid" of volume 0, so it used to be
+    # a body in the Browser under a green chip.
+    profile = sk.faces() if sk is not None else []
+    if not profile:
+        raise ValueError(
+            "Revolve: this sketch has no closed area to turn around the axis. Close the "
+            "outline, or draw a shape in the sketch.")
+    if all(abs(fc.normal_at().dot(axis.direction)) > 1 - 1e-12 for fc in profile):
+        raise _no_body_made(
+            f, ctx,
+            "Revolve: this axis points straight out of the sketch, so turning the profile "
+            "around it only spins it flat and makes no solid. Pick an axis that lies in "
+            "the sketch's plane.", errors_mod.REVOLVE_FLAT)
+    # build123d takes the angle modulo a turn: 400 builds 40 degrees. A rounding
+    # hair over whole turns (an expression) would leave a sliver of volume 0.
+    turn = math.copysign(360.0, angle)
+    whole = 360.0 * round(angle / 360.0)
+    if whole and 0 < abs(angle) - abs(whole) < 1e-6:
+        angle = whole
     try:
-        solid = revolve(sk, axis=AXES[f.get("axis", "Z")], revolution_arc=angle)
+        solid = revolve(sk, axis=axis, revolution_arc=angle)
     except Exception as ex:
         # OCCT reports a profile that straddles the axis as a bare
         # `StdFail_NotDone` ("BRep_API: command not done"), which tells the user
@@ -13168,6 +14143,38 @@ def _handle_revolve(f, ctx):
     _boolean_into_bodies(ctx.bodies, solid, f.get("operation", "new"), ctx.new_body,
                          _captured_hidden(f), diag=ctx.diagnostics, feature_id=f.get("id"),
                          kind="revolve", touching_only=bool(f.get("joinTouchingOnly")))
+    if abs(angle) > 360 and ctx.diagnostics is not None:
+        built = math.fmod(angle, 360.0) or turn
+        ctx.diagnostics.append({
+            "feature_id": f.get("id"),
+            "kind": errors_mod.REVOLVE_OVER_TURN,
+            "code": errors_mod.REVOLVE_OVER_TURN,
+            "resolved": 0, "confidence": 0.0, "lossy": False,
+            "angle": float(built),
+            "reason": (f"A revolve goes around once at most, so I left out the full turns and "
+                       f"built {built:.6g}°. For a complete ring, use 360°."),
+        })
+
+
+def _no_body_made(f, ctx, message, code):
+    """The refusal of a revolve or loft that encloses nothing. Those used to
+    leave an empty body behind, and body ids are positional, so refusing one in
+    a saved document would hand its number to the next body and re-aim every
+    later pick. `spent_body` has the rebuild loop keep the number taken."""
+    ex = GeomError(message, code)
+    op = f.get("operation", "new")
+    ex.spent_body = op == "new" or (op == "join" and not ctx.bodies)
+    return ex
+
+
+def _all_in_one_plane(sections):
+    """True when every face of every section lies in one and the same plane."""
+    faces = [fc for s in sections for fc in s.faces()]
+    if not faces or not all(_is_planar(fc) for fc in faces):
+        return False
+    n, p = faces[0].normal_at(), faces[0].center()
+    return all(abs(fc.normal_at().dot(n)) > 1 - 1e-12 and abs((fc.center() - p).dot(n)) < 1e-7
+               for fc in faces[1:])
 
 
 def _captured_hidden(f):
@@ -13190,6 +14197,26 @@ def _captured_hidden(f):
     return frozenset(f.get("hiddenBodies") or ())
 
 
+def _check_loft_holes(sections):
+    """Refuse, by name, the holes build123d's loft cannot pair up: it takes the
+    same number in every face, and at most one. Its ValueError came out as
+    "coincident, identical, or too dissimilar", which the user read as the
+    sketches being too close together (field report fcf47e8d: a plate's outline
+    round a bore, lofted to a plain rectangle)."""
+    holes = {len(fc.inner_wires()) for s in sections for fc in s.faces()}
+    if len(holes) > 1:
+        raise GeomError(
+            "These areas do not have the same number of holes, and a loft "
+            "needs a matching hole in every area. Draw the missing hole, or take the "
+            "hole out of the sketch and cut it after the loft.",
+            errors_mod.LOFT_HOLES_DIFFER)
+    if holes and max(holes) > 1:
+        raise GeomError(
+            "These areas have more than one hole each, and I can carry only one "
+            "through a loft. Take the holes out of the sketches and cut them after the "
+            "loft.", errors_mod.LOFT_TOO_MANY_HOLES)
+
+
 def _handle_loft(f, ctx):
     # Fusion flow: loft through the SELECTED profile regions (each on its own
     # sketch, in the order given). Resolving the region anchor to a Face — the
@@ -13200,29 +14227,49 @@ def _handle_loft(f, ctx):
     if profs:
         sections = []
         for pr in profs:
-            entry = ctx.sketches.get(pr["sketch"])
-            if entry is None or not entry.get("faces"):
+            # A sketch that failed is not a sketch with no closed area: saying so
+            # sent the user to a profile that was fine (field report fcf47e8d).
+            entry = _require_sketch(f, ctx, pr["sketch"], "loft")
+            if not entry.get("faces"):
                 raise ValueError("a loft profile's sketch has no closed area")
             cells = [(fc, fc.bounding_box()) for fc in entry["faces"]]
             rf = _region_face_at(cells, Vector(*pr["region"]), ctx.diagnostics, f.get("id"))
             if rf is None:
                 raise ValueError("no profile found under a selected loft area")
+            if entry.get("selfCutAt") and _regions_predate_self_cut(f):
+                _note_region_recut(entry, rf, Vector(*pr["region"]), ctx.diagnostics, f.get("id"))
             sections.append(rf)
     else:
-        sections = [_require_sketch(ctx, s, "loft")["sketch"] for s in f.get("sketches", [])]
+        sections = [_require_sketch(f, ctx, s, "loft")["sketch"] for s in f.get("sketches", [])]
         sections = [s for s in sections if s is not None]
     if len(sections) < 2:
         raise ValueError("loft needs at least two profiles")
+    sections = [_clean_section(s) for s in sections]
+    _check_loft_holes(sections)
+    # OCCT "builds" both of these instead of failing: a green chip on a body
+    # with nothing in it.
+    if _all_in_one_plane(sections):
+        raise _no_body_made(
+            f, ctx,
+            "Loft: these areas all lie in the same plane, so there is no depth between them "
+            "and no solid to make. Put one of them on a sketch in another plane.",
+            errors_mod.LOFT_FLAT)
     try:
-        solid = loft([_clean_section(s) for s in sections])
+        solid = loft(sections)
     except Exception as ex:
         # OCCT reports "blend these two profiles" failures as a bare
         # StdFail_NotDone. The usual causes are profiles that are identical and
         # coincident (nothing to sweep between) or wildly mismatched.
         raise ValueError(
-            "Loft failed to blend these profiles — they may be coincident, "
+            "Loft failed to blend these profiles. They may be coincident, "
             f"identical, or too dissimilar to connect. [{type(ex).__name__}]"
         )
+    if abs(_as_compound(solid).volume) < 1e-9:
+        raise _no_body_made(
+            f, ctx,
+            "Loft: the shape between these areas has no volume. It may fold back over "
+            "itself: check which areas you picked, and in what order.",
+            errors_mod.LOFT_EMPTY)
     _boolean_into_bodies(ctx.bodies, solid, f.get("operation", "new"), ctx.new_body,
                          _captured_hidden(f), diag=ctx.diagnostics, feature_id=f.get("id"),
                          kind="loft", touching_only=bool(f.get("joinTouchingOnly")))
@@ -13796,7 +14843,7 @@ def _helix_circle(f, ctx):
     the built sketch: a construction circle is the natural thing to draw for a
     helix and the built sketch drops construction geometry. A projected circle
     (the edge of a bore, say) works the same way."""
-    entry = _require_sketch(ctx, f.get("path"), "sweep")
+    entry = _require_sketch(f, ctx, f.get("path"), "sweep")
     sketch_f = next((x for x in ctx.features or () if x.get("id") == f.get("path")), {})
     ent = next((e for e in sketch_f.get("entities", ()) if e.get("id") == f["helixCircle"]), None)
     curve = (ent or {}).get("curve") or {}
@@ -13999,7 +15046,7 @@ def _sweep_path(f, ctx):
         pieces_label = "the selected edges are"
         find_it = ""
     else:
-        path_sketch = _require_sketch(ctx, f.get("path"), "sweep")
+        path_sketch = _require_sketch(f, ctx, f.get("path"), "sweep")
         path = path_sketch.get("wire")
         if path is None:
             raise ValueError("sweep path sketch has no curve to follow")
@@ -14031,9 +15078,13 @@ def _sweep_path(f, ctx):
 
 
 def _handle_sweep(f, ctx):
-    prof = _require_sketch(ctx, f.get("profile"), "sweep")["sketch"]
-    if prof is None:
-        raise ValueError("sweep profile has no closed section")
+    entry = _require_sketch(f, ctx, f.get("profile"), "sweep")
+    if entry["sketch"] is None and not (entry.get("profileRefused") and entry.get("faces") and _region_points(f)):
+        # (a sketch whose whole outline was refused still has its areas)
+        raise ValueError(entry.get("profileRefused") or "sweep profile has no closed section")
+    # The areas it was made from (`regions`, as on an Extrude): a ring keeps
+    # its hole and sweeps a tube. The whole sketch for a sweep that names none.
+    prof = _picked_profile(f, entry, ctx)
     # A helix winds around a circle in the `path` sketch instead of following
     # its curves. Its own sweep mode and its own path; every other sweep is
     # built exactly as before.
@@ -14234,7 +15285,10 @@ def _thread_axis_conflict(body, centre0, axis, v0, v1, tol_pos):
     this one, or None — `body["_threads"]` is the registry `_handle_thread`
     appends to below, one record per successful cut: `{feature_id, centre,
     axis, t0, t1}`, `t0`/`t1` being that cut's own v0/v1 (so `centre + axis *
-    t` reproduces its ends) in ITS OWN axis frame.
+    t` reproduces its ends) in ITS OWN axis frame. `centre` and `axis` are
+    plain [x, y, z] lists, not Vectors: the registry is written to the disk
+    checkpoint as JSON (`_save_checkpoint`), and a float survives that exactly.
+    `r` and `run` are not read here (see `_thread_still_in`).
 
     Checked by LINE, not by face: a re-picked `by:"match"` selector on an
     already-threaded hole lands on whatever leftover scrap of the original
@@ -14253,7 +15307,7 @@ def _thread_axis_conflict(body, centre0, axis, v0, v1, tol_pos):
     p0 = centre0 + axis * v0
     p1 = centre0 + axis * v1
     for rec in body.get("_threads") or ():
-        r_centre, r_axis = rec["centre"], rec["axis"]
+        r_centre, r_axis = Vector(*rec["centre"]), Vector(*rec["axis"])
         if abs(abs(axis.dot(r_axis)) - 1.0) > 1e-6:
             continue  # not even parallel — a different hole
         off = centre0 - r_centre
@@ -14477,7 +15531,14 @@ def _handle_thread(f, ctx):
     # through the shared reference (same rule _handle_texture follows for
     # "_textures").
     body["_threads"] = (body.get("_threads") or []) + [
-        {"feature_id": f.get("id"), "centre": centre0, "axis": axis, "t0": v0, "t1": v1}
+        {"feature_id": f.get("id"),
+         "centre": [centre0.X, centre0.Y, centre0.Z], "axis": [axis.X, axis.Y, axis.Z],
+         "t0": float(v0), "t1": float(v1),
+         # how far the cut reaches from the axis (a Print fit widens it by
+         # its clearance over the flank's cosine, under 2x) and past each end
+         # (the run-out): what _thread_still_in needs to tell whether a Join
+         # left anything of it
+         "r": float(max(major_r, face_r) + 2.0 * clearance), "run": float(pitch)}
     ]
 
 
@@ -14727,11 +15788,20 @@ def _require_positive(op, **dims):
             raise ValueError(f"{op}: {name} must be greater than 0 (got {v:g})")
 
 
-def _require_sketch(ctx, sid, op):
-    """Fetch a sketch entry, or explain WHICH upstream sketch failed.
+def _feature_place(f, ids):
+    """Where feature `f` stands in the document's list of ids: its end when it is
+    not in it (a caller building one feature on its own)."""
+    return ids.index(f.get("id")) if f.get("id") in ids else len(ids)
 
-    A missing sketch is almost always an UPSTREAM failure, not a broken
-    reference: the sketch feature raised (bad profile, zero-radius circle,
+
+def _require_sketch(f, ctx, sid, op):
+    """Fetch a sketch entry, or explain WHICH upstream sketch is missing and why.
+
+    Three reasons, told apart as _bad_sketch_plane does for a plane. Not in the
+    document sent: it was deleted, suppressed or rolled back (the app leaves the
+    last two out, and its own sentence says which). In it, but after this
+    feature. Or an UPSTREAM failure: the sketch feature raised (bad profile,
+    zero-radius circle,
     non-planar wires) and so never registered. Indexing `ctx.sketches` raw turned
     that into `KeyError: 'f1'`, which the generic handler surfaced as
     "<op> failed (KeyError)" — burying the real cause behind an internal error
@@ -14741,12 +15811,23 @@ def _require_sketch(ctx, sid, op):
     loft, sweep); each had its own raw lookup. Route every sketch fetch here.
     """
     entry = ctx.sketches.get(sid)
-    if entry is None:
-        raise ValueError(
-            f"the sketch this {op} depends on ({sid}) did not build. "
-            "Fix that sketch first"
-        )
-    return entry
+    if entry is not None:
+        return entry
+    ids = [g.get("id") for g in (ctx.features or ())]
+    if sid not in ids:
+        raise GeomError(
+            f"The sketch this {op} is made from is not in the document: it was "
+            "deleted, or it is suppressed or rolled back. Bring it back, or delete "
+            f"this {op} too.",
+            errors_mod.SKETCH_GONE, feature_ref=sid)
+    if sid not in ids[:_feature_place(f, ids)]:
+        raise GeomError(
+            f"The sketch this {op} is made from comes after it in the timeline. "
+            "Move the sketch in front of it.",
+            errors_mod.SKETCH_LATER, feature_ref=sid)
+    raise GeomError(
+        f"The sketch this {op} is made from did not build. Fix that sketch first.",
+        errors_mod.SKETCH_NOT_BUILT, feature_ref=sid)
 
 
 def _placed(f, ctx, shape):
@@ -14800,9 +15881,21 @@ def _handle_shell(f, ctx):
         if not openings:
             raise GeomError(f"no face found to shell on {BODY_SLOT}",
                             body_id=body["id"], subject=body.get("name"))
-        staged.append((body, _shell(body["shape"], t, openings)))
-    for body, shape in staged:
+        left = []
+        staged.append((body, _shell(body["shape"], t, openings, left=left), sum(left)))
+    for body, shape, untouched in staged:
         body["shape"] = shape
+        if untouched:
+            # Pieces with no face picked are left as they were (`_shell`): said,
+            # so a hollow the user expected on them is not silently missing.
+            one = untouched == 1
+            _split_diag(ctx.diagnostics, f.get("id"), errors_mod.SHELL_PIECES_LEFT, body,
+                        count=untouched, reason=(
+                f"I left {untouched} {'piece' if one else 'pieces'} of {BODY_SLOT} as "
+                f"{'it was: it has' if one else 'they were: they have'} no face picked to "
+                "open, and Shell hollows only the pieces that do. To hollow "
+                f"{'it' if one else 'them'} too, edit this Shell and pick a face on "
+                f"{'it' if one else 'each'}."))
 
 
 def _handle_offset_face(f, ctx):
@@ -14830,6 +15923,7 @@ def _handle_offset_face(f, ctx):
         for fc in faces
     ]
     act["shape"] = _offset_faces(act["shape"], pairs, keep=frozenset(act.get("_faceSlots") or ()))
+    _note_distance_limited(f, ctx, d, [dd for _fc, dd in pairs if _was_limited(d, dd)])
 
 
 def _handle_thicken(f, ctx):
@@ -15439,32 +16533,54 @@ def _handle_texture(f, ctx):
 
 
 def _handle_pattern_rect(f, ctx):
-    act = ctx.require_active("Pattern")
+    act = _own_body(f, ctx, "Pattern")
     cx, cy = ctx.val(f["countX"]), ctx.val(f["countY"])
     # A count of 0 used to return the original body with no error at all, so the
     # pattern silently did nothing and the timeline showed a healthy feature.
     _require_positive("Pattern", countX=cx, countY=cy)
-    act["shape"] = _pattern_rect(
-        act["shape"], cx, cy, ctx.val(f["spacingX"]), ctx.val(f["spacingY"])
-    )
+    dx, dy = ctx.val(f["spacingX"]), ctx.val(f["spacingY"])
+    act["shape"] = _pattern_rect(act["shape"], cx, cy, dx, dy)
+    nx, ny = max(1, int(round(cx))), max(1, int(round(cy)))
+    _note_pattern_overlap(f, ctx, (nx if abs(dx) > 1e-6 else 1) * (ny if abs(dy) > 1e-6 else 1),
+                          nx * ny)
+
+
+def _note_pattern_overlap(f, ctx, distinct, copies):
+    """Amber when copies of a pattern land exactly on each other (no spacing, or
+    an angle past a full turn that brings a later copy back onto an earlier
+    one): the model has fewer than Count says, and nothing used to tell."""
+    if distinct >= copies or ctx.diagnostics is None:
+        return
+    ctx.diagnostics.append({
+        "feature_id": f.get("id"),
+        "kind": errors_mod.PATTERN_OVERLAP,
+        "code": errors_mod.PATTERN_OVERLAP,
+        "resolved": 0, "confidence": 0.0, "lossy": False,
+        "count": distinct,
+        "parts": copies,
+        "reason": (f"Some copies land exactly on top of each other: the pattern has {copies} "
+                   f"copies, in only {distinct} different place{'' if distinct == 1 else 's'}. "
+                   "Change the angle or the spacing to spread them out."),
+    })
 
 
 def _handle_pattern_circular(f, ctx):
-    act = ctx.require_active("Pattern")
+    act = _own_body(f, ctx, "Pattern")
     n = ctx.val(f["count"])
     _require_positive("Pattern", count=n)
-    act["shape"] = _pattern_circular(
-        act["shape"], n, ctx.val(f.get("angle", 360)), f.get("axis", "Z")
-    )
+    angle = ctx.val(f.get("angle", 360))
+    act["shape"] = _pattern_circular(act["shape"], n, angle, f.get("axis", "Z"))
+    turns = _circular_angles(n, angle)
+    _note_pattern_overlap(f, ctx, _distinct_angles(turns), len(turns))
 
 
 def _handle_simplify_mesh(f, ctx):
-    act = ctx.require_active("Simplify Mesh")
+    act = _own_body(f, ctx, "Simplify Mesh")
     act["shape"] = _simplify_mesh(act["shape"], ctx.val(f.get("tolerance", 1)))
 
 
 def _handle_scale(f, ctx):
-    act = ctx.require_active("Scale")
+    act = _own_body(f, ctx, "Scale")
     factor = ctx.val(f.get("factor", 1))
     # A factor of 0 collapses the solid to a point; OCCT reports that as
     # Standard_ConstructionError. Negative factors DO work (mirror through the
@@ -15598,14 +16714,17 @@ def _handle_separate(f, ctx):
     has_solid = bool(whole.solids())
     dropped = _loose_parts_left_out(whole, has_solid=has_solid)
     b["shape"] = pieces[0]
+    made = []
     for i, piece in enumerate(pieces[1:], start=2):
         nb = ctx.new_body(piece, f"{b['name']} ({i})", node_ref=b.get("node_ref"))
+        made.append(nb)
         # Body state that lives beside the shape travels with each piece: its
         # textures and face colours are keyed by face. (`_intact` does not need
         # to: the debris pass never touches a single-solid body.)
         for key in ("_textures", "_faceSlots"):
             if b.get(key):
                 nb[key] = b[key]
+    _lineage_pieces(b, made, f.get("id"))
     if not dropped:
         return
     one = dropped == 1
@@ -15859,6 +16978,7 @@ def _merge_unified(raw, vol_tol, keep=frozenset()):
     try:
         up = ShapeUpgrade_UnifySameDomain(raw, True, True, True)
         up.AllowInternalEdges(False)
+        _keep_degenerate_faces_apart(up, raw)
         up.Build()
         cleaned = up.Shape()
         if (cleaned is None or cleaned.IsNull() or not _merge_sound(cleaned)
@@ -16540,6 +17660,9 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
     bodies = []  # ordered [{id, name, shape}]
     counter = {"n": 0}
     errors = []
+    # The feature that is running, and how many bodies it has made so far: what
+    # a body's own lineage key is made of (`lineage`, see `_body_by_lineage`).
+    making = {"fid": None, "k": 0}
 
     def new_body(shape, name=None, node_ref=None, mesh=None):
         counter["n"] += 1
@@ -16566,6 +17689,15 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
         # Omitted otherwise, like node_ref, so every other body dict is unchanged.
         if mesh is not None:
             entry["mesh"] = mesh
+        # Where this body comes from, as "<feature id>/<n>": the n-th body that
+        # feature made. The id above is a creation counter, so it moves to
+        # another body when an earlier feature makes one more or one fewer;
+        # this key does not. A Join, a Split and a Separate extend the list
+        # (`_lineage`, `_lineage_pieces`). Never changed in place: snapshots
+        # share it.
+        if making["fid"] is not None:
+            entry["lineage"] = [f"{making['fid']}/{making['k']}"]
+            making["k"] += 1
         bodies.append(entry)
         return bodies[-1]
 
@@ -16711,6 +17843,7 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
 
     for i in range(start, len(features)):
         f = features[i]
+        making["fid"], making["k"] = f.get("id"), 0
         t_feat = time.monotonic()
         # Announce the feature BEFORE running it, not only after. The tick at the
         # bottom of this loop fires once a feature has finished, so the one that
@@ -16741,12 +17874,17 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
             pre_owners_by_id = {id(b): (b.get("_owners") or {}) for b in bodies}
             pre_owners_all = ChainMap(*reversed(list(pre_owners_by_id.values())))
             pre_bodies, pre_copy, pre_n = list(bodies), [dict(b) for b in bodies], counter["n"]
+        _FEATURE_BUILDING[0] = True  # until the `finally` of this try
         try:
             t = f["type"]
             _feature_crash_gate(f)
             handler = _FEATURE_HANDLERS.get(t)
             if handler is None:
                 raise ValueError(f"unknown feature type: {t}")
+            # A whole-body tool that says where its body comes from is aimed
+            # at that body, whatever id it has in this build (`_aimed`). Before
+            # the private copies, which are taken of the bodies it names.
+            f = _aimed(f, bodies)
             # The bodies it names run on private copies: what OCCT writes into
             # its arguments never reaches a shape a snapshot holds.
             swapped = _swap_in_private_copies(f, bodies, active) if t in _COPY_FIRST else ()
@@ -16772,6 +17910,8 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
                 _flag_invalidated(f, bodies, pre_shape, diagnostics)
 
         except ValueError as ex:  # name the feature so the timeline can flag it red
+            if getattr(ex, "spent_body", False):
+                counter["n"] += 1  # _no_body_made: later bodies keep their ids
             ex = _plain_null_shape(ex)
             # MCAD-style: a failed feature is a recorded NO-OP and the build
             # CONTINUES — the body state stays as it was and every feature after
@@ -16843,6 +17983,10 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
         else:
             if prov:
                 _update_owners(f, val, bodies, pre_shape, pre_owners_by_id, pre_owners_all)
+        finally:
+            # also on a cancel or anything else that leaves the loop: the
+            # worker is reused, and a tick of the meshing after it must say -1
+            _FEATURE_BUILDING[0] = False
         if snapshots_out is not None:  # cache point: state after this feature
             snapshots_out.append((i, _snapshot()))
         if persist is not None:
@@ -16868,13 +18012,15 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
         # both), and a text feature registers no plane. A face-anchored split
         # registers its face's plane BEFORE its offset (_split_plane), which is
         # what the Split Body panel re-opens on. A midplane (`between`), a plane
-        # at an angle (`hinge`) and a plane normal to an edge (`normalTo`) move
-        # with their references, so their final placements go out too.
+        # at an angle (`hinge`), a plane normal to an edge (`normalTo`) and one
+        # through points or lines move with their references, so their final
+        # placements go out too.
         planes.update({g["id"]: dict(datums[g["id"]]) for g in features
                        if g.get("type") in ("sketch", "datumPlane", "split")
                        and (g.get("face") or (g.get("type") == "datumPlane"
                                               and any(g.get(k) is not None for k in
-                                                      ("between", "hinge", "normalTo"))))
+                                                      ("between", "hinge", "normalTo",
+                                                       "throughPoints", "throughLines"))))
                        and g.get("id") in datums})
 
     # A disjoint join (e.g. two bodies that don't touch) yields a ShapeList, which
@@ -16907,6 +18053,10 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
             entry["node_ref"] = b["node_ref"]
         if b.get("piece_of"):
             entry["piece_of"] = b["piece_of"]
+        # Where the body comes from (`_body_by_lineage`): the app stamps it on
+        # a tool made on this body, so it has to reach the wire.
+        if b.get("lineage"):
+            entry["lineage"] = b["lineage"]
         if b.get("mesh"):
             entry["mesh"] = b["mesh"]
         out_bodies.append(entry)
@@ -17046,7 +18196,7 @@ def _env_sig(_dir=None):
                 if not os.path.exists(thread_table):
                     thread_table = os.path.join(here, "..", "thread_standards.json")
             for name in ("builder.py", "geom_select.py", "tessellate.py",
-                         "untrusted.py", "font_coverage.py", "import_gate.py",
+                         "untrusted.py", "font_coverage.py", "import_gate.py", "scan3mf.py",
                          "selector_tuning.json", "offset_wedge.py", "shell_sandbox.py",
                          "thread_standards.py", thread_table):
                 try:
@@ -17291,6 +18441,7 @@ def _save_checkpoint(persist, i, bodies, datums, errors, counter_n, diagnostics=
         manifest, fps, owners = [], [], {}
         textures = {}
         face_slots = {}
+        threads = {}
         for b in bodies:
             # One tick per body, at the top so every path through the loop
             # counts (the shapeless `continue` below included). Serialising a
@@ -17323,6 +18474,11 @@ def _save_checkpoint(persist, i, bodies, datums, errors, counter_n, diagnostics=
             # show the pieces under their import's name instead.
             if b.get("piece_of"):
                 entry["piece_of"] = b["piece_of"]
+            # And for where the body comes from (lineage): dropped here, a
+            # Mirror made on a picked body would find no body after a resume
+            # from disk and fail on a document that built a minute ago.
+            if b.get("lineage"):
+                entry["lineage"] = list(b["lineage"])
             if b.get("mesh"):
                 # A scan has no shape to serialise, but it is NOT shapeless
                 # debris: its hash and transform are the whole body. Without
@@ -17361,6 +18517,14 @@ def _save_checkpoint(persist, i, bodies, datums, errors, counter_n, diagnostics=
             # JSON as pairs like `_owners` above.
             if b.get("_faceSlots"):
                 face_slots[b["id"]] = [[list(k), v] for k, v in b["_faceSlots"].items()]
+            # The Thread registry is NOT in the shape either: it is what lets
+            # _thread_axis_conflict refuse a second Thread on a hole that
+            # already has one. Left out, a resume past the first Thread (a
+            # reopened document, a respawned worker) cut the second one into
+            # it, out of phase, where a cold build refuses. Fourth key this
+            # loop forgot. Plain JSON already (see _thread_axis_conflict).
+            if b.get("_threads"):
+                threads[b["id"]] = b["_threads"]
         state = json.dumps({
             "datums": datums,
             "errors": errors,
@@ -17374,6 +18538,7 @@ def _save_checkpoint(persist, i, bodies, datums, errors, counter_n, diagnostics=
             "owners": owners,
             "textures": textures,
             "faceSlots": face_slots,
+            "threads": threads,
             "fps": fps,
         })
         store.save_checkpoint(keys[i], i, manifest, state, persist["acc_ms"])
@@ -17414,6 +18579,8 @@ def _restore_from_disk(store, chain_keys):
                     shapeless["_intact"] = True
                 if ent.get("piece_of"):
                     shapeless["piece_of"] = ent["piece_of"]
+                if ent.get("lineage"):
+                    shapeless["lineage"] = ent["lineage"]
                 if ent.get("mesh"):
                     shapeless["mesh"] = ent["mesh"]
                 bodies.append(shapeless)
@@ -17448,6 +18615,9 @@ def _restore_from_disk(store, chain_keys):
             fslots = state.get("faceSlots", {}).get(ent["body_id"])
             if fslots:
                 body["_faceSlots"] = {tuple(k): v for k, v in fslots}
+            thr = state.get("threads", {}).get(ent["body_id"])
+            if thr:
+                body["_threads"] = thr
             # same rule for the assembly-tree node: absent on every body that did
             # not come from a manifest-bound import, and on every checkpoint
             # written before this existed
@@ -17457,6 +18627,8 @@ def _restore_from_disk(store, chain_keys):
                 body["_intact"] = True
             if ent.get("piece_of"):
                 body["piece_of"] = ent["piece_of"]
+            if ent.get("lineage"):
+                body["lineage"] = ent["lineage"]
             bodies.append(body)
             mod[ent["body_id"]] = (shape, ent["blob_key"])
         snap = {
@@ -17503,18 +18675,32 @@ _UPGRADE_FIELDS = {
 # these carries `path` beside `field` (path[0]), and an app that predates it
 # finds no selector at `field` and leaves the offer alone. A Plane at Angle's
 # reference face (angleFrom.face) is a plane anchor like a sketch's `face`:
-# deliberately absent (_plane_cache_refresh says how it is kept).
+# deliberately absent (_plane_cache_refresh says how it is kept). A number in a
+# path is a place in a list: the points and lines a plane goes through.
 _NESTED_UPGRADE_PATHS = {
-    "datumPlane": (("hinge", "edge"), ("normalTo", "edge")),
+    "datumPlane": (("hinge", "edge"), ("normalTo", "edge"),
+                   ("hinge", "points", 0, "edge"), ("hinge", "points", 1, "edge"),
+                   ("throughPoints", 0, "edge"), ("throughPoints", 1, "edge"),
+                   ("throughPoints", 2, "edge"),
+                   ("throughLines", 0, "edge"), ("throughLines", 1, "edge")),
 }
+
+
+def _at_path(f, path):
+    """What sits at `path` inside feature `f`, or None."""
+    v = f
+    for k in path:
+        if isinstance(k, int):
+            v = v[k] if isinstance(v, list) and k < len(v) else None
+        else:
+            v = v.get(k) if isinstance(v, dict) else None
+    return v
 
 
 def _nested_picks(f):
     """(path, selector) for every selector at one of `f`'s nested paths."""
     for path in _NESTED_UPGRADE_PATHS.get(f.get("type"), ()):
-        v = f
-        for k in path:
-            v = v.get(k) if isinstance(v, dict) else None
+        v = _at_path(f, path)
         if isinstance(v, dict):
             yield path, v
 
@@ -17565,12 +18751,16 @@ def _first_unrefreshed_lossy(features, snap, upto, roll):
     return None
 
 
+# The features that store picked sketch areas (`_picked_profile_faces`).
+_AREA_FEATURES = frozenset(("extrude", "revolve", "sweep"))
+
+
 def _has_refreshable(f):
     """A feature whose saved reference a build can refresh: a `by:"match"` pick,
-    or an extrude's region point (its regionRebound note replays from a
-    checkpoint just like a lossy-match note)."""
+    or the region point of an extrude, revolve or sweep (its regionRebound note
+    replays from a checkpoint just like a lossy-match note)."""
     return _has_pick(f, "match") or (
-        f.get("type") == "extrude" and bool(f.get("regions") or f.get("region"))
+        f.get("type") in _AREA_FEATURES and bool(f.get("regions") or f.get("region"))
         and bool(f.get("regionEntities")))
 
 
@@ -17607,7 +18797,10 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
     blocked = set(red)
     for d in diagnostics or ():
         fid = d.get("feature_id") if isinstance(d, dict) else None
-        if fid is not None and d.get("reason") != _gs.REASON_MARGINAL:
+        # A limited distance says nothing about which face was picked, and these
+        # picks were hardened before the note existed.
+        if (fid is not None and d.get("reason") != _gs.REASON_MARGINAL
+                and d.get("code") != errors_mod.DISTANCE_LIMITED):
             blocked.add(fid)
     # A sweep that says its path lost edges (two picks on one edge, a path in
     # pieces) has its path picks bound to something other than what was meant:
@@ -17661,7 +18854,7 @@ def _collect_selector_upgrades(document, sink, diagnostics, errors):
                 if len(rec) > 3 and rec[3] is not None:
                     u["body"] = rec[3]
                 out.append(u)
-        if f.get("type") == "extrude":
+        if f.get("type") in _AREA_FEATURES:
             out.extend(_region_point_refreshes(f, sink))
         if f.get("type") in _NESTED_UPGRADE_PATHS:
             out.extend(_nested_upgrades(f, sink, held))
@@ -17686,7 +18879,13 @@ def _nested_upgrades(f, sink, held):
     fillet that made the arc and the arc's fingerprint lands on a straight edge;
     refreshed, it stayed there after the fillet came back, the plane moved to
     the line for good, and nothing said so. Holding only the cache (refreshing
-    the edge alone) would not do: the two are read as a pair."""
+    the edge alone) would not do: the two are read as a pair.
+
+    A body corner's `end` counts along its fingerprint's saved direction
+    (_edge_corner), and a fresh fingerprint's may be the same line read
+    backwards (_edge_dir is sign-normalised). Its refresh is offered running the
+    saved way, so `end` keeps naming the same corner; matching an edge never
+    reads which way `dir` runs."""
     fid, out = f.get("id"), []
     for _path, s in _nested_picks(f):
         rec = sink.get(id(s))
@@ -17702,8 +18901,11 @@ def _nested_upgrades(f, sink, held):
             u = {"feature": fid, "field": path[0], "path": list(path),
                  "point": list(s["point"]), "kind": rec[1], "fp": rec[2]}
         elif s.get("by") == "match":
+            fp = rec[2]
+            if (_at_path(f, path[:-1]) or {}).get("kind") == "vertex":
+                fp = _fp_running_like(fp, s.get("fp"))
             u = {"feature": fid, "field": path[0], "path": list(path), "kind": rec[1],
-                 "fp": rec[2], "refresh": True, "old": s.get("fp")}
+                 "fp": fp, "refresh": True, "old": s.get("fp")}
             for note in (rec[4] if len(rec) > 4 else ()):
                 if isinstance(note, dict):
                     note["refreshed"] = True
@@ -17721,9 +18923,17 @@ def _nested_upgrades(f, sink, held):
     return out
 
 
+def _fp_running_like(fp, old):
+    """Edge fingerprint `fp` with its `dir` turned to run the way `old`'s does."""
+    d, d0 = fp.get("dir"), (old or {}).get("dir")
+    if not d or not d0 or sum(a * b for a, b in zip(d, d0)) >= 0:
+        return fp
+    return {**fp, "dir": [-c for c in d]}
+
+
 def _region_point_refreshes(f, sink):
-    """Region-point refreshes the build recorded for extrude `f`
-    (_offer_region_point_refresh): {feature, field, index?, kind: "region",
+    """Region-point refreshes the build recorded for `f`, an extrude, a revolve
+    or a sweep (_offer_region_point_refresh): {feature, field, index?, kind: "region",
     refresh: True, old, to}. `old` is the point as built, so the store writes
     `to` only over that same point. Their regionRebound notes are marked
     `refreshed` and the reply leaves them out, like a refreshed lossy match."""
@@ -19144,8 +20354,94 @@ def _noop_eps(ref):
     mirroring the tolerances used by _unify_body / cleanup elsewhere in this
     file. The ONE definition every boolean no-op guard shares
     (_boolean_into_bodies for extrude/revolve/loft/sweep, _do_combine for
-    Combine) — tune it here, never inline a copy."""
+    Combine) — tune it here, never inline a copy.
+
+    A share of a volume is a SCREEN, not a verdict: at or above it the boolean
+    plainly did something. Under it the guard measures the change itself
+    before it refuses (`_cut_took_material`, `_no_material`, `_union_vol`),
+    because a small real change beside a big body or a big tool is under any
+    share of either."""
     return max(1e-6, 1e-4 * (ref or 0.0))
+
+
+# Two shapes that share less than a skin this thick are in contact, they do not
+# overlap; and a remainder this thin is debris, not a body. The kernel calls
+# 1e-7 mm coincident and shares nothing there; a block sunk 1e-5 mm into a
+# plate comes back as a real sliver of its whole footprint, which the share
+# thresholds always refused as nothing and this keeps refusing.
+#
+# Half a micron: the app shows and takes lengths to three decimals of a
+# millimetre (src/ui/units.ts), so anything thinner reads "0 mm" wherever it
+# is shown, and 0.001 mm, the smallest depth that can be typed and read back,
+# is material, as it always was to an extrude Cut. At 1e-4 (the first value) a
+# tool resting 0.0002 mm into a plate was consumed by Combine (Cut) for a
+# pocket nobody can see, where it had been refused as removing nothing.
+_NOOP_SKIN = 5e-4  # mm
+
+
+def _no_material(shape, vol=None):
+    """Is `shape` nothing: no solid, under the absolute floor of `_noop_eps`,
+    or a skin whose mean thickness (2 x volume / area, a slab's own thickness)
+    is under `_NOOP_SKIN`? `shape` is a volume MEASURED ITSELF, what two shapes
+    share or what a boolean left, so its size is the only thing it is judged
+    by.
+
+    A share of some other volume cannot answer this. "Under 0.01% of the body"
+    called a 2 mm hole through a 200 x 200 x 3 plate nothing (9.4 mm3 of
+    120,000), and the 2 mm disc an Intersect leaves of that plate an empty
+    body; "under 0.01% of the tool" called 0.5 mm shaved off a small part by a
+    big block nothing. Unmeasurable counts as nothing: the guards that ask are
+    already in doubt, and refuse as they always did."""
+    v = _try_vol(shape) if vol is None else vol
+    if v is None or v < _noop_eps(0.0):
+        return True
+    try:
+        c = _as_compound(shape)
+        if not c.solids():
+            return True
+        return 2.0 * v < _NOOP_SKIN * abs(c.area)
+    except Exception:
+        return True
+
+
+def _cut_took_material(removed, pairs):
+    """The second opinion for a Cut whose volume change `removed` is under its
+    guard's threshold: did it take real material after all?
+
+    The guards read a cut as the difference of two body volumes and hold it
+    against a share of a volume (the body's in Combine, the tool's in the
+    extrude family). A real cut that is small beside that volume fell under
+    the share and was refused as "removed nothing". Here the overlap itself is
+    measured: for each (body, tool) of `pairs`, what the two share. The cut is
+    real when some pair shares material (`_no_material`) and the bodies lost
+    at least half of the biggest share, so a boolean that handed the body back
+    unchanged is still a no-op whatever the tool overlaps.
+
+    One extra boolean per pair, paid only by a cut the old threshold refused."""
+    shared = 0.0
+    for base, tool in pairs:
+        progress_tick()
+        try:
+            common = _serial_bool(_as_compound(base), _as_compound(tool), "common", tidy=False)
+        except Exception:
+            continue
+        v = _try_vol(common)
+        if v is not None and v > shared and not _no_material(common, v):
+            shared = v
+    return shared > 0.0 and removed >= 0.5 * shared
+
+
+def _union_vol(shapes):
+    """Volume of the union of `shapes`, or None when it cannot be measured.
+    Their volumes added up count whatever two of them share twice."""
+    try:
+        union = _as_compound(shapes[0])
+        for sh in shapes[1:]:
+            progress_tick()
+            union = _serial_bool(union, _as_compound(sh), "fuse", tidy=False)
+    except Exception:
+        return None
+    return _try_vol(union)
 
 
 def _validated_boolean_cleanup(raw, cleaned, analyzer):
@@ -19246,6 +20542,10 @@ def _tidy_boolean_local(raw, touched, old, merge_old=True, kept=None, report=Non
     edge (18 of 18 native booleans identical to the whole-body pass: faces,
     edges, validity, volume).
 
+    In every form a face with a degenerated edge merges with nothing: OCCT's
+    merge dies on it, and a native crash there is the worker gone, not an
+    attempt that failed (`_degenerate_face_borders`, field report 97bdf89d).
+
     EDGES are what made the edit slow. When OCCT's pass merges any edge it
     re-checks face orientation over the whole shell: 46 to 151 s on the case.
     Here straight edges between two planes are joined by hand, at vertices of
@@ -19315,6 +20615,8 @@ def _tidy_boolean_local(raw, touched, old, merge_old=True, kept=None, report=Non
         if fixed.Contains(e) or (not merge_old and not near.Contains(e)
                                  and e2f.FindFromIndex(i).Extent() > 1):
             keep.Add(e)
+    for e in _degenerate_face_borders(raw, e2f):
+        keep.Add(e)
     verts = indexed(raw, TopAbs_VERTEX)
     for i in range(1, verts.Extent() + 1):
         v = verts.FindKey(i)
@@ -19649,7 +20951,7 @@ def _private_copy(shapes):
 
 
 def _tidied_bool(base, tool, kind, keep=frozenset(), copies=False, refuse_broken=None,
-                 private=False):
+                 private=False, checked=None, structure=True):
     """build123d's own `base + tool` (kind "fuse") or `base - tool` ("cut"),
     operator and all (a Part's `+` is a FUZZY fuse, a Solid's is not), with
     the whole-body tidy-up replaced by `_tidy_and_check`: a tidy-up that
@@ -19659,6 +20961,44 @@ def _tidied_bool(base, tool, kind, keep=frozenset(), copies=False, refuse_broken
     `refuse_broken`, a sentence, is raised when the checks the tidy-up ran
     found the boolean itself invalid on a valid `base`. The boolean runs on a
     `_private_copy` of `base` and `tool` (`private=True`: they are one already).
+
+    `checked` is for a join of a body with its own copies, which nothing
+    looked at on a body made here: a tidy-up that broke a valid join was kept
+    (a mirrored shelled block came back invalid, green), and so was a join
+    the kernel itself got wrong (no solid at all, or one solid of no volume).
+    Checked, the join is refused with the `refuse_broken` sentence when it is
+    broken on a sound body or holds less than the body that went in
+    (`_union_lost`). Left unsaid it is on for a join of copies that has a
+    sentence, which is a Mirror; False is off. A pattern hands every step of
+    its chain the same dict: it remembers the last result's volume (the next
+    step's body, so measured once) and that the body went in broken, which
+    stops the asking, so it comes out as it always did.
+
+    Broken is read off the tidied body's shells and solids (`structure`,
+    `_structure_sound`), and on an imported body off the faces the join
+    changed as before, NOT off a BRepCheck of the whole body. That is paid
+    only on the way to a refusal. One per Mirror and per pattern, with three
+    volumes per join, made a Mirror or an overlapping pattern of a 1,786-face
+    body 30% to 120% slower, and doubled them on a small import. So on a body
+    made here no face is checked, as before round 0101: a join whose shells
+    and solids are in order around an invalid face is kept. None was seen:
+    on the 325 joins of copies in the round-0101 corpus (169 documents with
+    a Mirror or a pattern) the two verdicts agree on every one, 323 sound and
+    2 broken, and the three broken joins the fuzzer found were all broken in
+    shells and solids with every face valid. What is left to pay is mostly
+    the volumes, two for a Mirror and one per cell for a pattern (an extrude
+    Join measures four, a Cut three). Against the unchecked join, last
+    feature only, three interleaved runs on a busy machine: up to +13% on
+    the 1,786-face body (47 ms on a 450 ms Mirror, 85 ms on a 1.3 s pattern
+    of three), inside the noise on three small bodies made here, and +47% to
+    +73% on the Mirror and the touching pattern of a 13-face import (30 ms
+    on 42, 60 on 115), whose two fitted cylinders take 12 ms to integrate
+    each time its volume is asked. On Thomas's phone case (13,022 faces,
+    which reads as made here) a Mirror across its end is 6.5 to 7.0 s
+    unchecked, 10.0 s with the whole-body check and 7.4 to 8.1 s this way;
+    and a Mirror 2 mm inside its side, which left NO BODY and a green chip,
+    is refused. A pattern asks for its `structure` once, of the finished body
+    (`_fuse_pattern_cells`).
 
     The boolean's history comes from the operation build123d builds, caught on
     its way into `base._bool_op` (an attribute on this one shape, removed
@@ -19699,21 +21039,88 @@ def _tidied_bool(base, tool, kind, keep=frozenset(), copies=False, refuse_broken
     tools = tool if isinstance(tool, (list, tuple)) else [tool]
     added = [t.wrapped for t in tools if t is not None]
     outcome = {}
+    if checked is None:
+        checked = {} if copies and kind == "fuse" else False
+    if not refuse_broken:
+        checked = False  # nothing to refuse with
+    memo = {} if checked is False else checked
+    imported = copies and _carries_import_tolerance(base)
     try:
         raw = out.wrapped
         out.wrapped = downcast(_tidy_and_check(
             raw, lambda c: _bool_provenance(ops[0], raw, [base.wrapped], added, c, copies),
             _parallel_analyzer, keep, whole=False, merge_old=not copies, outcome=outcome,
-            check_changed=copies and _carries_import_tolerance(base)))
+            check_changed=imported,
+            structure=structure and checked is not False and not memo.get("unsound")))
     except Exception:
         pass  # keep the un-tidied boolean rather than fail it
-    if refuse_broken and outcome.get("broken") and BRepCheck_Analyzer(base.wrapped).IsValid():
+
+    def went_in_sound():
+        # One whole-body check, paid only on the way to a refusal. A body that
+        # went in broken is not refused for coming out broken, and a chain is
+        # told so it stops asking (`checked`).
+        if memo.get("unsound") or not BRepCheck_Analyzer(base.wrapped).IsValid():
+            memo["unsound"] = True
+            return False
+        return True
+
+    if refuse_broken and outcome.get("broken") and went_in_sound():
         # The boolean itself came back invalid on a sound body, and was only
-        # ever found out because the tidy-up checked it (an imported body):
-        # on Thomas's phone case a +1 mm push of the back came back with no
-        # volume at all. One whole-body check, paid only on this path.
+        # ever found out because the tidy-up checked it (an imported body, a
+        # Mirror, a pattern): on Thomas's phone case a +1 mm push of the back
+        # came back with no volume at all.
         raise ValueError(refuse_broken)
+    if checked is not False:
+        lost = _union_lost(out, given, imported, memo.setdefault("volumes", {}))
+        if lost == "all" or (lost and went_in_sound()):
+            raise ValueError(refuse_broken)
     return out
+
+
+def _union_lost(out, base, imported=False, volumes=None):
+    """Did `out`, the join of `base` with a copy of itself or of a part of
+    itself, come back holding less than `base`? "all" when nothing is left of
+    it (no solid, or no volume to speak of), True when it is smaller, else
+    False. A copy is never bigger than `base`, so `base` is the biggest thing
+    that went in and the only one measured.
+
+    `volumes` remembers what was measured, by TShape: down a pattern's chain
+    each result is the next step's `base`. A volume is an integration over
+    every face, 9 to 18 ms on bodies of 13 fitted and 1,786 flat faces, and
+    measuring result, body and copy afresh at every step was 101 ms of a
+    232 ms pattern of three.
+
+    Smaller by more than `_noop_eps` on a body made here, where a boolean
+    that changes nothing moves the volume by nothing at all (measured on cuts
+    that miss: 0 to 1e-9 mm3 on bodies of 0.6 to 4 million). An `imported`
+    body (`_carries_import_tolerance`) is only as exact as its tolerance, and
+    a sound boolean moves its volume by up to 0.2% (`_SPLIT_VOLUME_TOL_FACTOR`
+    has the measurements): there it takes the 1% Split allows at most,
+    `_SPLIT_VOLUME_TOL_CAP`.
+
+    A union holds at least the biggest thing in it (`_boolean_on_bodies` says
+    the same of a Join). The kernel can hand back less and report no error: a
+    circular pattern of six overlapping copies came back with no solid at all
+    and a green chip, and a copy whose round boss only touches the next
+    copy's flat side along a line came back as one solid of no volume."""
+    def tshape(shape):
+        w = _wrapped_or_none(shape)
+        return None if w is None else w.TShape()  # None: empty, or several shapes
+
+    key = tshape(base)
+    known = volumes.get(key) if volumes and key is not None else None
+    before = _try_vol(base) if known is None else known
+    v = _try_vol(out)  # 0.0 for a shape with nothing in it
+    if volumes is not None:
+        volumes.clear()  # only the last result is ever asked for again
+        if tshape(out) is not None:
+            volumes[tshape(out)] = v
+    if not before or v is None:
+        return False  # nothing to measure it by
+    slack = _SPLIT_VOLUME_TOL_CAP * before if imported else _noop_eps(before)
+    if v >= before - slack:
+        return False
+    return "all" if _no_material(out, v) else True
 
 
 # An edge tolerance above this marks a body as imported for the Mirror /
@@ -19776,8 +21183,55 @@ def _parallel_analyzer(shape):
     return BRepCheck_Analyzer(shape, True, True)
 
 
+def _structure_sound(shape):
+    """Are the shells and solids of the TopoDS `shape` in order: every shell
+    connected, a solid's shells closed and consistently oriented
+    (BRepCheck_Shell), and each where it belongs, a hole inside its body and
+    no two crossing (BRepCheck_Solid)?
+
+    The part of a whole-body BRepCheck that is not one face at a time, and
+    the same verdict on it: a shape with no solid in it has nothing wrong
+    here (`_union_lost` is what refuses an empty join). It reads topology,
+    and classifies one point per shell, where the whole check samples every
+    edge of every face against its surface: 0.55 ms against 8.5 on a mirrored
+    20-face import, 11 against 189 on 3,566 faces, 29 against 308 on 5,346,
+    263 against 1,830 on the 13,022-face phone case (184 of the 263 is the
+    shell's Orientation(), which grows faster than the face count).
+    It does NOT look at a face: a join whose shells close around a face that
+    is itself invalid passes (`_tidied_bool` says who checks faces, and what
+    was measured). Unreadable counts as unsound: what asks then pays the
+    whole check."""
+    from OCP.BRepCheck import BRepCheck_NoError, BRepCheck_Shell, BRepCheck_Solid
+    from OCP.TopAbs import TopAbs_SHELL, TopAbs_SOLID
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    def clean(check):
+        return all(st == BRepCheck_NoError for st in check.Status())
+
+    try:
+        solids, shells, walls = (TopTools_IndexedMapOfShape() for _ in range(3))
+        TopExp.MapShapes_s(shape, TopAbs_SOLID, solids)
+        TopExp.MapShapes_s(shape, TopAbs_SHELL, shells)
+        for i in range(1, solids.Extent() + 1):
+            TopExp.MapShapes_s(solids.FindKey(i), TopAbs_SHELL, walls)
+        for i in range(1, shells.Extent() + 1):
+            shell = shells.FindKey(i)
+            check = BRepCheck_Shell(TopoDS.Shell_s(shell))
+            if not clean(check):
+                return False
+            if walls.Contains(shell) and not (check.Closed() == BRepCheck_NoError
+                                              and check.Orientation() == BRepCheck_NoError):
+                return False
+        return all(clean(BRepCheck_Solid(TopoDS.Solid_s(solids.FindKey(i))))
+                   for i in range(1, solids.Extent() + 1))
+    except Exception:
+        return False
+
+
 def _tidy_and_check(raw, provenance, analyzer, keep=frozenset(), whole=True, merge_old=True,
-                    outcome=None, check_changed=False):
+                    outcome=None, check_changed=False, structure=False):
     """`_tidy_boolean_local` of the boolean result `raw`, validated.
 
     Each attempt tidies its OWN BRepBuilderAPI_Copy of `raw`: the raw result
@@ -19811,7 +21265,11 @@ def _tidy_and_check(raw, provenance, analyzer, keep=frozenset(), whole=True, mer
     the body (`_bool_provenance(copies=True)`), where two unchanged faces were
     tidied together already and only a face the boolean rebuilt has anything
     to merge with (9 of 9 native mirrors and overlapping cells identical to
-    the whole-body pass). It also keeps a flat text on BOTH halves."""
+    the whole-body pass). It also keeps a flat text on BOTH halves.
+
+    `structure=True` also asks `_structure_sound` of the tidied body, where
+    `whole` is not asked: what a join of copies is checked by, at a
+    twentieth of the whole-body check (`_tidied_bool` has the measurements)."""
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
     from OCP.TopAbs import TopAbs_FACE
     from OCP.TopExp import TopExp
@@ -19879,7 +21337,7 @@ def _tidy_and_check(raw, provenance, analyzer, keep=frozenset(), whole=True, mer
             if not screen:
                 broke_a_wall(report)  # names the faces a retry keeps out
             return False
-        return True
+        return not structure or _structure_sound(shape)
 
     def broke_a_wall(report):
         """Did the merge break a face it reported unchanged (one of `raw`'s)?
@@ -20078,6 +21536,105 @@ _JOIN_LOST_MATERIAL = (
 )
 
 
+# Face selectors that name ONE face each. The others ("all", "normal") are
+# filters over whatever body they are run on.
+_ONE_FACE_SELECTORS = frozenset(("nearest", "match"))
+
+
+def _texture_names_its_faces(spec):
+    """True when every face this texture covers was picked one by one. A
+    whole-body texture (`faces` absent) or a filter is not: run on a body
+    joined from several, it would take in the faces of the others."""
+    sels = spec.get("faces") or {"by": "all"}
+    sels = sels if isinstance(sels, list) else [sels]
+    return bool(sels) and all(
+        isinstance(s, dict) and s.get("by") in _ONE_FACE_SELECTORS for s in sels)
+
+
+def _thread_still_in(shape, rec):
+    """False only when `shape` has NO face left where the Thread `rec` was cut:
+    none whose every corner lies within the thread's reach of its axis (`r`)
+    and between its two ends (`t0`..`t1`, plus the run-out at each).
+
+    A Join can fill a threaded hole, or bury a threaded shaft. The record of
+    that thread then names a hole that is not there, and a hole drilled on the
+    same axis afterwards could not be threaded: it was refused as "already has
+    a thread". Filled, nothing of the old thread is on the body's surface, so
+    no face is found here and the record is left behind.
+
+    Anything found keeps the record, so a hole that was only plugged part of
+    the way, or capped, still refuses a second Thread. So does anything this
+    cannot read: a refusal that should not be is the safe side of this, a
+    thread cut into another one is not."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_VERTEX
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    try:
+        reach = float(rec["r"]) * 1.1 + 0.1
+        run = 1.5 * float(rec["run"]) + 0.1
+        (cx, cy, cz), (ax, ay, az) = rec["centre"], rec["axis"]
+        lo, hi = sorted((rec["t0"], rec["t1"]))
+        lo, hi, reach2 = lo - run, hi + run, reach * reach
+        faces = TopExp_Explorer(shape.wrapped, TopAbs_FACE)
+        while faces.More():
+            corners = TopExp_Explorer(faces.Current(), TopAbs_VERTEX)
+            faces.Next()
+            inside = corners.More()  # a face with no corner is no thread face
+            while inside and corners.More():
+                p = BRep_Tool.Pnt_s(TopoDS.Vertex_s(corners.Current()))
+                corners.Next()
+                dx, dy, dz = p.X() - cx, p.Y() - cy, p.Z() - cz
+                t = dx * ax + dy * ay + dz * az
+                inside = lo <= t <= hi and dx * dx + dy * dy + dz * dz - t * t <= reach2
+            if inside:
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def _state_into_join(joined, sources, only=None):
+    """Hand `joined`, the body a Join made, the state that lives beside the
+    shape of the bodies that went into it (`sources`), as Split and Separate
+    hand it to each piece. Rebinds, never mutates: a snapshot may hold the
+    lists (see `_handle_texture`).
+
+    - Face colours are keyed by face: the faces the join did not touch keep
+      their keys.
+    - The Thread registry is a list of axis lines with a span. The joined body
+      holds those holes and shafts, so a second Thread on one is still refused
+      (`_thread_axis_conflict`). Dropped, it was cut into the first, out of
+      phase. A thread the join left nothing of (a filled hole) is not carried
+      (`_thread_still_in`).
+    - A texture that names its faces goes with them. Whether its faces are
+      still there is not asked here: like after any other feature, that is
+      found when the body is meshed (`texture.resolve_body_textures`), which
+      leaves the texture off a face that is gone and says so on the Texture.
+      A whole-body texture follows only when its body is the ONLY one joined
+      (`only`): the body is then the same body with material added, and the
+      texture covers what was added like it does after any other feature. With
+      several bodies it would spread over bodies that were never textured, so
+      it is dropped, which is what every texture did here before.
+
+    `joined` may be one of the bodies itself (a Combine's target, whose own
+    state stays as it is): `sources` are then the others."""
+    slots, threads, textures = {}, [], []
+    for b in sources:
+        slots.update(b.get("_faceSlots") or {})
+        threads.extend(rec for rec in b.get("_threads") or ()
+                       if _thread_still_in(joined["shape"], rec))
+        textures.extend(spec for spec in b.get("_textures") or ()
+                        if b is only or _texture_names_its_faces(spec))
+    if slots:
+        joined["_faceSlots"] = {**(joined.get("_faceSlots") or {}), **slots}
+    if threads:
+        joined["_threads"] = (joined.get("_threads") or []) + threads
+    if textures:
+        joined["_textures"] = (joined.get("_textures") or []) + textures
+
+
 def _boolean_into_bodies(bodies, solid, op, new_body, hidden=frozenset(), **kw):
     """`_boolean_on_bodies`, with every body it may read on a private copy.
 
@@ -20195,7 +21752,7 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
         if split_disjoint:
             lumps = solid.solids()
             if len(lumps) > 1:
-                fused = _fuse_pattern_cells(list(lumps))
+                fused = _fuse_pattern_cells(list(lumps), checked=False)
                 for part in _as_compound(fused).solids():
                     new_body(part)
                 return
@@ -20259,8 +21816,16 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
         if merged_vol is not None and biggest is not None \
                 and merged_vol < biggest - eps(biggest):
             raise ValueError(_JOIN_LOST_MATERIAL.format(kind=kind.capitalize()))
-        if merged_vol is not None and hit_vol is not None \
-                and merged_vol <= hit_vol + eps(prism_vol):
+        added_nothing = merged_vol is not None and hit_vol is not None \
+            and merged_vol <= hit_vol + eps(prism_vol)
+        if added_nothing and len(parts) > 1:
+            # `hit_vol` is a SUM, and bodies that overlap each other count
+            # what they share twice: a 90 mm3 boss across two blocks sharing
+            # 100 mm3 read as "added no material". Measured against what the
+            # bodies really held, their union, before refusing.
+            union_vol = _union_vol(parts)
+            added_nothing = union_vol is None or merged_vol <= union_vol + eps(prism_vol)
+        if added_nothing:
             if kind == "thicken":
                 raise ValueError("Join added no material: the thickened face is already "
                                  "inside the body.")
@@ -20275,23 +21840,24 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
         # walls, coincident skins, visible seams at every contact); unify right
         # here so a join yields ONE true solid. Fast no-op on clean results
         # (single right-side-out solid), hard-gated otherwise.
-        # Face colours (a flat text's glyphs, painted faces) are keyed by face
-        # and travel into the joined body, as they do through Split and
-        # Separate: the faces the join did not touch keep their keys. They used
-        # to be dropped here, so a join anywhere on a body uncoloured its text.
-        slots = {}
-        for b in hits:
-            slots.update(b.get("_faceSlots") or {})
+        # The state beside the shape (face colours, textures, the Thread
+        # registry) travels into the joined body, as it does through Split and
+        # Separate. It used to be dropped here, so a join anywhere on a body
+        # uncoloured its text, took its texture off and let a second Thread be
+        # cut into a threaded hole.
+        only = hits[0] if len(hits) == 1 else None
         if touching_only:
             joined = new_body(_unify_body(merged, drop_debris=False), name)
-            if slots:
-                joined["_faceSlots"] = slots
+            joined["lineage"] = _lineage(*hits, joined)
+            _state_into_join(joined, hits, only)
             _keep_join_pieces(diag, feature_id, joined, parts, any(b.get("_intact") for b in hits))
             return
         left_out = []
         joined = new_body(_unify_body(merged, dropped=left_out), name)
-        if slots:
-            joined["_faceSlots"] = slots
+        # Where the joined body comes from: everything joined into it, then
+        # this join. A tool made on one of those bodies finds it here.
+        joined["lineage"] = _lineage(*hits, joined)
+        _state_into_join(joined, hits, only)
         # The prism is new geometry, so every solid of it is the user's. A hit
         # body can go whole: its box overlapping the prism's is enough to be
         # fused in, touching it is not.
@@ -20324,7 +21890,10 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
                 # entire body slipped past it silently (field report
                 # X-doug-revolve-empty) while Intersect's sibling guard a few
                 # lines down already catches its own empty-body case.
-                if after < eps(before):
+                # Under 0.01% of the body is the screen; emptied is what is
+                # left being no material (`_no_material`), so a cut that
+                # leaves a small real piece of a big body is a cut.
+                if after < eps(before) and _no_material(newshape, after):
                     emptied.append(b.get("name") or b.get("id"))
             # The sealed-void backstop. A cut that ADDS a void did not break the
             # surface, it closed a bubble inside the body — the invisible result
@@ -20336,7 +21905,12 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
                     sealed = True
         if not hits and _cut_only_hidden(bodies, solid, hidden, eps(prism_vol), diag, feature_id):
             return
-        if not hits or (measured and removed < eps(prism_vol)):
+        # Under 0.01% of the TOOL is the screen, not the verdict: a big prism
+        # that shaves 0.5 mm off a small part removes far less than that, and
+        # was refused as not reaching any body. What the prism and the bodies
+        # share is measured before refusing (`_cut_took_material`).
+        if not hits or (measured and removed < eps(prism_vol) and not _cut_took_material(
+                removed, [(b["shape"], solid) for b in hits])):
             if cut_noop_error is not None:
                 raise cut_noop_error
             if cut_noop_msg:
@@ -20375,7 +21949,10 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
             newshape = _serial_bool(_as_compound(b["shape"]), solid, "common",
                                     keep=frozenset(b.get("_faceSlots") or ()))
             v = _try_vol(newshape)
-            if v is not None and v < eps(_try_vol(b["shape"])):
+            # Under 0.01% of the body is the screen; empty is what is left
+            # being no material, so a 2 mm profile keeps its 2 mm disc of a
+            # 200 mm plate.
+            if v is not None and v < eps(_try_vol(b["shape"])) and _no_material(newshape, v):
                 raise ValueError(
                     "Intersect would leave the body empty — the profile doesn't "
                     "overlap it."
@@ -20408,7 +21985,9 @@ def _cut_only_hidden(bodies, solid, hidden, eps, diag, feature_id):
             continue
         before = _try_vol(b["shape"])
         after = _try_vol(_serial_bool(_as_compound(b["shape"]), solid, "cut", tidy=False))
-        if before is not None and after is not None and before - after >= eps:
+        if before is not None and after is not None and (
+                before - after >= eps
+                or _cut_took_material(before - after, [(b["shape"], solid)])):
             reached.append(b)
     if not reached:
         return False
@@ -21788,8 +23367,10 @@ def _do_split(f, ctx):
             errors_mod.SPLIT_MISSED_ALL)
 
     for target, r in changed:
+        n_before = len(ctx.bodies)
         if r.get("legacy"):
             _commit_legacy(target, r, keep, grouped, plane, ctx.new_body)
+            _lineage_pieces(target, ctx.bodies[n_before:], f.get("id"))
             continue
         pieces = r["pieces"]
         if keep == "both":
@@ -21821,6 +23402,7 @@ def _do_split(f, ctx):
                 # stayed behind on whatever body later took the positional id
                 # (an edit to fewer pieces, an undo; lost on redo and reopen).
                 nb["piece_of"] = [target["id"], k]
+            _lineage_pieces(target, ctx.bodies[n_before:], f.get("id"))
         else:
             want = 1 if keep == "top" else -1
             kept = [_wrap_topods(p) for p, side, whole in pieces if side == want or whole]
@@ -22009,7 +23591,7 @@ def _do_combine(f, bodies, find_body, diag=None):
             "reason": f"{len(named) - len(tools)} of {len(named)} tool bodies already consumed or missing",
         })
 
-    shape = target["shape"]
+    shape = start = target["shape"]
     before_vol = _try_vol(shape)
     # A join stamped `joinTouchingOnly` keeps every piece it is given
     # (`_keep_join_pieces`), so it fuses what the user saw: a chip an earlier
@@ -22048,7 +23630,13 @@ def _do_combine(f, bodies, find_body, diag=None):
                                           if v is not None])
             if after_vol < biggest - _noop_eps(biggest):
                 raise ValueError(_JOIN_LOST_MATERIAL.format(kind="Combine (Join)"))
-        if op == "cut" and after_vol >= before_vol - guard_eps:
+        # `guard_eps`, 0.01% of the TARGET, is a screen and not the verdict:
+        # under it the change itself is measured before any of the three
+        # guards below refuses. On its own it called a 2 mm hole through a
+        # 200 x 200 x 3 plate nothing (9.4 mm3 of 120,000), and the 2 mm disc
+        # an Intersect keeps of that plate an empty body.
+        if op == "cut" and after_vol >= before_vol - guard_eps and not _cut_took_material(
+                before_vol - after_vol, [(start, t["shape"]) for t in tools]):
             raise ValueError(
                 "Combine (Cut) removed nothing — no tool body overlaps the target."
             )
@@ -22058,12 +23646,12 @@ def _do_combine(f, bodies, find_body, diag=None):
         # cannot be seen, selected meaningfully, or printed (docs/EDGE-CASES.md
         # §3). Same class as the no-op above — the user loses their body and is
         # told nothing.
-        if op == "cut" and after_vol < guard_eps:
+        if op == "cut" and after_vol < guard_eps and _no_material(shape, after_vol):
             raise ValueError(
                 "Combine (Cut) would remove the whole target body — the tools "
                 "cover all of it."
             )
-        if op == "intersect" and after_vol < guard_eps:
+        if op == "intersect" and after_vol < guard_eps and _no_material(shape, after_vol):
             raise ValueError(
                 "Combine (Intersect) would leave the target empty — the tools "
                 "don't overlap it."
@@ -22084,6 +23672,16 @@ def _do_combine(f, bodies, find_body, diag=None):
         left_out = []
         target["shape"] = _unify_body(shape, dropped=left_out) if op == "join" else shape
         _join_left_out_diag(diag, f.get("id"), target, pieces, left_out)
+    # The target keeps its own state, being the same dict. What lived beside
+    # the TOOLS' shapes went with the tools: text colour on a tool body and the
+    # Thread registry of a hole in one were lost by joining them in.
+    if op == "join":
+        _state_into_join(target, tools)
+        # A tool body joined in and gone lives on in the target, lineage too. A
+        # tool that is kept is still its own body, and the only one a tool made
+        # on it may find.
+        if not f.get("keepTools"):
+            target["lineage"] = _lineage(target, *tools)
 
     if not f.get("keepTools"):
         consumed = {t["id"] for t in tools}
@@ -22129,6 +23727,7 @@ def _simplify_mesh(shape, tol_deg):
     up = ShapeUpgrade_UnifySameDomain(shape.wrapped, True, True, True)
     if tol_deg and tol_deg > 0:
         up.SetAngularTolerance(math.radians(tol_deg))
+    _keep_degenerate_faces_apart(up, shape.wrapped)
     up.Build()
     out = _wrap_topods(up.Shape())
     if out is None or not BRepCheck_Analyzer(out.wrapped).IsValid():
@@ -22148,8 +23747,67 @@ def _simplify_mesh(shape, tol_deg):
 # 306-face one paying 1.8 s for the fork.
 # A HEURISTIC: a smaller import that crashes BRepOffset still takes the worker
 # down, as before; server.py's out-of-process worker is the backstop.
+#
+# Round 2027-01: every body under that gate ran in-process with no deadline, and
+# small NATIVE bodies crash and stall too. 11 fuzz documents of 6 to 22 faces
+# died with SIGSEGV inside BRepOffset (a box with two chamfers and a press/pull,
+# Shell 1.3 mm), and a cylinder with a crossing pocket (5 faces, closed Shell
+# 0.8 mm) held the worker for 126 s. Sandboxing every Shell is not the answer:
+# measured, the fork costs 0.56 to 0.64 s on a Shell that takes 4 ms (a box) to
+# 0.55 s (a 102-face plate) in-process. So, for what is not a big import:
+#   * where the part has NO ROOM for the wall somewhere (`_shell_room`), the
+#     call runs in the sandbox. 10 of the 11 crashing documents measure that
+#     way (the kernel has to drop faces there, and it moves faces, it does not
+#     drop them); the screen costs a few ms, bounded by `_SHELL_SCREEN_RAYS`.
+#     The eleventh has room everywhere and a face 0.175 mm wide under a 1.6 mm
+#     wall: a face narrower than `_SHELL_SLIVER` walls goes to the sandbox too
+#     (none of 830 accepted Shells measured has one under a quarter of its
+#     wall). Of the 950 accepted Shells of fixtures/shell_good.json, 17 go to
+#     the sandbox by one of the three screens here.
+#   * with faces to open, two flat faces that MEET and that the wall squeezes
+#     out (`_shell_squeezed`) go to the sandbox as well. Review 2027-01: a box
+#     60x40x20, its top rim chamfered 1 mm, Shell 3 mm with the bottom open,
+#     has room everywhere and no face under 0.45 walls wide, and took the
+#     process down. So did every rim chamfer tried that is smaller than about
+#     1.2 walls with the opening on the far side (8 of 8; 0.5 mm under a 1 mm
+#     wall is one). What they share: the wall takes more from the two long
+#     sides of each chamfer strip than the strip is wide, the strips meet at
+#     the corners, and the kernel would have to drop them together. Measured
+#     over 1,895 Shells of two corpora and 135 chamfered boxes that no other
+#     screen names: this one sends 10 crashes to the sandbox, 13 Shells the
+#     kernel refuses anyway, 2 refused for loose faces and 2 it builds (0.6 s
+#     each); it costs 0.8 ms a Shell. One squeezed face alone (a single
+#     chamfered edge) builds in-process, 10 of 10, and so does any number with
+#     no face to open, 17 of 17: not sent. After it, 0 of the 135 crash.
+#   * everything else runs in-process as before, under `_kernel_deadline`: the
+#     supervisor stops it at `_shell_budget` and the feature is left out with a
+#     sentence that says so. The stalls measure as having room, so no screen
+#     finds them; a deadline does.
+# A HEURISTIC still: these screens are fitted to the crashes measured, and a
+# Shell none of them names can take the worker down as before. server.py
+# recovers (the worker restarts, the Shell is left out, `shellCrashed`).
 _SHELL_SANDBOX_MAX_FACES = 300
 _SHELL_SANDBOX_TIMEOUT = 20.0
+# `_shell_budget`: seconds one kernel offset of a body that is not a big import
+# may run, by its face count. A native 1,206-face plate builds its 0.3 mm Shell
+# in 29.5 s (review 2026-11-22) and gets 140 s; the 5-face stall above gets
+# 20.5 s where a Shell that size takes milliseconds. Past `_SHELL_BUDGET_MAX`
+# nothing is armed and nothing is sandboxed: the budget would outlast the stall
+# watchdog, which asks the user to wait or stop, and that is the better judge
+# of a body with thousands of faces.
+_SHELL_BUDGET_BASE = 20.0
+_SHELL_BUDGET_PER_FACE = 0.1
+_SHELL_BUDGET_MAX = 150.0
+# Rays the "no room" screen in front of the kernel may cast (9 per face, the
+# largest faces first): every face of a body up to 66 faces, which covers all
+# the measured crashes, and 77 ms on a 102-face plate whose Shell takes 0.64 s.
+_SHELL_SCREEN_RAYS = 600
+_SHELL_SLIVER = 0.25
+# `_shell_squeezed` looks only at flat faces narrower than this many walls (a
+# chamfer on a square edge is squeezed out under 0.83 walls; the bound keeps
+# the screen to a handful of faces), with at most this many straight edges.
+_SHELL_SQUEEZE_WIDTH = 2.0
+_SHELL_SQUEEZE_EDGES = 12
 _SHELL_SANDBOX_CACHE = {}
 _SHELL_SANDBOX_CACHE_MAX = 8
 # Kernel codes that say the SHAPE defeats the offset, not the wall: Thomas's
@@ -22191,9 +23849,11 @@ _SHELL_ROOM_MIN_AREA = 20.0
 _SHELL_ROOM_GRID = 3
 
 
-def _shell_room(shape, t, openings):
+def _shell_room(shape, t, openings, budget=None):
     """None when every sampled face of `shape` has room for a Shell wall of
     `t`, else (thickness, walls, point) for the thinnest that has not.
+    `budget`: at most that many rays, the largest faces first (the screen in
+    front of the kernel, `_shell_offset`); None samples every face.
 
     A hollow needs a wall of t on BOTH sides wherever the material runs
     between two faces that stay, and one where it runs to an opening face
@@ -22221,9 +23881,11 @@ def _shell_room(shape, t, openings):
         opened = [o.wrapped for o in openings or ()]
         worst = None
         k = _SHELL_ROOM_GRID
-        for f in shape.faces():
-            if f.area < _SHELL_ROOM_MIN_AREA or any(f.wrapped.IsSame(o) for o in opened):
-                continue
+        faces = [f for f in shape.faces()
+                 if f.area >= _SHELL_ROOM_MIN_AREA and not any(f.wrapped.IsSame(o) for o in opened)]
+        if budget is not None and len(faces) * k * k > budget:
+            faces = sorted(faces, key=lambda f: -f.area)[:max(1, int(budget) // (k * k))]
+        for f in faces:
             progress_tick(keep_index=True)  # 0.8-0.9 s over the case's faces
             fw = f.wrapped
             u0, u1, v0, v1 = BRepTools.UVBounds_s(fw)
@@ -22261,16 +23923,30 @@ def _shell_room(shape, t, openings):
         return None  # a screen that cannot measure lets the kernel decide
 
 
-def _shell_offset(shape, amt, openings, thickness):
-    """`_shell_kernel`, with its kernel call in a throwaway process when the
-    body is an import (`_carries_import_tolerance`) past
-    `_SHELL_SANDBOX_MAX_FACES` faces. BRepOffset on faceted import bodies
-    SEGFAULTS (edit battery 1: enclosure-0002, mixed-0001, thingi-153948, the
-    worker gone) or runs for minutes (Thomas's phone case > 400 s, thingi-447330
-    > 300 s) where the user waits on a frozen app.
+def _shell_budget(n_faces):
+    """Seconds one kernel offset of a body of `n_faces` faces may run
+    (`_SHELL_BUDGET_BASE`)."""
+    return _SHELL_BUDGET_BASE + _SHELL_BUDGET_PER_FACE * max(0, n_faces)
 
-    Only the kernel call moves: build123d's own `offset()` runs here as it
-    always does, with `Solid.offset_3d` swapped for one whose
+
+def _shell_offset(shape, amt, openings, thickness):
+    """`_shell_kernel`, run where a kernel that fails costs least (the three
+    ways are measured at `_SHELL_SANDBOX_MAX_FACES`):
+
+      * an import (`_carries_import_tolerance`) past `_SHELL_SANDBOX_MAX_FACES`
+        faces: in a throwaway process, `_SHELL_SANDBOX_TIMEOUT`. BRepOffset on
+        faceted import bodies SEGFAULTS (edit battery 1: enclosure-0002,
+        mixed-0001, thingi-153948, the worker gone) or runs for minutes
+        (Thomas's phone case > 400 s, thingi-447330 > 300 s).
+      * any other body with no room for the wall somewhere (`_shell_room`),
+        with a face far narrower than the wall (`_SHELL_SLIVER`), or with flat
+        faces that meet and that the wall squeezes out (`_shell_squeezed`): in
+        the throwaway process too, for `_shell_budget` seconds. That is where
+        the small native bodies crashed.
+      * the rest: in-process, as always, under `_kernel_deadline`.
+
+    Sandboxed, only the kernel call moves: build123d's own `offset()` runs here
+    as it always does, with `Solid.offset_3d` swapped for one whose
     BRepOffsetAPI_MakeThickSolid runs in `shell_sandbox` (OCP only, a 0.3 s
     start where `import builder` was 1.65 s) and comes back as binary BREP
     (exact). So the fix-up, the compound and the result type are the worker's
@@ -22282,15 +23958,36 @@ def _shell_offset(shape, amt, openings, thickness):
         n_faces = len(shape.faces())
     except Exception:
         n_faces = 0
-    if n_faces <= _SHELL_SANDBOX_MAX_FACES or not _carries_import_tolerance(shape):
-        return _shell_kernel(shape, amt, openings)
+    thin = sliver = squeezed = None
+    if n_faces > _SHELL_SANDBOX_MAX_FACES and _carries_import_tolerance(shape):
+        timeout = _SHELL_SANDBOX_TIMEOUT
+    else:
+        timeout = _shell_budget(n_faces)
+        if timeout > _SHELL_BUDGET_MAX:
+            return _shell_kernel(shape, amt, openings)
+        thin = _shell_room(shape, abs(thickness), openings, budget=_SHELL_SCREEN_RAYS)
+        if thin is None:
+            narrow = _narrowest_face(shape, openings or ())
+            if narrow is not None and narrow[0] < _SHELL_SLIVER * abs(thickness):
+                sliver = narrow
+        if thin is None and sliver is None:
+            squeezed = _shell_squeezed(shape, abs(thickness), openings)
+        if thin is None and sliver is None and squeezed is None:
+            with _kernel_deadline(timeout):
+                return _shell_kernel(shape, amt, openings)
     from build123d import Solid as _Solid
 
     unsafe = _ShellUnsafe(
         f"Shell with a wall of {abs(thickness):g}mm did not finish: I tried it in a "
         "sandbox first and the geometry kernel crashed or was still running after "
-        f"{_SHELL_SANDBOX_TIMEOUT:g}s, so it was never run on your model. A thinner "
-        "wall or another face to open may work.")
+        f"{timeout:.0f}s, so it was never run on your model. "
+        + (f"{_shell_room_words(thin, abs(thickness))} " if thin is not None else "")
+        + (f"At ({sliver[1][0]:.2f}, {sliver[1][1]:.2f}, {sliver[1][2]:.2f}) it has a face "
+           f"only {sliver[0]:.3f}mm wide, far narrower than the wall. " if sliver else "")
+        + (f"At ({squeezed[0]:.2f}, {squeezed[1]:.2f}, {squeezed[2]:.2f}) flat faces meet that "
+           f"are too narrow to keep inside a wall of {abs(thickness):g}mm (a chamfer smaller "
+           "than the wall does this; chamfering after the Shell avoids it). " if squeezed else "")
+        + "A thinner wall or another face to open may work.")
     joins = {Kind.ARC: "GeomAbs_Arc", Kind.INTERSECTION: "GeomAbs_Intersection"}
 
     def remote(self, openings, thickness, tolerance=0.0001, kind=Kind.ARC):
@@ -22298,7 +23995,7 @@ def _shell_offset(shape, amt, openings, thickness):
         if kind not in joins:
             raise ValueError("Kind.TANGENT not supported")
         raw = _shell_sandbox_solid(self, list(openings) if openings else [], thickness,
-                                   tolerance, joins[kind], unsafe)
+                                   tolerance, joins[kind], unsafe, timeout)
         out = self.__class__.cast(raw)
         if out.volume < 0:
             out.wrapped.Reverse()
@@ -22312,7 +24009,8 @@ def _shell_offset(shape, amt, openings, thickness):
         # equals the in-process one).
         # A refusal is worded once, by `_shell` (the measured place, the
         # kernel's code); a crash or a deadline (`_ShellUnsafe`) is said as
-        # it is: the kernel never finished, so "no room" would be a guess.
+        # it is: the kernel never finished. Where the screen measured no room
+        # for the wall, that is said beside it as the measurement it is.
         return _shell_kernel(shape, amt, openings, kinds=(Kind.INTERSECTION,))
     finally:
         if had:
@@ -22347,6 +24045,119 @@ def _shell_why_not(shape, t, openings):
     return f"Shell with a wall of {t:g}mm failed on this part. {clause}"
 
 
+def _shell_squeezed(shape, t, openings):
+    """Where two flat faces MEET that a wall `t` squeezes out of the hollow, as
+    (x, y, z) at the middle of one of them, or None. None without `openings`,
+    and None when it cannot be measured.
+
+    The hollow's copy of a face is the face moved in by the wall, and each
+    side of it moves in with its neighbour: by t * tan(a / 2) across a convex
+    edge whose two faces turn by the angle a, outwards by as much across a
+    concave one, not at all where the neighbour is a face to open (the wall
+    ends there). A face is squeezed out when nothing is left between its sides:
+    a 1 mm chamfer on a square edge is 1.41 mm wide and loses 0.41 walls on
+    either side, so a wall past 1.7 mm leaves none of it. Exact for a flat
+    face with straight sides that is convex, which is what a chamfer strip and
+    the triangle at a chamfered corner are; a face of another kind is not
+    judged. What the answer is for: the note at `_SHELL_SANDBOX_MAX_FACES`."""
+    if not openings:
+        return None
+    try:
+        from OCP.BRepClass import BRepClass_FaceClassifier
+        from OCP.BRepGProp import BRepGProp
+        from OCP.GProp import GProp_GProps
+        from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN
+        from OCP.TopExp import TopExp
+        from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+        from OCP.gp import gp_Pnt
+
+        faces = list(shape.faces())
+        opened = [o.wrapped for o in openings]
+        across = None
+        gone = []
+        for k, f in enumerate(faces):
+            if k % 64 == 0:
+                progress_tick(keep_index=True)
+            if f.geom_type != GeomType.PLANE or any(f.wrapped.IsSame(o) for o in opened):
+                continue
+            g = GProp_GProps()
+            BRepGProp.LinearProperties_s(f.wrapped, g)
+            if g.Mass() <= 0 or 2.0 * abs(f.area) / g.Mass() >= _SHELL_SQUEEZE_WIDTH * t:
+                continue
+            edges = f.edges()
+            if not 3 <= len(edges) <= _SHELL_SQUEEZE_EDGES or any(e.geom_type != GeomType.LINE for e in edges):
+                continue
+            if across is None:
+                across = TopTools_IndexedDataMapOfShapeListOfShape()
+                TopExp.MapShapesAndAncestors_s(shape.wrapped, TopAbs_EDGE, TopAbs_FACE, across)
+            n = f.normal_at(f.center())
+            ux = edges[0] % 0.5
+            uy = n.cross(ux)
+            sides, mids = [], []  # a side: (a, b, inset), the face has a . p >= b in its own plane
+            for e in edges:
+                m = e @ 0.5
+                inward = n.cross(e % 0.5)
+                probe = m + inward * min(1e-3, 0.1 * e.length)
+                if BRepClass_FaceClassifier(f.wrapped, gp_Pnt(probe.X, probe.Y, probe.Z), 1e-7).State() != TopAbs_IN:
+                    inward = inward * -1.0
+                other = next((x for x in across.FindFromKey(e.wrapped) if not x.IsSame(f.wrapped)), None)
+                if other is None:
+                    sides = None
+                    break
+                if any(other.IsSame(o) for o in opened):
+                    inset = 0.0
+                else:
+                    nn = next(q for q in faces if q.wrapped.IsSame(other)).normal_at(m)
+                    turn = math.acos(max(-1.0, min(1.0, n.dot(nn))))
+                    if turn > math.radians(175.0):
+                        sides = None  # a knife edge: the inset has no bound
+                        break
+                    inset = t * math.tan(turn / 2.0) * (-1.0 if nn.dot(inward) > 0 else 1.0)
+                a = (inward.dot(ux), inward.dot(uy))
+                mids.append((m.dot(ux), m.dot(uy)))
+                sides.append((a, a[0] * mids[-1][0] + a[1] * mids[-1][1], inset))
+            if not sides:
+                continue
+            # convex only: every side lies wholly on the inner side of every other
+            if any(a[0] * x + a[1] * y < b - 1e-6 for a, b, _inset in sides for x, y in mids):
+                continue
+            sides = [(a, b + inset) for a, b, inset in sides]
+            # What is left is convex, so when anything is left one of its
+            # corners is where two of the moved sides cross.
+            left = False
+            for i in range(len(sides)):
+                for j in range(i + 1, len(sides)):
+                    (a1, b1), (a2, b2) = sides[i], sides[j]
+                    det = a1[0] * a2[1] - a1[1] * a2[0]
+                    if abs(det) < 1e-9:
+                        continue
+                    x = (b1 * a2[1] - a1[1] * b2) / det
+                    y = (a1[0] * b2 - b1 * a2[0]) / det
+                    if all(a[0] * x + a[1] * y >= b - 1e-7 for a, b in sides):
+                        left = True
+                        break
+                if left:
+                    break
+            if not left:
+                gone.append(f)
+        for i, f in enumerate(gone):
+            mine = [v.wrapped for v in f.vertices()]
+            for other in gone[i + 1:]:
+                if any(v.wrapped.IsSame(w) for v in other.vertices() for w in mine):
+                    c = f.center()
+                    return (c.X, c.Y, c.Z)
+    except Exception:
+        return None
+    return None
+
+
+def _shell_room_words(thin, t):
+    """`_shell_room`'s finding as the sentence that names the place."""
+    th, _walls, at = thin
+    return (f"At ({at[0]:.2f}, {at[1]:.2f}, {at[2]:.2f}) it is only {th:.2f}mm thick: "
+            f"no room to leave a hollow inside {t:g}mm walls.")
+
+
 def _shell_measure(shape, t, openings):
     """The measured sentence of `_shell_why_not` alone, or None. No advice
     on another wall: on the phone case the old "A wall under 0.45mm may fit"
@@ -22354,9 +24165,7 @@ def _shell_measure(shape, t, openings):
     sandbox deadline), and nothing there builds from 0.02 to 1 mm."""
     thin = _shell_room(shape, t, openings)
     if thin is not None:
-        th, _walls, at = thin
-        return (f"At ({at[0]:.2f}, {at[1]:.2f}, {at[2]:.2f}) it is only {th:.2f}mm thick: "
-                f"no room to leave a hollow inside {t:g}mm walls.")
+        return _shell_room_words(thin, t)
     progress_tick(keep_index=True)
     narrow = _narrowest_face(shape, openings or ())
     if narrow is not None and narrow[0] < t:
@@ -22412,10 +24221,11 @@ def _rim_blends(shape, openings):
     return False
 
 
-def _shell_sandbox_solid(solid, openings, amt, tol, join, unsafe):
+def _shell_sandbox_solid(solid, openings, amt, tol, join, unsafe, timeout=None):
     """One solid's kernel offset from `shell_sandbox`, as a TopoDS_Shape; the
     child's own raise as RuntimeError(kernel code); `unsafe` raised when it
-    crashed, hung or could not be asked."""
+    crashed, hung (past `timeout` seconds, `_SHELL_SANDBOX_TIMEOUT` when None)
+    or could not be asked."""
     import geomstore
 
     try:
@@ -22431,11 +24241,15 @@ def _shell_sandbox_solid(solid, openings, amt, tol, join, unsafe):
         raise
     except Exception:
         raise unsafe from None
+    if timeout is None:
+        timeout = _SHELL_SANDBOX_TIMEOUT
     digest = hashlib.sha1(data).hexdigest()
-    key = (digest, tuple(idxs), round(float(amt), 9), float(tol), join)
+    # The deadline is part of the question: "still running after 20 s" is not
+    # an answer for a body that is given 50.
+    key = (digest, tuple(idxs), round(float(amt), 9), float(tol), join, round(float(timeout), 3))
     hit = _SHELL_SANDBOX_CACHE.get(key)
     if hit is None:
-        hit = _shell_sandbox_run(data, idxs, amt, tol, join)
+        hit = _shell_sandbox_run(data, idxs, amt, tol, join, timeout)
         if len(_SHELL_SANDBOX_CACHE) >= _SHELL_SANDBOX_CACHE_MAX:
             _SHELL_SANDBOX_CACHE.clear()
         _SHELL_SANDBOX_CACHE[key] = hit
@@ -22447,10 +24261,11 @@ def _shell_sandbox_solid(solid, openings, amt, tol, join, unsafe):
     raise unsafe
 
 
-def _shell_sandbox_run(data, idxs, amt, tol, join):
+def _shell_sandbox_run(data, idxs, amt, tol, join, timeout=None):
     """("pass", BREP bytes) | ("raise", kind) | ("unsafe", None), from one child
-    run under `_SHELL_SANDBOX_TIMEOUT`, ticking the worker's heartbeat while it
-    waits (the `_probe_offsets` protocol: feed and drain from threads)."""
+    run under `timeout` seconds (`_SHELL_SANDBOX_TIMEOUT` when None), ticking
+    the worker's heartbeat while it waits (the `_probe_offsets` protocol: feed
+    and drain from threads)."""
     import subprocess
     import threading
 
@@ -22483,7 +24298,7 @@ def _shell_sandbox_run(data, idxs, amt, tol, join):
     threading.Thread(target=_feed, daemon=True).start()
     reader = threading.Thread(target=_drain, daemon=True)
     reader.start()
-    deadline = time.monotonic() + _SHELL_SANDBOX_TIMEOUT
+    deadline = time.monotonic() + (_SHELL_SANDBOX_TIMEOUT if timeout is None else timeout)
     try:
         while True:
             try:
@@ -22541,10 +24356,55 @@ def _narrowest_face(shape, skip=()):
     return best
 
 
-def _shell(shape, thickness, openings, keep=frozenset()):
-    """Hollow a solid to a wall `thickness`, removing `openings` faces (empty =
+def _shell(shape, thickness, openings, keep=frozenset(), left=None):
+    """Hollow a body to a wall `thickness`, removing `openings` faces (empty =
     a fully closed hollow). Sharp corners use the Intersection join. `keep`:
-    fingerprints of faces the closed hollow's tidy-up leaves as they are."""
+    fingerprints of faces the closed hollow's tidy-up leaves as they are.
+
+    A body can be several separate pieces (a Pattern's copies, a Mirror across
+    a gap). With openings, each piece that owns one is shelled on its own, and
+    a piece that owns none is LEFT AS IT WAS; `left`, a list, is given how many
+    were. build123d's `offset()` hands such a piece the bare inward offset, the
+    CORE a closed hollow is cut with: a 20x20x10 copy came back as a solid
+    16x16x6 block next to the copy that was opened, feature green (fuzz chain
+    c00315, 2027-01). Nothing was picked on that piece, so nothing is done to
+    it, and the feature says so (`_handle_shell`). With no opening at all every
+    piece is hollowed closed, as before."""
+    pieces = _as_compound(shape).solids() if openings else []
+    if len(pieces) < 2:
+        return _shell_one(shape, thickness, openings, keep)
+    mine = [[o for o in openings if any(o.wrapped.IsSame(f.wrapped) for f in piece.faces())]
+            for piece in pieces]
+    if not any(mine):
+        return _shell_one(shape, thickness, openings, keep)  # faces of no solid: as before
+    from build123d import Part
+
+    solids, untouched = [], 0
+    for piece, opened in zip(pieces, mine):
+        if not opened:
+            solids.append(piece)
+            untouched += 1
+            continue
+        solids.extend(_shell_one(piece, thickness, opened, keep).solids())
+    if left is not None and untouched:
+        left.append(untouched)
+    return Part(Compound(solids).wrapped)
+
+
+def _shell_one(shape, thickness, openings, keep=frozenset()):
+    """`_shell` for one piece with its openings, or a whole body with none:
+    what the kernel made of it (`_shell_made`), kept only when none of the
+    checks below finds it is not a Shell."""
+    out = _shell_made(shape, thickness, openings, keep)
+    _shell_refuse_wrong(shape, out, thickness, openings)
+    return out
+
+
+def _shell_made(shape, thickness, openings, keep=frozenset()):
+    """What the kernel makes of this Shell, UNCHECKED, or a refusal in words
+    when it makes nothing. Apart from `_shell_one`, only
+    tools/gen_shell_good.py calls this: the judge of the checks has to see the
+    results they refuse too."""
     amt = -abs(thickness)  # negative = hollow inward
     try:
         if openings:
@@ -22585,6 +24445,13 @@ def _shell(shape, thickness, openings, keep=frozenset()):
             "thicker than the body's narrowest span; try a smaller thickness. "
             f"[{type(ex).__name__}]"
         )
+    return out
+
+
+def _shell_refuse_wrong(shape, out, thickness, openings):
+    """Raise when `out`, the kernel's answer for this Shell of `shape`, is not
+    one: the body unchanged, broken walls, next to nothing left, or a solid
+    that is not a shell of this body (`_shell_flaw`)."""
     # When the opening runs smoothly into a neighbour (a filleted rim, a rounded
     # sketch corner, a slot's flat side), the Intersection join hands the INPUT
     # back with no error, and the feature stayed green on an unchanged body. A
@@ -22613,6 +24480,23 @@ def _shell(shape, thickness, openings, keep=frozenset()):
     from OCP.BRepCheck import BRepCheck_Analyzer
 
     broken = not out.solids() or not BRepCheck_Analyzer(out.wrapped).IsValid()
+    # ...or a solid with a loose surface beside it (a boss running past a
+    # block's side: the 3-face bubble as the solid, 1,362 mm3, and the 8 outer
+    # faces as an open surface the export then writes with open edges), or a
+    # face wound inside out (negative area: the peanut hole), or a face that
+    # measures no area where its surface has some (a pointed cone, its side
+    # open, shelled a second time: the rim came back without its seam, area
+    # 0.0, and the volume read 94.5 mm3 for 298.7), all valid by BRepCheck.
+    # A face whose SURFACE has no area is none of these (`_face_is_collapsed`):
+    # a wall as thick as a fillet's radius brings the inner fillet down to a
+    # line, the kernel keeps it as a face, and the cup around it is right.
+    if not broken:
+        try:
+            faces = out.faces()
+            broken = (sum(len(x.faces()) for x in out.solids()) != len(faces)
+                      or any(f.area <= _SHELL_NO_AREA and not _face_is_collapsed(f) for f in faces))
+        except Exception:
+            pass
     # ...or a valid solid with almost nothing in it (recognition check 3: an
     # imported mixed-0001 shelled at 1 mm kept 0.28 mm3 of 12,769, where the
     # native part keeps 4,984). The walls hold about the kept surface times
@@ -22633,7 +24517,364 @@ def _shell(shape, thickness, openings, keep=frozenset()):
             "could not build closed walls around this shape. Try a smaller "
             "thickness or open a different face."
         )
+    # ...or a valid solid that is not a shell of this body: still solid where a
+    # hollow belongs, walls missing, the picked face still closed
+    # (`_shell_flaw`). Refused only on a sound input, like the broken walls.
+    if not broken:
+        flaw = _shell_flaw(shape, out, abs(thickness), openings)
+        if flaw is not None and BRepCheck_Analyzer(shape.wrapped).IsValid():
+            if flaw == errors_mod.SHELL_NOT_OPENED and _rim_blends(shape, openings):
+                # The kernel's own limit, and the user can act on it: a fillet
+                # face picked as the opening came back 84 % still there, a slit
+                # cut where the hollow's sharp corner pokes through it.
+                raise ValueError(
+                    "Shell did not open the face you picked: the kernel cannot open a "
+                    "face whose rim blends smoothly into the faces around it (a fillet, "
+                    "a rounded sketch corner, the flat side of a slot). Shell first and "
+                    "round the edges afterwards, or open a face with sharp edges.")
+            why = _shell_why_not(shape, abs(thickness), openings)
+            if why is not None:
+                raise ValueError(why)
+            if flaw == _SHELL_BROKEN:
+                raise ValueError(
+                    f"Shell with a wall of {abs(thickness):g}mm came back broken: the "
+                    "kernel could not build closed walls around this shape. Try a "
+                    "smaller thickness or open a different face.")
+            raise GeomError(_SHELL_FLAW_WORDS[flaw].format(t=abs(thickness)), code=flaw)
+
+
+# --- Shell: is what came back a shell of this body? --------------------------
+# BRepOffset hands back, with no error and valid by BRepCheck, bodies that are
+# not the Shell that was asked for (fuzz round 2027-01, about 30 of 330 chains):
+#   * a block with a round boss flush with its side, 1 mm, top open: the block
+#     untouched (16,668 mm3) with a sealed bubble in it, the top still closed;
+#   * the same with the boss end open: only the boss hollowed, 15,079 mm3 kept;
+#   * a disc with two cuts, wall 2: 0.02 % removed;
+#   * a cup with 1 mm walls and one inner edge filleted, closed Shell 2 mm: the
+#     core came back bigger than the cup's own cavity and the cut ate the walls
+#     (3,104 -> 232 mm3);
+#   * a block with a peanut-shaped hole: the hole's wall gone and a face wound
+#     inside out across it; a boss past the block's side: a solid and a loose
+#     open surface.
+# What a Shell of wall t IS can be checked on the result without knowing how
+# the kernel got there:
+#   hollow  no point of the result has more than t of material on every side.
+#           Checked at the middle of each stretch of material longer than two
+#           walls (`_SHELL_CHECK_SLACK`), by the exact distance to the result's
+#           own boundary. Material a Shell rightly leaves solid (a rib thinner
+#           than two walls, a wall running along the ray) is within t of a face.
+#   walls   just under every face that stays there is material.
+#   mouths  just under a picked face there is none, except what a wall of a
+#           face that stays accounts for (the rim), and a hollow the result
+#           seals has a way in under the picked faces.
+#   within  no face of the result lies outside the body: hollowing inward never
+#           adds any. A half bowl (a profile revolved 180 degrees), top open,
+#           came back with its inner cone and inner flat wall running 8 mm out
+#           through its own floor, no inner floor at all, valid by BRepCheck.
+# Cost, measured: 2 to 10 ms on bodies under 20 faces, bounded by
+# `_SHELL_CHECK_PROBES` points per test on larger ones: 0.11 s on a plate of
+# 102 faces (kernel 0.36 s), 0.54 s at 306 (3.0 s), 0.93 s at 822 (24.5 s).
+# Measured again on real results (review 2027-01, plates of holes, 0.3 mm
+# wall): 0.03 s at 26 faces, 0.11 s at 106 (kernel 0.3 to 0.5 s), 0.6 s at 306
+# (1.7 to 2.1 s), 1.1 s at 816 (9.5 to 11 s), 1.8 s at 1,206 (19 to 22 s). The
+# BRepCheck of the result, which is older than these tests, costs more than
+# they do past a few hundred faces: 4.2 s at 816, 7.0 s at 1,206.
+# Tested against the 981 Shells of fixtures/shell_good.json, which another
+# judge calls right on the kernel's unchecked answer (tools/gen_shell_good.py).
+# 950 are accepted with the volume they had before the checks existed; the 31
+# refused are named one by one in test_shell_result.py (`REFUSED_ON_PURPOSE`):
+# in each the face picked to open is still a face of the result.
+_SHELL_CHECK_PROBES = 150
+_SHELL_CHECK_SLACK = 1.25
+# A point under an opening counts as rim when a face that stays is within this
+# many walls of it. Tighter than the slack above: a 2 mm slot side picked as
+# the opening has every point within 1.25 walls of a neighbour.
+_SHELL_MOUTH_SLACK = 1.05
+
+# `_shell_flaw`'s answer for a result that is broken rather than one of the
+# three coded ways it is not a shell: said with the broken walls' own sentence.
+_SHELL_BROKEN = "broken"
+# A face of the result with this area (mm2) or less is no face: far under what
+# the kernel can resolve (1e-7 mm), and zero or negative is what the broken ones
+# measure. Unless zero is the right answer (`_face_is_collapsed`).
+_SHELL_NO_AREA = 1e-9
+# Points per side of the grid `_face_is_collapsed` lays over a face's surface.
+_SHELL_COLLAPSED_GRID = 6
+
+
+def _face_is_collapsed(face):
+    """True when the SURFACE under `face` has no area inside the face's own
+    bounds: it has come down to a line, an arc or a point, and zero is then the
+    area the face should measure.
+
+    That is what a Shell makes of a convex fillet when the wall equals its
+    radius (a cup: cylinder, bottom edge rounded 2 mm, wall 2 mm): the inner
+    fillet has radius 0, the kernel keeps it as a face drawn along the inner
+    corner, and the cup is right (9,093.1 mm3 against 9,093.2 by hand, the
+    export closed). A rounded box does it eight times over. A face that
+    measures nothing on a surface that HAS area there is the broken kind: the
+    cone rim that lost its seam spans 68 mm2 of cone.
+
+    Measured on the surface itself (a grid over the face's parameter range,
+    its cells added up), so it asks nothing of the wires that may be the
+    broken part. False when it cannot be measured: zero is then unexplained."""
+    try:
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.BRepTools import BRepTools
+
+        u0, u1, v0, v1 = BRepTools.UVBounds_s(face.wrapped)
+        if not all(math.isfinite(x) and abs(x) < 1e50 for x in (u0, u1, v0, v1)):
+            return False
+        surf = BRepAdaptor_Surface(face.wrapped)
+        n = _SHELL_COLLAPSED_GRID
+        grid = []
+        for i in range(n):
+            u = u0 + (u1 - u0) * i / (n - 1)
+            row = []
+            for j in range(n):
+                p = surf.Value(u, v0 + (v1 - v0) * j / (n - 1))
+                row.append((p.X(), p.Y(), p.Z()))
+            grid.append(row)
+
+        def tri(a, b, c):
+            x = (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1])
+            y = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2])
+            z = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            return 0.5 * math.sqrt(x * x + y * y + z * z)
+
+        spanned = 0.0
+        for i in range(n - 1):
+            for j in range(n - 1):
+                spanned += tri(grid[i][j], grid[i + 1][j], grid[i][j + 1])
+                spanned += tri(grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1])
+        # No area: none, or a strip thinner than the kernel resolves (1e-7 mm)
+        # along all its length, which is what a line measures on a large part.
+        pts = [p for row in grid for p in row]
+        length = math.sqrt(sum((max(p[k] for p in pts) - min(p[k] for p in pts)) ** 2 for k in range(3)))
+        return spanned <= max(_SHELL_NO_AREA, 1e-7 * length)
+    except Exception:
+        return False
+
+_SHELL_FLAW_WORDS = {
+    errors_mod.SHELL_NOT_HOLLOW: (
+        "Shell with a wall of {t:g}mm did not hollow all of this shape: part of the "
+        "result is still solid, so I did not keep it. Another wall thickness or "
+        "another face to open may work."),
+    errors_mod.SHELL_WALLS_MISSING: (
+        "Shell with a wall of {t:g}mm came back with walls missing: the result has no "
+        "wall in places where the body has a face, so I did not keep it. Another "
+        "wall thickness or another face to open may work."),
+    errors_mod.SHELL_NOT_OPENED: (
+        "Shell with a wall of {t:g}mm did not open the face you picked: the result "
+        "still has material across it, so I did not keep it. Another wall "
+        "thickness or another face to open may work."),
+}
+
+
+class _ShellRays:
+    """Rays against one shape's faces, and the exact tests they stand in for."""
+
+    def __init__(self, shape):
+        from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
+
+        self.shape = shape
+        self._x = IntCurvesFace_ShapeIntersector()
+        self._x.Load(shape.wrapped, 1e-7)
+        self._cls = None
+
+    def hits(self, p, d, start=0.0):
+        """Sorted distances w >= start at which p + w d meets a face, a hit on
+        the edge two faces share counted once."""
+        from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
+
+        self._x.Perform(gp_Lin(gp_Pnt(*p), gp_Dir(*d)), start, 1e6)
+        ws = sorted(self._x.WParameter(i) for i in range(1, self._x.NbPnt() + 1))
+        return [w for i, w in enumerate(ws) if i == 0 or w - ws[i - 1] > 1e-6]
+
+    def seems_inside(self, p, d):
+        """Whether p is in material, by how many faces the ray along d crosses.
+        Fast, and wrong where the ray grazes an edge: `inside` decides."""
+        return len(self.hits(p, d)) % 2 == 1
+
+    def where(self, p):
+        """"in" material, "on" its boundary, or "out" (the solid classifier:
+        exact, slow). Every test reads "on" as no evidence either way."""
+        from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+        from OCP.TopAbs import TopAbs_IN, TopAbs_OUT
+        from OCP.gp import gp_Pnt
+
+        if self._cls is None:
+            self._cls = [BRepClass3d_SolidClassifier(x.wrapped) for x in self.shape.solids()]
+        found = "out"
+        for c in self._cls:
+            c.Perform(gp_Pnt(*p), 1e-6)
+            state = c.State()
+            if state == TopAbs_IN:
+                return "in"
+            if state != TopAbs_OUT:
+                found = "on"
+        return found
+
+
+def _shell_face_points(face, k):
+    """[(point, inward unit direction)] at the interior points of a k x k grid
+    over `face`'s parameter range (`_shell_room`'s sampling)."""
+    from OCP.BRepGProp import BRepGProp_Face
+    from OCP.BRepTools import BRepTools
+    from OCP.BRepTopAdaptor import BRepTopAdaptor_FClass2d
+    from OCP.TopAbs import TopAbs_IN
+    from OCP.gp import gp_Pnt, gp_Pnt2d, gp_Vec
+
+    fw = face.wrapped
+    u0, u1, v0, v1 = BRepTools.UVBounds_s(fw)
+    gf, cls = BRepGProp_Face(fw), BRepTopAdaptor_FClass2d(fw, 1e-9)
+    out = []
+    for i in range(1, k + 1):
+        for j in range(1, k + 1):
+            u, v = u0 + (u1 - u0) * i / (k + 1), v0 + (v1 - v0) * j / (k + 1)
+            if cls.Perform(gp_Pnt2d(u, v)) != TopAbs_IN:
+                continue
+            p, nn = gp_Pnt(), gp_Vec()
+            gf.Normal(u, v, p, nn)
+            if nn.Magnitude() < 1e-12:
+                continue
+            nn.Normalize()
+            out.append(((p.X(), p.Y(), p.Z()), (-nn.X(), -nn.Y(), -nn.Z())))
     return out
+
+
+def _shell_probe_plan(faces, budget=None):
+    """(faces, k): the grid that samples `faces` within `budget` points, every
+    face while that fits (3 x 3, then 2 x 2, then its middle), else the largest."""
+    budget = _SHELL_CHECK_PROBES if budget is None else budget
+    faces = list(faces)
+    for k in (_SHELL_ROOM_GRID, 2, 1):
+        if len(faces) * k * k <= budget:
+            return faces, k
+    return sorted(faces, key=lambda f: -abs(f.area))[:budget], 1
+
+
+def _shell_step(p, d, w):
+    return (p[0] + d[0] * w, p[1] + d[1] * w, p[2] + d[2] * w)
+
+
+def _shell_point_gap(p, wrapped):
+    """Distance from point p to the TopoDS shape `wrapped`, or None."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCP.gp import gp_Pnt
+
+    dss = BRepExtrema_DistShapeShape(BRepBuilderAPI_MakeVertex(gp_Pnt(*p)).Vertex(), wrapped)
+    return dss.Value() if dss.IsDone() else None
+
+
+def _shell_flaw(shape, out, t, openings):
+    """The code of the first way `out` is not a Shell of `shape` with wall `t`
+    (the tests above; `_SHELL_BROKEN` for a face outside the body), or None.
+    None too when it cannot measure: a check that cannot tell lets the result
+    stand, as before it existed."""
+    try:
+        opened = [o.wrapped for o in openings or ()]
+        kept = [f for f in shape.faces() if not any(f.wrapped.IsSame(o) for o in opened)]
+        was, now = _ShellRays(shape), _ShellRays(out)
+        slack = _SHELL_CHECK_SLACK * t
+
+        # walls: under every face that stays
+        faces, k = _shell_probe_plan(kept)
+        probes = gone = 0
+        for f in faces:
+            progress_tick(keep_index=True)
+            for p, d in _shell_face_points(f, k):
+                through = was.hits(p, d, 1e-4)
+                if not through or through[0] < 1e-3:
+                    continue
+                q = _shell_step(p, d, min(0.5 * t, 0.45 * through[0]))
+                probes += 1
+                if not now.seems_inside(q, d) and now.where(q) == "out":
+                    gone += 1
+        if gone >= 2 or (gone and 2 * gone >= probes):
+            return errors_mod.SHELL_WALLS_MISSING
+
+        # mouths: under every picked face
+        if opened:
+            from OCP.BRep import BRep_Builder
+            from OCP.TopoDS import TopoDS_Compound
+
+            stay = TopoDS_Compound()
+            bld = BRep_Builder()
+            bld.MakeCompound(stay)
+            for f in kept:
+                bld.Add(stay, f.wrapped)
+            faces, k = _shell_probe_plan(openings)
+            under = opened_at = 0
+            for f in faces:
+                shut = clear = 0
+                for p, d in _shell_face_points(f, k):
+                    through = was.hits(p, d, 1e-4)
+                    if not through or through[0] < 1e-3:
+                        continue
+                    depth = min(0.5 * t, 0.45 * through[0])
+                    q = _shell_step(p, d, depth)
+                    under += 1
+                    if not (now.seems_inside(q, d) and now.where(q) == "in"):
+                        clear += 1
+                        # a way in only when nothing of the result lies between
+                        # the picked face and that point (a sealed hollow is
+                        # empty there too, behind a wall)
+                        first = now.hits(p, d, -1e-4)
+                        if not first or first[0] > depth:
+                            opened_at += 1
+                        continue
+                    gap = _shell_point_gap(q, stay)
+                    if gap is not None and gap > _SHELL_MOUTH_SLACK * t:
+                        shut += 1
+                if shut > clear:
+                    return errors_mod.SHELL_NOT_OPENED
+            # ...and a hollow the result closes in has a way in under the
+            # picked faces. A 5 mm fillet picked alone, wall 2: every point
+            # under it is within a wall of its two neighbours, so each is
+            # excused as rim, and what came back was a sealed hollow with the
+            # fillet still whole. Only with a sealed hollow to show for it:
+            # a wedge opened at 3.5 mm has a mouth narrower than the grid, no
+            # probe finds it, and its one boundary says it is open.
+            if under and not opened_at and len(out.shells()) > len(shape.shells()):
+                return errors_mod.SHELL_NOT_OPENED
+
+        # within, and hollow: the middle of every stretch of material longer
+        # than two walls
+        faces, k = _shell_probe_plan(out.faces())
+        for f in faces:
+            progress_tick(keep_index=True)
+            for p, d in _shell_face_points(f, k):
+                own = was.hits(p, d, -1e-5)
+                if not (own and abs(own[0]) < 1e-5) and len(own) % 2 == 0 and was.where(p) == "out":
+                    return _SHELL_BROKEN
+                through = now.hits(p, d, 1e-4)
+                if not through or through[0] <= 2 * slack:
+                    continue
+                m = _shell_step(p, d, through[0] / 2)
+                # Sideways first: a ray running along a wall has that wall's
+                # two faces right beside it, and that settles it without the
+                # exact distance.
+                ax = (1.0, 0.0, 0.0) if abs(d[0]) < 0.9 else (0.0, 1.0, 0.0)
+                u = (d[1] * ax[2] - d[2] * ax[1], d[2] * ax[0] - d[0] * ax[2], d[0] * ax[1] - d[1] * ax[0])
+                n = math.sqrt(u[0] ** 2 + u[1] ** 2 + u[2] ** 2)
+                u = (u[0] / n, u[1] / n, u[2] / n)
+                v = (d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0])
+                near = False
+                for side in (u, (-u[0], -u[1], -u[2]), v, (-v[0], -v[1], -v[2])):
+                    beside = now.hits(m, side)
+                    if beside and beside[0] <= slack:
+                        near = True
+                        break
+                if near:
+                    continue
+                gap = _shell_point_gap(m, out.wrapped)
+                if gap is not None and gap > slack and now.where(m) == "in":
+                    return errors_mod.SHELL_NOT_HOLLOW
+    except Exception:
+        return None
+    return None
 
 
 def _rot_for(axis, deg):
@@ -22645,7 +24886,7 @@ def _rot_for(axis, deg):
     return Rot(0, 0, deg)
 
 
-def _fuse_pattern_cells(cells):
+def _fuse_pattern_cells(cells, checked=True):
     """Union pattern cells. Bbox-DISJOINT cells (the common grid) need no
     boolean at all: bbox-disjoint ⇒ solid-disjoint, and fusing disjoint solids
     yields exactly the compound of them — the old incremental `result + cell`
@@ -22654,7 +24895,21 @@ def _fuse_pattern_cells(cells):
     incremental chain: one N-tool fuse of mutually-overlapping solids measured
     ~3x SLOWER than the chain (each chain step collapses the intermediate to
     one solid, shrinking later steps). Touching-exactly counts as overlapping
-    (tolerance guard) so shared faces still merge like before."""
+    (tolerance guard) so shared faces still merge like before.
+
+    THE CHAIN IS CHECKED (`checked`), on a body made here as on an import.
+    Nothing looked at it before: six overlapping copies about an axis left a
+    body with no solid in it, and a copy touching the next along a line left
+    one solid of no volume that no later cut could reach, both green. Each
+    step is refused when it holds less than went into it (`_tidied_bool`,
+    `_union_lost`), and the finished body has its shells and solids read once
+    (`_structure_sound`: 29 ms on 5,346 faces). Only when that fails does the
+    chain run again with every step's tidy-up checked the same way, so a
+    tidy-up that broke a sound join falls back to the join as the kernel made
+    it; what is still broken then is refused in words. A body that went in
+    broken is left to come out as it always did. `checked=False` is the chain
+    as it was, for a caller whose cells are not copies of a body (a New
+    Body's lumps)."""
     if len(cells) == 1:
         return cells[0]
     tol = 1e-6
@@ -22667,10 +24922,29 @@ def _fuse_pattern_cells(cells):
     )
     if disjoint:
         return _as_compound(cells)
-    result = cells[0]
-    for cell in cells[1:]:
-        # Every cell is a moved copy of the same tidied shape.
-        result = _tidied_bool(result, cell, "fuse", copies=True, refuse_broken=_PATTERN_BROKEN)
+
+    def chain(memo, structure=False):
+        result = cells[0]
+        for cell in cells[1:]:
+            # Every cell is a moved copy of the same tidied shape.
+            result = _tidied_bool(result, cell, "fuse", copies=True, refuse_broken=_PATTERN_BROKEN,
+                                  checked=memo, structure=structure)
+        return result
+
+    if not checked:
+        return chain(False)
+
+    def sound(shape):
+        w = _wrapped_or_none(_as_compound(shape))
+        return w is not None and _structure_sound(w)
+
+    result = chain({})
+    if sound(result) or not sound(cells[0]):
+        return result
+    memo = {}
+    result = chain(memo, structure=True)
+    if not sound(result) and not memo.get("unsound"):
+        raise ValueError(_PATTERN_BROKEN)
     return result
 
 
@@ -22680,13 +24954,27 @@ def _pattern_rect(shape, nx, ny, dx, dy):
     return _fuse_pattern_cells([Pos(i * dx, j * dy, 0) * shape for i in range(nx) for j in range(ny)])
 
 
+def _circular_angles(count, total_angle):
+    """Where each copy of a circular pattern goes, in degrees from the original.
+    A full turn EITHER way doesn't double the seam: -360 used to be spaced as an
+    open arc, so its last copy landed on the original. Same rule as a sketch's
+    circular pattern (_expand_pattern)."""
+    count = max(1, int(round(count)))
+    full = abs(abs(total_angle) - 360) < 1e-6
+    step = total_angle / count if full else (total_angle / (count - 1) if count > 1 else 0)
+    return [k * step for k in range(count)]
+
+
+def _distinct_angles(angles):
+    """How many different directions `angles` (degrees) point in."""
+    at = sorted(a % 360.0 for a in angles)
+    return max(1, sum(1 for a, b in zip(at, at[1:] + [at[0] + 360.0]) if b - a > 1e-6))
+
+
 def _pattern_circular(shape, count, total_angle, axis):
     """Replicate a body `count` times about a global axis spanning `total_angle`
-    degrees and union the copies. A full 360° spread doesn't double the seam."""
-    count = max(1, int(round(count)))
-    full = abs(total_angle - 360) < 1e-6
-    step = total_angle / count if full else (total_angle / (count - 1) if count > 1 else 0)
-    return _fuse_pattern_cells([_rot_for(axis, k * step) * shape for k in range(count)])
+    degrees and union the copies (`_circular_angles`)."""
+    return _fuse_pattern_cells([_rot_for(axis, a) * shape for a in _circular_angles(count, total_angle)])
 
 
 def _draft(shape, faces, angle_deg, axis):
@@ -23251,7 +25539,7 @@ def _neighbour_dihedrals(f, emap):
     return out
 
 
-def _press_pull(part, face, d, clamp=True, trim=None, keep=frozenset()):
+def _press_pull(part, face, d, clamp=True, trim=None, keep=frozenset(), limited=None):
     """Push/pull a single solid face by signed distance `d` (mm): +d grows the body
     (boss), -d cuts inward (pocket). `clamp=False` skips the inward-push safety
     cap: the up-to-surface path computes an EXACT distance to a user-chosen
@@ -23263,6 +25551,9 @@ def _press_pull(part, face, d, clamp=True, trim=None, keep=frozenset()):
     target, not just the ones under its centre. Which way each point travels is
     the plane's business, not `d`'s — a target that crosses the face pulls part of
     it out and pushes the rest in, so the up-to path adds AND subtracts.
+
+    `limited`: a list that gets the distance really used when a cap shortened
+    `d`, for the caller to say so (`_note_distance_limited`).
 
     PLANAR faces extrude the face region into a prism and boolean it (union for +d,
     subtract for -d). This is far more robust than a local surface offset
@@ -23310,6 +25601,8 @@ def _press_pull(part, face, d, clamp=True, trim=None, keep=frozenset()):
         except Exception:
             pass
         dd = _clamp_planar(part, face, d) if clamp else d  # cap an inward push so it can't go through
+        if limited is not None and _was_limited(d, dd):
+            limited.append(dd)
         if trim is None and abs(dd) < _PP_NO_MOVE:
             return part
         # `part` is the rebuild's private copy of the body (`_COPY_FIRST`): the
@@ -23349,7 +25642,10 @@ def _press_pull(part, face, d, clamp=True, trim=None, keep=frozenset()):
             _refuse_a_freed_facet_result(part, out, [add, cut], plain=False)
         return out
     if gt == GeomType.CYLINDER:
-        return _offset_face(part, face, _clamp_cylinder(face, d))
+        dd = _clamp_cylinder(face, d)
+        if limited is not None and _was_limited(d, dd):
+            limited.append(dd)
+        return _offset_face(part, face, dd)
     raise ValueError("Press/Pull supports flat and cylindrical faces only")
 
 
@@ -23631,9 +25927,18 @@ def _distance_to_target(src_face, target_pt, target_n, offset=0.0, label="Press/
     return d + shift, target_pt + n * shift
 
 
+def _was_limited(asked, built):
+    """True when a cap below shortened the distance by enough to name: over
+    0.01 mm, the coarsest step a length is shown to in any display unit (cm, 3
+    decimals). Less would read "moved by -18 mm instead of -18 mm"."""
+    return abs(asked - built) > 0.01
+
+
 def _clamp_cylinder(face, d):
     """Cap |d| to 90% of the cylinder radius so an inward offset can't collapse the
-    radius to ~0 (which segfaults OCCT).
+    radius to ~0 (which segfaults OCCT). It caps an OUTWARD move too, which
+    nothing needs, but saved documents are built with it, so it stays. Every
+    caller says so on the feature (`_note_distance_limited`).
 
     `face.radius` is None on a face whose surface is a
     `Geom_RectangularTrimmedSurface` — which is exactly what `ShapeFix_Face`
@@ -26771,6 +29076,12 @@ def _offset_faces(part, pairs, keep=frozenset()):
 
 
 def _translate_entity(e, dx, dy, eid, val):
+    """An entity moved by (dx, dy) under a new id: src/sketch/pattern.ts
+    translated(), type for type. A polygon and a slot used to fall through to
+    the `point` at the bottom (a slot without an `x` raised), so a Rect Pattern
+    of one showed its copies in the sketch and left them out of the model, or
+    failed the sketch; text likewise. Fixed for every document (2026-12), and
+    the app says so once when it opens one that had them (patternCopiesNotice.ts)."""
     t = e["type"]
     c = {"construction": True} if e.get("construction") else {}
     if t == "line":
@@ -26783,6 +29094,15 @@ def _translate_entity(e, dx, dy, eid, val):
         return {"type": "arc", "id": eid, "x1": val(e["x1"]) + dx, "y1": val(e["y1"]) + dy, "x2": val(e["x2"]) + dx, "y2": val(e["y2"]) + dy, "mx": val(e["mx"]) + dx, "my": val(e["my"]) + dy, **c}
     if t == "spline":
         return {"type": "spline", "id": eid, "points": [{"x": val(p["x"]) + dx, "y": val(p["y"]) + dy} for p in e.get("points", [])], **_spline_flags(e), **_spline_tangents_copy(e), **c}
+    if t == "polygon":
+        return {"type": "polygon", "id": eid, "x": val(e.get("x", 0)) + dx, "y": val(e.get("y", 0)) + dy,
+                "radius": val(e["radius"]), "sides": val(e["sides"]), "angle": val(e.get("angle", 0)), **c}
+    if t == "slot":
+        return {"type": "slot", "id": eid, "x1": val(e["x1"]) + dx, "y1": val(e["y1"]) + dy,
+                "x2": val(e["x2"]) + dx, "y2": val(e["y2"]) + dy, "width": val(e["width"]), **c}
+    if t == "text":
+        # every field kept (font, style, path...), as translated() spreads it
+        return {**e, "id": eid, "x": val(e.get("x", 0)) + dx, "y": val(e.get("y", 0)) + dy}
     return {"type": "point", "id": eid, "x": val(e["x"]) + dx, "y": val(e["y"]) + dy, **c}
 
 
@@ -26835,6 +29155,19 @@ def _rotate_entity(e, cx, cy, ang, eid, val):
 
     t = e["type"]
     c = {"construction": True} if e.get("construction") else {}
+    # pattern.ts rotated(), type for type; a polygon, a slot or text used to
+    # fall through to the rectangle below and fail the sketch (KeyError)
+    if t == "polygon":
+        x, y = R(val(e.get("x", 0)), val(e.get("y", 0)))
+        return [{"type": "polygon", "id": eid, "x": x, "y": y, "radius": val(e["radius"]), "sides": val(e["sides"]),
+                 "angle": val(e.get("angle", 0)) + (ang * 180) / math.pi, **c}]
+    if t == "slot":
+        x1, y1 = R(val(e["x1"]), val(e["y1"]))
+        x2, y2 = R(val(e["x2"]), val(e["y2"]))
+        return [{"type": "slot", "id": eid, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "width": val(e["width"]), **c}]
+    if t == "text":
+        x, y = R(val(e.get("x", 0)), val(e.get("y", 0)))
+        return [{**e, "id": eid, "x": x, "y": y, "angle": val(e.get("angle", 0)) + (ang * 180) / math.pi}]
     if t == "circle":
         x, y = R(val(e.get("x", 0)), val(e.get("y", 0)))
         return [{"type": "circle", "id": eid, "radius": val(e["radius"]), "x": x, "y": y, **c}]
@@ -26899,6 +29232,29 @@ def _expand_pattern(pat, by_id, val):
         for k in range(1, count):
             for s in srcs:
                 out.extend(_rotate_entity(s, cx, cy, k * step, did(), val))
+    elif t == "patternPath":
+        # Mirrors the patternPath branch of expandPattern: each copy is its
+        # source moved by the path's displacement from the place nearest the
+        # source to the copy's station, and turned (orient) by the change in the
+        # path's direction.
+        srcs = srcs_of(pat.get("sources", []))
+        chain = _path_chain(pat.get("path", []), by_id, set(pat.get("sources", [])), val)
+        if chain is not None and srcs:
+            count = max(1, _js_round(val(pat["count"])))
+            spacing = val(pat["spacing"]) if pat.get("spacing") is not None else 0.0
+            ax, ay = _path_source_anchor(srcs, val)
+            s0 = _path_nearest(chain, ax, ay)
+            p0 = _path_point_at(chain, s0)
+            mode = "spacing" if pat.get("mode") == "spacing" else "fit"
+            for st in _path_stations(chain, s0, count, mode, spacing):
+                p = _path_point_at(chain, st)
+                for e in srcs:
+                    eid = did()
+                    moved = _translate_entity(e, p[0] - p0[0], p[1] - p0[1], eid, val)
+                    if pat.get("orient"):
+                        out.extend(_rotate_entity(moved, p[0], p[1], _path_turn(p0[2], p[2]), eid, val))
+                    else:
+                        out.append(moved)
     elif t == "boltCircle":
         count = max(1, round(val(pat["count"])))
         r, rad = val(pat["bcd"]) / 2, val(pat["diameter"]) / 2
@@ -26942,6 +29298,456 @@ def _hexagon_lines(cx, cy, R, eid):
         {"type": "line", "id": f"{eid}.{k}", "x1": v[k][0], "y1": v[k][1], "x2": v[(k + 1) % 6][0], "y2": v[(k + 1) % 6][1]}
         for k in range(6)
     ]
+
+
+# --- Pattern on Path -----------------------------------------------------------
+# Mirrors src/sketch/pathPattern.ts line for line (same operations in the same
+# order, so the two agree to the last bit wherever the maths library does):
+# the path is read from the curves' own definitions, never from the built
+# edges, so the preview and the build cannot drift through OCCT. A spline is
+# walked on the Catmull-Rom curve the sketch draws; an `asDrawn` one builds as
+# exactly that curve, tangent handles included (_catmull_rom_edge), an older one as make_spline through
+# the same points, which is a different curve, and the copies still follow the
+# drawn one. src/sketch/fixtures/sketchPatternParity.json pins both sides.
+
+_PATH_SPLINE_STEPS = 64   # pathPattern.ts SPLINE_STEPS
+_PATH_JOIN_EPS = 1e-4     # pathPattern.ts PATH_JOIN_EPS
+# Ties: this libm and the app's differ in the last bit, so no choice between two
+# equal places may hang on it (pathPattern.ts says more).
+_PATH_STATION_TIE = 2.3e-6  # pathPattern.ts STATION_TIE
+_PATH_NEAR_TIE = 1.3e-9     # pathPattern.ts NEAR_TIE
+_TAU = math.pi * 2
+
+
+def _js_round(x):
+    """Math.round: halves go up, as the app rounds a count (Python's round()
+    goes to the even neighbour)."""
+    return int(math.floor(x + 0.5))
+
+
+def _js_mod(a, b):
+    """JS `a % b` (the sign of `a`), which is math.fmod, not Python's %."""
+    return math.fmod(a, b)
+
+
+def _path_line(ax, ay, bx, by):
+    return {"k": "line", "ax": ax, "ay": ay, "bx": bx, "by": by, "len": math.hypot(bx - ax, by - ay)}
+
+
+def _path_arc(x1, y1, x2, y2, mx, my):
+    d = 2 * (x1 * (y2 - my) + x2 * (my - y1) + mx * (y1 - y2))
+    if abs(d) < 1e-9:
+        return _path_line(x1, y1, x2, y2)
+    a2, b2, c2 = x1 * x1 + y1 * y1, x2 * x2 + y2 * y2, mx * mx + my * my
+    cx = (a2 * (y2 - my) + b2 * (my - y1) + c2 * (y1 - y2)) / d
+    cy = (a2 * (mx - x2) + b2 * (x1 - mx) + c2 * (x2 - x1)) / d
+    r = math.hypot(x1 - cx, y1 - cy)
+
+    def norm(x):
+        return _js_mod(_js_mod(x, _TAU) + _TAU, _TAU)
+
+    a0 = math.atan2(y1 - cy, x1 - cx)
+    d_through = norm(math.atan2(my - cy, mx - cx) - a0)
+    d_end = norm(math.atan2(y2 - cy, x2 - cx) - a0)
+    sweep = d_end if d_through <= d_end else d_end - _TAU
+    return {"k": "arc", "cx": cx, "cy": cy, "r": r, "a0": a0, "sweep": sweep, "len": abs(sweep) * r}
+
+
+def _path_circle(cx, cy, r):
+    return {"k": "arc", "cx": cx, "cy": cy, "r": r, "a0": 0.0, "sweep": _TAU, "len": _TAU * r}
+
+
+def _path_spline_tangents(e):
+    """spline.ts splineHandles: the tangent handles a path's spline honours, or
+    None. A malformed list is ignored here and refused, in words, by the sketch
+    guard (_build_sketch), which runs after the patterns are expanded."""
+    tans = e.get("tangents")
+    if not _spline_as_drawn(e) or not isinstance(tans, list) or len(tans) != len(e.get("points") or []):
+        return None
+
+    def num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+    out = [(q["x"], q["y"]) if isinstance(q, dict) and num(q.get("x")) and num(q.get("y")) else None for q in tans]
+    return out if any(q is not None for q in out) else None
+
+
+def _path_spline_at(s, i, t):
+    """pathPattern.ts splineAt: point and derivative of span `i` at `t`."""
+    pts, closed, tans = s["pts"], s["closed"], s["tans"]
+    n = len(pts)
+
+    def at(k):
+        return pts[k % n if closed else min(n - 1, max(0, k))]  # ints: Python's % is the wrap
+
+    p0, p1, p2, p3 = at(i - 1), at(i), at(i + 1), at(i + 2)
+    t2 = t * t
+    t3 = t2 * t
+
+    if tans is not None:
+        k1, k2 = i, (i + 1) % n if closed else i + 1
+        if tans[k1] is not None or tans[k2] is not None:  # spline.ts spanTangents
+            def auto(k):
+                a, b = at(k - 1), at(k + 1)
+                return ((b[0] - a[0]) / 2, (b[1] - a[1]) / 2)
+
+            m1 = tans[k1] if tans[k1] is not None else auto(k1)
+            m2 = tans[k2] if tans[k2] is not None else auto(k2)
+
+            def h(a, ma, b, mb):
+                return (2 * t3 - 3 * t2 + 1) * a + (t3 - 2 * t2 + t) * ma + (-2 * t3 + 3 * t2) * b + (t3 - t2) * mb
+
+            def dh(a, ma, b, mb):
+                return (6 * t2 - 6 * t) * a + (3 * t2 - 4 * t + 1) * ma + (-6 * t2 + 6 * t) * b + (3 * t2 - 2 * t) * mb
+
+            return (h(p1[0], m1[0], p2[0], m2[0]), h(p1[1], m1[1], p2[1], m2[1]),
+                    dh(p1[0], m1[0], p2[0], m2[0]), dh(p1[1], m1[1], p2[1], m2[1]))
+
+    def c(a, b, cc, d):
+        return 0.5 * (2 * b + (-a + cc) * t + (2 * a - 5 * b + 4 * cc - d) * t2 + (-a + 3 * b - 3 * cc + d) * t3)
+
+    def dc(a, b, cc, d):
+        return 0.5 * ((-a + cc) + 2 * (2 * a - 5 * b + 4 * cc - d) * t + 3 * (-a + 3 * b - 3 * cc + d) * t2)
+
+    return (c(p0[0], p1[0], p2[0], p3[0]), c(p0[1], p1[1], p2[1], p3[1]),
+            dc(p0[0], p1[0], p2[0], p3[0]), dc(p0[1], p1[1], p2[1], p3[1]))
+
+
+def _path_spline(pts, closed, tans):
+    curve = {"pts": pts, "closed": closed, "tans": tans}
+    spans = len(pts) if closed else len(pts) - 1
+    n = spans * _PATH_SPLINE_STEPS
+    cum = [0.0]
+    px, py, _, _ = _path_spline_at(curve, 0, 0.0)
+    length = 0.0
+    for g in range(1, n + 1):
+        i = min(spans - 1, g // _PATH_SPLINE_STEPS)
+        x, y, _, _ = _path_spline_at(curve, i, (g - i * _PATH_SPLINE_STEPS) / _PATH_SPLINE_STEPS)
+        length += math.hypot(x - px, y - py)
+        cum.append(length)
+        px, py = x, y
+    return {"k": "spline", **curve, "n": n, "cum": cum, "len": length, "rev": False}
+
+
+def _path_piece(e, val):
+    """pathPattern.ts pieceOf: (segments, closed, start, end), or None."""
+    def open_(segs, sx, sy, ex, ey):
+        return (segs, False, (sx, sy), (ex, ey))
+
+    def loop(segs, x, y):
+        return (segs, True, (x, y), (x, y))
+
+    def poly(p):
+        return [_path_line(p[i][0], p[i][1], p[i + 1][0], p[i + 1][1]) for i in range(len(p) - 1)]
+
+    t = e.get("type")
+    if t == "line":
+        x1, y1, x2, y2 = val(e["x1"]), val(e["y1"]), val(e["x2"]), val(e["y2"])
+        return open_([_path_line(x1, y1, x2, y2)], x1, y1, x2, y2)
+    if t == "arc":
+        x1, y1, x2, y2 = val(e["x1"]), val(e["y1"]), val(e["x2"]), val(e["y2"])
+        return open_([_path_arc(x1, y1, x2, y2, val(e["mx"]), val(e["my"]))], x1, y1, x2, y2)
+    if t == "circle":
+        x, y, r = val(e.get("x", 0)), val(e.get("y", 0)), val(e["radius"])
+        return loop([_path_circle(x, y, r)], x + r, y) if r > 0 else None
+    if t == "rectangle":
+        x, y = val(e.get("x", 0)), val(e.get("y", 0))
+        hw, hh = val(e["width"]) / 2, val(e["height"]) / 2
+        c = [(x - hw, y - hh), (x + hw, y - hh), (x + hw, y + hh), (x - hw, y + hh), (x - hw, y - hh)]
+        return loop(poly(c), c[0][0], c[0][1])
+    if t == "polygon":
+        x, y, r = val(e.get("x", 0)), val(e.get("y", 0)), val(e["radius"])
+        n = max(3, _js_round(val(e["sides"])))
+        a = (val(e.get("angle", 0)) * math.pi) / 180
+        c = []
+        for i in range(n + 1):
+            k = i % n
+            c.append((x + math.cos(a + (k / n) * _TAU) * r, y + math.sin(a + (k / n) * _TAU) * r))
+        return loop(poly(c), c[0][0], c[0][1])
+    if t == "slot":
+        x1, y1, x2, y2 = val(e["x1"]), val(e["y1"]), val(e["x2"]), val(e["y2"])
+        L, w = math.hypot(x2 - x1, y2 - y1), val(e["width"]) / 2
+        if L < 1e-9 or w <= 0:
+            return None
+        ux, uy = (x2 - x1) / L, (y2 - y1) / L
+        nx, ny = -uy * w, ux * w
+        segs = [
+            _path_line(x1 - nx, y1 - ny, x2 - nx, y2 - ny),
+            _path_arc(x2 - nx, y2 - ny, x2 + nx, y2 + ny, x2 + ux * w, y2 + uy * w),
+            _path_line(x2 + nx, y2 + ny, x1 + nx, y1 + ny),
+            _path_arc(x1 + nx, y1 + ny, x1 - nx, y1 - ny, x1 - ux * w, y1 - uy * w),
+        ]
+        return loop(segs, x1 - nx, y1 - ny)
+    if t == "spline":
+        pts = [(val(p["x"]), val(p["y"])) for p in e.get("points", [])]
+        if not pts:
+            return None
+        tans = _path_spline_tangents(e)
+        if e.get("closed"):
+            return loop([_path_spline(pts, True, tans)], pts[0][0], pts[0][1]) if len(pts) >= 3 else None
+        if len(pts) < 2:
+            return None
+        if len(pts) == 2 and tans is None:
+            return open_([_path_line(pts[0][0], pts[0][1], pts[1][0], pts[1][1])], *pts[0], *pts[1])
+        return open_([_path_spline(pts, False, tans)], *pts[0], *pts[-1])
+    if t == "projected":
+        cv = e.get("curve") or {}
+        k = cv.get("kind")
+        if k == "line":
+            return open_([_path_line(cv["x1"], cv["y1"], cv["x2"], cv["y2"])], cv["x1"], cv["y1"], cv["x2"], cv["y2"])
+        if k == "arc":
+            return open_([_path_arc(cv["x1"], cv["y1"], cv["x2"], cv["y2"], cv["mx"], cv["my"])],
+                         cv["x1"], cv["y1"], cv["x2"], cv["y2"])
+        if k == "circle":
+            return loop([_path_circle(cv["x"], cv["y"], cv["r"])], cv["x"] + cv["r"], cv["y"]) if cv["r"] > 0 else None
+        if k == "poly" and len(cv.get("pts") or []) >= 2:
+            p = [(q[0], q[1]) for q in cv["pts"]]
+            if p[0] == p[-1]:
+                return loop(poly(p), p[0][0], p[0][1])
+            return open_(poly(p), p[0][0], p[0][1], p[-1][0], p[-1][1])
+        return None
+    return None
+
+
+def _path_reversed_seg(s):
+    if s["k"] == "line":
+        return {**s, "ax": s["bx"], "ay": s["by"], "bx": s["ax"], "by": s["ay"]}
+    if s["k"] == "arc":
+        return {**s, "a0": s["a0"] + s["sweep"], "sweep": -s["sweep"]}
+    return {**s, "rev": not s["rev"]}
+
+
+def _path_reversed_piece(p):
+    segs, closed, start, end = p
+    return ([_path_reversed_seg(s) for s in reversed(segs)], closed, end, start)
+
+
+def _path_near(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1]) <= _PATH_JOIN_EPS
+
+
+def _path_chain(ids, by_id, exclude, val):
+    """pathPattern.ts pathChain: the path named by `ids`, ordered end to end,
+    as {segs, ends, len, closed}, or None when none of it is a curve."""
+    pieces = []
+    for i in ids:
+        if i in exclude:
+            continue
+        e = by_id.get(i)
+        p = _path_piece(e, val) if e is not None else None
+        if p is not None:
+            pieces.append(p)
+    if not pieces:
+        return None
+    first = pieces[0]
+    order = [first]
+    closed = first[1]
+    if not closed:
+        used = {0}
+        head, tail = first[2], first[3]
+        for at_tail in (True, False):
+            while True:
+                if _path_near(head, tail):
+                    break
+                found, piece = -1, None
+                for j, p in enumerate(pieces):
+                    if j in used or p[1]:
+                        continue
+                    if at_tail:
+                        if _path_near(p[2], tail):
+                            found, piece = j, p
+                            break
+                        if _path_near(p[3], tail):
+                            found, piece = j, _path_reversed_piece(p)
+                            break
+                    else:
+                        if _path_near(p[3], head):
+                            found, piece = j, p
+                            break
+                        if _path_near(p[2], head):
+                            found, piece = j, _path_reversed_piece(p)
+                            break
+                if found < 0:
+                    break
+                used.add(found)
+                if at_tail:
+                    order.append(piece)
+                    tail = piece[3]
+                else:
+                    order.insert(0, piece)
+                    head = piece[2]
+        closed = _path_near(head, tail)
+    segs = [s for p in order for s in p[0] if s["len"] > 1e-12]
+    ends = []
+    length = 0.0
+    for s in segs:
+        length += s["len"]
+        ends.append(length)
+    if not length > 1e-9:
+        return None
+    return {"segs": segs, "ends": ends, "len": length, "closed": closed}
+
+
+def _path_seg_point(s, d):
+    k = s["k"]
+    if k == "line":
+        f = d / s["len"] if s["len"] > 0 else 0
+        return (s["ax"] + (s["bx"] - s["ax"]) * f, s["ay"] + (s["by"] - s["ay"]) * f,
+                math.atan2(s["by"] - s["ay"], s["bx"] - s["ax"]))
+    if k == "arc":
+        a = s["a0"] + ((d / s["len"]) * s["sweep"] if s["len"] > 0 else 0)
+        sg = 1 if s["sweep"] >= 0 else -1
+        return (s["cx"] + math.cos(a) * s["r"], s["cy"] + math.sin(a) * s["r"],
+                math.atan2(sg * math.cos(a), -sg * math.sin(a)))
+    dd = s["len"] - d if s["rev"] else d
+    cum = s["cum"]
+    lo, hi = 0, s["n"]
+    while hi - lo > 1:
+        mid = (lo + hi) >> 1
+        if cum[mid] <= dd:
+            lo = mid
+        else:
+            hi = mid
+    span = cum[lo + 1] - cum[lo]
+    f = min(1, max(0, (dd - cum[lo]) / span)) if span > 0 else 0
+    spans = len(s["pts"]) if s["closed"] else len(s["pts"]) - 1
+    i = min(lo // _PATH_SPLINE_STEPS, spans - 1)
+    t = (lo - i * _PATH_SPLINE_STEPS + f) / _PATH_SPLINE_STEPS
+    x, y, dx, dy = _path_spline_at(s, i, t)
+    return (x, y, math.atan2(-dy, -dx) if s["rev"] else math.atan2(dy, dx))
+
+
+def _path_point_at(c, s):
+    """pathPattern.ts pathPointAt: (x, y, tangent angle) at arc length `s`. At a
+    joint, a closed path's seam included, the segment ending there answers."""
+    d = s
+    if c["closed"]:
+        d = _js_mod(_js_mod(d, c["len"]) + c["len"], c["len"])
+    d = min(c["len"], max(0, d))
+    if c["closed"] and d <= _PATH_STATION_TIE:
+        d = c["len"]
+    i = 0
+    while i < len(c["segs"]) - 1 and d > c["ends"][i] + _PATH_STATION_TIE:
+        i += 1
+    start = c["ends"][i - 1] if i > 0 else 0
+    return _path_seg_point(c["segs"][i], d - start)
+
+
+def _path_turn(a, b):
+    """pathPattern.ts pathTurn: the turn from direction `a` to `b`, in (-pi, pi]."""
+    d = b - a
+    while d > math.pi + 1e-9:
+        d -= _TAU
+    while d <= -math.pi + 1e-9:
+        d += _TAU
+    return d
+
+
+def _path_first_nearest(cands):
+    """pathPattern.ts firstNearest: the first (distance, place) as near as any."""
+    least = min((dist for dist, _ in cands), default=math.inf)
+    return next((c for c in cands if c[0] <= least + _PATH_NEAR_TIE), (math.inf, 0.0))
+
+
+def _path_seg_nearest(s, x, y):
+    k = s["k"]
+    if k == "line":
+        vx, vy = s["bx"] - s["ax"], s["by"] - s["ay"]
+        l2 = vx * vx + vy * vy
+        f = min(1, max(0, ((x - s["ax"]) * vx + (y - s["ay"]) * vy) / l2)) if l2 > 0 else 0
+        return (math.hypot(s["ax"] + vx * f - x, s["ay"] + vy * f - y), f * s["len"])
+    if k == "arc":
+        if math.hypot(x - s["cx"], y - s["cy"]) <= _PATH_NEAR_TIE:
+            return (s["r"], 0)
+        sg = 1 if s["sweep"] >= 0 else -1
+        u = _js_mod(_js_mod((math.atan2(y - s["cy"], x - s["cx"]) - s["a0"]) * sg, _TAU) + _TAU, _TAU)
+        if u <= abs(s["sweep"]):
+            return (abs(math.hypot(x - s["cx"], y - s["cy"]) - s["r"]), u * s["r"])
+        e, b = _path_seg_point(s, s["len"]), _path_seg_point(s, 0)
+        de, db = math.hypot(e[0] - x, e[1] - y), math.hypot(b[0] - x, b[1] - y)
+        return _path_first_nearest([(db, 0), (de, s["len"])])
+    cands = []
+    steps = len(s["pts"]) if s["closed"] else len(s["pts"]) - 1
+    cum = s["cum"]
+    px, py, _, _ = _path_spline_at(s, 0, 0.0)
+    for g in range(1, s["n"] + 1):
+        i = min(steps - 1, g // _PATH_SPLINE_STEPS)
+        qx, qy, _, _ = _path_spline_at(s, i, (g - i * _PATH_SPLINE_STEPS) / _PATH_SPLINE_STEPS)
+        vx, vy = qx - px, qy - py
+        l2 = vx * vx + vy * vy
+        f = min(1, max(0, ((x - px) * vx + (y - py) * vy) / l2)) if l2 > 0 else 0
+        cands.append((math.hypot(px + vx * f - x, py + vy * f - y), cum[g - 1] + f * (cum[g] - cum[g - 1])))
+        px, py = qx, qy
+    best, at = _path_first_nearest(cands)
+    return (best, s["len"] - at if s["rev"] else at)
+
+
+def _path_nearest(c, x, y):
+    """pathPattern.ts pathNearest: of two places as near, the first wins."""
+    cands = []
+    for i, s in enumerate(c["segs"]):
+        dist, d = _path_seg_nearest(s, x, y)
+        cands.append((dist, (c["ends"][i - 1] if i > 0 else 0) + d))
+    return _path_first_nearest(cands)[1]
+
+
+def _path_stations(c, s0, count, mode, spacing):
+    """pathPattern.ts pathStations: the copies' arc lengths (count counts the source)."""
+    out = []
+    if c["closed"]:
+        if mode == "fit":
+            step = c["len"] / count
+            for k in range(1, count):
+                out.append(s0 + k * step)
+        elif spacing > 0:
+            for k in range(1, count):
+                if k * spacing >= c["len"] - 1e-9:
+                    break
+                out.append(s0 + k * spacing)
+        return out
+    direction = 1 if s0 <= c["len"] / 2 + _PATH_STATION_TIE else -1
+    room = c["len"] - s0 if direction > 0 else s0
+    if mode == "fit":
+        if count < 2:
+            return out
+        step = room / (count - 1)
+        for k in range(1, count):
+            out.append(s0 + direction * k * step)
+    elif spacing > 0:
+        for k in range(1, count):
+            if k * spacing > room + 1e-9:
+                break
+            out.append(s0 + direction * k * spacing)
+    return out
+
+
+def _path_source_anchor(srcs, val):
+    """pathPattern.ts sourceAnchor: the mean of each source's reference point."""
+    sx = sy = 0.0
+    n = 0
+    for e in srcs:
+        t = e.get("type")
+        p = None
+        if t in ("circle", "point", "rectangle", "polygon", "text"):
+            p = (val(e.get("x", 0)), val(e.get("y", 0)))
+        elif t in ("line", "slot"):
+            p = ((val(e["x1"]) + val(e["x2"])) / 2, (val(e["y1"]) + val(e["y2"])) / 2)
+        elif t == "arc":
+            p = (val(e["mx"]), val(e["my"]))
+        elif t == "spline":
+            pts = e.get("points") or []
+            if pts:
+                ax = ay = 0.0
+                for q in pts:
+                    ax += val(q["x"])
+                for q in pts:
+                    ay += val(q["y"])
+                p = (ax / len(pts), ay / len(pts))
+        if p is not None:
+            sx += p[0]
+            sy += p[1]
+            n += 1
+    return (sx / n, sy / n) if n else (0.0, 0.0)
 
 
 _TEXT_FONT_STYLE = {
@@ -28478,14 +31284,18 @@ def _build_sketch(f, val, datums=None):
     # `cell_eids` stays index-parallel to `located_faces` all the way out: it is how
     # a stored region reference NAMES a cell (see _region_cells_by_entities), so a
     # face appended without a label must get an explicit None rather than be left
-    # short — a short list would silently relabel every later cell.
-    located_faces, cell_eids = _subdivide_faces(all_edges, plane, by_ent)
+    # short — a short list would silently relabel every later cell. `cell_pieces`
+    # (the same ownership edge by edge, `_cell_pieces`) is parallel in the same way.
+    cut_at = {}  # entities cut at their OWN crossings, and where (`_note_region_recut`)
+    no_profile = None  # why there is no whole-sketch profile, when it was refused
+    located_faces, cell_eids, cell_pieces = _subdivide_faces(all_edges, plane, by_ent, cut_at=cut_at)
     for tf in text_local:  # each glyph is separately region-selectable in mixed geometry
         for face in (plane * tf).faces():
             located_faces.append(face)
             # glyph contours never enter the arrangement (see the `text` branch
             # above), so there is no splitter history to attribute them from
             cell_eids.append(None)
+            cell_pieces.append(None)
 
     if faces:
         # Union the loop faces into the whole-sketch profile in ONE OCCT boolean
@@ -28501,11 +31311,17 @@ def _build_sketch(f, val, datums=None):
         if _wrapped_or_none(sk) is None:
             sk = Compound(list(sk))
         sk = plane * sk  # locate the 2D sketch onto its plane
+        if cut_at and located_faces and not text_local:
+            # A spline cut at its own crossings is in this sketch, and the
+            # fuse above is not to be trusted with its lobes (see
+            # `_self_cut_profile`, which may also refuse: `sk` None).
+            sk, no_profile = _self_cut_profile(located_faces, faces, plane, sk)
         if not located_faces:  # fall back to per-loop faces (degenerate arrangement)
             for fc in faces:
                 for face in (plane * fc).faces():
                     located_faces.append(face)
                     cell_eids.append(None)  # no arrangement ran: nothing to attribute
+                    cell_pieces.append(None)
     elif located_faces:
         # Crossing-only sketch (e.g. an "X", or free lines that only close by
         # crossing): no clean per-loop face, but the arrangement recovers the
@@ -28517,11 +31333,210 @@ def _build_sketch(f, val, datums=None):
     else:
         return {"sketch": None, "faces": [], "wire": path_wire,
                 "wireDropped": path_dropped, "wireGap": path_gap,
-                "edgesByEntity": by_ent, "plane": plane, "cellEntities": [], "pickSource": pick_src}
+                "edgesByEntity": by_ent, "plane": plane, "cellEntities": [], "cellPieces": [],
+                "pickSource": pick_src}
 
     return {"sketch": sk, "faces": located_faces, "wire": path_wire,
             "wireDropped": path_dropped, "wireGap": path_gap,
-            "edgesByEntity": by_ent, "plane": plane, "cellEntities": cell_eids, "pickSource": pick_src}
+            "edgesByEntity": by_ent, "plane": plane, "cellEntities": cell_eids,
+            "cellPieces": cell_pieces, "pickSource": pick_src,
+            # where a curve of this sketch crosses ITSELF, located
+            "selfCutAt": [plane.from_local_coords((x, y, 0.0)) for pts in cut_at.values() for x, y in pts],
+            "profileRefused": no_profile}
+
+
+# How far the whole-sketch profile of a sketch with a self-cut spline may sit
+# from the sum of the areas it is made of. The kernel reads the area of a face
+# bounded by long spline edges to about 1% (one 136 mm2 lobe measured 135.88
+# to 136.18 depending only on where its boundary was cut), and a profile that
+# has gone wrong is out by a whole area.
+def _exact_area(shape):
+    """The area of `shape`'s faces by the kernel's adaptive integration.
+
+    `.area` integrates at a fixed order, and on a face bounded by a spline
+    that is loose: MEASURED up to 1% off, and different for the same region
+    cut differently (one lobe 649.86 mm2 as a cell and 651.26 inside a fuse).
+    Asked for a precision instead, the cells of seven sketches and their
+    sound unions agreed to 4 parts in 1e11, and a union that had lost an
+    area was 1.8% off. About 0.1 ms a face."""
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+
+    total = 0.0
+    for fc in shape.faces():
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(fc.wrapped, props, 1e-7)
+        total += props.Mass()
+    return total
+
+
+# Relative, on exact areas (`_exact_area`): 378 whole-sketch profiles of
+# self-cut sketches all passed it, so it costs nothing that builds right.
+_PROFILE_AREA_TOL = 1e-6
+
+_PROFILE_REFUSED = (
+    "A curve in this sketch crosses itself, and I could not work out one outline "
+    "for the whole sketch. Pick the areas you want instead, or move a point of "
+    "that curve a little."
+)
+
+
+def _self_cut_profile(cells, loops, plane, fused):
+    """`(profile, None)`, the whole-sketch profile of a sketch that holds a
+    spline cut at its own crossings, or `(None, why)` when no profile can be
+    trusted. `cells` are its located arrangement cells, `loops` its loop faces
+    in the sketch's own frame, `fused` the located union of `loops` that
+    `_build_sketch` makes for every sketch.
+
+    `fused` is the problem. It fuses each lobe of the spline with the sketch's
+    other faces, so the kernel intersects the lobes' long edges with them all
+    over again, and it can lose a crossing there exactly as the arrangement
+    can (`_arrangement_sound`), with nothing to show for it. MEASURED (review
+    of round 0101, a closed 7-point spline over a rectangle): `fused` was
+    valid, every face positive, 1433.6 mm2 where the sketch encloses 1520.2,
+    and the extrude of it an invalid solid with no error.
+
+    The arrangement has already made those cuts, and was checked. So the
+    profile is put together from its cells instead: the ones inside any loop,
+    which is the same set of points as the union of the loops, with no curve
+    left to intersect. Their areas add up to what the profile must measure,
+    which is the check neither route had: the cells' union is used when it
+    passes, `fused` when only it does, and when neither does the sketch has no
+    whole profile and says so. Its areas can still be picked one by one.
+
+    `(fused, None)` whenever the cells cannot be sorted (a cell with no
+    interior point the kernel agrees on): that is the answer from before."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+
+    try:
+        loop_faces = [(lf, lf.bounding_box()) for loop in loops for lf in loop.faces()]
+        inside = []
+        for c in cells:
+            if not c.area > _SECTION_MIN_AREA:
+                continue
+            p = c.center()
+            if not _face_contains(c, p):
+                # on a COPY: tessellating the cell would leave a triangulation
+                # on a face extrudes are built from (see _face_interior_point)
+                p = _face_interior_point(Face(BRepBuilderAPI_Copy(c.wrapped, True, False).Shape()))
+                if p is None or not _face_contains(c, p):
+                    return fused, None
+            q = plane.to_local_coords(p)
+            for lf, bb in loop_faces:
+                if (bb.min.X - 1e-6 <= q.X <= bb.max.X + 1e-6
+                        and bb.min.Y - 1e-6 <= q.Y <= bb.max.Y + 1e-6
+                        and _face_contains(lf, q)):
+                    inside.append(c)
+                    break
+        if not inside:
+            return fused, None
+        want = sum(_exact_area(c) for c in inside)
+    except Exception:
+        return fused, None
+
+    def fits(shape):
+        try:
+            return (shape is not None and bool(shape.is_valid)
+                    and all(fc.area > 0 for fc in shape.faces())
+                    and abs(_exact_area(shape) - want) <= _PROFILE_AREA_TOL * want)
+        except Exception:
+            return False
+
+    try:
+        union = inside[0].fuse(*inside[1:]) if len(inside) > 1 else inside[0]
+        if _wrapped_or_none(union) is None:
+            union = Compound(list(union))
+    except Exception:
+        union = None
+    if fits(union):
+        return union, None
+    if fits(fused):
+        return fused, None
+    return None, _PROFILE_REFUSED
+
+
+# Relative. Exact areas (`_exact_area`) of a sound union and of its parts
+# agreed to 4e-11 where measured; the smallest miss seen was 1e-3.
+_JOIN_AREA_TOL = 1e-6
+
+_JOIN_REFUSED = (
+    "A curve in this sketch crosses itself, and I could not join the areas you "
+    "picked into one outline. Extrude them one at a time, or move a point of "
+    "that curve a little."
+)
+
+
+def _self_cut_join(faces, joined):
+    """The union of the picked areas `faces` of a sketch that holds a spline
+    cut at its own crossings: `joined`, the one-after-another fuse every
+    extrude makes, when it checks out, else another fuse of the same faces
+    that does. Raises when none does.
+
+    Cells on either side of such a spline share its pieces, and a fuse
+    intersects those pieces all over again, with the same ways to go wrong
+    as the arrangement had (`_arrangement_sound`). MEASURED (review of round
+    0101, every area of a sketch picked at once, 321 sketches): two closed
+    splines crossing each other fused to an invalid profile whose extrude
+    measured 1e100 mm3 with no error, and an open spline with a loop over a
+    rectangle fused to 3534 mm2 where its three areas are 3600. Which fuse
+    goes wrong depends on the order: all at once and largest-first each got
+    one of those right and another wrong. So the result is checked against
+    what the areas themselves say (valid, no inside-out face, their exact
+    areas added up, a point of each inside it) and the next order is tried.
+
+    A sketch with no such spline never gets here, and `joined` is returned
+    untouched whenever it passes, so what built right builds the same."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+
+    distinct = []
+    for fc in faces:
+        c = fc.center()
+        if not any(abs(fc.area - o.area) <= 1e-9 * max(1.0, o.area) and (c - oc).length <= 1e-7
+                   for o, oc in distinct):
+            distinct.append((fc, c))
+    if len(distinct) < 2:
+        return joined
+    want = sum(_exact_area(fc) for fc, _c in distinct)
+    points = []
+    for fc, c in distinct:
+        if not _face_contains(fc, c):
+            # on a COPY, as in `_self_cut_profile`
+            c = _face_interior_point(Face(BRepBuilderAPI_Copy(fc.wrapped, True, False).Shape()))
+        if c is not None and _face_contains(fc, c):
+            points.append(c)
+
+    def fits(shape):
+        try:
+            parts = list(shape.faces())
+            if not parts or not all(bool(x.is_valid) and x.area > 0 for x in parts):
+                return False
+            if _wrapped_or_none(shape) is not None and not shape.is_valid:
+                return False
+            if abs(sum(_exact_area(x) for x in parts) - want) > _JOIN_AREA_TOL * want:
+                return False
+            return all(any(_face_contains(x, q) for x in parts) for q in points)
+        except Exception:
+            return False
+
+    def in_turn(order):
+        out = order[0]
+        for nxt in order[1:]:
+            out = out + nxt
+        return out
+
+    only = [fc for fc, _c in distinct]
+    if fits(joined):
+        return joined
+    for make in (lambda: only[0].fuse(*only[1:]),
+                 lambda: in_turn(sorted(only, key=lambda x: -x.area)),
+                 lambda: in_turn(sorted(only, key=lambda x: x.area))):
+        try:
+            other = make()
+        except Exception:
+            continue
+        if fits(other):
+            return other
+    raise ValueError(_JOIN_REFUSED)
 
 
 def _path_wire(edges, plane=None):
@@ -28674,10 +31689,19 @@ def _region_anchor_from_entities(entry, eids, hole_eids=None):
                 closed = wr.is_closed
                 if not (closed() if callable(closed) else closed):
                     return None
-            faces = _faces_from_edges(eds)
+            # ... and that one closed wire must be ONE LOOP. Two rectangles
+            # drawn from the same corner combine into a single closed wire
+            # through that corner, and its Face has area 0 and a centre of
+            # (0, 0, 0): the anchor then picked whichever cell holds the sketch
+            # origin, for every area of the L the user clicked (field round
+            # 0101, an arm clicked and the corner square extruded). A wire
+            # that crosses or retraces itself bounds several areas or none,
+            # which is exactly the "not one face" this function refuses.
+            if len(wires) != 1:
+                return None
+            return _loop_face(wires[0])
         except Exception:
             return None
-        return faces[0] if len(faces) == 1 else None
 
     face = one_face(eids)
     if face is None:
@@ -28725,25 +31749,70 @@ def _region_anchor_from_entities(entry, eids, hole_eids=None):
 
 
 def _region_cells_by_entities(entry, cells, eids, hole_eids=None):
-    """The arrangement cells a stored region reference is ALLOWED to mean, by name.
+    """The arrangement cells a stored region reference is ALLOWED to mean, by name
+    (`_region_cells_tiered` without the tier and without the stored point).
 
-    This is the sidecar half of `regionsByEntities` in src/sketch/region.ts, and it
-    is deliberately the same two tiers in the same order:
+    Several results mean the ids genuinely cannot tell the cells apart — a line
+    splitting a square gives both halves the same set — and the caller breaks that
+    tie. NONE means the ids name nothing live, and the caller keeps its old
+    behaviour rather than guessing."""
+    return _region_cells_tiered(entry, cells, eids, hole_eids)[0]
 
-      EXACT — the cell's boundary entities are exactly the ones named. Unambiguous
-      whenever it hits, and it hits for every reference written by the current
-      tracer against an unchanged sketch. It survives the user MOVING the geometry
-      (field a20cca53), because moving a circle does not change which entities bound
-      a cell — only where they are.
+
+# How well a reference's ids name the cells `_region_cells_tiered` returns.
+REGION_HELD = "held"        # the cell its stored point is inside, every piece of it drawn by a named curve
+REGION_EXACT = "exact"      # the cell's label is the named curves and holes, and nothing else
+REGION_COVERED = "covered"  # the boundary holds every named curve, and others
+
+
+def _region_cells_tiered(entry, cells, eids, hole_eids=None, point=None):
+    """`(cells, tier)`: the arrangement cells a stored region reference is allowed
+    to mean, by name, and how well it names them (None with no cells).
+
+    This is the sidecar half of `regionsByEntities` in src/sketch/region.ts. The
+    tiers, in order:
+
+      HELD — the stored point is strictly inside a cell the ids FIT: each piece
+      of its outline is drawn by a named curve, each piece of its holes by a
+      named curve or a named hole, and its boundary holds every named curve.
+      Ids and point then say the same thing, and that one cell is the answer:
+      it is the area that was highlighted and clicked.
+
+      Fitting is wider than EXACT in one way only. An edge two shapes both draw
+      carries both names in the label (field d7659f36), while the frontend's
+      tracer writes ONE of them, the shape the sketch lists first
+      (src/sketch/region.ts traceLoops). Two rectangles side by side and a line
+      across the first: the part next to the shared side is stored as
+      {rect, line} and labelled {rect, rect2, line}, so the part on the other
+      side of the line, labelled exactly {rect, line}, was extruded instead, and
+      the stored point was then rewritten into it (round 0101, sketch0). And
+      where both cells ARE exact (two rectangles that share part of a side, the
+      second stored as {rect, rect2}), the anchor below rebuilt the first
+      rectangle alone and took it, against a point inside the second.
+
+      The POINT is what admits a cell that only fits, never its name alone.
+      Which owner the tracer kept depends on the order the sketch lists its
+      entities in and on what else it walks (a line that ends inside an area
+      is part of that area's name there, and is no piece of its outline here),
+      so a name worked out on this side is a guess at another program's
+      tie-breaks. Trusted alone it took the wrong area in silence and moved the
+      stored point into it. Without `point`, or with the point in no cell the
+      ids fit, the tiers are exactly the two below, as they always were.
+
+      EXACT — the cell's boundary entities are exactly the ones named. It
+      survives the user MOVING the geometry (field a20cca53), because moving a
+      circle does not change which entities bound a cell — only where they are.
 
       COVERED — the cell's boundary CONTAINS every named entity. Drawing a line
       across a saved profile re-traces it into pieces that each carry the new entity
-      too, so no cell has the saved set any more; the pieces still carry all of it.
-      Hole ids never narrow this tier, matching the frontend: the hole set is the
-      part most likely to have legitimately changed (or, for every document written
-      between 0.1.123 and the release that added `regionHoleEntities`, never to have
-      been recorded), and demanding it would push those references back onto the
-      stale point this exists to replace.
+      too, so no cell has the saved set any more; the reference still means one
+      of those pieces and must keep resolving.
+
+    `hole_eids` widens EXACT and never narrows it: a region's holes are part of the
+    cell's boundary, so they may appear in the label, but a reference is not
+    required to name them (0.1.123 to 0.1.144 wrote none; a hole may never have
+    been recorded), and demanding it would push those references back onto the
+    stale point this exists to replace.
 
     Several results mean the ids genuinely cannot tell the cells apart — a line
     splitting a square gives both halves the same set — and the caller breaks that
@@ -28753,14 +31822,60 @@ def _region_cells_by_entities(entry, cells, eids, hole_eids=None):
     Unlabelled cells (`None`) never match: see `_subdivide_faces`."""
     labels = entry.get("cellEntities") or []
     if not eids or len(labels) != len(cells):
-        return []
+        return [], None
     want = frozenset(eids)
     with_holes = want.union(*[frozenset(g) for g in (hole_eids or []) if g]) \
         if hole_eids else want
     covered = [(c, lbl) for c, lbl in zip(cells, labels)
                if lbl is not None and want <= lbl]
+    pieces = entry.get("cellPieces") or []
+    if point is not None and len(pieces) == len(cells):
+        for c, lbl, pcs in zip(cells, labels, pieces):
+            if lbl is None or pcs is None or not want <= lbl:
+                continue
+            if (all(g & want for g in pcs[0]) and all(g & with_holes for g in pcs[1])
+                    and _region_cell_holds(c, point)):
+                return [c], REGION_HELD
     exact = [c for c, lbl in covered if lbl <= with_holes]
-    return exact or [c for c, _lbl in covered]
+    if exact:
+        return exact, REGION_EXACT
+    return [c for c, _lbl in covered], (REGION_COVERED if covered else None)
+
+
+def _region_in_plane(face, point):
+    """`point` dropped onto `face`'s plane. A sketch on a face follows that
+    face, so a thicker plate leaves a stored point the move's distance BELOW its
+    unchanged cell (every boss on a plate went amber when the plate grew)."""
+    try:
+        n = face.normal_at()
+        return point - n * (point - face.center()).dot(n)
+    except Exception:
+        return point
+
+
+def _region_cell_holds(cell, point):
+    """Is `point` STRICTLY inside `cell`, a `(face, bbox)` pair: inside by the
+    kernel's test and not on an edge of it? A point on the line between two
+    areas is in neither (`_on_cell_edge`), and settles nothing."""
+    face, bb = cell
+    p = _region_in_plane(face, point)
+    if not (bb.min.X - 1e-6 <= p.X <= bb.max.X + 1e-6
+            and bb.min.Y - 1e-6 <= p.Y <= bb.max.Y + 1e-6
+            and bb.min.Z - 1e-6 <= p.Z <= bb.max.Z + 1e-6):
+        return False
+    return _face_contains(face, p) and not _on_cell_edge(face, p)
+
+
+def _region_cell_cut(entry, face, eids):
+    """Is `face`, a cell of `entry`, bounded on its OUTER loop by a curve that
+    `eids` does not name? Then it is only a piece of the area those ids were
+    picked on: a curve drawn since cuts across it. False when the cell's loops
+    could not be read (`cellPieces` None), so nothing is claimed without them."""
+    want = frozenset(eids or ())
+    for fc, pcs in zip(entry.get("faces") or [], entry.get("cellPieces") or []):
+        if fc is face:
+            return pcs is not None and any(not (g & want) for g in pcs[0])
+    return False
 
 
 def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
@@ -28772,10 +31887,11 @@ def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
     THIS is the function to call. Two mechanisms, in order of how much they can be
     trusted:
 
-    1. NAME the cell (`_region_cells_by_entities`). A reference records the
+    1. NAME the cell (`_region_cells_tiered`). A reference records the
        entities bounding the area the user clicked, and the arrangement knows which
        entities bound each cell, so one named cell needs no geometry at all. This is
        the answer for field 953a6c3f, where four picked areas collapsed to two.
+       A stored point inside a cell those entities fit settles it first (HELD).
 
     2. Only when the name is ambiguous or dead: REBUILD the profile from those
        entities and see which cell its interior point lands in
@@ -28799,15 +31915,52 @@ def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
     to fix this one. What separates them is that a hole is strictly INSIDE the
     profile, while a cell that is merely a piece of it shares the profile's outer
     boundary. So the cell must clear the profile's bounding box on every axis that
-    has room (the plane's normal has none) before a mismatch counts."""
-    cands = _region_cells_by_entities(entry, cells, eids, hole_eids)
+    has room (the plane's normal has none) before a mismatch counts.
+
+    Such a piece is still built, and it is said (`_note_region_cut`): a curve
+    drawn across an area after it was extruded leaves pieces, which piece is
+    meant cannot be told from the document, and the one the anchor or the stored
+    point falls in was taken in silence (round 0101, sketch5: a line across a
+    50 x 40 rectangle took 10000 mm3 to 8000). That holds whether the pieces
+    still carry every saved id (one rectangle, COVERED) or each lost one (the
+    same box drawn as four lines: the piece left of the new line no longer
+    touches the right-hand one, so no cell is named at all)."""
+    cands, tier = _region_cells_tiered(entry, cells, eids, hole_eids, point)
+    # No cell has the saved name: the answer below is the anchor's or the
+    # point's, and it may be a piece of the area that was picked.
+    unnamed = tier in (REGION_COVERED, None)
+
+    def settled(face, key=None):
+        """`face` is the answer: say so when it may not be the area picked."""
+        if unnamed and _region_cell_cut(entry, face, eids):
+            _note_region_cut(point, diag, feature_id)
+        else:
+            _note_region_rebound(face, point, diag, feature_id, entry, refresh_key=key)
+        return face
+
+    def by_point(pool, permitted):
+        """The stored point's own answer among `pool`, and a word where that
+        answer is a guess the point did not already own up to (`regionStale`,
+        `regionOnEdge`): a piece of the area picked, or, among the cells the
+        ids `permitted`, one the point is not even in. `_region_face_at` takes
+        the nearest cell without a word whenever the point is inside that
+        cell's bounding box, which for an L or a crescent is most of the
+        sketch around it."""
+        said = len(diag) if diag is not None else 0
+        rf = _region_face_at(pool, point, diag, feature_id)
+        if rf is None or diag is None or len(diag) != said:
+            return rf
+        if unnamed and _region_cell_cut(entry, rf, eids):
+            _note_region_cut(point, diag, feature_id)
+        elif permitted:
+            _note_region_rebound(rf, point, diag, feature_id, entry)
+        return rf
+
     if len(cands) == 1:
         # `refresh_key` (the stored point itself, from the document): the ids
         # settled this alone, so the point may follow (_offer_region_point_refresh).
         # Never on the anchor path below: there the point still has a say.
-        _note_region_rebound(cands[0][0], point, diag, feature_id, entry,
-                             refresh_key=refresh_key)
-        return cands[0][0]
+        return settled(cands[0][0], refresh_key)
     # Ambiguous (several cells carry the same ids) or dead (the sketch changed
     # under the reference). Either way the geometry decides from here, and when
     # the ids DID narrow the field it decides among those cells only.
@@ -28819,15 +31972,19 @@ def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
         # ids allow, which is what makes it safe here. It carries `diag` because
         # THIS is the point being resolved: a point nowhere near the cells its own
         # ids permit is stale, and the re-pick offer has to survive the narrowing.
-        # Otherwise say nothing, and the caller resolves the point against the
-        # whole sketch as it always has.
-        if cands and point is not None:
-            return _region_face_at(pool, point, diag, feature_id)
+        #
+        # With no cell permitted, the point is resolved against the whole
+        # sketch, here when every named curve is still in the sketch (so that
+        # a piece can be told, below) and by the caller when one is gone: the
+        # same call either way, as it always was.
+        by_ent = entry.get("edgesByEntity") or {}
+        if point is not None and (cands or (eids and all(by_ent.get(e) for e in eids))):
+            return by_point(pool, bool(cands))
         return None
     pt, area, bbox = anchor
     # No diagnostics on this attempt: `regionStale` is about the stored POINT, and
-    # if the anchor is not accepted the point is resolved by the caller and gets to
-    # speak for itself.
+    # if the anchor is not accepted the point is resolved below, or by the caller,
+    # and gets to speak for itself.
     rf = _region_face_at(pool, pt)
     if rf is None:
         return None
@@ -28835,12 +31992,22 @@ def _region_face_from_entities(entry, cells, eids, hole_eids=None, point=None,
     if off > REGION_AREA_TOL * max(rf.area, area) and _bbox_strictly_inside(
         _cell_bbox(cells, rf), bbox
     ):
-        return None  # the anchor is in a hole this document never named
-    _note_region_rebound(rf, point, diag, feature_id, entry)
-    return rf
+        # The anchor is in a hole this document never named, so the stored
+        # point is resolved against the whole sketch. Until round 0101 this
+        # returned None and the caller made that very call; it is made here
+        # so that a piece of the area can be told (an anchor also lands in a
+        # "hole" when the curve drawn across the area is a closed shape lying
+        # over part of it).
+        return by_point(cells, False) if point is not None else None
+    return settled(rf)
 
 
 REGION_REBOUND_EPS = 1e-6  # mm, float noise on a boundary-grazing point
+_REGION_REBOUND_REASON = (
+    "The sketch area this was made from has changed shape, so it may "
+    "now cover a different area than the one you picked. Check the "
+    "result. To pick the area again, edit an extrude, or delete a "
+    "revolve or sweep and make it again.")
 
 # The picker works on a POLYGON (src/sketch/region.ts entityPolyline and
 # slotOutline), the sidecar cell on the TRUE curve, so a stored point can lie
@@ -29135,8 +32302,8 @@ def _piece_forgives(ce, P, entry, curved):
 def _note_region_rebound(face, point, diag, feature_id, entry=None, refresh_key=None):
     """Amber when the entity ids named a cell that does not hold the stored point.
 
-    The ids win over the point (field a20cca53), so the extrude covers the cell
-    the ids name; but a point that is NOT in that cell means the sketch changed
+    The ids win over the point (field a20cca53), so the feature (an extrude, a
+    revolve or a sweep) covers the cell the ids name; but a point that is NOT in that cell means the sketch changed
     shape under the reference, and the area covered may no longer be the one
     picked. That used to be silent (widen-timeline). It also fires on a
     legitimate move of the sketch, which is right for a warning. Which cell is
@@ -29145,14 +32312,8 @@ def _note_region_rebound(face, point, diag, feature_id, entry=None, refresh_key=
     if diag is None or point is None or face is None:
         return
     stored = point
-    # Measured in the sketch plane: a sketch on a face follows that face, so a
-    # thicker plate leaves the stored point the move's distance BELOW its
-    # unchanged cell (every boss on a plate went amber when the plate grew).
-    try:
-        n = face.normal_at()
-        point = point - n * (point - face.center()).dot(n)
-    except Exception:
-        point = stored
+    # Measured in the sketch plane (`_region_in_plane`).
+    point = _region_in_plane(face, point)
     if _face_contains(face, point):
         return
     try:
@@ -29173,14 +32334,92 @@ def _note_region_rebound(face, point, diag, feature_id, entry=None, refresh_key=
         "resolved": 0,
         "confidence": 0.0,
         "lossy": False,
-        "reason": ("The sketch area this extrude was made from has changed shape, so "
-                   "it may now cover a different area than the one you picked. "
-                   "Check the result, or edit the extrude and pick the area again."),
+        "reason": _REGION_REBOUND_REASON,
         "at": [round(float(stored.X), 6), round(float(stored.Y), 6), round(float(stored.Z), 6)],
     }
     diag.append(note)
     if refresh_key is not None:
         _offer_region_point_refresh(face, refresh_key, note)
+
+
+# The area model a stored region reference was picked against, written by the
+# frontend as `regionModel` (REGION_MODEL in src/sketch/region.ts) on a feature
+# whose areas are bounded by a curve that crosses itself. 2 is round 0101's:
+# such a curve is cut at its own crossings and each loop is an area. Absent
+# means 1, which is every document before that and every reference that was
+# picked while the curve did not cross itself.
+REGION_MODEL_SELF_CUT = 2
+_SELF_CUT_AT_TOL = 1e-5  # mm, a cell corner IS a self-crossing
+
+
+def _regions_predate_self_cut(f):
+    try:
+        return int(f.get("regionModel") or 1) < REGION_MODEL_SELF_CUT
+    except (TypeError, ValueError):
+        return True
+
+
+def _note_region_recut(entry, face, point, diag, feature_id):
+    """Amber when `face`, the cell a region reference resolved to, has a corner
+    where a curve of its sketch crosses ITSELF, and the reference was not
+    picked against areas cut there (the caller checks `regionModel`).
+
+    Until round 0101 a spline that crossed itself was one uncut edge, in the
+    sketch and in the build, and the area on either side of it took the loop
+    along: a rectangle crossed by an open spline with a loop showed 545 mm2,
+    built 547, and was a sound solid. Cut at the crossing, the loop is an
+    area of its own and the same stored reference builds 473 mm2. Nothing
+    else about the reference changed (same ids, the point still inside its
+    cell), so no other note can see it, and a saved part got smaller without
+    a word (review of round 0101). The same happens to a reference picked
+    while the curve was simple, when the curve is later pulled into a loop.
+
+    A corner ON a self-crossing is the whole test. A cell the cut did not
+    touch has none and is the cell it always was; one it did touch has one,
+    because the cut put it there. Comparing areas with the uncut arrangement
+    would be the other way to ask, and the kernel reads the area of one
+    spline-bounded face up to 1% apart depending on how its boundary is cut."""
+    at = entry.get("selfCutAt") or ()
+    if diag is None or face is None or not at:
+        return
+    try:
+        corners = [Vector(v.X, v.Y, v.Z) for v in face.vertices()]
+    except Exception:
+        return
+    if not any((c - x).length <= _SELF_CUT_AT_TOL for c in corners for x in at):
+        return
+    diag.append({
+        "feature_id": feature_id,
+        "kind": errors_mod.REGION_RECUT,
+        "code": errors_mod.REGION_RECUT,
+        "resolved": 0,
+        "confidence": 0.0,
+        "lossy": False,
+        "reason": ("A curve in this sketch crosses itself, and each loop it makes is "
+                   "an area of its own. This feature may not cover the area it was "
+                   "made for. Check the result, or edit it and pick the areas again."),
+    })
+
+
+def _note_region_cut(point, diag, feature_id):
+    """Amber when the cell an extrude covers is only a PIECE of the area its ids
+    were picked on: a curve the reference never named now bounds it
+    (`_region_cell_cut`), so the sketch changed shape under the reference and
+    the pieces cannot be told apart by name. Which piece is built is not
+    touched here. The same note as `_note_region_rebound`, for the same reason,
+    and never with a point refresh: a fresher point would not name the area."""
+    if diag is None or point is None:
+        return
+    diag.append({
+        "feature_id": feature_id,
+        "kind": errors_mod.REGION_REBOUND,
+        "code": errors_mod.REGION_REBOUND,
+        "resolved": 0,
+        "confidence": 0.0,
+        "lossy": False,
+        "reason": _REGION_REBOUND_REASON,
+        "at": [round(float(point.X), 6), round(float(point.Y), 6), round(float(point.Z), 6)],
+    })
 
 
 def _offer_region_point_refresh(face, stored, note):
@@ -29531,15 +32770,39 @@ def _region_face_at(cells, P, diag=None, feature_id=None):
     what fixes that; this only stops the no-containing-cell case being silent."""
     if not cells:
         return None
-    best = None
+    best, holders = None, 0
     for fc, bb in cells:
         if not (bb.min.X - 1e-6 <= P.X <= bb.max.X + 1e-6
                 and bb.min.Y - 1e-6 <= P.Y <= bb.max.Y + 1e-6
                 and bb.min.Z - 1e-6 <= P.Z <= bb.max.Z + 1e-6):
             continue
-        if _face_contains(fc, P) and (best is None or fc.area < best.area):
-            best = fc
+        if _face_contains(fc, P):
+            holders += 1
+            if best is None or fc.area < best.area:
+                best = fc
     if best is not None:
+        if holders > 1 and diag is not None and _on_cell_edge(best, P):
+            # Cells of one arrangement do not overlap, so two that both hold P
+            # hold it on the line between them, and "the smallest" is then a
+            # coin toss the user never made. It stays the answer, as it always
+            # was, and it is said. Round 0101, sketch1: the frontend stored an
+            # L-shaped area by its own reflex corner (0, 0), which three cells
+            # share, and the 20 x 20 quarter was extruded for the 1200 mm2 L with
+            # no word. A glyph lying over a plate holds P too, but inside itself,
+            # not on its edge, and says nothing.
+            diag.append({
+                "feature_id": feature_id,
+                "kind": errors_mod.REGION_ON_EDGE,
+                "code": errors_mod.REGION_ON_EDGE,
+                "resolved": 0,
+                "confidence": 0.0,
+                "lossy": False,
+                "reason": ("The spot this sketch area was picked at is on the line between "
+                           "two areas, so I can't tell which of them was meant and this step "
+                           "may use the wrong one. Check the result, or edit the step and "
+                           "pick the area again."),
+                "at": [round(float(P.X), 6), round(float(P.Y), 6), round(float(P.Z), 6)],
+            })
         return best
     near = min((fc for fc, _ in cells), key=lambda fc: (fc.center() - P).length)
     if diag is not None:
@@ -29573,7 +32836,132 @@ def _face_contains(face, p):
         return False
 
 
-def _subdivide_faces(edges, plane, by_ent=None):
+# Where the extra cut of a closed piece of a self-crossing spline goes, as a
+# fraction of the piece, in the order tried (see `_split_self_crossing` and
+# `_arrangement_sound`). The middle first: it is what every sketch measured in
+# round 0101 was built with.
+_SELF_CUT_MIDS = (0.5, 0.3, 0.7, 0.4, 0.6)
+
+
+# How close a vertex has to lie to the inside of an edge to count as ON it
+# (the kernel's own confusion distance), and how far from that edge's ends it
+# has to be to count as inside (`_uncut_crossing`).
+_UNCUT_ON = 1e-7
+_UNCUT_END_CLEAR = 1e-5
+
+
+def _uncut_crossing(res):
+    """Does a vertex of the splitter's result lie INSIDE one of its edges?
+
+    That is a crossing the splitter found and then cut on one edge only (see
+    `_arrangement_sound`): the vertex is there, and the other edge runs
+    straight through it. MEASURED on the two sketches that showed it: the
+    vertex sits 1e-14 to 6e-10 mm from the uncut edge, so the kernel's
+    confusion distance separates it from a near miss by orders of magnitude.
+    About 2 ms for a sketch of 15 areas; the boxes keep it from being every
+    vertex against every edge."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.Bnd import Bnd_Box
+    from OCP.Extrema import Extrema_ExtPC
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_VERTEX
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    vmap = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(res, TopAbs_VERTEX, vmap)
+    emap = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(res, TopAbs_EDGE, emap)
+    pieces = []
+    for i in range(1, emap.Extent() + 1):
+        e = TopoDS.Edge_s(emap.FindKey(i))
+        if BRep_Tool.Degenerated_s(e):
+            continue
+        ad = BRepAdaptor_Curve(e)
+        box = Bnd_Box()
+        BRepBndLib.Add_s(e, box)
+        box.Enlarge(_UNCUT_END_CLEAR)
+        pieces.append((ad, box, ad.Value(ad.FirstParameter()),
+                       ad.Value(ad.LastParameter())))
+    for i in range(1, vmap.Extent() + 1):
+        p = BRep_Tool.Pnt_s(TopoDS.Vertex_s(vmap.FindKey(i)))
+        for ad, box, a, b in pieces:
+            if (box.IsOut(p) or p.Distance(a) <= _UNCUT_END_CLEAR
+                    or p.Distance(b) <= _UNCUT_END_CLEAR):
+                continue
+            ext = Extrema_ExtPC(p, ad, 1e-10)
+            if not ext.IsDone():
+                continue
+            for k in range(1, ext.NbExt() + 1):
+                if ext.SquareDistance(k) <= _UNCUT_ON * _UNCUT_ON:
+                    return True
+    return False
+
+
+def _arrangement_sound(res):
+    """Did the splitter cut every crossing it found on both edges?
+
+    Only asked of an arrangement that holds a self-cut spline. The splitter
+    places a crossing on each of the two edges by projecting the new vertex
+    onto it, and on a long piece of a looping spline that projection can miss
+    on one edge: the line is cut at the crossing and the spline is not.
+    MEASURED on a closed 7-point spline over a rectangle (review of round
+    0101): the outline of the whole sketch came back as a cell of -1312 mm2,
+    one lobe was no cell at all, and two picks built a neighbouring area.
+    Cut the same loop 0.3 of the way along and the same sketch splits right.
+
+    Two signs of it are read. A face of negative area is the first. It is
+    not enough: on two closed splines crossing each other the same miss
+    fused two areas (241 and 160 mm2) into one of 402 with every face
+    positive, and at another cut position left a face that counted a
+    neighbour's 2.6 mm2 as a hole in itself. So the miss is also looked for
+    directly, as a vertex lying inside an edge (`_uncut_crossing`).
+
+    The faces adding up to the cover is no third sign: two areas fused into
+    one add up the same. (Measured with `.area` it is not even stable: 229
+    sound arrangements summed up to 2.8 parts in 1e4 off, see `_exact_area`.)
+    Counting vertices, edges and faces (Euler) is none either: it saw the
+    fused pair and not the other two."""
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+
+    exp = TopExp_Explorer(res, TopAbs_FACE)
+    while exp.More():
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(exp.Current(), props)
+        if props.Mass() < -_SECTION_MIN_AREA:
+            return False
+        exp.Next()
+    try:
+        return not _uncut_crossing(res)
+    except Exception:
+        # The look is an addition: without it the arrangement is judged as
+        # it was before, on its faces alone.
+        return True
+
+
+# How near a cell's own edge a point must be to count as ON it: the kernel's
+# inside test takes a point within 1e-6 of a face as inside it, and a stored
+# point is rounded no finer than that.
+REGION_EDGE_TOL = 1e-5
+
+
+def _on_cell_edge(face, p):
+    """Is `p` on the boundary of `face` (within REGION_EDGE_TOL)? Never raises:
+    it only feeds a warning."""
+    try:
+        from OCP.gp import gp_Pnt
+        g = gp_Pnt(float(p.X), float(p.Y), float(p.Z))
+        return any(_edge_projector(ed)(g) <= REGION_EDGE_TOL for ed in face.edges())
+    except Exception:
+        return False
+
+
+def _subdivide_faces(edges, plane, by_ent=None, cut_at=None):
     """Planar arrangement of all sketch edges into minimal faces, located onto the
     sketch plane. This is what lets a curve CROSSING a profile carve it into
     separately-selectable sub-areas (MCAD parity), and touching/overlapping loops
@@ -29583,24 +32971,36 @@ def _subdivide_faces(edges, plane, by_ent=None):
     then keep only the ENCLOSED cells (those not touching the cover boundary). Real
     curved edges are preserved (smooth extrude) and faces with holes come out
     natively, so `_region_face_at` needs no change. Mirrors the frontend arrangement
-    in src/sketch/region.ts (planarize + traceLoops). Returns ([], []) on
+    in src/sketch/region.ts (planarize + traceLoops). Returns ([], [], []) on
     empty/failure so the caller falls back to per-loop faces — this is a 2D edge
     split, unlike the reverted 3D UnifySameDomain, and stays well under ~30 ms even
     for dense grids.
 
-    Returns `(cells, labels)`. `labels[i]` is the frozenset of SKETCH ENTITY ids
-    bounding cell i — the cell's identity, and the thing a stored region reference
-    actually names (`_region_cells_by_entities`). It comes from the splitter's own
-    history (`Modified()` per tool edge), so it is exact rather than a geometric
-    guess. `by_ent` is `{entity id: [its local edges]}`; without it every label is
-    None and the caller loses only the identity tier.
+    Returns `(cells, labels, pieces)`. `labels[i]` is the frozenset of SKETCH ENTITY
+    ids bounding cell i, every owner of every edge, holes included: the cell's
+    identity, and the thing a stored region reference names
+    (`_region_cells_tiered`). It comes from the splitter's own history
+    (`Modified()` per tool edge), so it is exact rather than a geometric guess.
+    `by_ent` is `{entity id: [its local edges]}`; without it every label is None
+    and the caller loses only the identity tiers.
 
     A label is None whenever ANY boundary edge of the cell could not be attributed.
     A partial set is worse than no set: it is a SUBSET of the true one, and the
     matching tiers are subset relations, so it would silently claim to be a
-    different region."""
+    different region.
+
+    `plane=None` leaves the cells in the sketch's own frame, with no location.
+    `cut_at`, a dict, receives `{entity id: [(x, y), ...]}` for every entity
+    that was cut at its OWN crossings: where, in the sketch's frame (see
+    `_note_region_recut`).
+
+    `pieces[i]` is the same ownership kept PER EDGE and per loop (`_cell_pieces`),
+    or None where it cannot be worked out. The label cannot say whether a curve
+    draws the cell's outline or only a hole in it, nor whether it draws an edge
+    alone or shares it with another shape, and both questions decide what a
+    reference can mean (`_region_cells_tiered`, `_region_cell_cut`)."""
     if not edges:
-        return [], []
+        return [], [], []
     try:
         from OCP.BOPAlgo import BOPAlgo_Splitter
         from OCP.TopoDS import TopoDS
@@ -29619,16 +33019,70 @@ def _subdivide_faces(edges, plane, by_ent=None):
         w, h = spanx + 2 * pad, spany + 2 * pad
         cover = Pos(cx, cy) * Rectangle(w, h)
 
-        sp = BOPAlgo_Splitter()
-        args = TopTools_ListOfShape()
-        args.Append(cover.wrapped)
-        tools = TopTools_ListOfShape()
+        # A spline that crosses ITSELF goes in as the pieces between its own
+        # crossings: the splitter intersects each edge with the others and
+        # never with itself (see `_split_self_crossing`). A failure here must
+        # cost that one edge its cut, not the sketch its areas.
+        crossings = []
         for e in edges:
-            tools.Append(e.wrapped)
-        sp.SetArguments(args)
-        sp.SetTools(tools)
-        sp.Perform()
+            try:
+                crossings.append(_self_crossings(e))
+            except Exception:
+                crossings.append(None)
+
+        def arrange(mid):
+            """Run the splitter with closed pieces cut `mid` of the way along.
+            `cut_into` keeps which pieces an edge became, for the attribution
+            below."""
+            sp = BOPAlgo_Splitter()
+            args = TopTools_ListOfShape()
+            args.Append(cover.wrapped)
+            tools = TopTools_ListOfShape()
+            cut_into = {}
+            for e, own in zip(edges, crossings):
+                try:
+                    parts = _split_self_crossing(e, mid, own) if own else None
+                except Exception:
+                    parts = None
+                if parts:
+                    cut_into[e.wrapped.TShape()] = parts
+                    for part in parts:
+                        tools.Append(part)
+                else:
+                    tools.Append(e.wrapped)
+            sp.SetArguments(args)
+            sp.SetTools(tools)
+            sp.Perform()
+            return sp, cut_into
+
+        sp, cut_into = arrange(_SELF_CUT_MIDS[0])
+        if cut_into:
+            # The cut pieces are where the splitter can lose a crossing
+            # (`_arrangement_sound`), and where the extra cut of a closed
+            # piece falls decides whether it does: move it and ask again.
+            # An arrangement that is unsound wherever the cut goes is not
+            # handed out as areas; the caller falls back to the loops.
+            for mid in _SELF_CUT_MIDS[1:]:
+                if _arrangement_sound(sp.Shape()):
+                    break
+                sp, cut_into = arrange(mid)
+            else:
+                if not _arrangement_sound(sp.Shape()):
+                    return [], [], []
         res = sp.Shape()
+        if cut_at is not None and cut_into:
+            from OCP.BRep import BRep_Tool
+            where = {}
+            for e, own in zip(edges, crossings):
+                if own and e.wrapped.TShape() in cut_into:
+                    curve = BRep_Tool.Curve_s(e.wrapped, 0.0, 0.0)
+                    where[e.wrapped.TShape()] = [
+                        (curve.Value(u).X(), curve.Value(u).Y()) for u, _v in own]
+            for eid, own in (by_ent or {}).items():
+                for ed in own:
+                    wr = _wrapped_or_none(ed)
+                    if wr is not None and wr.TShape() in where:
+                        cut_at.setdefault(eid, []).extend(where[wr.TShape()])
 
         # Which entities each surviving edge PIECE came from. `Modified` is the
         # splitter's own record of what it cut an input edge into; an edge it did
@@ -29660,12 +33114,15 @@ def _subdivide_faces(edges, plane, by_ent=None):
                     wr = _wrapped_or_none(ed)
                     if wr is None:
                         continue
-                    pieces = 0
-                    for piece in sp.Modified(wr):
-                        eid_of.setdefault(piece.TShape(), set()).add(eid)
-                        pieces += 1
-                    if not pieces:
-                        eid_of.setdefault(wr.TShape(), set()).add(eid)
+                    # what went into the splitter for this edge: itself, or
+                    # the pieces it was cut into at its own crossings
+                    for src in cut_into.get(wr.TShape()) or [wr]:
+                        pieces = 0
+                        for piece in sp.Modified(src):
+                            eid_of.setdefault(piece.TShape(), set()).add(eid)
+                            pieces += 1
+                        if not pieces:
+                            eid_of.setdefault(src.TShape(), set()).add(eid)
         except Exception:
             eid_of = {}
 
@@ -29696,7 +33153,7 @@ def _subdivide_faces(edges, plane, by_ent=None):
                     return True
             return False
 
-        cells, labels = [], []
+        cells, labels, pieces = [], [], []
         exp = TopExp_Explorer(res, TopAbs_FACE)
         while exp.More():
             fc = Face(TopoDS.Face_s(exp.Current()))
@@ -29711,17 +33168,111 @@ def _subdivide_faces(edges, plane, by_ent=None):
                 # clean cell gives 9, is_valid False). A cell without such a
                 # wire comes back as the same object, untouched.
                 fc = _clean_section(fc)
-                for face in (plane * fc).faces():
+                # Its loops AFTER cleaning (they are the real ones: a loose
+                # line end is no piece of an outline) and before locating, like
+                # the label. Never for a cell with no label: nothing can match
+                # it anyway.
+                pcs = _cell_pieces(fc, eid_of) if lbl is not None else None
+                if plane is None:
+                    placed = fc.faces()
+                elif cut_into:
+                    placed = [_baked_onto(plane, face) for face in fc.faces()]
+                else:
+                    placed = (plane * fc).faces()
+                for face in placed:
                     cells.append(face)
                     labels.append(lbl)
+                    pieces.append(pcs)
             exp.Next()
-        return cells, labels
+        return cells, labels, pieces
     except Exception:
-        return [], []
+        return [], [], []
+
+
+def _cell_pieces(face, eid_of):
+    """`(outer, holes)` for one arrangement cell, unlocated, or None: every owner
+    of each edge of the cell's OUTER loop, one frozenset per edge, and the same
+    for the edges of its other loops (the holes).
+
+    An edge two shapes both draw has both as owners. The frontend's tracer
+    (src/sketch/region.ts traceLoops) names such an edge by ONE of them, so a
+    cell fits a stored reference when each of its edges has SOME owner the
+    reference names, not when all of them are named.
+
+    `eid_of` is `_subdivide_faces`'s piece -> owners map. None when an edge has
+    no known owner, for the reason a label is None there: part of a boundary
+    claims to be a different cell."""
+    from OCP.BRepTools import BRepTools
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_WIRE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS, TopoDS_Iterator
+
+    try:
+        fw = face.wrapped
+        outer_wire = BRepTools.OuterWire_s(fw)
+        if outer_wire.IsNull():
+            return None
+        outer, holes = [], []
+        it = TopoDS_Iterator(fw)
+        while it.More():
+            if it.Value().ShapeType() == TopAbs_WIRE:
+                wire = TopoDS.Wire_s(it.Value())
+                into = outer if wire.IsSame(outer_wire) else holes
+                ex = TopExp_Explorer(wire, TopAbs_EDGE)
+                while ex.More():
+                    owners = eid_of.get(ex.Current().TShape())
+                    if not owners:
+                        return None
+                    into.append(frozenset(owners))
+                    ex.Next()
+            it.Next()
+        if not outer:
+            return None
+        return tuple(outer), tuple(holes)
+    except Exception:
+        return None
+
+
+def _baked_onto(plane, face):
+    """`plane * face` with the move written INTO the geometry, so the face
+    that comes back carries no location.
+
+    For the cells of a sketch with a self-cut spline only. Two lobes of one
+    spline meet at its crossing, and fusing them (several areas picked in one
+    extrude, a sketch that is all crossings) rebuilds both. With a location on
+    the face the kernel decides which way each rebuilt edge runs by projecting
+    a point of it back onto the curve, and on a hairpin loop that projection
+    can land on the other leg: the edge comes back reversed and the lobe
+    inside out. MEASURED (review of round 0101, a closed 5-point spline with
+    one crossing): lobes of 136.1 and 66.8 mm2 fused to -1004.6 and 66.7,
+    `is_valid` False, on XY and on a tilted plane alike. Without a location
+    the kernel sees the same curve on both sides and never projects."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.TopoDS import TopoDS
+
+    moved = BRepBuilderAPI_Transform(face.wrapped, plane.location.wrapped.Transformation(), True)
+    return Face(TopoDS.Face_s(moved.Shape()))
 
 
 def _faces_from_edges(edges):
-    """Assemble line/arc edges into faces from their closed loops."""
+    """Assemble line/arc edges into faces from their closed loops.
+
+    A closed wire is NOT always a loop. `Wire.combine` chains edges by their
+    ends alone, so it closes a wire that crosses itself (a bow tie of four
+    lines, a spline pulled into a loop), one that runs back along itself (three
+    lines on one straight line, closed) and two loops joined through a shared
+    corner. The kernel makes a Face of each without complaint, and that face
+    is not a region of the plane: measured area 0, or the signed difference of
+    the lobes, or negative, `is_valid` False. It used to be kept. As the
+    whole-sketch profile it extruded inside out (a closed spline with one
+    small loop: volume -1.387 mm3, no error), and fused with the sketch's
+    other faces it cost the whole build (rectangle + circle + the three lines:
+    10 s and over 4 GB against 0.01 s, field round 0101).
+
+    Such a wire gives the areas it really encloses instead, from the same
+    arrangement the region picker uses (`_subdivide_faces`) run on its own
+    edges: the bow tie's two triangles, the spline's two lobes, nothing for
+    the three lines. A wire that is a plain loop is untouched."""
     if not edges:
         return []
     try:
@@ -29736,10 +33287,480 @@ def _faces_from_edges(edges):
             closed = closed()
         if not closed:
             continue
-        face = _face_from_wire(w)
+        face = _loop_face(w)
         if face is not None:
             out.append(face)
+            continue
+        # `None` for the plane: these go into the whole-sketch fuse, and the
+        # kernel's boolean loses a lobe that carries ANY location, even the
+        # identity one `Plane.XY *` leaves (see `_subdivide_faces`).
+        cells, _labels, _pieces = _subdivide_faces(list(w.edges()), None)
+        # ... and only those: a spline drawn out and back over itself leaves
+        # the arrangement one cell with no area, which is not a profile.
+        cells = [c for c in cells if c.area > _SECTION_MIN_AREA]
+        # One case keeps the face it always had: loops joined at a corner that
+        # all wind the same way. That face IS the areas the wire encloses (its
+        # area is their sum), it built a sound solid, and a saved document may
+        # have picked a face of that solid, so it is not traded for two faces
+        # that cover the same ground. Wound opposite ways the same wire gives
+        # the difference of its lobes, and gets the cells like the rest.
+        whole = _loop_face(w, pinched_ok=True) if cells else None
+        if whole is not None and abs(whole.area - sum(c.area for c in cells)) \
+                <= REGION_AREA_TOL * whole.area:
+            out.append(whole)
+        else:
+            out.extend(cells)
     return out
+
+
+def _loop_face(w, pinched_ok=False):
+    """The face a closed wire bounds, or None when the wire is not one simple
+    loop and so bounds no single face (see `_faces_from_edges`). `w` is in the
+    sketch's own XY frame, like every edge this module assembles.
+    `pinched_ok` lets through a wire whose only fault is a corner it passes
+    twice (`_wire_pinched`), for the one caller that then checks the face
+    against the areas itself.
+
+    It has to be decided BEFORE the face is made, and that is the other half
+    of the bug. build123d's `Face(wire)` runs ShapeFix on the wire, and
+    ShapeFix "repairs" a self-intersection by rewriting the EDGE: measured on
+    the closed spline with one small loop, the curve came back evaluating to
+    the crossing point over 87% of its parameter range, the big lobe gone.
+    The edge is shared with the arrangement that runs next
+    (`_subdivide_faces`), so the sketch's cells were then cut from the ruined
+    curve too. That is why the area the user clicked did not exist in the
+    build at all (field round 0101: 607 mm2 clicked, a 0.7 mm2 solid).
+    Nothing below changes an edge, and a wire that fails never reaches
+    ShapeFix.
+
+    Three tests, because no one of them sees every case (all measured):
+
+      `_self_crossings`, for a spline edge. The kernel's own check compares an
+      edge with itself through Geom2dInt, which missed crossings on 47 of 200
+      random splines.
+
+      The kernel's wire self-intersection check, on the wire as drawn. It
+      flagged all 329 of 329 random self-crossing line loops and none of the
+      70 simple ones, and it is what sees two loops chained through a corner.
+      (`is_valid` on the finished face is the same check after ShapeFix has
+      been at the wire, and it passed a spline that crosses itself twice as a
+      VALID face of 244 mm2, the difference of its lobes.)
+
+      Area. Lines that run out and back along each other enclose nothing and
+      cross nothing: a closed wire of area exactly 0 the kernel calls valid.
+
+      `_wire_pinched`, for a wire that passes through one of its own corners
+      twice: a figure 8 whose waist IS a corner. Nothing crosses and nothing
+      overlaps there, so the kernel's check passes it, and the face is the
+      SUM of the two lobes when they wind the same way and their DIFFERENCE
+      when they do not (200 and 50 mm2 lobes: a 150 mm2 profile, an invalid
+      whole-sketch extrude, and the small lobe's pick anchored in the big one).
+
+    A wire that passes costs about a quarter more than its face alone did
+    (0.11 ms on a hexagon against 0.44)."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepCheck import BRepCheck_Status, BRepCheck_Wire
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    from OCP.TopoDS import TopoDS_Edge
+    from OCP.gp import gp_Pln
+
+    try:
+        eds = list(w.edges())
+        for ed in eds:
+            # None is a curve lying on itself: no loop either
+            if _self_crossings(ed) != []:
+                return None
+        if not pinched_ok and _wire_pinched(eds):
+            return None
+        mk = BRepBuilderAPI_MakeFace(gp_Pln(), w.wrapped, True)
+        if not mk.IsDone():
+            return None
+        raw = mk.Face()
+        if (BRepCheck_Wire(w.wrapped).SelfIntersect(raw, TopoDS_Edge(), TopoDS_Edge())
+                != BRepCheck_Status.BRepCheck_NoError):
+            return None
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(raw, props)
+        if not abs(props.Mass()) > _SECTION_MIN_AREA:
+            return None
+    except Exception:
+        return None
+    return _face_from_wire(w)
+
+
+def _wire_pinched(eds, tol=1e-6):
+    """Does a closed chain of edges pass through one POINT more than once at
+    its corners? In a simple loop every corner is where exactly two edge ends
+    meet; four or more at one point is a waist, and the chain is two loops (or
+    more) joined there. `tol` is the document's own rounding, which is also
+    what `Wire.combine` joins ends by.
+
+    Ends, not the wire's vertices: whether two edges that meet share one
+    vertex or carry one each depends on how the wire was put together."""
+    from OCP.BRep import BRep_Tool
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS_Vertex
+
+    ends = []
+    for ed in eds:
+        a, b = TopoDS_Vertex(), TopoDS_Vertex()
+        TopExp.Vertices_s(ed.wrapped, a, b, True)
+        if a.IsNull() or b.IsNull():
+            continue
+        pa, pb = BRep_Tool.Pnt_s(a), BRep_Tool.Pnt_s(b)
+        if pa.Distance(pb) <= tol:
+            continue  # a closed edge (a full circle, a closed spline): no corner
+        ends.append((pa.X(), pa.Y()))
+        ends.append((pb.X(), pb.Y()))
+    ends.sort()
+    n = len(ends)
+    for i in range(n):
+        x, y = ends[i]
+        met, j = 0, i + 1
+        while j < n and ends[j][0] - x <= tol:
+            if abs(ends[j][1] - y) <= tol:
+                met += 1
+                if met > 1:
+                    return True  # a third end at this point
+            j += 1
+    return False
+
+
+# --- a spline that crosses itself ---------------------------------------------
+# OCCT's boolean machinery never intersects an edge with ITSELF, so a spline
+# pulled into a loop went into the arrangement as one edge and came out as one
+# nonsense cell (field round 0101: a closed spline whose tangent handle was
+# dragged past its point showed one 607 mm2 area, and the only cell built was
+# the 0.6 mm2 loop at the handle). `_subdivide_faces` now cuts such an edge at
+# its own crossings first, which is all the splitter needs.
+
+# Work allowed before the search gives up. A spline that does not cross itself
+# costs about 2 visits per arc and one that does about 60 per crossing; the
+# cap is for a curve lying ON itself (a spline drawn out and back through the
+# same points), where every piece of one pass overlaps a piece of the other
+# all the way down and no crossing is ever found.
+#
+# So the allowance is per arc PLUS per crossing found, and never a flat cap:
+# a flat 4000 ran out on a scribble of 37 points with some 90 real crossings,
+# the edge then went into the arrangement uncut, and the sketch showed 88
+# areas that all built the same invalid solid (review of round 0101). Every
+# crossing found buys the work the next one costs, several times over, and a
+# curve on itself finds none and still stops where it did.
+_SELF_CROSS_VISITS_MIN = 4000
+_SELF_CROSS_VISITS_PER_ARC = 40
+_SELF_CROSS_VISITS_PER_CROSSING = 400
+
+
+def _fits_half_plane(dirs):
+    """Do all of these 2-D directions lie strictly inside one half-plane?"""
+    angs = sorted(math.atan2(y, x) for x, y in dirs if x * x + y * y > 0.0)
+    if len(angs) < 2:
+        return True
+    gaps = [b - a for a, b in zip(angs, angs[1:])] + [angs[0] + 2 * math.pi - angs[-1]]
+    return max(gaps) > math.pi + 1e-9
+
+
+def _pt_seg_dist(p, a, b):
+    """Distance from 2-D point p to the segment ab."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    l2 = dx * dx + dy * dy
+    t = 0.0 if l2 <= 0.0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2))
+    return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
+
+
+def _seg_hit(a, b, c, d):
+    """(s, t), both in [0, 1], where the 2-D segments ab and cd cross, or None."""
+    rx, ry, sx, sy = b[0] - a[0], b[1] - a[1], d[0] - c[0], d[1] - c[1]
+    den = rx * sy - ry * sx
+    if den == 0.0:
+        return None
+    qx, qy = c[0] - a[0], c[1] - a[1]
+    s, t = (qx * sy - qy * sx) / den, (qx * ry - qy * rx) / den
+    return (s, t) if 0.0 <= s <= 1.0 and 0.0 <= t <= 1.0 else None
+
+
+class _BezierPiece:
+    """One Bezier piece of a curve: its parameter range on the curve and its
+    control points, with the two bounds the search prunes by."""
+
+    __slots__ = ("u0", "u1", "c", "box", "fat")
+
+    def __init__(self, u0, u1, c):
+        self.u0, self.u1, self.c = u0, u1, c
+        xs, ys = [p[0] for p in c], [p[1] for p in c]
+        self.box = (min(xs), min(ys), max(xs), max(ys))
+        # How far the curve can stray from its chord: it lies in the hull of
+        # its control points, so no further than the furthest of them.
+        self.fat = max(_pt_seg_dist(p, c[0], c[-1]) for p in c[1:-1]) if len(c) > 2 else 0.0
+
+    def legs(self):
+        c = self.c
+        return [(c[k + 1][0] - c[k][0], c[k + 1][1] - c[k][1]) for k in range(len(c) - 1)]
+
+    def halve(self):
+        c = self.c
+        left, right, row = [c[0]], [c[-1]], c
+        while len(row) > 1:
+            row = [((row[k][0] + row[k + 1][0]) / 2, (row[k][1] + row[k + 1][1]) / 2)
+                   for k in range(len(row) - 1)]
+            left.append(row[0])
+            right.append(row[-1])
+        um = (self.u0 + self.u1) / 2
+        return _BezierPiece(self.u0, um, left), _BezierPiece(um, self.u1, right[::-1])
+
+
+def _curve_closed(curve, f, l):
+    """Does the curve end where it starts (whether or not it is periodic)?"""
+    return curve.Value(f).Distance(curve.Value(l)) <= 1e-7
+
+
+def _self_crossings(edge):
+    """Where a spline edge in the sketch's XY frame crosses ITSELF: a list of
+    `(u, v)`, u < v, the two curve parameters of each crossing. [] for an edge
+    that does not cross itself and for one that cannot (a line, an arc, a
+    circle). None when the search gave up (`_SELF_CROSS_VISITS_*`): the curve
+    lies on itself and has no crossings to cut at. Many real crossings do not
+    make it give up, each one found extends the allowance.
+
+    OCCT has a self-intersection of its own (Geom2dInt_GInter on one curve) and
+    it is not usable: on 200 random sketch splines it missed crossings on 47,
+    and it reports the seam of every closed curve as one. This is the
+    textbook subdivision instead, which cannot miss a crossing above its
+    resolution:
+
+      The curve is taken apart into its Bezier arcs. A piece whose control
+      polygon legs all point into one half-plane moves strictly forward along
+      some direction, so it cannot meet itself, and neither can two adjoining
+      pieces whose legs TOGETHER do. Anything else is halved (de Casteljau,
+      exact) and asked again.
+
+      Two pieces that do not adjoin cannot meet when their chords are further
+      apart than the two pieces stray from them (`fat`). That bound is what
+      keeps a hairpin cheap: its two legs run 0.0003 mm apart for 10 mm on
+      one measured spline, and plain bounding boxes overlap there all the way
+      down.
+
+      Two nearly straight pieces whose chords cross are handed to Newton on
+      the real curve, and the answer is kept only if it IS a crossing: two
+      parameters apart, one point, to 1e-9.
+
+    Checked against a 2500-chord brute force on 600 random splines, open and
+    closed, with and without tangent handles: the same crossings on every one.
+    About 0.1 ms for a spline of a few points, 3 ms for 128, 50 ms for 1000."""
+    from OCP.BRep import BRep_Tool
+    from OCP.Geom import Geom_BSplineCurve
+    from OCP.GeomConvert import GeomConvert_BSplineCurveToBezierCurve
+    from OCP.TColStd import TColStd_Array1OfReal
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    wr = _wrapped_or_none(edge)
+    if wr is None:
+        return []
+    curve = BRep_Tool.Curve_s(wr, 0.0, 0.0)
+    if not isinstance(curve, Geom_BSplineCurve):
+        return []
+    f, l = BRep_Tool.Range_s(wr)
+    span = l - f
+    if not span > 0:
+        return []
+    bs = curve
+    if curve.IsPeriodic():
+        bs = curve.Copy()
+        bs.SetNotPeriodic()  # same curve, same parameters, and it has arcs now
+    if bs.IsRational():
+        return []  # no sketch curve is; its control points are not a hull in 2-D
+    conv = GeomConvert_BSplineCurveToBezierCurve(bs, f, l, 1e-9)
+    n = conv.NbArcs()
+    if n < 1:
+        return []
+    kn = TColStd_Array1OfReal(1, n + 1)
+    conv.Knots(kn)
+    pieces = []
+    for i in range(1, n + 1):
+        arc = conv.Arc(i)
+        pieces.append(_BezierPiece(kn.Value(i), kn.Value(i + 1), [
+            (arc.Pole(k).X(), arc.Pole(k).Y()) for k in range(1, arc.NbPoles() + 1)]))
+    size = max(1e-9, max(p.box[2] - p.box[0] + p.box[3] - p.box[1] for p in pieces))
+    tiny = size * 1e-9
+    found = []
+    pa, pb, va, vb = gp_Pnt(), gp_Pnt(), gp_Vec(), gp_Vec()
+    # Closed by where it ends, not by being periodic: making a face from a
+    # closed spline leaves its edge NOT periodic (ShapeFix again), and the
+    # seam of such a curve is one point with two parameters all the same.
+    closed = _curve_closed(curve, f, l)
+
+    def polish(u, v, a=None, b=None):
+        """Newton on C(u) = C(v); True when it is a crossing (of pieces a, b)."""
+        for _ in range(40):
+            curve.D1(u, pa, va)
+            curve.D1(v, pb, vb)
+            fx, fy = pa.X() - pb.X(), pa.Y() - pb.Y()
+            det = va.Y() * vb.X() - va.X() * vb.Y()
+            if abs(det) < 1e-14:
+                return False  # the two passes are parallel here: a touch, not a crossing
+            du = (fx * vb.Y() - fy * vb.X()) / det
+            dv = (fx * va.Y() - fy * va.X()) / det
+            u, v = u + du, v + dv
+            if abs(du) + abs(dv) < 1e-13 * max(1.0, span):
+                break
+        else:
+            return False
+        if a is not None:
+            # It has to be THIS pair's crossing. One that Newton wandered off
+            # to belongs to another pair, which will find it from closer.
+            wa, wb = a.u1 - a.u0, b.u1 - b.u0
+            if not (a.u0 - 0.5 * wa <= u <= a.u1 + 0.5 * wa
+                    and b.u0 - 0.5 * wb <= v <= b.u1 + 0.5 * wb):
+                return False
+        if u > v:
+            u, v = v, u
+        if u < f - 1e-9 * span or v > l + 1e-9 * span:
+            return False
+        sep = v - u
+        if sep < 1e-7 * span or (closed and span - sep < 1e-7 * span):
+            return False  # one parameter twice (or the seam of a closed curve)
+        curve.D0(u, pa)
+        curve.D0(v, pb)
+        if math.hypot(pa.X() - pb.X(), pa.Y() - pb.Y()) > 1e-9 * max(1.0, size):
+            return False
+        u, v = min(max(u, f), l), min(max(v, f), l)
+        if not any(abs(u - p) < 1e-7 * span and abs(v - q) < 1e-7 * span for p, q in found):
+            found.append((u, v))
+        return True
+
+    def apart(a, b):
+        p, q = a.box, b.box
+        if p[2] < q[0] or q[2] < p[0] or p[3] < q[1] or q[3] < p[1]:
+            return True
+        a0, a1, b0, b1 = a.c[0], a.c[-1], b.c[0], b.c[-1]
+        if _seg_hit(a0, a1, b0, b1) is not None:
+            return False
+        gap = min(_pt_seg_dist(a0, b0, b1), _pt_seg_dist(a1, b0, b1),
+                  _pt_seg_dist(b0, a0, a1), _pt_seg_dist(b1, a0, a1))
+        return gap > a.fat + b.fat
+
+    def small(p):
+        return ((p.box[2] - p.box[0]) + (p.box[3] - p.box[1]) <= tiny
+                or p.u1 - p.u0 <= span * 1e-12)
+
+    def flat(p):
+        c = p.c
+        return p.fat <= 1e-3 * math.hypot(c[-1][0] - c[0][0], c[-1][1] - c[0][1])
+
+    # A closed curve of one or two arcs has pairs that touch at BOTH ends;
+    # halve until every pair shares one end at most.
+    while closed and len(pieces) < 3:
+        pieces = [h for p in pieces for h in p.halve()]
+    n = len(pieces)
+    # Work list: (piece,) asks whether a piece meets itself, (a, b, adjoining)
+    # whether two do. An adjoining pair is always ordered so that a ENDS where
+    # b STARTS, which is the end their halves still share.
+    todo = [(p,) for p in pieces]
+    import numpy as np
+    boxes = np.array([p.box for p in pieces])
+    for i in range(n - 1):
+        todo.append((pieces[i], pieces[i + 1], True))
+        if i + 2 < n:
+            rest, b = boxes[i + 2:], boxes[i]
+            near = np.nonzero((rest[:, 0] <= b[2]) & (rest[:, 2] >= b[0])
+                              & (rest[:, 1] <= b[3]) & (rest[:, 3] >= b[1]))[0]
+            for h in near:
+                j = i + 2 + int(h)
+                if not (closed and i == 0 and j == n - 1):
+                    todo.append((pieces[i], pieces[j], False))
+    if closed:
+        todo.append((pieces[n - 1], pieces[0], True))  # across the seam
+    budget = max(_SELF_CROSS_VISITS_MIN, _SELF_CROSS_VISITS_PER_ARC * n)
+    paid = 0  # crossings the allowance has already grown by
+    # ... and no further than the curve can really have: its arcs cross one
+    # another a handful of times a pair at the very most. A curve lying on
+    # itself "finds" crossings too, wherever rounding tips two overlapping
+    # passes apart, and would buy itself work without end.
+    payable = max(16, n * n)
+    while todo:
+        if paid < payable and len(found) > paid:
+            grown = min(len(found), payable)
+            budget += _SELF_CROSS_VISITS_PER_CROSSING * (grown - paid)
+            paid = grown
+        budget -= 1
+        if budget < 0:
+            return None
+        job = todo.pop()
+        if len(job) == 1:
+            p = job[0]
+            if _fits_half_plane(p.legs()) or small(p):
+                continue
+            a, b = p.halve()
+            todo += [(a,), (b,), (a, b, True)]
+            continue
+        a, b, adjoining = job
+        if adjoining:
+            if _fits_half_plane(a.legs() + b.legs()) or (small(a) and small(b)):
+                continue
+            a1, a2 = a.halve()
+            b1, b2 = b.halve()
+            todo += [(a2, b1, True), (a1, b1, False), (a1, b2, False), (a2, b2, False)]
+            continue
+        if apart(a, b):
+            continue
+        sa, sb = small(a), small(b)
+        if sa and sb:
+            polish((a.u0 + a.u1) / 2, (b.u0 + b.u1) / 2)
+            continue
+        if flat(a) and flat(b):
+            hit = _seg_hit(a.c[0], a.c[-1], b.c[0], b.c[-1])
+            if hit is not None and polish(a.u0 + hit[0] * (a.u1 - a.u0),
+                                          b.u0 + hit[1] * (b.u1 - b.u0), a, b):
+                continue
+        ha = [a] if sa else list(a.halve())
+        hb = [b] if sb else list(b.halve())
+        todo += [(x, y, False) for x in ha for y in hb]
+    return sorted(found)
+
+
+def _split_self_crossing(edge, mid=0.5, crossings=False):
+    """The pieces a spline edge that crosses itself is cut into at its own
+    crossings, as raw TopoDS edges on the SAME curve, or None for an edge that
+    does not cross itself (nearly every edge there is: the caller keeps it).
+    `crossings` is `_self_crossings(edge)` when the caller already has it.
+
+    A piece that starts and ends at one crossing is a closed loop, and is cut
+    once more, `mid` of the way along it: a closed edge is the one thing the
+    splitter would have to treat specially, and two open ones it does not.
+    Where that extra cut falls is free, and `_subdivide_faces` moves it when
+    the kernel trips over the first choice (`_SELF_CUT_MIDS`)."""
+    if crossings is False:
+        crossings = _self_crossings(edge)
+    if not crossings:
+        return None
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+
+    wr = edge.wrapped
+    curve = BRep_Tool.Curve_s(wr, 0.0, 0.0)
+    f, l = BRep_Tool.Range_s(wr)
+    span = l - f
+    eps = 1e-9 * span
+    cuts = []
+    for u in sorted(p for pair in crossings for p in pair):
+        if eps < u - f and eps < l - u and (not cuts or u - cuts[-1] > eps):
+            cuts.append(u)
+    # The ends of the curve stay ends: a closed spline's edge already has its
+    # one vertex at the seam, so the piece through it is two, and a crossing
+    # AT the seam (a figure 8 drawn through its own first point) needs no cut.
+    stops = [f] + cuts + [l]
+    bounds = list(zip(stops, stops[1:]))
+    out = []
+    for a, b in bounds:
+        ends_meet = curve.Value(a).Distance(curve.Value(b)) <= 1e-7
+        m = a + (b - a) * mid
+        for p0, p1 in ([(a, m), (m, b)] if ends_meet else [(a, b)]):
+            mk = BRepBuilderAPI_MakeEdge(curve, p0, p1)
+            if not mk.IsDone():
+                return None
+            out.append(mk.Edge())
+    return out or None
 
 
 def _face_from_wire(w):

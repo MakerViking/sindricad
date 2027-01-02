@@ -1,7 +1,8 @@
 # sidecar/fixtures
 
 Geometry the tests load instead of building. `test_assembly.py` owns the
-`asm_*.step` files; `test_smoke.py` owns the `offset_*.brep` files.
+`asm_*.step` files; `test_smoke.py` owns the `offset_*.brep` files;
+`test_shell_result.py` owns `shell_good.json`, which holds no geometry at all.
 
 The rule for putting a file here is narrow: **if a test can build the shape from
 primitives, it builds it.** A committed file is only justified when the stored
@@ -80,3 +81,36 @@ That costs the live-SIGSEGV coverage in `test_offset_probe_survives_a_segfault`,
 which no synthetic body in this build reproduces, and the imported-provenance
 half of the other three. `test_smoke._fixture_shape` asserts the file exists and
 names it, so the suite fails saying what it lost rather than passing quietly.
+
+## shell_good.json: the Shells the result checks may not refuse
+
+42 KB, generated, no geometry: 981 names and volumes. `test_shell_result.py`
+builds every body itself from primitives (72 bodies, up to 7 sets of faces to
+open, walls of 0.5, 1, 2 and 3.5 mm) and the file only says WHICH of those
+Shells are right and what each weighs.
+
+It is a file because "right" must not come from the code under test. The checks
+that refuse a Shell's result (`builder._shell_refuse_wrong`) are only worth
+having if they refuse none of the Shells that are right, and
+`tools/gen_shell_good.py` is the other judge: random points in the body's box,
+each expected to be material within 0.85 walls of a face that stays and void
+past 1.6 walls, taken on what the kernel made BEFORE any check saw it
+(`builder._shell_made`). Its docstring says what it cannot judge.
+
+Whether the checks accept a Shell plays no part in what goes into the file. Its
+first version kept only the Shells that were accepted, so a right Shell that a
+new check refused left the file quietly instead of failing the test (a cup
+whose wall equals the radius of its bottom round, review 2027-01). Now a
+refused Shell of the file fails the test unless the test's own
+`REFUSED_ON_PURPOSE` names it with the words of its refusal: 31 today, every
+one a Shell whose picked face is still there, which the oracle cannot see. The
+generator prints the refused ones, so a new one shows when the file is made.
+
+Run when the corpus in the test changes:
+
+    cd sidecar && .venv/bin/python tools/gen_shell_good.py --check   # about 5 minutes
+    cd sidecar && .venv/bin/python tools/gen_shell_good.py
+
+The volumes are a second net: the 977 that the build before the checks accepted
+have the same volume there (measured 2027-01; the other 4 it refused too), so a
+change in one is a change in what a saved document builds.

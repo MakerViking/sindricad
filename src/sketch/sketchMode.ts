@@ -6,7 +6,7 @@ import { droppableZeroSize, isZeroSize } from "./zeroSize";
 import * as THREE from "three";
 import type { Viewport } from "../viewport/viewport";
 import type { DocumentStore } from "../document/store";
-import type { EdgeFingerprint, ExtrudeRef, Feature, ParamDef, ParamTarget, PlaceOffset, PlaneSpec, ProjectedSource, ProjectionUpdate, Selector, SketchConstraint, SketchEntity, SketchPattern } from "../types";
+import type { EdgeFingerprint, Feature, ParamDef, ParamTarget, PlaceOffset, PlaneSpec, ProjectedSource, ProjectionUpdate, Selector, SketchConstraint, SketchEntity, SketchPattern } from "../types";
 import type { ProjectionRequest } from "../geometry/client";
 import type { EdgeRef } from "../viewport/edgeLines";
 import { applyProjectionUpdate, dimPlaceOf, isBadgeEntity, isDriven, isPlacedDim } from "../types";
@@ -15,8 +15,9 @@ import { SketchOverlay, curveObjects, dimensionLineObjects, pointHighlight, poly
 import { DimInput, type DimFieldDef } from "./dimInput";
 import { TextPanel } from "./textPanel";
 import type { TextValues } from "./textPanel";
-import { aboutTheText, fetchFonts, forgetText, textFailure, textFailureText, textPlaceholder } from "./textCache";
-import { isEditableTarget } from "../ui/focus";
+import { aboutTheText, fetchFonts, forgetText, getCachedText, textFailure, textFailureText, textPlaceholder } from "./textCache";
+import { isChoiceOpen } from "../ui/choice";
+import { isEditableTarget, isImeComposing } from "../ui/focus";
 import { SketchDimensions, dimBadgeFields, type ExtraDim } from "./sketchDimensions";
 import { SketchGlyphs } from "./sketchGlyphs";
 import { constraintGlyphs, diagnosisOf, type ConstraintGlyph } from "./glyphs";
@@ -36,7 +37,7 @@ import { isAutoName, splitNameValue, validateName } from "../params/engine";
 import { parseExpr, refsOfNode } from "../params/parse";
 import { RIGID_ENTITY_NUM_FIELDS, coerceForField, dimValueFromParam, paramValueOfDim, type FieldKind } from "../document/numFields";
 import type { RegionCarry, SketchBinding } from "../document/store";
-import { composePointCarry, polygonSidesCarry, type PointCarry } from "../document/pointCarry";
+import { composePointCarry, polygonSidesCarry, sketchRefsOf, type PointCarry, type SketchRef } from "../document/pointCarry";
 import { advanceCenterArcSweep, centerArcEntity, circumcenter } from "./arc";
 import { coincKey, compileAndSolve, constraintIndexOf, soleDimEntity, MAX_BIAS_ANCHORS, type FixPositions, type MoverBias, type SolvePass } from "./sketchSolve";
 import { SolverOutOfMemory, SolverUnavailable } from "./solver";
@@ -73,8 +74,10 @@ import { applicableConstraints, constraintLabel, menuOperands, operandUnder, sym
 import { addKey, additiveClick, clickKey, dropOwner, pointKey, selOwner, selOwners, selPart } from "./selection";
 import { ConstraintTools, CONSTRAINT_TOOLS, alreadyRelates, dedupeHolds, splineTangentFor, type ConstraintHost } from "./constraintTools";
 import { PatternFlow, PATTERN_TOOLS, ENTITY_PATTERNS, type PatternHost } from "./patternFlow";
+import { PathPatternFlow, type PathPatternHost } from "./pathPatternFlow";
 import { ProjectPanel } from "./projectPanel";
 import { checkSketch } from "./check";
+import { areaSketchOf, isAreaFeature } from "../document/profileAreas";
 import { showCheckPanel, hideCheckPanel } from "./checkPanel";
 import { CONFLICT, EDGE_HOVER, SKETCH_POINT_HOVER } from "../viewport/colors3d";
 
@@ -124,6 +127,7 @@ export type SketchTool =
   | "lockDimension"
   | "patternRect"
   | "patternCircular"
+  | "patternPath"
   | "hexHoles"
   | "honeycomb"
   | "boltCircle"
@@ -234,7 +238,7 @@ function exprRefs(expr: string): string[] {
 // The entity patterns replicate the selection too (patternFlow.click reads it).
 // They used to clear it like a drawing tool, so "select, then choose Rect
 // Pattern" always ended in "Select entities first" (field report 84d7021f).
-const KEEPS_SELECTION = new Set<SketchTool>(["mirror", "move", "copy", "rotate", "scale", "patternRect", "patternCircular"]);
+const KEEPS_SELECTION = new Set<SketchTool>(["mirror", "move", "copy", "rotate", "scale", "patternRect", "patternCircular", "patternPath"]);
 /** The tools that move the selection about a point the user clicks. Armed with
  *  nothing selected, they take clicks AS the selection first (see
  *  SketchMode.choosingTargets). */
@@ -286,6 +290,10 @@ const ZOOM_REDRAW = 0.1;
  *  split sketch's parts are each far under it (the GH #17 probe's 350 shapes
  *  solve whole in 11-13 ms). */
 const DRAG_SOLVE_BUDGET_MS = 50;
+
+/** what one click was snapped onto: a point, a curve, or neither */
+interface ClickSnap { ref: PointRef | null; curve: CurveRef | null }
+const NO_SNAP: ClickSnap = { ref: null, curve: null };
 
 /** SketchMode.skippedBody */
 interface SkippedBody { group: number[]; from: { x: number; y: number } | null; path: { x: number; y: number }[] }
@@ -397,6 +405,14 @@ export class SketchMode {
   private rectCenterRef: PointRef | null = null;
   private rectCenterCurve: CurveRef | null = null;
   private splinePts: THREE.Vector2[] = []; // in-progress spline fit points
+  /** what the spline's first and latest points were snapped onto: set as each
+   *  is placed, for the same reason as the arc's (the finishing click or Enter
+   *  comes after other moves) */
+  private splineStartSnap: ClickSnap = NO_SNAP;
+  private splineEndSnap: ClickSnap = NO_SNAP;
+  /** what a polygon's centre click, or a slot's two centre clicks, were snapped
+   *  onto: set with their `clickPts` entries, for the same reason */
+  private clickSnaps: ClickSnap[] = [];
   private clickPts: THREE.Vector2[] = []; // accumulated clicks for multi-point primitives (polygon/slot/circle variants, centre arc)
   /** centre-point arc: the running signed sweep (radians) from the start, kept
    *  as the cursor moves so the arc follows it the long way round (arc.ts) */
@@ -536,6 +552,7 @@ export class SketchMode {
   // than letting every stroke raise the same unhandled rejection
   private solverDead = false;
   private solverDeadToast = false;
+  private solveCrashToast = false; // a solve failed on an error of its own: said until one lands again, and for every edit on trial
   private solverTooLargeToast = false; // said once: a solve ran out of the solver's heap
   /** The entities (ids, joined) THIS gesture stopped solving live: their drag
    *  solve ran out of the solver's heap, or took longer than
@@ -698,6 +715,10 @@ export class SketchMode {
   // Host interfaces) rather than a copy of its state.
   private constraintTools: ConstraintTools;
   private patternFlow: PatternFlow;
+  /** Pattern on Path: its own flow, in a docked panel (pathPatternFlow.ts) */
+  private pathFlow: PathPatternFlow;
+  /** the curves drawn as the path while Pattern on Path is picking one */
+  private pathPreviewIds: string[] = [];
 
   constructor(
     private viewport: Viewport,
@@ -771,6 +792,7 @@ export class SketchMode {
     };
     this.constraintTools = new ConstraintTools(constraintHost);
     this.patternFlow = new PatternFlow(this.patternHost());
+    this.pathFlow = new PathPatternFlow(this.pathPatternHost());
     // Filter chip clicks land on the panel, not the canvas, so projectHover
     // doesn't run — clear the other mode's hover feedback explicitly.
     this.projectPanel.onChange = () => {
@@ -808,6 +830,9 @@ export class SketchMode {
     this.history.reset(); // fresh history per session (armed once entities load)
     if (!this.fonts.length) void fetchFonts().then((f) => { this.fonts = f; });
 
+    // a panel left open by the last session closes, before its lists go (`?.`:
+    // the test kits build SketchMode without its constructor)
+    this.pathFlow?.flush();
     // load existing entities if editing
     this.entities = [];
     this.constraints = [];
@@ -906,11 +931,15 @@ export class SketchMode {
     // survived only until the next edit. Carry it across from the committed
     // feature. If that list ever grows past `name`, this is where it belongs.
     const committed = this.editingId ? this.sourceSketch(this.editingId) : null;
+    // A link to a plane that was deleted (in an older version, or from the
+    // Browser while this sketch is open) goes: the sketch stays where it is
+    // drawn, which is what the engine's `sketchPlaneGone` sends the user here for.
+    const onPlane = this.planeId && this.store.document.features.some((f) => f.id === this.planeId);
     return {
       id: this.editingId ?? this.store.nextId(),
       type: "sketch",
       plane: this.plane.serialize(),
-      ...(this.planeId ? { planeId: this.planeId } : {}),
+      ...(onPlane ? { planeId: this.planeId! } : {}),
       ...(this.faceAnchor ? { face: this.faceAnchor } : {}),
       ...(committed?.name ? { name: committed.name } : {}),
       entities: this.entities
@@ -928,10 +957,29 @@ export class SketchMode {
     return hasDrawnContent(this.snapshotFeature());
   }
 
+  /** World box around what is drawn in the open sketch, pattern copies and
+   *  projected references included, for Fit. Empty when no sketch is open or
+   *  nothing is drawn: the synthetic axes are not part of the drawing. */
+  drawnBox(): THREE.Box3 {
+    const box = new THREE.Box3();
+    if (!this.active) return box;
+    for (const e of [...this.entities, ...this.derivedEntities()]) {
+      if (isOriginGeometry(e.id)) continue;
+      // text has no polyline: the frame that stands in, its glyph outlines, or
+      // the anchor while those are on the way
+      const pts: { x: number; y: number }[] = e.type === "text"
+        ? textPlaceholder(e) ?? getCachedText(e)?.flatMap((f) => f.outer.map(([x, y]) => ({ x, y }))) ?? [e]
+        : entityPolyline(e);
+      for (const p of pts) box.expandByPoint(this.plane.to3D(p.x, p.y));
+    }
+    return box;
+  }
+
   finish(commit = true) {
     if (!this.active) return;
     const store = this.store!;
     this.patternFlow.flushOnFinish(); // may add patterns — must precede the snapshot
+    this.pathFlow?.flush(); // likewise, and it closes the panel
     // Shapes with no size that nothing refers to go now (zeroSize.ts): a document
     // that already holds one, like field 7ff177f8's, is fixed by opening the
     // sketch and closing it, which is what the engine's message tells the user
@@ -1007,6 +1055,7 @@ export class SketchMode {
     this.glyphs.hide();
     this.textPanel.hide();
     this.projectPanel.hide();
+    this.pathFlow?.abandon(); // finish() flushed it already; cancel() did not
     // The prompt is a transient like the rest of these, and was the one thing
     // cleanup() forgot: leaving the sketch used to leave "Rectangle: click two
     // corners · type W, Tab, H · Enter · Esc" on screen while the context tab
@@ -1093,7 +1142,10 @@ export class SketchMode {
     if (!keepSelection && this.selected.size) { this.selected.clear(); this.refreshActive(); }
     if (preselected.length) this.seedDimPicks(preselected);
     if (this.choosingTargets) this.sayWhatToSelect();
-    this.patternFlow.flushPending(); // don't lose an in-progress pattern
+    const keptPattern = this.patternFlow.flushPending(); // don't lose an in-progress pattern
+    const keptPath = this.pathFlow?.flush(); // nor a path pattern that can stand
+    this.pathPreviewIds = [];
+    if (t === "patternPath") this.pathFlow.start();
     // Labels and glyphs take clicks in `select` and, since 2026-08-03, in
     // `dimension`. Two field reports (0.1.76 and 0.1.77) said dimensions could
     // not be edited or deleted "after the fact": the dimension tool re-arms
@@ -1104,6 +1156,7 @@ export class SketchMode {
     const annotationsLive = t === "select" || t === "dimension";
     this.dims.setInteractive(annotationsLive);
     this.glyphs.setInteractive(annotationsLive);
+    if (keptPattern || keptPath) this.requestSolve(); // its undo step
     this.onState?.();
   }
 
@@ -3162,6 +3215,15 @@ export class SketchMode {
     return double;
   }
 
+  /** A press that has no place on the sketch plane (seen edge-on, or off its
+   *  horizon in perspective) is refused, and says so: a click that does nothing
+   *  looks like a broken tool. One message, however often it is pressed. */
+  private offPlaneToast: (() => void) | null = null;
+  private sayOffPlane() {
+    this.offPlaneToast?.();
+    this.offPlaneToast = toast(t("sketch.offPlane"));
+  }
+
   private onPointerDown(e: PointerEvent) {
     // A label stops propagation on its own pointerdown, so reaching here means
     // the click landed away from every dimension: drop the label selection so a
@@ -3188,7 +3250,7 @@ export class SketchMode {
     // otherwise swallow the click entirely.
     if (this.tool === "dimension") {
       const raw = this.planePoint(e);
-      if (!raw) return;
+      if (!raw) return this.sayOffPlane();
       e.preventDefault();
       this.dimensionClick(raw, e);
       return;
@@ -3206,16 +3268,25 @@ export class SketchMode {
     // nothing to snap to must still trim.
     if (this.tool === "trim") {
       const raw = this.planePoint(e);
-      if (!raw) return;
+      if (!raw) return this.sayOffPlane();
       e.preventDefault();
       this.trimClick(raw);
+      return;
+    }
+    // Pattern on Path picks curves (the objects, then the path) on the raw
+    // cursor, for the same reason as Lock Dimension below.
+    if (this.tool === "patternPath") {
+      const raw = this.planePoint(e);
+      if (!raw) return this.sayOffPlane();
+      e.preventDefault();
+      this.pathFlow.click(raw, e.shiftKey || e.ctrlKey || e.metaKey);
       return;
     }
     // Lock Dimension picks an entity, so it takes the raw cursor for the same
     // reason: a grid snap can pull the point off the curve it was aimed at.
     if (this.tool === "lockDimension") {
       const raw = this.planePoint(e);
-      if (!raw) return;
+      if (!raw) return this.sayOffPlane();
       e.preventDefault();
       this.lockDimensionClick(raw);
       return;
@@ -3228,7 +3299,7 @@ export class SketchMode {
     // drawn first: the hover lit the line and the click blamed the polygon.
     if (this.tool === "fillet" || this.tool === "chamfer") {
       const raw = this.planePoint(e);
-      if (!raw) return;
+      if (!raw) return this.sayOffPlane();
       e.preventDefault();
       if (this.tool === "fillet") this.filletClick(raw);
       else this.chamferClick(raw);
@@ -3240,7 +3311,7 @@ export class SketchMode {
     // click, and only then say to select something first (Paul, 269bfb81).
     if (this.choosingTargets) {
       const raw = this.planePoint(e);
-      if (!raw) return;
+      if (!raw) return this.sayOffPlane();
       e.preventDefault();
       this.chooseTarget(raw, e.shiftKey || e.ctrlKey || e.metaKey, this.onPivotPoint(e));
       return;
@@ -3262,7 +3333,7 @@ export class SketchMode {
     // for first (GH #17). A select press picks by distance (pickPoint,
     // pickEntity), so it never needed the snap turned off.
     const hit = this.snapAt(e.clientX, e.clientY, e.ctrlKey && this.tool !== "select");
-    if (!hit) return;
+    if (!hit) return this.sayOffPlane();
     e.preventDefault();
     const p = hit.p;
     this.lastSnapKind = hit.kind;
@@ -3568,7 +3639,14 @@ export class SketchMode {
       this.finishSpline(true);
       return;
     }
+    this.splineEndSnap = this.lastSnap();
+    if (!last) this.splineStartSnap = this.splineEndSnap;
     this.splinePts.push(p.clone());
+  }
+
+  /** What the click being handled was snapped onto, to keep past later moves. */
+  private lastSnap(): ClickSnap {
+    return { ref: this.lastSnapRef, curve: this.lastSnapCurve };
   }
 
   /** Whether a click at `p` closes the spline being drawn: it lands on the
@@ -3613,10 +3691,14 @@ export class SketchMode {
       };
       if (this.constructionMode) ent.construction = true;
       this.entities.push(ent);
-      // an end drawn onto the origin is joined to it, as a line's end is
+      // each end is joined to what it was snapped onto, as a line's end is; one
+      // that only lies on the origin (a grid snap, say) is joined to that
+      const start = this.splineStartSnap, end = this.splineEndSnap;
       const onOrigin = (q: THREE.Vector2 | undefined): PointRef | null =>
         q && q.length() <= JOIN_TOL ? { id: ORIGIN_ID, idx: 0 } : null;
-      this.emitSnapCoincidences(ent, onOrigin(this.splinePts[0]), onOrigin(this.splinePts.at(-1)));
+      this.emitSnapCoincidences(
+        ent, start.ref ?? onOrigin(this.splinePts[0]), end.ref ?? onOrigin(this.splinePts.at(-1)), null, start.curve, end.curve,
+      );
       this.refreshActive();
       this.requestSolve();
     }
@@ -4045,6 +4127,11 @@ export class SketchMode {
   /** Associative editing: re-open an existing pattern's placement flow with its
    *  current values, so dragging/typing re-derives it live. Esc restores it. */
   private editPattern(patId: string) {
+    if (this.patterns.find((p) => p.id === patId)?.type === "patternPath") {
+      this.overlay.setSnap(null); // the ring the double-click's hover lit
+      this.pathFlow.edit(patId);
+      return;
+    }
     this.patternFlow.edit(patId);
   }
 
@@ -4052,6 +4139,7 @@ export class SketchMode {
   private polygonClick(p: THREE.Vector2) {
     if (!this.clickPts.length) {
       this.clickPts = [p.clone()];
+      this.clickSnaps = [this.lastSnap()];
       this.showMultiDimFields(); // R
       return;
     }
@@ -4064,11 +4152,11 @@ export class SketchMode {
     if (rawN != null && Number.isFinite(rawN)) this.polygonSides = Math.max(3, Math.min(64, Math.round(rawN)));
     const vertex = this.polygonVertex(center, p);
     this.dim.hide();
-    this.commitPolygon(center, vertex);
+    this.commitPolygon(center, vertex, this.clickSnaps[0] ?? NO_SNAP, this.lastSnap());
   }
   /** Commit a regular polygon as one parametric entity (rigid — the solver
    *  skips it; `angle` is the first-vertex angle in DEGREES). */
-  private commitPolygon(center: THREE.Vector2, vertex: THREE.Vector2) {
+  private commitPolygon(center: THREE.Vector2, vertex: THREE.Vector2, onCenter: ClickSnap, onVertex: ClickSnap) {
     const r = center.distanceTo(vertex);
     if (r < 1e-4) return;
     const angle = (Math.atan2(vertex.y - center.y, vertex.x - center.x) * 180) / Math.PI;
@@ -4078,6 +4166,8 @@ export class SketchMode {
     };
     if (this.constructionMode) e.construction = true;
     this.entities.push(e);
+    // joined to what the clicks were snapped onto, as a centre rectangle is
+    this.emitSnapCoincidences(e, null, onVertex.ref, onCenter.ref, null, onVertex.curve, onCenter.curve);
     this.refreshActive();
     this.requestSolve();
     this.onState?.();
@@ -4221,12 +4311,14 @@ export class SketchMode {
   private slotClick(p: THREE.Vector2) {
     if (!this.clickPts.length) {
       this.clickPts = [p.clone()];
+      this.clickSnaps = [this.lastSnap()];
       this.showMultiDimFields(); // L
       return;
     }
     if (this.clickPts.length === 1) {
       const a = this.clickPts[0];
       this.clickPts.push(a ? this.slotEnd(a, p) : p.clone());
+      this.clickSnaps.push(this.lastSnap());
       this.showMultiDimFields(); // W (replaces the L field)
       return;
     }
@@ -4237,7 +4329,7 @@ export class SketchMode {
     if (!a || !b) return;
     const w = this.slotHalf(a, b, p);
     this.dim.hide();
-    this.commitSlot(a, b, w);
+    this.commitSlot(a, b, w, this.clickSnaps[0] ?? NO_SNAP, this.clickSnaps[1] ?? NO_SNAP);
   }
   private slotHalfWidth(a: THREE.Vector2, b: THREE.Vector2, cursor: THREE.Vector2): number {
     const dir = b.clone().sub(a);
@@ -4246,12 +4338,14 @@ export class SketchMode {
     const n = new THREE.Vector2(-dir.y, dir.x);
     return Math.max(0.5, Math.abs(cursor.clone().sub(a).dot(n)));
   }
-  private commitSlot(a: THREE.Vector2, b: THREE.Vector2, w: number) {
+  private commitSlot(a: THREE.Vector2, b: THREE.Vector2, w: number, onA: ClickSnap, onB: ClickSnap) {
     // w is the half-width (distance from the axis); the slot entity stores overall width
     if (a.distanceTo(b) < 1e-4 || w < 1e-4) return;
     const e: ResolvedEntity = { type: "slot", id: newEntityId(), x1: a.x, y1: a.y, x2: b.x, y2: b.y, width: 2 * w };
     if (this.constructionMode) e.construction = true;
     this.entities.push(e);
+    // its two centres are joined to what they were snapped onto
+    this.emitSnapCoincidences(e, onA.ref, onB.ref, null, onA.curve, onB.curve);
     this.refreshActive();
     this.requestSolve();
     this.onState?.();
@@ -4882,6 +4976,39 @@ export class SketchMode {
     this.viewport.requestRender();
   }
 
+  /** The slice of this sketch Pattern on Path works through (PathPatternFlow). */
+  private pathPatternHost(): PathPatternHost {
+    return {
+      entities: () => this.ownEntities(),
+      selected: () => this.selected,
+      patterns: () => this.patterns,
+      pickTol: () => this.pickTol(),
+      chainOf: (id) => this.entityChain(id),
+      params: () => this.store?.document.parameters ?? {},
+      setActiveTool: (t) => { this.tool = t; },
+      setTool: (t) => this.setTool(t),
+      showPath: (ids) => {
+        this.pathPreviewIds = ids;
+        this.drawPathPreview(null);
+      },
+      refreshActive: () => this.refreshActive(),
+      onState: () => this.onState?.(),
+      changed: () => this.requestSolve(),
+      warn: (msg) => toast(msg),
+    };
+  }
+
+  /** The path Pattern on Path holds, lit, and the curve under the cursor that a
+   *  click would take, lit lighter. */
+  private drawPathPreview(hoverId: string | null) {
+    const ids = new Set(this.pathPreviewIds);
+    const objs = curveObjects(this.entities.filter((e) => ids.has(e.id)), this.plane, PREVIEW_COLOR, true);
+    const hover = hoverId && !ids.has(hoverId) ? this.entities.find((e) => e.id === hoverId) : undefined;
+    if (hover) objs.push(...curveObjects([hover], this.plane, ENDPOINT_COLOR, true));
+    this.overlay.setPreview(objs);
+    this.viewport.requestRender();
+  }
+
   /** The slice of this sketch the pattern tools work through (PatternFlow). */
   private patternHost(): PatternHost {
     return {
@@ -4894,6 +5021,7 @@ export class SketchMode {
       dimAtCursor: (x, y) => this.dimAtCursor(x, y),
       refreshActive: () => this.refreshActive(),
       onState: () => this.onState?.(),
+      changed: () => this.requestSolve(),
     };
   }
 
@@ -5062,6 +5190,12 @@ export class SketchMode {
     }
     if (this.active && TRANSFORM_TOOLS.has(this.tool)) {
       this.transformHover(e);
+      return;
+    }
+    if (this.active && this.tool === "patternPath") {
+      const p = this.planePoint(e);
+      const idx = p ? pickEntity(this.ownEntities(), p, this.pickTol()) : -1;
+      this.drawPathPreview(idx >= 0 ? this.ownEntities()[idx]?.id ?? null : null);
       return;
     }
     if (this.active && MODIFY_TOOLS.has(this.tool)) {
@@ -5298,6 +5432,18 @@ export class SketchMode {
   }
 
   private onKey(e: KeyboardEvent) {
+    // A dialog over the sketch has the keys. choice.ts holds them back for the
+    // ones it knows; the welcome screen listens after this does.
+    if (isChoiceOpen()) return;
+    // Pattern on Path's panel: Enter is OK and Esc is Cancel from anywhere,
+    // its own fields included (the panel tools' rule, moveTool.onKey).
+    if (this.pathFlow?.active && !isImeComposing(e)) {
+      if (this.pathFlow.onKey(e)) {
+        e.stopPropagation(); // the app's own Escape (leave the sketch) must not also run
+        return;
+      }
+      if (this.pathFlow.panel.owns(e.target)) return; // its fields and chips keep their keys
+    }
     // The dim box auto-focuses while drawing, so nearly every in-sketch Esc
     // arrives with an editable target — it must still cancel (same carve-out
     // extrudeTool.onKey has). Only Esc aimed at OUR dim box passes; any other
@@ -5653,7 +5799,11 @@ export class SketchMode {
   /** All pattern definitions including the one being placed (for live preview). */
   private allPatterns(): SketchPattern[] {
     const pending = this.patternFlow.pending;
-    return pending ? [...this.patterns, pending] : this.patterns;
+    const onPath = this.pathFlow?.pending;
+    if (!pending && !onPath) return this.patterns;
+    // one being edited is still in the list as it was: drawn in its place
+    const others = this.patterns.filter((p) => p.id !== onPath?.id && p.id !== pending?.id);
+    return [...others, ...(pending ? [pending] : []), ...(onPath ? [onPath] : [])];
   }
 
   /** Derived (copy) entities from every pattern — render/region only, never edited
@@ -6441,6 +6591,8 @@ export class SketchMode {
     const became = this.entities.filter((e) => e.id === cut.id || !had.has(e.id)).map((e) => e.id);
     for (const pat of this.patterns) {
       if ("sources" in pat && pat.sources.includes(cut.id)) pat.sources = pat.sources.flatMap((id) => (id === cut.id ? became : [id]));
+      // a path keeps what is left of a trimmed curve; a gap the trim made ends it there
+      if (pat.type === "patternPath" && pat.path.includes(cut.id)) pat.path = pat.path.flatMap((id) => (id === cut.id ? became : [id]));
     }
     this.carryPieces(cut, res);
     const trimmed = this.trimmedCurves ?? []; // a SketchMode built without its constructor (the test kits)
@@ -6610,7 +6762,7 @@ export class SketchMode {
       if (!pk.side) { ids.push(e.id); continue; }
       let done = exploded.find((x) => x.shape.id === e.id);
       if (!done) {
-        const result = explodeCompound(entities, constraints, entities.findIndex((x) => x.id === e.id), { centre: this.extrudeNamesCentre(e.id) });
+        const result = explodeCompound(entities, constraints, entities.findIndex((x) => x.id === e.id), { centre: this.refNamesCentre(e.id) });
         if (!result) return null;
         ({ entities, constraints } = result);
         done = { shape: e, result };
@@ -6642,31 +6794,24 @@ export class SketchMode {
     return null;
   }
 
-  /** The start and up-to references, of every extrude in the document, that
-   *  name a point or a line of this sketch (types.ts ExtrudeRef). */
-  private refsIntoSketch(): Extract<ExtrudeRef, { sketch: string }>[] {
+  /** The references, of every extrude and construction plane in the document,
+   *  that name a point or a line of this sketch (types.ts ExtrudeRef). */
+  private refsIntoSketch(): SketchRef[] {
     if (!this.editingId || !this.store) return [];
-    const out: Extract<ExtrudeRef, { sketch: string }>[] = [];
-    for (const f of this.store.document.features) {
-      if (f.type !== "extrude") continue;
-      for (const r of [f.startFrom, f.upToRef]) {
-        if ((r?.kind === "sketchPoint" || r?.kind === "sketchLine") && r.sketch === this.editingId) out.push(r);
-      }
-    }
-    return out;
+    return this.store.document.features.flatMap(sketchRefsOf).filter((r) => r.sketch === this.editingId);
   }
 
   /** Add what an edit just renamed to pointCarry, after what the edits before
    *  it in this session renamed: the second of two trims can retire a line
-   *  the first one made. Nothing while no extrude names anything here. */
+   *  the first one made. Nothing while nothing names anything here. */
   private carryPoints(next: PointCarry) {
     if (this.refsIntoSketch().length) this.pointCarry = composePointCarry(this.pointCarry, next);
   }
 
-  /** Whether an extrude starts from or runs up to rectangle `id`'s centre:
+  /** Whether an extrude or a construction plane names rectangle `id`'s centre:
    *  explodeCompound then keeps that centre as a point (`centre`), since it
    *  is no end of any of the lines the rectangle becomes. */
-  private extrudeNamesCentre(id: string): boolean {
+  private refNamesCentre(id: string): boolean {
     return this.refsIntoSketch().some((r) => r.kind === "sketchPoint" && r.entity === id && r.pointIndex === RECT_CENTRE);
   }
 
@@ -6692,6 +6837,10 @@ export class SketchMode {
       for (const pat of this.patterns) {
         if ("sources" in pat && pat.sources.includes(shape.id)) {
           pat.sources = pat.sources.flatMap((id) => (id === shape.id ? result.outline : [id]));
+        }
+        // a path round the shape goes on round its lines
+        if (pat.type === "patternPath" && pat.path.includes(shape.id)) {
+          pat.path = pat.path.flatMap((id) => (id === shape.id ? result.outline : [id]));
         }
       }
       // Selected, it stays selected as everything it became, helpers too: a
@@ -6737,6 +6886,8 @@ export class SketchMode {
     const fresh = made.filter((e) => !had.has(e.id)).map((e) => e.id);
     for (const pat of this.patterns) {
       if ("sources" in pat && pat.sources.includes(a) && pat.sources.includes(b)) pat.sources = [...pat.sources, ...fresh];
+      // a path through the corner goes round the new round or bevel
+      if (pat.type === "patternPath" && pat.path.includes(a) && pat.path.includes(b)) pat.path = [...pat.path, ...fresh];
     }
     const name = tool === "chamfer" ? t("tool.chamfer") : t("tool.fillet");
     if (joins.lost > 0) toast(t("sketch.modify.cornerLost", { count: joins.lost, tool: name }), { timeout: 8000 });
@@ -6761,7 +6912,7 @@ export class SketchMode {
     return true;
   }
 
-  /** The area references of the extrudes built on this sketch, each as it
+  /** The area references of the extrudes, revolves and sweeps built on this sketch, each as it
    *  reads now: the document's, or this session's re-pointing of it
    *  (`regionCarry`). Only those that record ids: a bare point is named by
    *  nothing an edit here renames. Empty for a sketch nothing is built on. */
@@ -6770,7 +6921,7 @@ export class SketchMode {
     if (!sketch || !this.store) return [];
     const out: ReturnType<SketchMode["regionRefs"]> = [];
     for (const f of this.store.document.features) {
-      if (f.type !== "extrude" || f.sketch !== sketch || !f.regionEntities) continue;
+      if (!isAreaFeature(f) || areaSketchOf(f) !== sketch || !f.regionEntities) continue;
       f.regionEntities.forEach((ids, index) => {
         const now = this.regionCarry[f.id]?.[index];
         const entityIds = now?.entityIds ?? ids;
@@ -6820,7 +6971,10 @@ export class SketchMode {
    *  build (measured: a rectangle stacked on an exploded one extruded as the
    *  one below it). Named by the area's exact ids, both agree. An area whose
    *  curves kept their names keeps its reference untouched, unless the app
-   *  would now resolve it elsewhere.
+   *  would now resolve it elsewhere. (Since round 0101 the build also takes
+   *  the area the stored point is inside when every edge of it has an owner
+   *  the reference names, builder.py `_region_cells_tiered`; the re-pointing
+   *  stays, exact names being the ones no reading can mistake.)
    *
    *  A Trim does more than rename. The piece that keeps the cut curve's id
    *  can bound a different area than the whole curve did, and the area a
@@ -6873,7 +7027,7 @@ export class SketchMode {
     for (const shape of this.entities.filter((e) => owners.has(e.id) && isCompoundShape(e))) {
       const why = this.explodeRefusal(shape);
       if (why) { toast(why, { timeout: 8000 }); continue; }
-      const result = explodeCompound(this.entities, this.constraints, this.entities.indexOf(shape), { centre: this.extrudeNamesCentre(shape.id) });
+      const result = explodeCompound(this.entities, this.constraints, this.entities.indexOf(shape), { centre: this.refNamesCentre(shape.id) });
       if (!result) continue;
       this.entities = result.entities;
       this.constraints = result.constraints;
@@ -7013,7 +7167,7 @@ export class SketchMode {
     const owners = this.selectedOwners();
     for (const shape of this.entities.filter((e) => owners.has(e.id) && e.type === "rectangle")) {
       const result = explodeCompound(this.entities, this.constraints, this.entities.indexOf(shape), {
-        square: "perpendicular", centre: this.extrudeNamesCentre(shape.id),
+        square: "perpendicular", centre: this.refNamesCentre(shape.id),
       });
       if (!result) continue;
       this.entities = result.entities;
@@ -7321,6 +7475,10 @@ export class SketchMode {
       return false;
     }
     const at = this.lastPointer ? this.planePointAt(this.lastPointer.x, this.lastPointer.y) : null;
+    if (this.lastPointer && !at) { // not on top of the originals, where nobody would see them
+      this.sayOffPlane();
+      return false;
+    }
     const dx = at ? at.x - from.anchor.x : 0, dy = at ? at.y - from.anchor.y : 0;
     this.placeCopies(from.entities, from.constraints, dx, dy, from.bindings);
     return true;
@@ -7604,6 +7762,9 @@ export class SketchMode {
     for (const pat of this.patterns) {
       if ("sources" in pat && pat.sources.some((id) => res.from.includes(id))) {
         pat.sources = [...new Set(pat.sources.map((id) => (res.from.includes(id) ? res.id : id)))];
+      }
+      if (pat.type === "patternPath" && pat.path.some((id) => res.from.includes(id))) {
+        pat.path = [...new Set(pat.path.map((id) => (res.from.includes(id) ? res.id : id)))];
       }
     }
     const wasSelected = res.from.some((id) => this.selected.has(id));
@@ -8053,6 +8214,12 @@ export class SketchMode {
       const survivors = pat.sources.filter((id) => ids.has(id));
       if (survivors.length === 0) { droppedCount++; return false; }
       pat.sources = survivors;
+      if (pat.type === "patternPath") {
+        // a path that lost every curve has nowhere to put a copy: it goes too
+        const path = pat.path.filter((id) => ids.has(id));
+        if (path.length === 0) { droppedCount++; return false; }
+        if (path.length !== pat.path.length) pat.path = path;
+      }
       return true;
     });
     if (droppedCount > 0) {
@@ -8157,6 +8324,10 @@ export class SketchMode {
    *  vaporised the whole sketch. */
   undoEdit(): boolean {
     if (!this.active) return false;
+    // an open Pattern on Path panel is what the undo takes back: its picks name
+    // the geometry an older state may not have
+    if (this.pathFlow?.active) { this.pathFlow.cancel(); return true; }
+    if (this.patternFlow.hasPending()) { this.patternFlow.abandon(); return true; } // so is a pattern in hand
     const prev = this.history.undo(this.snapshot());
     if (!prev) { setPrompt(t("sketch.history.nothingToUndo")); return true; }
     this.applyHistory(prev);
@@ -8165,6 +8336,8 @@ export class SketchMode {
 
   redoEdit(): boolean {
     if (!this.active) return false;
+    if (this.pathFlow?.active) this.pathFlow.cancel();
+    if (this.patternFlow.hasPending()) this.patternFlow.abandon();
     const next = this.history.redo(this.snapshot());
     if (!next) { setPrompt(t("sketch.history.nothingToRedo")); return true; }
     this.applyHistory(next);
@@ -8445,23 +8618,35 @@ export class SketchMode {
           this.overIdx = parseConflictIdx(r.overDefined);
           if (!this.conflict) this.entities = r.entities; // keep last good on conflict
           this.lastDof = r.dof;
+          this.solveCrashToast = false;
           this.refreshActive();
         }
       }
     } catch (err) {
+      // Without this catch the rejection escapes `void this.pump()` into the
+      // global net and toasts a nameless "Something went wrong" on EVERY stroke.
+      //
       // The solver's WASM never came up (seen in the field on a WebView2 that
-      // refuses to compile it). Without this, the rejection escapes `void
-      // this.pump()` into the global net and toasts a nameless "Something went
-      // wrong" on EVERY stroke. Say what is actually unavailable, once, and
-      // stop asking — the geometry is still perfectly usable unconstrained.
+      // refuses to compile it, and on our own CSP): say what is unavailable,
+      // once, and stop asking. The geometry is still usable unconstrained.
       console.error("sketch solve failed:", err);
       // A part of the sketch too big for one solve is NOT a dead solver:
       // solver.ts dropped the module that ran out of heap, so the next solve
       // starts on a fresh one, and a point drag, which solves only its own
       // cluster, still fits. Only this pass is lost. Turning the solver off
       // here, as it once was, stopped every drag for the rest of the session.
+      //
+      // Nor is any other error: a bug in how this one sketch is compiled, or a
+      // trap, whose module solver.ts drops too. Only this pass is lost, and the
+      // next change is solved again.
       const tooLarge = err instanceof SolverOutOfMemory;
-      if (tooLarge) {
+      const dead = err instanceof SolverUnavailable;
+      // The edit on trial went unjudged and stays in the sketch, trial over. Kept
+      // armed, a later solve that conflicts would go back to the lists from
+      // before it and drop all that was drawn since.
+      const unjudged = this.trial !== null;
+      this.trial = null;
+      if (!dead) {
         if (dragPart !== null) this.liveSolveOff = { part: dragPart, slow: false };
         this.solveDirty = false;
         this.pendingDrag = null;
@@ -8479,22 +8664,19 @@ export class SketchMode {
         this.entities = this.entities.map((e) =>
           e.type === "projected" && refresh.has(e.id) ? applyProjectionUpdate(e, refresh.get(e.id)!) : e);
       }
-      if (tooLarge ? !this.solverTooLargeToast : !this.solverDeadToast) {
-        if (tooLarge) this.solverTooLargeToast = true;
-        else this.solverDeadToast = true;
-        toast(
-          err instanceof SolverUnavailable || tooLarge
-            ? err.message
-            : t("sketch.solver.stopped"),
-          { kind: "error", timeout: 12000 },
-        );
+      const said = dead ? "solverDeadToast" : tooLarge ? "solverTooLargeToast" : "solveCrashToast";
+      // Said once, except that an edit asked for by hand (a typed dimension, a
+      // constraint) is answered each time it is not applied.
+      if (!this[said] || (unjudged && said === "solveCrashToast")) {
+        this[said] = true;
+        toast(dead || tooLarge ? err.message : t("sketch.solver.crashed"), { kind: "error", timeout: 12000 });
       }
       // The dimension that was in flight when the solver died still has to
       // land, or the very first one a user types is the one that vanishes.
-      // Not for a part too big to solve: its dimensions stay constraints that
+      // Only then: after any other failure its dimensions stay constraints that
       // the next solve can still meet, and written one entity at a time into a
       // connected part they would pull it apart.
-      if (!tooLarge) this.applyDrivingDimsDirectly();
+      if (dead) this.applyDrivingDimsDirectly();
       this.refreshActive();
     } finally {
       this.solveBusy = false;

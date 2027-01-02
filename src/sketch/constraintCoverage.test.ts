@@ -164,6 +164,32 @@ describe("hoverPoint — the highlight cannot disagree with the click", () => {
     expect(t.hoverPoint(v(20, 0)), "highlighted a curve body as if it were a point").toBeNull();
   });
 
+  // Fix has its own pick: projected geometry is fixed already, so its points are
+  // passed over. The hover used the other tools' pick and lit them.
+  it("Fix: the lit point is the one the click pins", () => {
+    const projected = { type: "projected", id: "J", source: { kind: "edge", body: "b", sel: {} },
+      curve: { kind: "line", x1: 0, y1: 0, x2: 30, y2: 0 } } as unknown as ResolvedEntity;
+    const line = { type: "line", id: "L", x1: 0.5, y1: 0, x2: 0, y2: 30 } as ResolvedEntity;
+    // a vertex nearer the cursor than the centre, both in reach: the centre wins
+    const rect = { type: "rectangle", id: "R", x: 60, y: 0, width: 1, height: 1 } as ResolvedEntity;
+    const cases: { at: [number, number]; lit: [number, number] | null; pins: SketchConstraint[] }[] = [
+      { at: [30, 0], lit: null, pins: [] },
+      { at: [0, 0], lit: [0.5, 0], pins: [{ type: "fix", e: "L", p: 0 }] },
+      { at: [60.4, 0.4], lit: [60, 0], pins: [{ type: "fix", e: "R", p: 4 }] },
+    ];
+    for (const c of cases) {
+      const h = new Host();
+      h._ents = [line, rect, projected];
+      h._tool = "fix";
+      const ct = new ConstraintTools(h);
+      const lit = ct.hoverPoint(v(...c.at));
+      expect(lit && [lit.x, lit.y], `hover at ${c.at}`).toEqual(c.lit);
+      ct.click(v(...c.at));
+      expect(h._cons, `click at ${c.at}`).toEqual(c.pins);
+      if (!c.pins.length) expect(h.warnings).toHaveLength(1);
+    }
+  });
+
   it("picks the NEAREST point when two are in reach, like the click does", () => {
     // teeth: a hover that returned the first match rather than the nearest would
     // pass every single-point case above and still light the wrong corner here

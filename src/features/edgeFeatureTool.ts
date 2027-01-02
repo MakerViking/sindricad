@@ -117,6 +117,9 @@ export class EdgeFeatureTool {
   private boundDown: (e: PointerEvent) => void;
   private boundUp: (e: PointerEvent) => void;
   private boundKey: (e: KeyboardEvent) => void;
+  // the pointer left the 3D view: no input edge is under it (the viewport
+  // clears its own hover the same way; this tool paints its own)
+  private boundLeave = () => this.hoverInput(null);
   private boundTick: () => void;
 
   constructor(
@@ -185,6 +188,7 @@ export class EdgeFeatureTool {
     el.addEventListener("pointermove", this.boundMove);
     el.addEventListener("pointerdown", this.boundDown, true);
     el.addEventListener("pointerup", this.boundUp);
+    el.addEventListener("pointerleave", this.boundLeave);
     window.addEventListener("keydown", this.boundKey, true);
 
     // pre-selection (Ctrl-click): skip the pick phase and go straight to the drag.
@@ -258,7 +262,12 @@ export class EdgeFeatureTool {
       value = v;
       sels = Array.isArray(f.edges) ? f.edges : [f.edges];
     }
-    if (!sels.length || !sels.every((s) => selectorPoint(s))) return false; // structural selectors — can't re-anchor
+    if (!sels.length) return false;
+    // A face an older version's "Re-pick face" stored among the edges is no edge
+    // and has no ghost to click away, so it is left out here: the build refuses
+    // it (geom_select._refuse_a_face_pick), and this edit is the way out.
+    sels = sels.filter((s) => s.kind !== "face");
+    if (!sels.every((s) => selectorPoint(s))) return false; // structural selectors — can't re-anchor
 
     this.active = true;
     this.kind = f.type;
@@ -282,6 +291,7 @@ export class EdgeFeatureTool {
     el.addEventListener("pointermove", this.boundMove);
     el.addEventListener("pointerdown", this.boundDown, true);
     el.addEventListener("pointerup", this.boundUp);
+    el.addEventListener("pointerleave", this.boundLeave);
     window.addEventListener("keydown", this.boundKey, true);
     this.prompt(t("feature.rollingBack"));
 
@@ -301,7 +311,8 @@ export class EdgeFeatureTool {
         this.seedGhosts(sels);
         if (this.kind === "sweep") this.findUnseenPath();
         this.enterEditUI();
-        this.pushPreview();
+        if (sels.length) this.pushPreview();
+        else this.afterMembershipChange(); // only a stray face was saved: ask for edges
       } else if (this.editId) {
         this.reportPreviewFailure(s.result);
         this.recolorGhostsFromDiagnostics(s.result.diagnostics);
@@ -977,6 +988,7 @@ export class EdgeFeatureTool {
     el.removeEventListener("pointermove", this.boundMove);
     el.removeEventListener("pointerdown", this.boundDown, true);
     el.removeEventListener("pointerup", this.boundUp);
+    el.removeEventListener("pointerleave", this.boundLeave);
     window.removeEventListener("keydown", this.boundKey, true);
     el.style.cursor = "default";
     if (this.raf) cancelAnimationFrame(this.raf);

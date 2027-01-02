@@ -101,22 +101,27 @@ def _read_binary_stl(path):
 
 
 def _read_3mf(path):
-    """Triangles of every mesh object, like build123d's Mesher (which reads mesh
-    objects and ignores build-item transforms), so a 3MF lands in the same place
-    above and below the triangle cap."""
-    from build123d import Mesher
+    """Triangles of everything the 3MF places, each placement where the file
+    puts it and in millimetres (`builder._3mf_placements`, the same walk the
+    B-rep path builds from), so a 3MF lands in the same place above and below
+    the triangle cap and the import gate compares like with like."""
+    import builder
 
-    m = Mesher()
-    reader = m.model.QueryReader("3mf")
-    reader.ReadFromFile(str(path))
-    it = m.model.GetMeshObjects()
+    m = builder._3mf_open(path)
+    arrays = {}
     verts, tris, base = [], [], 0
-    for _ in range(it.Count()):
-        it.MoveNext()
-        mesh = it.GetCurrentMeshObject()
-        v = np.array([p.Coordinates[0:3] for p in mesh.GetVertices()], dtype="<f4")
-        t = np.array([tr.Indices[0:3] for tr in mesh.GetTriangleIndices()], dtype="<u4")
+    for mesh, T in builder._3mf_placements(m, builder.MAX_MESH_REFERENCE_TRIANGLES):
+        rid = mesh.GetResourceID()
+        if rid not in arrays:
+            arrays[rid] = (
+                np.array([p.Coordinates[0:3] for p in mesh.GetVertices()], dtype="<f4").reshape(-1, 3),
+                np.array([tr.Indices[0:3] for tr in mesh.GetTriangleIndices()], dtype="<u4").reshape(-1, 3),
+            )
+        v, t = arrays[rid]
         if len(v) and len(t):
+            if T is not None:
+                v, t = builder._placed_arrays(v, t, T)
+                v = v.astype("<f4")
             verts.append(v)
             tris.append(t + base)
             base += len(v)

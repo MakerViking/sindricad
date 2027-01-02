@@ -352,6 +352,35 @@ describe("Update import from source", () => {
     expect(outdatedImports(d).map((f) => f.id)).toEqual(["a", "d"]);
   });
 
+  it("offers the update only where the current importer reads the file differently", async () => {
+    const { outdatedImports } = await import("./importUpdate");
+    const { IMPORTER_CHANGED_AT } = await import("./importerVersion");
+    const { MESH_IMPORT_FORMATS } = await import("./files");
+    // Version 3 changed where a 3MF's parts land and nothing about the other
+    // formats: an STL, OBJ or GLB of version 2 is what version 3 makes too.
+    const v2 = { geom: "g", importerVersion: 2, sourceHash: "3".repeat(64), sourceEmbedded: true };
+    const d: CadDocument = { parameters: {}, features: [
+      { id: "stl", type: "import", format: "stl", name: "a", source: "/p/part.stl", ...v2 },
+      { id: "obj", type: "import", format: "obj", name: "b", source: "/p/part.obj", ...v2 },
+      { id: "glb", type: "import", format: "glb", name: "c", source: "/p/part.glb", ...v2 },
+      { id: "3mf", type: "import", format: "3mf", name: "d", source: "/p/plate.3mf", ...v2 },
+      { id: "stl1", type: "import", format: "stl", name: "e", source: "/p/old.stl", ...v2, importerVersion: 1 },
+      // PART.STL before version 3: the reader refused the extension and the
+      // import became a reference scan. That one is worth reading again.
+      { id: "upper", type: "import", format: "stl", name: "f", source: "C:\\p\\PART.STL", ...v2, solid: false, meshOnly: true },
+      // a scan of a lower-case file is a scan for its own reasons (too dense)
+      { id: "scan", type: "import", format: "stl", name: "g", source: "/p/scan.stl", ...v2, solid: false, meshOnly: true },
+      // PART.STL that did import as a solid (an ASCII STL always did)
+      { id: "upperSolid", type: "import", format: "stl", name: "h", source: "/p/PART.STL", ...v2 },
+      { id: "3mf3", type: "import", format: "3mf", name: "i", source: "/p/new.3mf", ...v2, importerVersion: 3 },
+    ] as Feature[] };
+    expect(outdatedImports(d).map((f) => f.id)).toEqual(["3mf", "stl1", "upper"]);
+    // The table and the version move together: a bump that names no format
+    // would offer nothing, and a format missing here would fall back to "always".
+    expect(Math.max(...Object.values(IMPORTER_CHANGED_AT))).toBe(IMPORTER_VERSION);
+    expect(Object.keys(IMPORTER_CHANGED_AT).sort()).toEqual([...MESH_IMPORT_FORMATS].sort());
+  });
+
   it("describes each row in words, with the numbers that changed", async () => {
     const { describeCompareRow } = await import("./importUpdate");
     const label = describeCompareRow(rows[0]!, "Import 1");
@@ -360,5 +389,37 @@ describe("Update import from source", () => {
     expect(label).toMatch(/1,342/);
     expect(describeCompareRow(rows[1]!, "Chamfer 2")).toBe(
       t("file.importUpdate.row", { feature: "Chamfer 2", verdict: t("file.importUpdate.verdict.same"), detail: "" }).trim());
+  });
+
+  it("says where the model went when an update only moves it", async () => {
+    const { describeCompareRow } = await import("./importUpdate");
+    const state = { bodies: 2, faces: 12, volume: 9000, owned: 12, error: null, shaky: 0 };
+    // a slicer plate: the same two cubes, now where the plate has them
+    const moved: ImportCompareRow = { id: "imp", type: "import", verdict: "changed",
+      before: { ...state, box: [-10, -10, -10, 10, 10, 10], centre: [0, 0, 0] },
+      after: { ...state, box: [90, 90, -10, 155, 110, 10], centre: [105.555556, 100, 0] } };
+    const said = describeCompareRow(moved, "Import plate");
+    expect(said).toContain(t("file.importUpdate.verdict.changed"));
+    expect(said).toContain(t("file.importUpdate.detail.moved", { distance: "158.134 mm" }));
+    expect(said).toContain(t("file.importUpdate.detail.size", { from: "20 × 20 × 20", to: "65 × 20 × 20", unit: "mm" }));
+    expect(said).not.toContain(t("file.importUpdate.detail.volume", { from: "9,000", to: "9,000" }));
+    // moved as it is, no other number changed: the move is the whole detail
+    const slid: ImportCompareRow = { ...moved,
+      after: { ...state, box: [90, -10, -10, 110, 10, 10], centre: [100, 0, 0] } };
+    expect(describeCompareRow(slid, "Import plate")).toBe(t("file.importUpdate.row", {
+      feature: "Import plate", verdict: t("file.importUpdate.verdict.changed"),
+      detail: t("file.importUpdate.detail.moved", { distance: "100 mm" }) }));
+    // mirrored in place: the box is where it was, the centre of mass is not
+    const turned: ImportCompareRow = { ...moved,
+      before: { ...state, box: [-10, -10, -10, 10, 10, 10], centre: [-0.714286, -0.714286, -0.714286] },
+      after: { ...state, box: [-10, -10, -10, 10, 10, 10], centre: [0.714286, -0.714286, -0.714286] } };
+    expect(describeCompareRow(turned, "Import ell")).toBe(t("file.importUpdate.row", {
+      feature: "Import ell", verdict: t("file.importUpdate.verdict.changed"),
+      detail: t("file.importUpdate.detail.centre", { distance: "1.429 mm" }) }));
+    // a reply without positions (an older sidecar) still reads as it did
+    const bare: ImportCompareRow = { ...moved, before: state, after: { ...state, faces: 10 } };
+    expect(describeCompareRow(bare, "Import plate")).toBe(t("file.importUpdate.row", {
+      feature: "Import plate", verdict: t("file.importUpdate.verdict.changed"),
+      detail: t("file.importUpdate.detail.faces", { from: "12", to: "10" }) }));
   });
 });

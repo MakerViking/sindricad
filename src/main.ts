@@ -6,7 +6,7 @@ import { openLanguageSettings } from "./ui/languageSettings";
 import { Viewport } from "./viewport/viewport";
 import type { StandardView } from "./viewport/cameras";
 import { Geometry } from "./geometry/client";
-import { ENGINE_DOWN, sidecarDeathMessage, type SidecarDeathPayload } from "./geometry/sidecarDeath";
+import { ENGINE_DOWN, sidecarDeathMessage, watchSidecarDeath, type SidecarDeathPayload } from "./geometry/sidecarDeath";
 import { AGENT_WRITES_AVAILABLE, agentState, answer, installAgentBridge, type BridgeDeps } from "./agent/bridge";
 import { tauriAuditSink } from "./agent/audit";
 import { AgentChips } from "./ui/agentChips";
@@ -45,13 +45,14 @@ import "./diagnostics/breadcrumbs"; // installs window error listeners (bug-repo
 import { stickyFact, crumb, isBenignBrowserNoise } from "./diagnostics/breadcrumbs";
 import { installAutosave, checkRecovery, clearRecovery } from "./io/recovery";
 import { installWindowCloseGuard } from "./io/windowClose";
-import { WelcomeScreen, welcomeOnStartup, warmAccount } from "./ui/welcome";
+import { WELCOME_MODAL, WelcomeScreen, welcomeOnStartup, warmAccount } from "./ui/welcome";
 import { FundingSupport } from "./ui/funding";
 import { startFundingUpdates } from "./tinkeratlas/funding";
 import { openSignInDialog, signOutFlow } from "./tinkeratlas/account";
 import { publishToTinkerAtlas } from "./tinkeratlas/publish";
 import { currentAccount } from "./tinkeratlas/client";
 import { Menubar, dismissContextMenu } from "./ui/menu";
+import { confirmDeleteFeature } from "./ui/deleteFeature";
 import { choose, isChoiceOpen, openModalName, type ChoiceOption } from "./ui/choice";
 import { toast, warningToast } from "./ui/toast";
 import { StallNotice, wireImportStallNotice } from "./ui/stallNotice";
@@ -70,6 +71,8 @@ import { ExtrudeTool } from "./features/extrudeTool";
 import { EdgeFeatureTool } from "./features/edgeFeatureTool";
 import { PressPullTool } from "./features/pressPullTool";
 import { FaceOffsetTool } from "./features/faceOffsetTool";
+import { takeOneBodyFaces } from "./features/oneBodyFaces";
+import { FaceOwnerSelection } from "./features/faceOwnerSelection";
 import { LoftTool } from "./features/loftTool";
 import { MoveTool } from "./features/moveTool";
 import { MeasureTool } from "./features/measureTool";
@@ -79,8 +82,9 @@ import { TextureTool } from "./features/textureTool";
 import { TextOnFaceTool } from "./features/textOnFaceTool";
 import { ThreadTool } from "./features/threadTool";
 import { SplitTool } from "./features/splitTool";
-import { diagBodyName, diagnosticText, splitWarningsToShow, toastsWarnings } from "./features/splitWarnings";
+import { diagBodyName, diagnosticText, splitWarningsToShow, toastsWarnings, WarningToasts } from "./features/splitWarnings";
 import { createFeatureStarters, TOOL_BUSY_MESSAGE } from "./features/featureStarters";
+import { OwnCommit } from "./features/ownCommit";
 import { repairableDiagFor } from "./features/repickReference";
 import { planeOf, activeDatumPlanes, datumPlaneDef as datumPlaneDefOf } from "./document/planeOf";
 import { createContextMenus } from "./ui/contextMenus";
@@ -136,7 +140,9 @@ const geometry = import.meta.env.VITE_GEOM === "rust" ? new TauriGeometry() : ne
 // app's own behaviour is unchanged.
 const geometryReady = geometry.init(); // per-launch sidecar auth token + socket
 // Rust's sidecar supervisor (src-tauri/src/sidecar.rs) emits this if the Python
-// geometry process crashes after launch. There's no auto-respawn (the per-launch
+// geometry process crashes after launch, and remembers it for `sidecar_status`,
+// which covers an engine that was gone before this page could listen (it could not
+// be launched at all). There's no auto-respawn (the per-launch
 // auth token would need to rotate live), so tell the user before they keep
 // working on top of a dead backend. Guarded to Tauri only — plain `vite` dev
 // (no Tauri host) has nothing to emit this and listen() would just reject.
@@ -161,7 +167,7 @@ const geometryReady = geometry.init(); // per-launch sidecar auth token + socket
 let engineDown = false;
 if ("__TAURI_INTERNALS__" in window) {
   watchGlRenderer(); // GH #17: the renderer WebKit really draws with (diagnostics/glRenderer.ts)
-  void listen<SidecarDeathPayload>("sidecar:died", (e) => {
+  const onDeath = (death: SidecarDeathPayload) => {
     engineDown = true;
     // haltReconnect emits a status change, which is what repaints the status
     // line through the subscriber further down — this listener deliberately
@@ -169,7 +175,7 @@ if ("__TAURI_INTERNALS__" in window) {
     // evaluation stopped early (the no-WebGL2 path throws ~300 lines above the
     // helpers) and setStatus's breadcrumb state would still be in its TDZ.
     if (geometry instanceof Geometry) geometry.haltReconnect(ENGINE_DOWN);
-    toast(sidecarDeathMessage(e.payload), {
+    toast(sidecarDeathMessage(death), {
       kind: "error",
       timeout: 0, // sticky: this ends the session's modelling, it must not scroll away
       action: {
@@ -178,13 +184,22 @@ if ("__TAURI_INTERNALS__" in window) {
         // "Try again" is a re-dial that will usually fail, and clearing the flag
         // put the status line back to "connecting to sidecar…" for the rest of
         // the session — the exact lie this change removes, and unrecoverable
-        // because the supervisor emits `sidecar:died` only once. It is cleared
+        // because a death is reported only once. It is cleared
         // below, by an actual connection.
         onClick: () => {
           if (geometry instanceof Geometry) geometry.resumeReconnect();
         },
       },
     });
+  };
+  void watchSidecarDeath({
+    listen: (fn) => listen<SidecarDeathPayload>("sidecar:died", (e) => fn(e.payload)),
+    status: () => invoke<SidecarDeathPayload | null>("sidecar_status"),
+    tokenError: async () => {
+      await geometryReady;
+      return geometry instanceof Geometry ? geometry.tokenError : null;
+    },
+    onDeath,
   });
 }
 // Start on a blank canvas. It used to open a built-in example bracket, which
@@ -232,6 +247,7 @@ try {
   showGpuFatal(e, { store, geometry });
   throw e;
 }
+viewport.attachStore(store); // the ViewCube's redefined sides live on the document
 
 // crash-safety: periodic recovery snapshots + restore-on-launch prompt
 installAutosave(store);
@@ -306,7 +322,7 @@ const pressPull = new PressPullTool(viewport, store, overlay);
 const faceOffset = new FaceOffsetTool(viewport, store);
 const loftTool = new LoftTool(viewport, overlay, store);
 const moveTool = new MoveTool(viewport, store);
-const measure = new MeasureTool(viewport);
+const measure = new MeasureTool(viewport, store);
 const section = new SectionTool(viewport);
 const planeOffset = new PlaneOffsetTool(viewport, store);
 const textureTool = new TextureTool(viewport, store);
@@ -397,7 +413,7 @@ if (import.meta.env.DEV) {
     busyWhy: () => ({ sketch: sketch.active, extrude: extrude.active, edgeFeature: edgeFeature.active,
       pressPull: pressPull.active, faceOffset: faceOffset.active, loft: loftTool.active,
       planeOffset: planeOffset.active, move: moveTool.active, measure: measure.active,
-      section: section.active, texture: textureTool.active, split: splitTool.active, planePick, choice: isChoiceOpen(),
+      section: section.active, texture: textureTool.active, textOnFace: textOnFaceTool.active, thread: threadTool.active, split: splitTool.active, planePick, choice: isChoiceOpen(),
       canvas: canvasTool?.active ?? false }),
     // the agent bridge, entered exactly where the broker's event enters it
     agent: {
@@ -501,6 +517,8 @@ if ("__TAURI_INTERNALS__" in window) {
     const PER_LINE = 3;
     const MAX_LINES = 8;
     const shown = Math.min(seen.length, PER_LINE * MAX_LINES);
+    // The three spaces mark the list: tinkeratlas.rs (HID_LIST_PREFIX) cuts these
+    // lines before any other fact when a report runs out of room.
     for (let i = 0; i < shown; i += PER_LINE) {
       stickyFact(`[spacemouse]   ${seen.slice(i, i + PER_LINE).join(" | ")}`);
     }
@@ -714,17 +732,15 @@ const menubar = new Menubar(document.getElementById("menubar")!, [
         shortcut: "Del",
         disabled: () => !selectedFeature,
         onClick: () => {
+          if (refuseHistoryChange()) return;
           if (deleteSelectedFace()) return;
-          if (selectedFeature) {
-            store.removeFeature(selectedFeature);
-            selectFeature(null);
-          }
+          if (selectedFeature) void deleteFeature(selectedFeature);
         },
       },
       {
         label: t("menu.edit.suppress"),
         disabled: () => !selectedFeature,
-        onClick: () => selectedFeature && store.toggleSuppress(selectedFeature),
+        onClick: () => { if (selectedFeature && !refuseHistoryChange()) store.toggleSuppress(selectedFeature); },
       },
       { separator: true, label: "" },
       { label: t("settings.menuItem"), onClick: () => openLanguageSettings({ isDirty: () => store.dirty, agentWrites: AGENT_WRITES_AVAILABLE, onAgentWrites: (on) => { if (!on) agent.writesTurnedOff(); } }) },
@@ -867,11 +883,16 @@ store.onDocChange(() => {
 });
 store.onMeta(() => {
   docnameEl.textContent = (store.dirty ? "● " : "") + store.fileName;
+  docnameEl.title = store.fileName; // a long name is cut short in the bar
   docnameEl.classList.toggle("dirty", store.dirty);
 });
 
 let selectedFeature: string | null = null;
+// Which selected feature is only selected because a face of it was clicked
+// (faceOwnerSelection.ts): that one goes when the face does.
+const faceOwner = new FaceOwnerSelection();
 function selectFeature(id: string | null) {
+  faceOwner.forget();
   selectedFeature = id;
   timeline.select(id);
   tree.select(id);
@@ -915,23 +936,43 @@ viewport.onHit = (hit) => {
   if (toolBusy()) return;
   if (hit?.kind === "face") {
     const owner = featureForFace(hit.faceId);
-    if (owner) selectFeature(owner); // show which feature this face came from
+    if (owner) {
+      selectFeature(owner); // show which feature this face came from
+      faceOwner.note(owner);
+    }
     setPrompt(t("status.faceHit"));
   }
+};
+// The eye hid a body with selected faces on it. The faces are out of the
+// selection (Viewport.setModel); the feature a click on one of them selected
+// goes too, or Delete would remove it on the body that was just hidden.
+viewport.onSelectionHidden = (faceIds) => {
+  if (faceOwner.afterHide(selectedFeature, faceIds.map(featureForFace))) selectFeature(null);
 };
 
 // Remove the currently-selected face(s) and heal the solid (defeature). Returns
 // false when no face is selected (so the caller can fall back to feature-delete).
 function deleteSelectedFace(): boolean {
-  const fsel = viewport.selectedFacesForPressPull();
+  // One feature removes faces of one body (oneBodyFaces.ts says what it left).
+  const fsel = takeOneBodyFaces(viewport, t("tool.deleteFace"));
   if (!fsel) return false;
+  const id = store.nextId();
   store.addFeature({
-    id: store.nextId(),
+    id,
     type: "deleteFace",
     face: fsel.selectors.length === 1 ? fsel.selectors[0] : fsel.selectors,
     ...(fsel.bodyId ? { body: fsel.bodyId } : {}),
   } as Feature);
+  // The user's own commit, so a face that will not heal says so until it is
+  // dismissed. NOT selected while it works: a second Delete would then take
+  // this step back out instead of doing nothing.
+  noteCommitted(id);
   viewport.clearSelection();
+  // Nor is the feature the face click selected left selected: the face is
+  // used up, and a second Delete (or the key repeating) removed that whole
+  // feature. After a selection over two bodies it was a feature of the body
+  // whose face had just been left out.
+  if (faceOwner.afterDeleteFace(selectedFeature)) selectFeature(null);
   setStatus(t("status.deletingFace"), ""); // real outcome (healed, or an error) comes from the rebuild
   setPrompt(null);
   return true;
@@ -981,7 +1022,7 @@ function busyTool(): string | null {
     [pressPull.active, "press/pull"], [faceOffset.active, "offset face"], [loftTool.active, "loft"],
     [planeOffset.active, "offset plane"], [moveTool.active, "move"], [textureTool.active, "texture"],
     [textOnFaceTool.active, "text"], [threadTool.active, "thread"], [splitTool.active, "split"],
-    [planePick, "picking a plane"], [measure.active, "measure"], [section.active, "section view"],
+    [canvasTool?.active ?? false, "canvas"], [planePick, "picking a plane"], [measure.active, "measure"], [section.active, "section view"],
     [isChoiceOpen(), openModalName() || "a dialog"],
   ];
   // i18n-ignore-end
@@ -1003,6 +1044,31 @@ let canvasTool: CanvasTool | null = null;
 // lockReason runs inside every render, and featureToolActive() reads planePick,
 // so a render reaching it any earlier would hit planePick's temporal dead zone.
 inspector.lockReason = () => (featureToolActive() ? t("inspector.lockedDuringTool") : null);
+
+// The timeline, the Browser's Delete and the Edit menu's Delete and Suppress.
+// Deleting the sketch or feature being edited made Finish or OK drop the whole
+// edit without a word. Unlike the inspector, an open sketch locks these too.
+function historyLock(): string | null {
+  if (sketch.active) return t("timeline.lockedDuringSketch");
+  return featureToolActive() ? TOOL_BUSY_MESSAGE : null;
+}
+function refuseHistoryChange(): boolean {
+  const why = historyLock();
+  if (why) setStatus(why, "");
+  return why !== null;
+}
+/** Every Delete of a feature the user presses: a sketch other features are made
+ *  from is asked about first, by name (ui/deleteFeature.ts). */
+async function deleteFeature(id: string): Promise<void> {
+  if (!(await confirmDeleteFeature(store, id))) return;
+  // the question was on screen for a while: the document may have moved on
+  if (!store.document.features.some((f) => f.id === id) || refuseHistoryChange()) return;
+  store.removeFeature(id);
+  if (selectedFeature === id) selectFeature(null);
+}
+timeline.onDelete = (id) => void deleteFeature(id);
+timeline.lockReason = tree.lockReason = historyLock;
+timeline.onLocked = tree.onLocked = (why) => setStatus(why, "");
 
 // "Repeat <last command>" (Onshape-style): the empty-space menu re-runs the last
 // real command. Navigation / view / file actions aren't commands you repeat, so
@@ -1076,8 +1142,13 @@ canvasTool = new CanvasTool({
   // when the editor opens or closes and when an image turns out to be missing
   ct.onStateChange = () => tree.refresh();
   tree.canvasWarning = (id) => ct.faceProblem(id);
-  // Fit frames the visible canvases too (an empty model with a canvas on it)
-  viewport.fitExtra = () => ct.layer.boundingBox();
+  // Fit frames the visible canvases too (an empty model with a canvas on it),
+  // and the drawing in an open sketch, which is in no body yet
+  viewport.fitExtra = () => {
+    const box = sketch.drawnBox();
+    const canvases = ct.layer.boundingBox();
+    return canvases ? box.union(canvases) : box;
+  };
 }
 
 /** A datum plane's world placement, against the LAST build's resolved planes.
@@ -1141,13 +1212,13 @@ store.onBuild((s) => {
 
 tree.onEditSketch = (id) => editFeature(id);
 tree.onSketchOnPlane = (plane) => {
-  if (!sketch.active && !extrude.active && !edgeFeature.active && !pressPull.active && !loftTool.active && !planeOffset.active && !splitTool.active) {
-    // Answering "select a plane" from the Browser instead of the viewport: end
-    // the interactive pick, or its planePick flag stays set and toolBusy() is
-    // true forever, silently disabling every tool from here on.
-    starters.cancelPlanePick();
-    sketch.enter(plane, store);
-  }
+  // Answering "select a plane" from the Browser instead of the viewport: end
+  // the interactive pick, or its planePick flag stays set and toolBusy() is
+  // true forever, silently disabling every tool from here on.
+  starters.cancelPlanePick();
+  if (section.active) section.stop(true); // the cut stays, as in handleAction
+  if (toolBusy()) { setStatus(TOOL_BUSY_MESSAGE, ""); return; }
+  sketch.enter(plane, store);
 };
 
 // --- sketch visibility (MCAD-style: a sketch consumed by a feature hides by
@@ -1208,6 +1279,7 @@ viewport.regionHoverAt = (x, y) => {
   overlay.setHoverRegion(wr);
   return !!wr;
 };
+viewport.regionHoverClear = () => overlay.setHoverRegion(null);
 viewport.regionPickAt = (x, y, additive) => {
   if (sketch.active || toolBusy()) return false;
   const wr = regionUnderCursor(overlay, viewport, x, y);
@@ -1230,9 +1302,8 @@ let escForCut = false;
 /** Something on screen that this Esc closes, whose listener does not stop the
  *  key, so the capture-phase decision has to ask: a floating panel (Properties,
  *  Change Parameters, Interference, the printer camera), a menubar dropdown,
- *  the ViewCube's menu or its face pick, a dialog (the print mapping one is not
- *  counted by isChoiceOpen). Missing these took the cut with an Esc that only
- *  closed Properties. */
+ *  the ViewCube's menu or its face pick, a dialog. Missing these took the cut
+ *  with an Esc that only closed Properties. */
 function escClosesSomethingElse(): boolean {
   return (
     FloatingPanel.anyClosesOnEsc ||
@@ -1309,7 +1380,7 @@ tree.onSplitWithPlane = (id) => {
 // or remove them; body names are display-only overrides; deleting a body appends
 // a removeBody feature (see store). All paths re-emit and re-render the tree.
 tree.onRenameSketch = (id, name) => store.updateFeature(id, { name } as Partial<Feature>);
-tree.onDeleteSketch = (id) => store.removeFeature(id);
+tree.onDeleteSketch = (id) => void deleteFeature(id);
 tree.onRenamePlane = (id, name) => store.updateFeature(id, { name } as Partial<Feature>);
 tree.onDeletePlane = (id) => store.removeFeature(id);
 tree.onRenameBody = (id, name) => store.setBodyName(id, name);
@@ -1476,6 +1547,14 @@ const failureToasts = new Map<string, () => void>();
 store.onReplace(() => {
   for (const dismiss of failureToasts.values()) dismiss();
   failureToasts.clear();
+  // Ids restart with each document, so the selection would otherwise move to
+  // whatever feature of the new one has the same id, and Delete would take it.
+  selectFeature(null);
+  // What was already said was about the old document's features. The new one
+  // has ids of its own, so its failing f5 is news even if the old f5 failed.
+  prevErrorIds = new Set();
+  warningToasts.clear();
+  failedEdgeMids.clear();
 });
 // a sketch copy's parameter bindings belong to the document it was copied from
 store.onReplace(() => noteDocumentReplaced());
@@ -1489,13 +1568,14 @@ store.onImportPreview((p) => {
 // toasted (toastsWarnings in splitWarnings.ts), by what they are about (feature,
 // and per note its code, body and count; SplitWarning.key), so each is said once
 // rather than on every rebuild that repeats it, a rename of the body included.
-let prevSplitWarnings = new Set<string>();
+// A toast goes with its warning, and with its document.
+const warningToasts = new WarningToasts();
 // Failed fillet/chamfer edges (midpoints per feature id) — survives sidecar
 // cache-hit rebuilds that re-emit the error without its diagnostics.
 const failedEdgeMids = new Map<string, [number, number, number][]>();
-let lastCommittedId: string | null = null;
+const ownCommit = new OwnCommit(store);
 function noteCommitted(id: string | null) {
-  if (id) lastCommittedId = id;
+  ownCommit.note(id);
 }
 // Breadcrumb state for setStatus, which lives down in the helpers. It has to be
 // declared UP HERE: setStatus is a hoisted function declaration, so the
@@ -1599,7 +1679,6 @@ store.onBuild((s) => {
       // keeps 3 and drops the oldest, so a warning toasted after an error would
       // be what pushes it out.
       const named = store.namedBodies(s.result.bodies);
-      const warned = new Set<string>();
       const typeOf = (fid: string) => store.document.features.find((x) => x.id === fid)?.type;
       const warnings = splitWarningsToShow(
         s.result.diagnostics,
@@ -1608,19 +1687,16 @@ store.onBuild((s) => {
         (d) => diagnosticText(d, named),
         (d) => diagBodyName(d, named),
       );
-      for (const w of warnings) {
-        warned.add(w.key);
-        if (prevSplitWarnings.has(w.key)) continue;
+      warningToasts.sync(warnings, (w) => {
         const fid = w.featureId;
         const type = typeOf(fid);
         const label = type ? (FEATURE_META[type]?.label ?? type) : fid;
-        toast(t("feature.warned", { name: label, reason: w.text }), {
+        return toast(t("feature.warned", { name: label, reason: w.text }), {
           kind: "warning",
           action: { label: t("common.show"), onClick: () => showFeature(fid) },
           keepOnAction: true,
         });
-      }
-      prevSplitWarnings = warned;
+      });
       for (const [id, dismiss] of failureToasts) {
         if (ids.has(id)) continue;
         dismiss();
@@ -1648,15 +1724,15 @@ store.onBuild((s) => {
             action,
             // sticky (0) only for the user's own commit; the rest get toastTimeout's
             // reading time. See failureToasts.
-            ...(id === lastCommittedId ? { timeout: 0 } : {}),
+            ...(ownCommit.is(id) ? { timeout: 0 } : {}),
             // Show leaves the message up; a repick starts the tool that settles it
             keepOnAction: !repairable?.at,
           }),
         );
-        if (id === lastCommittedId) selectFeature(id);
+        if (ownCommit.is(id)) selectFeature(id);
       }
       prevErrorIds = ids;
-      lastCommittedId = null;
+      ownCommit.settled();
     }
   }
   syncDatumPlanes();
@@ -1964,7 +2040,7 @@ function editFeature(id: string) {
 const SKETCH_TOOLS = new Set([
   "line", "rectangle", "centerRectangle", "circle", "circle2", "circle3",
   "arc", "arcCenter", "polygon", "slot", "spline", "point", "text", "project",
-  "boltCircle", "hexHoles", "gridHoles", "patternRect", "patternCircular", "honeycomb",
+  "boltCircle", "hexHoles", "gridHoles", "patternRect", "patternCircular", "patternPath", "honeycomb",
 ]);
 // sketch MODIFY tools (ribbon action -> sketch tool name)
 const SKETCH_MODIFY: Record<string, SketchTool> = {
@@ -2020,6 +2096,65 @@ async function cancelSketch() {
   }
   sketch.cancel();
   setStatus(t("status.sketchCancelled"), "");
+}
+
+/** The actions that change only what is on screen: the view bar, the selection
+ *  filter, body visibility, the shortcut list. None of them is a modelling
+ *  command, so handleAction answers them before the line that finishes an open
+ *  sketch: pressing Fit to see the whole drawing used to close it. True when
+ *  `action` was one of them. */
+function handleViewAction(action: string): boolean {
+  switch (action) {
+    case "fit":
+      viewport.fitView();
+      return true;
+    case "iso":
+    case "top":
+    case "front":
+    case "right":
+      viewport.setStandardView(action as StandardView);
+      return true;
+    case "persp": {
+      const mode = viewport.cycleProjection();
+      setText(projBtn, mode === "auto" ? "menu.view.projection.auto" : mode === "ortho" ? "menu.view.projection.ortho" : "menu.view.projection.persp");
+      return true;
+    }
+    case "selmode": {
+      const next = viewport.selecting === "faces" ? "bodies" : "faces";
+      viewport.setSelectionMode(next);
+      splitTool.selectionModeChanged(); // the switch cleared the targets' paint
+      setText(selBtn, next === "bodies" ? "menu.view.select.bodies" : "menu.view.select.faces");
+      selBtn.classList.toggle("active", next === "bodies");
+      return true;
+    }
+    case "selmode-faces":
+    case "selmode-bodies": {
+      const mode = action === "selmode-bodies" ? "bodies" : "faces";
+      viewport.setSelectionMode(mode);
+      splitTool.selectionModeChanged();
+      setText(selBtn, mode === "bodies" ? "menu.view.select.bodies" : "menu.view.select.faces");
+      selBtn.classList.toggle("active", mode === "bodies");
+      return true;
+    }
+    case "hide-selected": {
+      const ids = viewport.getSelectedBodies();
+      if (!ids.length) {
+        setStatus(t("status.hideSelectFirst"), "");
+        return true;
+      }
+      store.setBodiesVisibility(new Map(ids.map((id) => [id, false])));
+      return true;
+    }
+    case "show-all-bodies":
+      store.setBodiesVisibility(
+        new Map((store.buildState.result?.bodies ?? []).map((b) => [b.id, true])),
+      );
+      return true;
+    case "shortcut-help":
+      toggleShortcutHUD();
+      return true;
+  }
+  return false;
 }
 
 function handleAction(action: string) {
@@ -2084,7 +2219,13 @@ function handleAction(action: string) {
   // a sketch, pattern the BODY, which is what the name promises; startBodyPattern
   // speaks if there is no body to pattern.
   if (!sketch.active && (action === "patternRect" || action === "patternCircular")) {
-    starters.startBodyPattern(action === "patternRect" ? "rect" : "circular");
+    void starters.startBodyPattern(action === "patternRect" ? "rect" : "circular");
+    return;
+  }
+  // Pattern on Path copies sketch geometry along a sketch curve: there is
+  // nothing for it to do until a sketch with both is open.
+  if (!sketch.active && action === "patternPath") {
+    setStatus(t("status.patternPathNeedsSketch"), "");
     return;
   }
   // sketch CREATE tools: switch tool while sketching, else start a sketch with it
@@ -2134,6 +2275,7 @@ function handleAction(action: string) {
     return void repaintAppearance();
   }
   if (action === "save-image") return void saveImagePanel.show();
+  if (handleViewAction(action)) return;
   // Undo/redo must be handled BEFORE the finish-the-sketch line below. They are
   // not 3D modeling commands: letting Ctrl+Z fall through would commit the sketch
   // and THEN undo it as a whole — which is the exact bug in-sketch undo exists to
@@ -2191,6 +2333,12 @@ function handleAction(action: string) {
       break;
     case "plane-normal":
       starters.createPlaneNormal();
+      break;
+    case "plane-3-points":
+      starters.createPlaneThreePoints();
+      break;
+    case "plane-2-edges":
+      starters.createPlaneTwoEdges();
       break;
     case "import":
       void importModel(store, geometry);
@@ -2262,13 +2410,13 @@ function handleAction(action: string) {
       void starters.startPattern();
       break;
     case "simplify-mesh":
-      starters.startSimplifyMesh();
+      void starters.startSimplifyMesh();
       break;
     case "clean-up":
       starters.startCleanUp();
       break;
     case "scale":
-      starters.startScale();
+      void starters.startScale();
       break;
     case "move":
       starters.startMove();
@@ -2372,54 +2520,6 @@ function handleAction(action: string) {
     case "saveas":
       void saveDocumentAs(store);
       break;
-    case "fit":
-      viewport.fitView();
-      break;
-    case "iso":
-    case "top":
-    case "front":
-    case "right":
-      viewport.setStandardView(action as StandardView);
-      break;
-    case "persp": {
-      const mode = viewport.cycleProjection();
-      setText(projBtn, mode === "auto" ? "menu.view.projection.auto" : mode === "ortho" ? "menu.view.projection.ortho" : "menu.view.projection.persp");
-      break;
-    }
-    case "selmode": {
-      const next = viewport.selecting === "faces" ? "bodies" : "faces";
-      viewport.setSelectionMode(next);
-      splitTool.selectionModeChanged(); // the switch cleared the targets' paint
-      setText(selBtn, next === "bodies" ? "menu.view.select.bodies" : "menu.view.select.faces");
-      selBtn.classList.toggle("active", next === "bodies");
-      break;
-    }
-    case "selmode-faces":
-    case "selmode-bodies": {
-      const mode = action === "selmode-bodies" ? "bodies" : "faces";
-      viewport.setSelectionMode(mode);
-      splitTool.selectionModeChanged();
-      setText(selBtn, mode === "bodies" ? "menu.view.select.bodies" : "menu.view.select.faces");
-      selBtn.classList.toggle("active", mode === "bodies");
-      break;
-    }
-    case "hide-selected": {
-      const ids = viewport.getSelectedBodies();
-      if (!ids.length) {
-        setStatus(t("status.hideSelectFirst"), "");
-        break;
-      }
-      store.setBodiesVisibility(new Map(ids.map((id) => [id, false])));
-      break;
-    }
-    case "show-all-bodies":
-      store.setBodiesVisibility(
-        new Map((store.buildState.result?.bodies ?? []).map((b) => [b.id, true])),
-      );
-      break;
-    case "shortcut-help":
-      toggleShortcutHUD();
-      break;
     case "compute-all":
       setStatus(t("status.computeAll"), "");
       void store.computeAllNow();
@@ -2437,13 +2537,14 @@ const VIEW_STEP_DIRS: Record<string, { right: number; down: number }> = {
 };
 installKeymap(
   (a) => {
+    // No key reaches the model from under a dialog: some (Settings, the welcome
+    // screen) let keys through, to move focus between their buttons.
+    if (isChoiceOpen()) return false;
     // An arrow-key view step is camera motion, the keyboard's mouse orbit, not a
     // command: it must not reach handleAction, which would take a section cut's
-    // gizmo down and record "Repeat". Not under a modal either — the chooser and
-    // the settings panels let the arrows through to move focus between buttons.
+    // gizmo down and record "Repeat".
     const step = VIEW_STEP_DIRS[a];
     if (step) {
-      if (isChoiceOpen()) return false; // the arrow is the modal's
       viewport.stepView(step.right, step.down);
       return;
     }
@@ -2475,10 +2576,7 @@ window.addEventListener("keydown", (e) => {
   if (e.key !== "Delete" && e.key !== "Backspace") return;
   if (toolBusy()) { setStatus(TOOL_BUSY_MESSAGE, ""); return; }
   if (deleteSelectedFace()) return;
-  if (selectedFeature) {
-    store.removeFeature(selectedFeature);
-    selectFeature(null);
-  }
+  if (selectedFeature) void deleteFeature(selectedFeature);
 });
 
 // F5 and Ctrl/Cmd+R are the BROWSER's reload, and this is a webview. Reloading
@@ -2508,6 +2606,12 @@ window.addEventListener("keydown", (e) => {
   if (isImeComposing(e)) return; // the IME owns this keystroke
   if (!(e.ctrlKey || e.metaKey)) return;
   const k = e.key.toLowerCase();
+  // Not from under a dialog, but still not the webview's either: see Ctrl+W.
+  // The welcome screen is where New and Open belong, so it lets them through.
+  if (isChoiceOpen() && openModalName() !== WELCOME_MODAL) {
+    if (["n", "o", "w", "s", "e"].includes(k)) e.preventDefault();
+    return;
+  }
   if (k === "n") { e.preventDefault(); void newDocument(); }
   else if (k === "o") { e.preventDefault(); void openDoc(); }
   // preventDefault matters more here than elsewhere in this block: in a webview

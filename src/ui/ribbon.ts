@@ -112,8 +112,19 @@ export const MODEL: Group[] = [
         hint: t("ribbon.hint.datumPlane") },
       { action: "midplane", label: t("tool.midplane"), iconName: "midplane",
         hint: t("ribbon.hint.midplane") },
-      { action: "plane-angle", label: t("tool.planeAngle"), iconName: "planeAngle",
-        hint: t("ribbon.hint.planeAngle") },
+      // one button for three: two more of their own would push the whole group
+      // into the overflow on a screen that shows it today
+      {
+        label: t("tool.planeAngle"),
+        children: [
+          { action: "plane-angle", label: t("tool.planeAngle"), iconName: "planeAngle",
+            hint: t("ribbon.hint.planeAngle") },
+          { action: "plane-3-points", label: t("tool.planeThreePoints"), iconName: "planeThreePoints",
+            hint: t("ribbon.hint.planeThreePoints") },
+          { action: "plane-2-edges", label: t("tool.planeTwoEdges"), iconName: "planeTwoEdges",
+            hint: t("ribbon.hint.planeTwoEdges") },
+        ],
+      },
       { action: "plane-normal", label: t("tool.planeNormal"), iconName: "planeNormal",
         hint: t("ribbon.hint.planeNormal") },
     ],
@@ -217,10 +228,18 @@ export const SKETCH: Group[] = [
     items: [
       { action: "patternRect", label: t("tool.patternRect"), iconName: "patternRect" },
       { action: "patternCircular", label: t("ribbon.abbrev.patternCircular"), name: t("tool.patternCircular"), iconName: "patternCircular" },
+      { action: "patternPath", label: t("ribbon.abbrev.patternPath"), name: t("tool.patternPath"), iconName: "patternPath" },
       { action: "boltCircle", label: t("tool.boltCircle"), iconName: "boltCircle" },
-      { action: "hexHoles", label: t("tool.hexHoles"), iconName: "hexHoles" },
-      { action: "honeycomb", label: t("tool.honeycomb"), iconName: "honeycomb" },
-      { action: "gridHoles", label: t("tool.gridHoles"), iconName: "gridHoles" },
+      // One button for the three hole fields: with each on its own, CONSTRAINTS
+      // fell into the overflow at 2560 px once Pattern on Path joined the group.
+      {
+        label: t("tool.hexHoles"),
+        children: [
+          { action: "hexHoles", label: t("tool.hexHoles"), iconName: "hexHoles" },
+          { action: "honeycomb", label: t("tool.honeycomb"), iconName: "honeycomb" },
+          { action: "gridHoles", label: t("tool.gridHoles"), iconName: "gridHoles" },
+        ],
+      },
     ],
   },
   {

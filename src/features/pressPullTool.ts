@@ -24,6 +24,7 @@ import { HANDLE_IDLE, HANDLE_HOT, HANDLE_CUT } from "../viewport/colors3d";
 import { t } from "../i18n";
 import { isImeComposing } from "../ui/focus";
 import { authorMatches, type AuthorItem } from "./authorMatch";
+import { takeOneBodyFaces } from "./oneBodyFaces";
 
 type Phase = "pick" | "drag";
 
@@ -103,8 +104,9 @@ export class PressPullTool {
     el.addEventListener("pointerup", this.boundUp);
     window.addEventListener("keydown", this.boundKey, true);
 
-    // pre-selection: faces already selected → skip straight to the drag
-    const pre = this.viewport.selectedFacesForPressPull();
+    // pre-selection: faces already selected → skip straight to the drag. One
+    // body's worth of them, as the Ctrl-click add below takes (oneBodyFaces.ts).
+    const pre = takeOneBodyFaces(this.viewport, t("tool.presspull"));
     if (pre) {
       this.beginDrag(pre.selectors, pre.faceIds, pre.anchor, pre.normal, pre.bodyId);
     } else {

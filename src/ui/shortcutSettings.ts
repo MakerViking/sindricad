@@ -10,7 +10,7 @@
 // is the failure mode a rebind screen must not have.
 
 import { icon } from "./icons";
-import { pushModal, popModal } from "./choice";
+import { ownKeyboard } from "./choice";
 import { t, setText, setTitle } from "../i18n";
 import {
   CONTEXT_LABELS,
@@ -24,10 +24,10 @@ import {
   resetShortcut,
   type Shortcut,
 } from "../input/shortcuts";
-import { isImeComposing } from "./focus";
 
 export class ShortcutSettings {
   private overlay: HTMLDivElement | null = null;
+  private releaseKeys: (() => void) | null = null;
   private status: HTMLElement | null = null;
   private capturing: string | null = null; // shortcut id being recorded
   private rows = new Map<string, () => void>(); // id → repaint that row
@@ -36,14 +36,13 @@ export class ShortcutSettings {
     if (this.overlay) return;
     this.build();
     // counted in main's toolBusy(), same as choose(); the name is what an agent is told it waits for
-    pushModal("the keyboard shortcuts settings"); // i18n-ignore agent-facing
-    window.addEventListener("keydown", this.onKey, true);
+    this.releaseKeys = ownKeyboard("the keyboard shortcuts settings", this.overlay!, this.onKey); // i18n-ignore agent-facing
   }
 
   close() {
     if (!this.overlay) return;
-    window.removeEventListener("keydown", this.onKey, true);
-    popModal();
+    this.releaseKeys?.();
+    this.releaseKeys = null;
     this.overlay.remove();
     this.overlay = null;
     this.status = null;
@@ -53,40 +52,22 @@ export class ShortcutSettings {
 
   // --- key handling ---------------------------------------------------------
   //
-  // Capture phase on window: the app's own keymap listens in the bubble phase
-  // on the same window, so stopping propagation here is what keeps "F" from
-  // ALSO starting Fillet behind the panel. The keymap only skips input/textarea
-  // targets, and every control on this screen is a button.
-  private onKey = (e: KeyboardEvent) => {
-    // Hands every keystroke of an IME composition straight back: while
-    // capturing, the engine reports the key as "Process" (keyCode 229) and
-    // recording THAT as a shortcut would bind a key nobody can press; while
-    // not capturing, this handler swallows the whole keyboard, Escape
-    // included — and Escape is how the conversion gets cancelled.
-    if (isImeComposing(e)) return;
+  // ownKeyboard (choice.ts) gives this every key before the app or an open tool
+  // sees it, which is what keeps "F" from ALSO starting Fillet behind the
+  // panel, and keeps back the keys of an IME composition: the engine reports
+  // those as "Process", a shortcut nobody could press.
+  private onKey = (e: KeyboardEvent): boolean => {
     if (this.capturing) {
-      e.preventDefault();
-      e.stopPropagation();
       // a bare modifier is the user still reaching for the real key
-      if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return;
-      if (e.key === "Escape") return this.endCapture(t("shortcut.settings.recordingCancelled"));
-      if (e.ctrlKey || e.metaKey || e.altKey) {
-        return this.endCapture(t("shortcut.settings.modifiersReserved"));
-      }
-      this.apply(this.capturing, e);
-      return;
+      if (e.key === "Shift" || e.key === "Control" || e.key === "Alt" || e.key === "Meta") return true;
+      if (e.key === "Escape") this.endCapture(t("shortcut.settings.recordingCancelled"));
+      else if (e.ctrlKey || e.metaKey || e.altKey) this.endCapture(t("shortcut.settings.modifiersReserved"));
+      else this.apply(this.capturing, e);
+      return true;
     }
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      this.close();
-      return;
-    }
-    // Tab/Enter/Space/arrows drive focus and activation — the browser needs
-    // them. Everything else is swallowed so a tool key can't fire underneath.
-    if (e.key === "Tab" || e.key === "Enter" || e.key === " " || e.key.startsWith("Arrow")) return;
-    e.preventDefault();
-    e.stopPropagation();
+    if (e.key !== "Escape") return false;
+    this.close();
+    return true;
   };
 
   private apply(id: string, e: KeyboardEvent) {

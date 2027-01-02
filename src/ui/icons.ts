@@ -28,6 +28,8 @@ const PATHS = {
   text: `<path d="M4 6 H20 M12 6 V19" fill="none"/>`,
   slot: `<path d="M8 8 A 4 4 0 0 0 8 16 L16 16 A 4 4 0 0 0 16 8 Z"/>`,
   patternRect: `<rect x="3" y="3" width="6" height="6" rx="1"/><rect x="15" y="3" width="6" height="6" rx="1"/><rect x="3" y="15" width="6" height="6" rx="1"/><rect x="15" y="15" width="6" height="6" rx="1"/>`,
+  // copies along a curve: a dashed path with three of them on it
+  patternPath: `<path d="M3 18 C 8 4, 16 22, 21 6" stroke-dasharray="2 2.4"/><circle cx="3.6" cy="17.4" r="2.2"/><circle cx="12" cy="12.75" r="2.2"/><circle cx="20.4" cy="6.6" r="2.2"/>`,
   patternCircular: `<circle cx="12" cy="4" r="2.4"/><circle cx="19" cy="9" r="2.4"/><circle cx="16.5" cy="18" r="2.4"/><circle cx="7.5" cy="18" r="2.4"/><circle cx="5" cy="9" r="2.4"/>`,
   boltCircle: `<circle cx="12" cy="12" r="9" fill="none"/><circle cx="12" cy="3.5" r="1.8" fill="currentColor"/><circle cx="19.4" cy="8.3" r="1.8" fill="currentColor"/><circle cx="19.4" cy="15.7" r="1.8" fill="currentColor"/><circle cx="12" cy="20.5" r="1.8" fill="currentColor"/><circle cx="4.6" cy="15.7" r="1.8" fill="currentColor"/><circle cx="4.6" cy="8.3" r="1.8" fill="currentColor"/>`,
   hexHoles: `<circle cx="12" cy="6" r="2" fill="currentColor"/><circle cx="6.8" cy="9" r="2" fill="currentColor"/><circle cx="17.2" cy="9" r="2" fill="currentColor"/><circle cx="6.8" cy="15" r="2" fill="currentColor"/><circle cx="17.2" cy="15" r="2" fill="currentColor"/><circle cx="12" cy="18" r="2" fill="currentColor"/><circle cx="12" cy="12" r="2" fill="currentColor"/>`,
@@ -129,6 +131,11 @@ const PATHS = {
   planeAngle: `<path d="M3 17l8-3 10 3-8 3z"/><path d="M11 14V4l10 3v10"/><path d="M7.5 15.3a4 4 0 0 1 3.5-4.8"/>`,
   // a curving path with a plane standing square across it
   planeNormal: `<path d="M2 19c5 0 8-2.5 10-7s5-7 10-7"/><path d="M8 7.5l6-3v11l-6 3z"/>`,
+
+  // a plane with three points on it
+  planeThreePoints: `<path d="M2 15l9-9 11 4-9 9z"/><circle cx="7.5" cy="14" r="1.5" fill="currentColor"/><circle cx="12" cy="9" r="1.5" fill="currentColor"/><circle cx="15.5" cy="12.5" r="1.5" fill="currentColor"/>`,
+  // two heavy parallel edges with a dashed plane between them
+  planeTwoEdges: `<path d="M3 16L12 5" stroke-width="2.4"/><path d="M12 20L21 9" stroke-width="2.4"/><path d="M3 16l9 4M12 5l9 4" stroke-dasharray="2 2"/>`,
 
   // print pipeline
   print: `<path d="M6 9V3h12v6"/><rect x="4" y="9" width="16" height="8" rx="1"/><rect x="7" y="14" width="10" height="6"/><circle cx="17" cy="12" r="0.9" fill="currentColor"/>`,

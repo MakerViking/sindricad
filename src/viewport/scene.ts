@@ -9,7 +9,7 @@ import { t } from "../i18n";
 import { niceStep } from "../ui/units";
 import { isSaneCoord } from "./modelBox";
 import { installLogDepthOffset } from "./depthOffset";
-import { compatSwitches, msaaBroken, rememberedRenderer, setAutoShaderOffset } from "./gpuQuirks";
+import { activeCompat, msaaBroken, rememberedRenderer, setAutoShaderOffset } from "./gpuQuirks";
 import { describe, offsetIsWrong, runSelfTest, runSelfTestOffscreen } from "./gpuSelfTest";
 
 export interface SceneBundle {
@@ -144,7 +144,7 @@ function recordGpu(renderer: THREE.WebGLRenderer) {
         stickyFact("[gpu] polygon offset measured far off: faces take their offset from the shader instead");
       }
     }
-    const on = [...compatSwitches()];
+    const on = [...activeCompat()];
     // i18n-ignore GPU diagnostic, English on purpose
     if (on.length) stickyFact(`[gpu] compatibility switches on: ${on.join(", ")}`);
     // i18n-ignore GPU diagnostics, English so a report stays searchable
@@ -264,13 +264,13 @@ function createRenderer(canvas: HTMLCanvasElement): THREE.WebGLRenderer {
     // antialias: MSAA, except on a GPU known to draw it wrong (gpuQuirks.ts),
     // which createScene supersamples instead. stencil and log depth follow the
     // View menu's graphics switches (gpuQuirks.ts).
-    const sw = compatSwitches();
+    const sw = activeCompat();
     return new THREE.WebGLRenderer({
       canvas, antialias: !msaaBroken(rememberedRenderer()), stencil: !sw.has("noStencil"), logarithmicDepthBuffer: !sw.has("plainDepth"),
     });
   } catch {
     try {
-      const plain = new THREE.WebGLRenderer({ canvas, antialias: false, logarithmicDepthBuffer: !compatSwitches().has("plainDepth") });
+      const plain = new THREE.WebGLRenderer({ canvas, antialias: false, logarithmicDepthBuffer: !activeCompat().has("plainDepth") });
       stickyFact("[gpu] the driver refused our context attributes, running on its defaults");
       return plain;
     } catch (e) {

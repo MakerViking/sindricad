@@ -426,6 +426,276 @@ def test_texture_targets_bound_body_not_active_in_multibody():
     print(PASS, "texture honors bound `body` over active-body fallback (multi-body)")
 
 
+def _tex(fid, faces=None, body="body1"):
+    f = {"id": fid, "type": "texture", "kind": "knurl", "depth": 0.4, "scale": 2.0, "body": body}
+    if faces is not None:
+        f["faces"] = faces
+    return f
+
+
+def _sketch_at_z(fid, z, w, h, x=0, y=0):
+    return {"id": fid, "type": "sketch",
+            "plane": {"origin": [0, 0, z], "normal": [0, 0, 1], "xdir": [1, 0, 0]},
+            "entities": [{"type": "rectangle", "width": w, "height": h, "x": x, "y": y}]}
+
+
+def _textured_face_centres(body):
+    return sorted((s["feature_id"], round(f.center().X, 3), round(f.center().Y, 3),
+                   round(f.center().Z, 3))
+                  for s, faces in texture.resolve_body_textures(body) for f in faces)
+
+
+def test_a_texture_follows_its_body_through_a_join():
+    """A Join-mode extrude, revolve, loft, sweep or thicken replaces the body it
+    joins with a new one, and that new body used to start with no textures: a
+    boss added anywhere on a textured body took the texture off it, in the
+    viewport and in the exported mesh, with nothing said (audit 2026-12-11).
+    The texture's own feature stayed green on the timeline.
+
+    Measured on the mesh, not on the dict: the joined body must tessellate with
+    the pattern on the face that was picked."""
+    side = {"kind": "face", "by": "nearest", "point": [10, 0, 2.5]}  # the +X wall
+    boss = [_sketch_at_z("bs", 5, 4, 4), {"id": "be", "type": "extrude", "sketch": "bs",
+                                          "distance": 4, "operation": "join"}]
+    base = _box(1, 20, 20, 5)[1]
+
+    part, errors, bodies = rebuild({"parameters": {}, "features": base + [_tex("tex", side)] + boss})
+    assert not errors, errors
+    assert len(bodies) == 1, [b["id"] for b in bodies]
+    b = bodies[0]
+    assert abs(b["shape"].volume - (20 * 20 * 5 + 4 * 4 * 4)) < 1e-6, "the boss did not join"
+    assert _textured_face_centres(b) == [("tex", 10.0, 0.0, 2.5)], \
+        f"the texture did not follow its face through the join: {_textured_face_centres(b)}"
+    plain = len(tessellate(b["shape"], 0.1)[1])
+    textured = len(tessellate(b["shape"], 0.1, textures=texture.resolve_body_textures(b))[1])
+    assert textured > plain * 10, f"the joined body meshes smooth ({plain} -> {textured} indices)"
+
+    # A whole-body texture covers the body it is on, and after a join onto that
+    # one body it still is that body: the boss is textured with it, as material
+    # added by any other feature is.
+    part, errors, bodies = rebuild({"parameters": {}, "features": base + [_tex("tex")] + boss})
+    assert not errors, errors
+    b = bodies[0]
+    got = texture.resolve_body_textures(b)
+    assert got and len(got[0][1]) == len(b["shape"].faces()) == 11, \
+        "a whole-body texture did not follow its body through a join"
+    print(PASS, f"a texture follows its body through a join ({plain} -> {textured} indices)")
+
+
+def test_a_join_of_two_bodies_keeps_picked_textures_and_drops_whole_body_ones():
+    """Two bodies bridged by one Join become one body. A texture on a face that
+    was picked goes with that face. A whole-body texture, or one on a filter
+    (every face looking up), is dropped as every texture was before: run on the
+    joined body it would cover the other body too, which nobody textured."""
+    a, b2 = _box(1, 20, 20, 5)[1], _box(2, 20, 20, 5, x=30)[1]
+    bridge = _box(3, 30, 4, 5, x=15, op="join")[1]  # overlaps both
+    wall = {"kind": "face", "by": "nearest", "point": [-10, 0, 2.5]}  # A's far wall
+    feats = a + b2 + [
+        _tex("whole"), _tex("picked", wall),
+        _tex("up", {"kind": "face", "by": "normal", "dir": [0, 0, 1]}, body="body2"),
+    ] + bridge
+    part, errors, bodies = rebuild({"parameters": {}, "features": feats})
+    assert not errors, errors
+    assert len(bodies) == 1, f"the bridge should join both bodies: {[x['id'] for x in bodies]}"
+    joined = bodies[0]
+    assert [s["feature_id"] for s in joined.get("_textures") or []] == ["picked"], \
+        [s["feature_id"] for s in joined.get("_textures") or []]
+    assert _textured_face_centres(joined) == [("picked", -10.0, 0.0, 2.5)], \
+        _textured_face_centres(joined)
+    print(PASS, "a join of two bodies keeps a picked texture and drops whole-body ones")
+
+
+def _reply(feats, store=None):
+    """What a fresh worker answers for this document (server._rebuild_job): no
+    RAM cache, and no disk cache but `store` (never the user's own)."""
+    from unittest.mock import patch
+    import builder
+    import geomstore
+
+    server._MESH_CACHE.clear()
+    try:
+        with patch.object(builder, "_disk_store", lambda: store), \
+                patch.object(geomstore, "_DEFAULT", store), \
+                patch.object(builder, "_CACHE", {"feature_sigs": [], "snaps": [], "global_sig": None}):
+            reply = server._rebuild_job({"parameters": {}, "features": feats}, 0.1)
+    finally:
+        server._MESH_CACHE.clear()
+    assert "error" not in reply and not reply.get("featureErrors"), reply
+    return reply
+
+
+def _notes(reply, fid="tex"):
+    return [d for d in reply.get("diagnostics") or () if d.get("feature_id") == fid]
+
+
+def _triangles(reply):
+    return sum(len(b["indices"]) for b in reply["bodies"])
+
+
+_TOP = {"kind": "face", "by": "nearest", "point": [0, 0, 5]}   # of the 20 x 20 x 5 box
+_WALL = {"kind": "face", "by": "nearest", "point": [10, 0, 2.5]}
+_SLAB_OVER_TOP = [_sketch_at_z("ss", 5, 30, 30), {"id": "se", "type": "extrude", "sketch": "ss",
+                                                  "distance": 4, "operation": "join"}]
+
+
+def test_a_join_over_a_textured_face_leaves_the_texture_off_and_says_so():
+    """A join that covers a textured face buries the point the face was picked
+    at. The texture goes with the joined body all the same, as it stays on a
+    body any other feature changes: the body builds and meshes smooth, and the
+    reply says on the Texture that its face is gone, with the point, which is
+    what the timeline's Re-pick needs. It used to be dropped at the join with
+    nothing said.
+
+    Cut the slab away again and the face is back, and so is the texture."""
+    base = _box(1, 20, 20, 5)[1]
+    reply = _reply(base + [_tex("tex", _TOP)] + _SLAB_OVER_TOP)
+    assert len(reply["bodies"]) == 1
+    assert _triangles(reply) == _triangles(_reply(base + _SLAB_OVER_TOP)), \
+        "a texture whose face is buried must leave the body smooth"
+    notes = _notes(reply)
+    assert len(notes) == 1 and notes[0]["lossy"] and notes[0]["resolved"] == 0, reply.get("diagnostics")
+    assert notes[0].get("code") == "ambiguousReference" and notes[0].get("at") == [0.0, 0.0, 5.0], notes[0]
+
+    cut_back = [_sketch_at_z("cs", 9, 40, 40), {"id": "ce", "type": "extrude", "sketch": "cs",
+                                               "distance": -4, "operation": "cut"}]
+    back = _reply(base + [_tex("tex", _TOP)] + _SLAB_OVER_TOP + cut_back)
+    assert not back.get("diagnostics"), back.get("diagnostics")
+    assert _triangles(back) > 10 * _triangles(_reply(base + _SLAB_OVER_TOP + cut_back)), \
+        "the texture did not come back with its face"
+    print(PASS, "a join over a textured face leaves the texture off, says so, and gives it back")
+
+
+def test_a_feature_that_buries_a_textured_face_no_longer_fails_the_rebuild():
+    """A texture's picks are resolved again when the body is meshed, after the
+    build, where a refusal has no feature to land on: it left _rebuild_job and
+    the whole reply failed. So a Press/Pull of a textured face outward, or a
+    Combine over one, broke the document, with an error that named no feature.
+
+    It was hidden behind a Join, which used to drop every texture: texture a
+    face, add a boss, then bury the face, and the document built (smooth). With
+    textures following a Join those documents would have started failing.
+
+    Now the texture is left off the face that is gone, the rest builds, and the
+    reply says so on the Texture."""
+    base = _box(1, 20, 20, 5)[1]
+    side_boss = _box(2, 6, 6, 5, x=12, op="join")[1]
+    pull = lambda body: [{"id": "pp", "type": "press-pull", "distance": 2, "operation": "join",
+                          "body": body, "face": dict(_TOP, body=body)}]
+    slab = [_sketch_at_z("ss", 5, 30, 30), {"id": "se", "type": "extrude", "sketch": "ss",
+                                            "distance": 4, "operation": "new"}]
+    combine = [{"id": "cb", "type": "combine", "operation": "join", "target": "body2", "tools": ["body3"]}]
+    for what, before, after in (
+        ("a join, then a pull of the textured face", base, side_boss + pull("body2")),
+        ("a join, then a combine over the textured face", base, side_boss + slab + combine),
+        ("a pull of the textured face", base, pull("body1")),
+    ):
+        reply = _reply(before + [_tex("tex", _TOP)] + after)  # used to raise GeomError
+        assert len(reply["bodies"]) == 1, what
+        assert _triangles(reply) == _triangles(_reply(before + after)), \
+            f"{what}: the texture's face is gone, the body must mesh smooth"
+        notes = _notes(reply)
+        assert len(notes) == 1 and notes[0].get("at") == [0.0, 0.0, 5.0], (what, reply.get("diagnostics"))
+
+    # CONTROL: a texture whose face is still there is textured, and says nothing.
+    live = _reply(base + [_tex("tex", _TOP)] + side_boss)
+    assert not live.get("diagnostics"), live.get("diagnostics")
+    assert _triangles(live) > 10 * _triangles(_reply(base + side_boss))
+    print(PASS, "a feature that buries a textured face leaves the texture off and says so")
+
+
+def test_one_lost_face_does_not_take_the_texture_off_the_others():
+    """A texture on two picked faces, one of which a join then covers: the face
+    that is still there keeps its texture, and the note names the other."""
+    base = _box(1, 20, 20, 5)[1]
+    feats = base + [_tex("tex", [_TOP, _WALL])] + _SLAB_OVER_TOP
+    part, errors, bodies = rebuild({"parameters": {}, "features": feats})
+    assert not errors, errors
+    assert _textured_face_centres(bodies[0]) == [("tex", 10.0, 0.0, 2.5)], \
+        _textured_face_centres(bodies[0])
+    reply = _reply(feats)
+    assert _triangles(reply) > 10 * _triangles(_reply(base + _SLAB_OVER_TOP))
+    assert [n.get("at") for n in _notes(reply)] == [[0.0, 0.0, 5.0]], reply.get("diagnostics")
+    print(PASS, "one lost face does not take the texture off the others")
+
+
+def test_a_texture_pick_is_lost_only_when_no_body_holds_its_face():
+    """Split hands both pieces the textures of the body it cut, and the piece
+    that does not hold the textured face has nothing to resolve. That is not a
+    lost face: the texture is on the other piece, and a note here would put an
+    amber chip on a texture that is plainly there.
+
+    CONTROL: the same texture with its face on no body at all (the body turned
+    45 degrees under a texture on the faces looking along +X) is reported."""
+    base = _box(1, 20, 20, 5)[1]
+    along_x = _tex("tex", {"kind": "face", "by": "normal", "dir": [1, 0, 0]})
+    n = 425 ** 0.5  # a plane from the foot of the +X wall up to the far top edge
+    split = {"id": "sp", "type": "split", "keep": "both", "groupSides": True, "body": "body1",
+             "plane": {"origin": [10, 0, 0], "normal": [5 / n, 0, 20 / n], "xdir": [0, 1, 0]},
+             "offset": 0}
+    part, errors, bodies = rebuild({"parameters": {}, "features": base + [along_x, split]})
+    assert not errors, errors
+    landed = [len(_textured_face_centres(b)) for b in bodies]
+    assert sorted(landed) == [0, 1], f"one piece should hold the +X wall, one not: {landed}"
+    reply = _reply(base + [along_x, split])
+    assert not reply.get("diagnostics"), reply.get("diagnostics")
+
+    turn = {"id": "mv", "type": "move", "bodies": ["body1"], "dx": 0, "dy": 0, "dz": 0,
+            "rx": 0, "ry": 0, "rz": 45}
+    gone = _reply(base + [along_x, turn])
+    notes = _notes(gone)
+    assert len(notes) == 1 and notes[0].get("code") == "textureFaceLost", gone.get("diagnostics")
+    assert notes[0]["reason"] == texture.FACE_LOST_REASON
+    assert _triangles(gone) == _triangles(_reply(base + [turn]))
+    print(PASS, "a texture pick is reported lost only when no body holds its face")
+
+
+def test_a_lost_texture_pick_is_reported_for_a_body_meshed_from_disk():
+    """The mesh of an unchanged body comes off the disk on a reopen, and nothing
+    resolves its textures on that path. The note must not depend on which tier
+    answered, or the amber chip would be there while you work and gone after a
+    restart."""
+    from unittest.mock import patch
+    import geomstore
+    import tessellate as tess
+
+    feats = _box(1, 20, 20, 5)[1] + [_tex("tex", _TOP)] + _SLAB_OVER_TOP
+    with tempfile.TemporaryDirectory(prefix="sindri_texnote_") as tmp:
+        store = geomstore.Store(root=tmp)
+        try:
+            with patch.object(server, "_MESH_PERSIST_MIN_MS", 0.0):
+                first = _reply(feats, store)  # meshes, and files the mesh
+            with patch.object(tess, "tessellate", side_effect=AssertionError("meshed again")):
+                second = _reply(feats, store)  # a new worker: RAM empty, disk full
+        finally:
+            store.db.close()
+    assert _notes(first) and _notes(second) == _notes(first), \
+        (first.get("diagnostics"), second.get("diagnostics"))
+    print(PASS, "a lost texture pick is reported for a body meshed from disk too")
+
+
+def test_a_match_texture_whose_face_a_join_buries_moves_to_the_face_over_it():
+    """A `by:"match"` pick never refuses: it takes the closest face there is.
+    So a texture picked that way (the app's own picks are points; an agent's
+    can be fingerprints) whose face a join covers lands on the face that took
+    its place, as it does after a Combine over it. Pinned here because before
+    textures followed a Join this texture was dropped: the resolver records the
+    loose match, and nothing shows it on the Texture yet."""
+    from geom_select import face_fingerprint
+
+    base = _box(1, 20, 20, 5)[1]
+    _p, _e, plain = rebuild({"parameters": {}, "features": base})
+    top = [f for f in plain[0]["shape"].faces() if abs(f.center().Z - 5) < 1e-6][0]
+    sel = {"kind": "face", "by": "match", "fp": face_fingerprint(top, plain[0]["shape"])}
+    part, errors, bodies = rebuild({"parameters": {}, "features": base + [_tex("tex", sel)] + _SLAB_OVER_TOP})
+    assert not errors, errors
+    said = []
+    got = [(round(f.center().Z, 3), round(f.area, 1))
+           for _s, faces in texture.resolve_body_textures(bodies[0], said) for f in faces]
+    assert got == [(9.0, 900.0)], f"expected the slab's top face, got {got}"
+    assert len(said) == 1 and said[0]["lossy"] and said[0]["resolved"] == 1, said
+    print(PASS, "a match texture whose face a join buries moves to the face over it")
+
+
 def test_faceted_profile_is_piecewise_planar():
     """The hard-surface claim, measured. A faceted profile puts ALL its curvature
     at the creases and none in between (median 2nd difference exactly 0); the
@@ -908,6 +1178,22 @@ def test_orientation_is_restored_from_a_known_good_mesh():
     print(PASS, f"orientation restored from {int(sel.sum())} flipped triangles, +8000 mm3 again")
 
 
+def test_orientation_keeps_an_open_shell_facing_as_it_did():
+    """An open shell has no volume to tell its outside by. The walk starts at
+    triangle 0, so when THAT one was the wrong one it turned all the others."""
+    from build123d import Box
+
+    from tessellate import orient_consistently, weld_vertices
+
+    pos, idx, _f = weld_vertices(*tessellate(Box(20, 20, 20), 0.1))
+    good = np.asarray(idx, dtype=np.int64).reshape(-1, 3)[:-2]  # one side off
+    broken = good.copy()
+    broken[0] = broken[0][[0, 2, 1]]
+    _p, fixed = orient_consistently(pos, broken)
+    assert np.array_equal(np.asarray(fixed).reshape(-1, 3), good), "the open shell was turned inside out"
+    print(PASS, "one wrong triangle no longer turns an open shell")
+
+
 def test_orientation_leaves_positions_alone():
     """It reorders indices and nothing else — the shape cannot move."""
     from build123d import Box
@@ -983,6 +1269,14 @@ def main():
     test_image_texture_refuses_formats_the_picker_does_not_offer()
     test_texture_selector_survives_downstream_fillet()
     test_texture_targets_bound_body_not_active_in_multibody()
+    test_a_texture_follows_its_body_through_a_join()
+    test_a_join_of_two_bodies_keeps_picked_textures_and_drops_whole_body_ones()
+    test_a_join_over_a_textured_face_leaves_the_texture_off_and_says_so()
+    test_a_feature_that_buries_a_textured_face_no_longer_fails_the_rebuild()
+    test_one_lost_face_does_not_take_the_texture_off_the_others()
+    test_a_texture_pick_is_lost_only_when_no_body_holds_its_face()
+    test_a_lost_texture_pick_is_reported_for_a_body_meshed_from_disk()
+    test_a_match_texture_whose_face_a_join_buries_moves_to_the_face_over_it()
     test_missing_image_is_feature_error_not_crash()
     test_faceted_profile_is_piecewise_planar()
     test_knurl_facet_is_min_of_grooves_not_bilinear_product()
@@ -999,6 +1293,7 @@ def main():
     test_export_is_manifold_by_index_not_only_by_position()
     test_weld_never_fuses_two_touching_bodies()
     test_orientation_is_restored_from_a_known_good_mesh()
+    test_orientation_keeps_an_open_shell_facing_as_it_did()
     test_orientation_leaves_positions_alone()
     test_textured_export_has_no_disagreeing_neighbours()
     test_conform_leaves_a_clean_mesh_alone()

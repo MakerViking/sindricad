@@ -274,9 +274,7 @@ describe("which drawn entities owe a coincident", () => {
     expect(snapPointOns(c, null, { id: "t", at: new THREE.Vector2(6, 0) }, [])).toEqual([]);
   });
 
-  it("a spline's ends join what their refs name (finishSpline names only the origin)", () => {
-    // finishSpline keeps no snap refs; it hands this the origin for an end
-    // drawn onto it, the join the solver used to make by position alone
+  it("a spline's ends join what their refs name, a closed one its first point only", () => {
     const sp: ResolvedEntity = { type: "spline", id: "s1", points: [{ x: 10, y: 0 }, { x: 20, y: 5 }] };
     expect(emit(sp, { id: "t", idx: 1 }, null)).toEqual([{ type: "coincident", e1: "t", p1: 1, e2: "s1", p2: 0 }]);
     const closed: ResolvedEntity = { type: "spline", id: "s2", closed: true, points: [{ x: 10, y: 0 }, { x: 20, y: 5 }, { x: 15, y: 9 }] };
@@ -355,6 +353,8 @@ describe("every commit path that can owe a coincident calls the emitter", () => 
     ["centerRectClick", "private centerRectClick(", "this.emitSnapCoincidences(ent, null, this.lastSnapRef, this.rectCenterRef, null, this.lastSnapCurve, this.rectCenterCurve)"],
     // the centre and start were captured at their clicks; the end click commits
     ["arcCenterClick", "private arcCenterClick(", "this.emitSnapCoincidences(ent, this.arcStartRef, this.lastSnapRef, this.arcCenterRef, this.arcStartCurve, this.lastSnapCurve, this.arcCenterCurve)"],
+    ["commitPolygon", "private commitPolygon(", "this.emitSnapCoincidences(e, null, onVertex.ref, onCenter.ref, null, onVertex.curve, onCenter.curve)"],
+    ["commitSlot", "private commitSlot(", "this.emitSnapCoincidences(e, onA.ref, onB.ref, null, onA.curve, onB.curve)"],
   ] as const;
 
   for (const [name, marker, call] of commits) {

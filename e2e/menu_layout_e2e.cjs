@@ -23,6 +23,7 @@
 //   npx vite --port 5199 &
 //   SC_URL=http://localhost:5199 node e2e/menu_layout_e2e.cjs
 const { chromium } = require("playwright-core");
+const { guardPage } = require("./lib/page_guard.cjs");
 const fs = require("fs");
 
 const URL = process.env.SC_URL || "http://localhost:5173";
@@ -74,15 +75,14 @@ function measure(popup) {
 
 async function boot(browser, width = 1280) {
   const page = await browser.newPage({ viewport: { width, height: 800 } });
-  const errors = [];
-  page.on("pageerror", (e) => errors.push(String(e)));
+  guardPage(page);
   await page.addInitScript(setup);
   await page.goto(URL, { waitUntil: "load" });
   // Generous: the first page load against a cold vite pays for dependency
   // optimisation (three, the planegcs wasm) before any module evaluates.
   await page.waitForSelector("#menubar .menu-btn", { timeout: 60000 });
   await page.waitForTimeout(500);
-  return { page, errors };
+  return { page };
 }
 
 (async () => {

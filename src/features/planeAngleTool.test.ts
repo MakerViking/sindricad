@@ -17,6 +17,7 @@
 // What is NOT covered here: where the sidecar puts the plane after an upstream
 // edit. That is sidecar/test_plane_angle_normal.py, against the real builder.
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import * as THREE from "three";
 import { installFakeDocument } from "../ui/fakeDom.testkit";
 import type { CadDocument, Feature, RebuildReply, Selector } from "../types";
 import type { GeometryBackend } from "../geometry/client";
@@ -69,9 +70,12 @@ function edgeRef(points: V[], body = "body1") {
   return { id: "edge-1", body, points, draw: {}, slot: 0 } as never;
 }
 
-/** What the cursor is over: a sketch curve, a body edge, a body face (its
+/** What the cursor is over: a sketch point, a body corner (an end of an edge),
+ *  a sketch curve, a body edge, a body face (its
  *  plane and anchor), a construction plane quad, a base plane. */
 interface Under {
+  point?: { sketch: string; entity: string; point: number; world: V };
+  corner?: { at: V; edge: unknown };
   curve?: { sketch: string; entity: string };
   edge?: unknown;
   face?: { plane: unknown; anchor: unknown };
@@ -83,6 +87,7 @@ interface Under {
 function world(doc: CadDocument) {
   const store = new DocumentStore(stubBackend(), doc);
   const selected: (string | null)[] = [];
+  const noted: (string | null)[] = [];
   let under: Under = {};
   let busy = false;
   const queries: unknown[] = [];
@@ -109,6 +114,9 @@ function world(doc: CadDocument) {
     pickEntity: () => (under.edge ? { kind: "edge", edge: under.edge, selector: { kind: "edge", by: "nearest", point: [0, 0, 0] } } : null),
     behindSurfaceAt: () => () => false,
     projectToScreen: project,
+    pickVertexAt: () => (under.corner ? { point: new THREE.Vector3(...under.corner.at), edges: [under.corner.edge] } : null),
+    pixelWorldSize: () => 1,
+    camera: {},
     rayFrom: () => ({ ray: {} }),
   };
   const overlay = {
@@ -120,6 +128,10 @@ function world(doc: CadDocument) {
       const entity = resolveEntities(f, d.parameters).find((e) => e.id === entityId);
       return entity ? { entity, plane: new SketchPlane(planeOf(f, undefined, d.features)) } : null;
     },
+    committedPointAt: () => (under.point
+      ? { sketchId: under.point.sketch, entityId: under.point.entity, point: under.point.point, world: new THREE.Vector3(...under.point.world) } : null),
+    setSnap() {},
+    setSnapScale() {},
     linkSketchEntities() {},
     setLinkHighlight() {},
   };
@@ -140,7 +152,7 @@ function world(doc: CadDocument) {
     setStatus: () => {},
     selectFeature: (id: string | null) => { selected.push(id); },
     refreshInspector: () => {},
-    noteCommitted: () => {},
+    noteCommitted: (id: string | null) => { noted.push(id); },
     isSketchConsumed: () => false,
     getSelectedFeature: () => null,
     setPlanePick: (v: boolean) => { busy = v; },
@@ -165,7 +177,7 @@ function world(doc: CadDocument) {
   };
   const datums = () => store.document.features.filter((f): f is Datum => f.type === "datumPlane");
   return {
-    store, selected, starters, click, key, datums, queries,
+    store, selected, noted, starters, click, key, datums, queries,
     waiting: () => canvasDown.length,
     busy: () => busy,
     answerWith: (fn: ((sel: Selector) => Selector) | null) => { answer = fn; },
@@ -236,6 +248,7 @@ describe("Plane at Angle", () => {
     expect(distToPlane([40, -20, 10], c)).toBeLessThan(1e-9);
     expect(c.xdir).toEqual([0, 1, 0]);
     expect(w.selected.at(-1), "the new plane is not what got selected").toBe(p.id);
+    expect(w.noted, "not noted as the user's own commit").toEqual([p.id]);
     expect(w.waiting(), "a pick is still armed after the plane was made").toBe(0);
     expect(w.busy(), "the tools are still locked after the plane was made").toBe(false);
   });
@@ -352,6 +365,7 @@ describe("Plane Normal to Edge", () => {
     // Y is the path sketch's normal (+Z): X = Y x normal
     expect(c.xdir[2]).toBeCloseTo(0, 9);
     expect(w.selected.at(-1)).toBe(p.id);
+    expect(w.noted, "not noted as the user's own commit").toEqual([p.id]);
   });
 
   it("a body edge: stored by fingerprint, starting at the end the fingerprint puts first", async () => {
@@ -375,6 +389,209 @@ describe("Plane Normal to Edge", () => {
     await w.click({ curve: { sketch: "p1", entity: "r" }, at: project({ x: 35, y: 0, z: 0 }) });
     expect(toasts).toEqual([t("feature.starters.planeNormal.pickASide")]);
     expect(w.waiting()).toBe(1);
+  });
+});
+
+/** A straight body edge with the fingerprint the sidecar would author for it:
+ *  `dir` sign-normalised, first non-zero component positive. */
+function bodyEdge(a: V, b: V) {
+  const d = b.map((v, i) => v - a[i]!) as V;
+  const l = Math.hypot(...d);
+  const s = (d.find((v) => Math.abs(v) > 1e-9) ?? 1) < 0 ? -1 : 1;
+  const fp = { curve: "line", mid: a.map((v, i) => (v + b[i]!) / 2) as V, dir: d.map((v) => (s * v) / l + 0) as V, length: l };
+  return { edge: edgeRef([a, b]), fp, sel: { kind: "edge", by: "match", fp, body: "body1" } };
+}
+
+/** One sketch on XY with three loose points and two lines. */
+const flat = (): CadDocument => ({ parameters: {}, features: [
+  { id: "s1", type: "sketch", plane: "XY", entities: [
+    { id: "p1", type: "point", x: 0, y: 0 }, { id: "p2", type: "point", x: 10, y: 0 },
+    { id: "p3", type: "point", x: 0, y: 10 }, { id: "p4", type: "point", x: 20, y: 0 },
+    { id: "l1", type: "line", x1: 0, y1: 0, x2: 10, y2: 0 }, { id: "l2", type: "line", x1: 0, y1: 5, x2: 10, y2: 5 },
+    { id: "l3", type: "line", x1: 30, y1: 0, x2: 40, y2: 0 },
+  ] },
+] });
+const AT: Record<string, V> = { p1: [0, 0, 0], p2: [10, 0, 0], p3: [0, 10, 0], p4: [20, 0, 0] };
+const over = (id: string): Under => ({ point: { sketch: "s1", entity: id, point: 0, world: AT[id]! } });
+const ref = (id: string) => ({ kind: "sketchPoint", sketch: "s1", entity: id, pointIndex: 0 });
+
+describe("Plane at Angle about two points", () => {
+  it("two sketch points of one sketch measure from that sketch, like its lines do", async () => {
+    const w = world(flat());
+    w.starters.createPlaneAtAngle();
+    await w.click(over("p1"));
+    expect(prompts.at(-1)).toBe(t("feature.starters.planeAngle.pickSecondPoint"));
+    await w.click(over("p2"));
+    const p = w.datums()[0]!;
+    expect(p.hinge).toEqual({ kind: "points", points: [ref("p1"), ref("p2")] });
+    expect(p.angleFrom).toEqual({ sketch: "s1" });
+    expect(round(cache(p))).toEqual({ origin: [5, 0, 0], normal: [0, -1, 0], xdir: [1, 0, 0] });
+    expect(w.waiting()).toBe(0);
+  });
+
+  it("a corner and a sketch point then ask for the plane to measure from, and the same point twice is refused", async () => {
+    const w = world(flat());
+    const e = bodyEdge([10, 0, 0], [10, 0, -8]);
+    w.answerWith(() => ({ kind: "edge", by: "match", fp: e.fp } as Selector));
+    w.starters.createPlaneAtAngle();
+    await w.click(over("p2"));
+    await w.click({ corner: { at: [10, 0, 0], edge: e.edge } });
+    expect(toasts).toEqual([t("feature.starters.planePoint.samePoint")]);
+    await w.click({ corner: { at: [10, 0, -8], edge: e.edge } });
+    expect(prompts.at(-1)).toBe(t("feature.starters.planeAngle.pickReference"));
+    await w.click({ base: "YZ" });
+    // the fingerprint runs +Z, so its end 0 is the corner at z -8
+    expect(w.datums()[0]!.hinge).toEqual({ kind: "points", points: [ref("p2"), { kind: "vertex", edge: e.sel, end: 0 }] });
+    expect(w.datums()[0]!.angleFrom).toEqual({ plane: "YZ" });
+  });
+
+  // Every pixel of a line under 16 px lies within a point's 8 px reach of an
+  // end, so without this the tool could not take it as a line at all.
+  it("the middle of a line short on screen is the line; its ends, and a spot seen end on, are still points", async () => {
+    const doc = (x2: number): CadDocument => ({ parameters: {}, features: [
+      { id: "s1", type: "sketch", plane: "XY", entities: [{ id: "ln", type: "line", x1: 0, y1: 0, x2, y2: 0 }] },
+    ] });
+    const end: V = [0, 0, 0];
+    const on = (x: number) => ({ curve: { sketch: "s1", entity: "ln" }, point: { sketch: "s1", entity: "ln", point: 0, world: end }, at: { x, y: 1 } });
+    for (const [length, x, line] of [[10, 5, true], [15, 6, true], [10, 2, false], [10, -3, false], [15, 4, false], [4, 2, false]] as const) {
+      const w = world(doc(length));
+      w.starters.createPlaneAtAngle();
+      await w.click(on(x));
+      const label = `${length} px line clicked at ${x}`;
+      if (line) expect(w.datums()[0]?.hinge, label).toEqual({ kind: "sketchLine", sketch: "s1", entity: "ln" });
+      else expect([w.datums().length, prompts.at(-1)], label).toEqual([0, t("feature.starters.planeAngle.pickSecondPoint")]);
+    }
+  });
+
+  it("the middle of a short body edge is the edge, but a point that is not its end still wins there", async () => {
+    const e = bodyEdge([0, 0, 0], [10, 0, 0]);
+    const corner = { at: [0, 0, 0] as V, edge: e.edge };
+    const at = { x: 5, y: 0 };
+    const w = world(flat());
+    w.answerWith(() => ({ kind: "edge", by: "match", fp: e.fp } as Selector));
+    w.starters.createPlaneAtAngle();
+    await w.click({ edge: e.edge, corner, at });
+    expect(prompts.at(-1)).toBe(t("feature.starters.planeAngle.pickReference"));
+    await w.click({ base: "XY" });
+    expect(w.datums()[0]!.hinge?.kind).toBe("edge");
+    const w2 = world(flat());
+    w2.starters.createPlaneAtAngle();
+    await w2.click({ edge: e.edge, point: { sketch: "s1", entity: "p1", point: 0, world: [5, 1, 0] }, at });
+    expect(prompts.at(-1)).toBe(t("feature.starters.planeAngle.pickSecondPoint"));
+  });
+});
+
+describe("Plane Through 3 Points", () => {
+  it("three corners of a slope: stored as ends of their edges, never as points, and the cache is the slope", async () => {
+    const w = world({ parameters: {}, features: [] });
+    const A: V = [0, 0, 30], B: V = [40, 0, 10], C: V = [40, -20, 10];
+    const ab = bodyEdge(A, B), bc = bodyEdge(B, C);
+    w.starters.createPlaneThreePoints();
+    for (const [i, [at, e]] of ([[A, ab], [B, ab], [C, bc]] as const).entries()) {
+      expect(prompts.at(-1)).toBe(t((["feature.starters.planeThreePoints.pick1", "feature.starters.planeThreePoints.pick2", "feature.starters.planeThreePoints.pick3"] as const)[i]!));
+      w.answerWith(() => ({ kind: "edge", by: "match", fp: e.fp } as Selector));
+      await w.click({ corner: { at, edge: e.edge } });
+    }
+    const p = w.datums()[0]!;
+    // A is where ab's +X direction starts (end 0), B where it ends; bc runs +Y, so C starts it
+    expect(p.throughPoints).toEqual([
+      { kind: "vertex", edge: ab.sel, end: 0 }, { kind: "vertex", edge: ab.sel, end: 1 }, { kind: "vertex", edge: bc.sel, end: 0 }]);
+    const c = cache(p);
+    for (const [i, v] of SLOPE_N.entries()) expect(c.normal[i]).toBeCloseTo(v, 9);
+    expect(c.origin).toEqual(A);
+    expect(w.selected.at(-1)).toBe(p.id);
+    expect(w.waiting()).toBe(0);
+    expect(w.busy()).toBe(false);
+  });
+
+  it("refuses the same point, a third point in line, and a curve; each keeps the points already picked", async () => {
+    const w = world(flat());
+    w.starters.createPlaneThreePoints();
+    await w.click(over("p1"));
+    await w.click(over("p1"));
+    await w.click({ curve: { sketch: "s1", entity: "l1" } });
+    await w.click(over("p2"));
+    await w.click(over("p4"));
+    expect(toasts).toEqual([
+      t("feature.starters.planePoint.samePoint"), t("feature.starters.planePoint.notAPoint"), t("feature.starters.planeThreePoints.inLine")]);
+    expect(w.datums()).toHaveLength(0);
+    await w.click(over("p3"));
+    expect(w.datums()[0]!.throughPoints).toEqual([ref("p1"), ref("p2"), ref("p3")]);
+    expect(round(cache(w.datums()[0]!))).toEqual({ origin: [0, 0, 0], normal: [0, 0, 1], xdir: [1, 0, 0] });
+  });
+
+  it("a corner the sidecar cannot read is refused out loud and asked for again; Escape ends it", async () => {
+    const w = world({ parameters: {}, features: [] });
+    w.answerWith(null);
+    w.starters.createPlaneThreePoints();
+    await w.click({ corner: { at: [0, 0, 0], edge: bodyEdge([0, 0, 0], [5, 0, 0]).edge } });
+    expect(toasts).toEqual([t("feature.starters.planeAngle.cannotRead")]);
+    expect(w.waiting()).toBe(1);
+    await w.key("Escape");
+    expect(w.waiting()).toBe(0);
+    expect(w.busy()).toBe(false);
+    expect(w.datums()).toHaveLength(0);
+  });
+});
+
+describe("Plane Through 2 Edges", () => {
+  it("two parallel body edges: both stored by fingerprint, the cache through both", async () => {
+    const w = world({ parameters: {}, features: [] });
+    const a = bodyEdge([0, 0, 20], [40, 0, 20]), b = bodyEdge([0, 40, 0], [40, 40, 0]);
+    w.starters.createPlaneTwoEdges();
+    w.answerWith(() => ({ kind: "edge", by: "match", fp: a.fp } as Selector));
+    await w.click({ edge: a.edge });
+    expect(prompts.at(-1)).toBe(t("feature.starters.planeTwoEdges.pickSecond"));
+    w.answerWith(() => ({ kind: "edge", by: "match", fp: b.fp } as Selector));
+    await w.click({ edge: b.edge });
+    const p = w.datums()[0]!;
+    expect(p.throughLines).toEqual([{ kind: "edge", edge: a.sel }, { kind: "edge", edge: b.sel }]);
+    for (const q of [[0, 0, 20], [40, 0, 20], [0, 40, 0], [40, 40, 0]] as V[]) expect(distToPlane(q, cache(p))).toBeLessThan(1e-9);
+    expect(w.waiting()).toBe(0);
+  });
+
+  it("refuses skew, the same line and a curve, in words, and keeps the first pick", async () => {
+    const w = world(flat());
+    const skew = bodyEdge([5, 5, 0], [5, 5, 9]);
+    w.starters.createPlaneTwoEdges();
+    await w.click({ edge: edgeRef([[0, 0, 0], [1, 1, 0], [2, 0, 0]]) });
+    await w.click({ curve: { sketch: "s1", entity: "l1" }, at: project({ x: 5, y: 0, z: 0 }) });
+    w.answerWith(() => ({ kind: "edge", by: "match", fp: skew.fp } as Selector));
+    await w.click({ edge: skew.edge });
+    await w.click({ curve: { sketch: "s1", entity: "l3" }, at: project({ x: 35, y: 0, z: 0 }) });
+    expect(toasts).toEqual([
+      t("feature.starters.planeTwoEdges.notStraight"), t("feature.starters.planeTwoEdges.skew"), t("feature.starters.planeTwoEdges.sameLine")]);
+    expect(w.datums()).toHaveLength(0);
+    await w.click({ curve: { sketch: "s1", entity: "l2" }, at: project({ x: 5, y: 5, z: 0 }) });
+    expect(w.datums()[0]!.throughLines).toEqual([
+      { kind: "sketchLine", sketch: "s1", entity: "l1" }, { kind: "sketchLine", sketch: "s1", entity: "l2" }]);
+    expect(round(cache(w.datums()[0]!))).toEqual({ origin: [5, 0, 0], normal: [0, 0, 1], xdir: [1, 0, 0] });
+  });
+});
+
+describe("a plane's sketch points and lines follow what an edit renamed", () => {
+  it("re-aims them when a shape is turned into lines or renumbered, and leaves the rest", async () => {
+    const { applyPointCarry, polygonSidesCarry } = await import("../document/pointCarry");
+    const corner = (k: number) => ({ kind: "sketchPoint" as const, sketch: "s1", entity: "hex", pointIndex: k });
+    const body = { kind: "vertex" as const, edge: bodyEdge([0, 0, 0], [1, 0, 0]).sel as unknown as Selector, end: 1 as const };
+    const side = { kind: "sketchLine" as const, sketch: "s1", entity: "hex~1" };
+    const doc: CadDocument = { parameters: {}, features: [
+      { id: "a", type: "datumPlane", plane: "XY", throughPoints: [corner(1), body, { ...corner(1), sketch: "s2" }] },
+      { id: "b", type: "datumPlane", plane: "XY", throughLines: [side, { ...side, sketch: "s2" }] },
+      { id: "c", type: "datumPlane", plane: "XY", hinge: { kind: "points", points: [corner(1), corner(2)] } },
+      { id: "d", type: "datumPlane", plane: "XY", hinge: side },
+      { id: "e", type: "datumPlane", plane: "XY", offset: 4 },
+    ] };
+    const plain = doc.features[4];
+    // a hexagon becomes a dodecagon: its corner 1 (60 degrees) is corner 2 now
+    applyPointCarry(doc, "s1", polygonSidesCarry("hex", 6, 12));
+    const [a, b, c, d, e] = doc.features as Datum[];
+    expect(a!.throughPoints).toEqual([corner(2), body, { ...corner(1), sketch: "s2" }]);
+    expect(b!.throughLines![0]).not.toEqual(side);
+    expect(b!.throughLines![1]).toEqual({ ...side, sketch: "s2" });
+    expect(c!.hinge).toEqual({ kind: "points", points: [corner(2), corner(4)] });
+    expect(d!.hinge).toEqual(b!.throughLines![0]);
+    expect(e).toBe(plain);
   });
 });
 

@@ -28,7 +28,7 @@
 
 import type { CadDocument, Feature, ParamTarget, PlaneDef, PlaneSpec, Selector, SketchConstraint, SketchEntity } from "../types";
 import * as params from "../params/engine";
-import { isNumericLiteral } from "../params/parse";
+import { isNumericLiteral, oldFractionReading, spellUnitFractions } from "../params/parse";
 import { boundShapeFields, type FieldKind } from "../document/numFields";
 import { datumPlaneDef, planeOf } from "../document/planeOf";
 import { compileAndSolve, constraintIndexOf } from "../sketch/sketchSolve";
@@ -45,8 +45,10 @@ import { isDriven } from "../types";
 import { featureAt, featureWords, nextIdIn, noteParamRename, ownsFeature, paramConsent, withMoves, type OpContext } from "./context";
 import { toSelector, type AgentRef } from "./refs";
 import { envelope } from "./untrusted";
+import { savedReadingNote } from "./params";
 import { refuse } from "./result";
 import { t } from "../i18n";
+import { areaSketchOf, isAreaFeature } from "../document/profileAreas";
 
 type SketchFeature = Extract<Feature, { type: "sketch" }>;
 type Num = number | string;
@@ -283,7 +285,7 @@ function valueOf(draft: CadDocument, v: unknown, kind: FieldKind, op: number, pa
   if (typeof v === "number" || isPlainNumber(v)) {
     out = { value: Number(v) };
   } else if (typeof v === "string" && v.trim()) {
-    const c = params.classifyExprInput(draft, v.trim(), kind, null);
+    const c = params.classifyExprInput(draft, spellUnitFractions(v.trim()), kind, null);
     if (!c.ok) refuse("badExpression", `${path}: ${c.error}`, { at: { op, path } });
     out = { value: c.value, bind: { expr: c.expr, kind, ...(c.name ? { name: c.name } : {}) } };
   } else {
@@ -742,16 +744,14 @@ async function createSketch(draft: CadDocument, o: Extract<SketchOp, { op: "sket
   ctx.sketches.push(report(sk, i, o.as, r, fresh, added, ctx, where.plane));
 }
 
-/** Later features that extrude a profile bounded by `eid`: removing it would
- *  leave them to fall back on a stored point, which picks whatever area now
- *  covers it, silently. */
+/** Later features that extrude, revolve or sweep a profile bounded by `eid`:
+ *  removing it would leave them to fall back on a stored point, which picks
+ *  whatever area now covers it, silently. */
 function profileUsers(draft: CadDocument, sketchId: string, eid: string): string[] {
   return draft.features
-    .filter((f) => f.type === "extrude" && f.sketch === sketchId)
-    .filter((f) => {
-      const x = f as Extract<Feature, { type: "extrude" }>;
-      return (x.regionEntities ?? []).some((g) => g.includes(eid)) || (x.regionHoleEntities ?? []).some((h) => h.some((g) => g.includes(eid)));
-    })
+    .filter(isAreaFeature)
+    .filter((x) => areaSketchOf(x) === sketchId)
+    .filter((x) => (x.regionEntities ?? []).some((g) => g.includes(eid)) || (x.regionHoleEntities ?? []).some((h) => h.some((g) => g.includes(eid))))
     .map((f) => f.id);
 }
 
@@ -788,7 +788,13 @@ function setValue(draft: CadDocument, target: ParamTarget, kind: FieldKind, hold
     return "own";
   }
   if (typeof raw !== "string" || !raw.trim()) refuse("badRequest", `${path} takes a number or an expression`, { at: { op, path } });
-  const c = params.classifyExprInput(draft, (raw as string).trim(), kind, bound);
+  // the text already there keeps its saved reading (parse.spellUnitFractions)
+  if (bound && params.defsOf(draft)[bound]!.expr === (raw as string).trim()) {
+    const spelled = oldFractionReading((raw as string).trim());
+    if (spelled) ctx.notes.push(savedReadingNote(bound, params.defsOf(draft)[bound]!.value, spelled));
+    return false;
+  }
+  const c = params.classifyExprInput(draft, spellUnitFractions((raw as string).trim()), kind, bound);
   if (!c.ok) refuse("badExpression", `${path}: ${c.error}`, { at: { op, path } });
   if (c.ok) {
     valueOf(draft, c.value, kind, op, path, rule);
@@ -820,10 +826,13 @@ async function editSketch(draft: CadDocument, o: Extract<SketchOp, { op: "sketch
     if (!sk.entities.some((e) => e.id === id)) refuse("unknownEntity", `${path}: sketch ${sk.id} has no entity ${JSON.stringify(eid)}`, { at: { op: i, path }, fix: "call sketch_read for the entity ids" });
     const users = profileUsers(draft, sk.id, id);
     if (users.length) {
-      refuse("entityInUse", `${path}: ${id} bounds a profile that ${users.join(", ")} extrudes; removing it would leave that extrude to pick an area by a stored point, silently. Delete or rebuild ${users.length > 1 ? "those" : "that"} first`, { at: { op: i, path }, details: { features: users } });
+      refuse("entityInUse", `${path}: ${id} bounds a profile that ${users.join(", ")} ${users.length > 1 ? "are" : "is"} made from; removing it would leave that feature to pick an area by a stored point, silently. Delete or rebuild ${users.length > 1 ? "those" : "that"} first`, { at: { op: i, path }, details: { features: users } });
     }
     if ((sk.patterns ?? []).some((p) => "sources" in p && p.sources.includes(id))) {
       refuse("entityInUse", `${path}: a pattern in this sketch copies ${id}`, { at: { op: i, path } });
+    }
+    if ((sk.patterns ?? []).some((p) => p.type === "patternPath" && p.path.includes(id))) {
+      refuse("entityInUse", `${path}: a pattern in this sketch runs along ${id}`, { at: { op: i, path } });
     }
     goneEnts.add(id);
   }

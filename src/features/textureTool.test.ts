@@ -278,3 +278,38 @@ describe("TextureTool commit(): the deferred target survives a selection change 
     expect(h.saved[0]!.faces!.point[2]).toBeCloseTo(25, 5);
   });
 });
+
+// Edit opens by rolling the model back to just before the texture. A build
+// already running at that moment settles first, with the texture still in it,
+// and the edit took it for the rolled-back one: the saved faces were looked up
+// on the displaced mesh.
+describe("TextureTool startEdit(): seeds from the rolled-back build only", () => {
+  it("lets a build that was already in flight settle without seeding", () => {
+    const listeners: ((s: unknown) => void)[] = [];
+    let epoch = 4;
+    const store = {
+      document: { features: [{ id: "tx", type: "texture", kind: "knurl", depth: 0.4, scale: 2, faces: { kind: "face", by: "nearest", point: [0, 0, 25] } }] },
+      buildState: { building: true, result: { full: true } } as unknown,
+      isParamBound: () => false,
+      get buildEpoch() { return epoch; },
+      beginEditPreview: () => {}, // queued: the running build goes first
+      onBuild: (fn: (s: unknown) => void) => { listeners.push(fn); fn(store.buildState); return () => {}; },
+    };
+    const viewport = { setSelectionMode: () => {} };
+    const tool = new TextureTool(viewport as never, store as never);
+    const seededOn: unknown[] = [];
+    const inner = tool as unknown as Record<string, () => void>;
+    inner.seedSelectionFromSaved = () => { seededOn.push((store.buildState as { result: unknown }).result); };
+    inner.openPanel = () => {};
+    inner.pushPreview = () => {};
+    const emit = (s: unknown) => { store.buildState = s; for (const fn of listeners) fn(s); };
+
+    expect(tool.startEdit("tx", () => {})).toBe(true);
+    emit({ building: false, result: { full: true } }); // the older build
+    expect(seededOn).toEqual([]);
+    epoch++;
+    emit({ building: true, result: { full: true } });
+    emit({ building: false, result: { rolledBack: true } });
+    expect(seededOn).toEqual([{ rolledBack: true }]);
+  });
+});

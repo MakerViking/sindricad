@@ -159,6 +159,19 @@ describe("assemble (protocol v2, unchanged stubs)", () => {
     expect((r.bodies ?? [])[0]!.pieceOf).toEqual(["body1", 3]);
   });
 
+  it("carries a body's lineage from the envelope, full body and stub alike", () => {
+    // Where the body comes from: a Mirror made on a picked body stores it
+    // (document/bodyLineage). It changes without the mesh (the same shape,
+    // joined by another feature), so like pieceOf it comes off the envelope,
+    // and a changed lineage alone must give a fresh result.
+    const body = { ...wireBody("body2", [0, 0, 1]), lineage: ["f2/0"] };
+    const r = assembleWithCache(
+      [body],
+      [{ id: "body2", name: "body2", etag: "etag-body2", lineage: ["f2/0", "f9/0"], unchanged: true }],
+    );
+    expect((r.bodies ?? [])[0]!.lineage).toEqual(["f2/0", "f9/0"]);
+  });
+
   it("keeps a scan flagged meshOnly on a full payload AND on its unchanged stub", () => {
     // The stub is the steady state for a scan (it rarely changes), and a lost
     // flag would let face tools pick it again.

@@ -24,6 +24,8 @@ export interface WireBodyFull {
   nodeRef?: string;
   /** a split piece: [the body it came from, its number] (types.ts) */
   pieceOf?: [string, number];
+  /** where the body comes from, as lineage keys (types.ts) */
+  lineage?: string[];
   /** A mesh reference body (an imported scan): triangles with no B-rep behind them. */
   meshOnly?: true;
   positions: F32Wire;
@@ -44,6 +46,7 @@ export interface WireBodyStub {
   etag: string;
   nodeRef?: string;
   pieceOf?: [string, number];
+  lineage?: string[];
   meshOnly?: true;
   unchanged: true;
 }
@@ -96,6 +99,7 @@ export interface WireManifestEntry {
   etag: string;
   nodeRef?: string;
   pieceOf?: [string, number];
+  lineage?: string[];
   meshOnly?: true;
   unchanged?: true;
   faceCount?: number;
@@ -134,6 +138,7 @@ export function manifestFromBodies(bodies: WireBody[]): WireManifestEntry[] {
     const e: WireManifestEntry = { id: b.id, name: b.name, etag: b.etag };
     if (b.nodeRef !== undefined) e.nodeRef = b.nodeRef;
     if (b.pieceOf !== undefined) e.pieceOf = b.pieceOf;
+    if (b.lineage !== undefined) e.lineage = b.lineage;
     if (b.meshOnly) e.meshOnly = true;
     if (b.unchanged) {
       e.unchanged = true;
@@ -236,7 +241,7 @@ export class RebuildAssembly {
     // they CAN change while geometry does not — a new diagnostic or
     // featureError must still produce a fresh object.
     const sig = manifest.length === 0 ? null : JSON.stringify([
-      sizes.map((m) => [m.id, m.etag, m.name, m.nodeRef, m.pieceOf, m.meshOnly, m.faceCount]),
+      sizes.map((m) => [m.id, m.etag, m.name, m.nodeRef, m.pieceOf, m.lineage, m.meshOnly, m.faceCount]),
       head.bbox,
       head.diagnostics, head.planes, head.featureError, head.featureErrors, head.projectionUpdates, head.selectorUpgrades,
     ]);
@@ -281,6 +286,7 @@ export class RebuildAssembly {
       ...(m.etag !== undefined ? { etag: m.etag } : {}),
       ...(m.nodeRef !== undefined ? { nodeRef: m.nodeRef } : {}),
       ...(m.pieceOf !== undefined ? { pieceOf: m.pieceOf } : {}),
+      ...(m.lineage !== undefined ? { lineage: m.lineage } : {}),
       ...(m.meshOnly ? { meshOnly: true as const } : {}),
     }));
     const out: RebuildResult = {

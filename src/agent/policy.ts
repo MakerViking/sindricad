@@ -37,6 +37,8 @@ export interface PendingApproval {
    *  approving that document; once it moves, the request is stale. */
   generation: number;
   state: "pending" | "running" | "done";
+  /** What the user answered, once they have (for the audit). */
+  decision?: Decision;
   outcome?: ToolResult;
 }
 
@@ -46,7 +48,7 @@ export const APPROVAL_TTL_MS = 10 * 60 * 1000;
 export const WAIT_MS = 45_000;
 
 interface Entry extends PendingApproval {
-  run: () => Promise<ToolResult>;
+  run: (decision: Decision) => Promise<ToolResult>;
   waiters: (() => void)[];
 }
 
@@ -64,7 +66,7 @@ export class Approvals {
 
   /** Park a request until the user answers. `run` performs it, re-checking
    *  everything against the document as it is then. */
-  park(p: { client: string; kind: ApprovalKind; lines: string[]; run: () => Promise<ToolResult> }): PendingApproval {
+  park(p: { client: string; kind: ApprovalKind; lines: string[]; run: (decision: Decision) => Promise<ToolResult> }): PendingApproval {
     const id = `a${++this.seq}-${Math.random().toString(36).slice(2, 8)}`;
     const e: Entry = { ...p, id, createdAt: this.now(), generation: this.generation(), state: "pending", waiters: [] };
     this.entries.set(id, e);
@@ -78,12 +80,18 @@ export class Approvals {
     return [...this.entries.values()].filter((e) => e.state === "pending");
   }
 
+  /** The approval `id`, in any state, until it is collected. */
+  get(id: string): PendingApproval | undefined {
+    return this.entries.get(id);
+  }
+
   /** The user answered. An approval whose document moved on, or that has
    *  lapsed, is not run whatever the answer. */
   async decide(id: string, decision: Decision): Promise<void> {
     this.sweep();
     const e = this.entries.get(id);
     if (!e || e.state !== "pending") return;
+    e.decision = decision;
     if (decision === "deny") {
       this.finish(e, fail("approvalDenied", "the user declined this"));
       return;
@@ -93,7 +101,7 @@ export class Approvals {
     this.emit();
     let outcome: ToolResult;
     try {
-      outcome = await e.run();
+      outcome = await e.run(decision);
     } catch (err) {
       outcome = fail("toolThrew", err instanceof Error ? err.message : String(err));
     }

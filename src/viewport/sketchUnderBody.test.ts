@@ -41,6 +41,9 @@ vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
   return 0;
 });
 vi.stubGlobal("cancelAnimationFrame", () => {});
+// what the prompt banner says
+const prompts: (string | null)[] = [];
+vi.mock("../ui/prompt", () => ({ setPrompt: (m: string | null) => void prompts.push(m) }));
 afterAll(() => vi.unstubAllGlobals());
 
 const W = 800;
@@ -101,7 +104,7 @@ function setup(d: CadDocument = doc) {
   const listeners: Record<string, ((e: unknown) => void)[]> = {};
   const canvas = {
     addEventListener: (t: string, f: (e: unknown) => void) => (listeners[t] ??= []).push(f),
-    removeEventListener() {},
+    removeEventListener: (t: string, f: (e: unknown) => void) => void (listeners[t] = (listeners[t] ?? []).filter((g) => g !== f)),
     style: {} as Record<string, string>,
     getBoundingClientRect: () => ({ left: 0, top: 0, right: W, bottom: H, width: W, height: H }),
   };
@@ -110,6 +113,7 @@ function setup(d: CadDocument = doc) {
     rig: h.rig,
     canvas,
     ndc: new THREE.Vector2(),
+    projScratch: new THREE.Vector3(),
     sharedRaycaster: new THREE.Raycaster(),
     scene: { modelGroup: group, renderer: { localClippingEnabled: false, setSize() {} } },
     progressive: new ProgressiveModel(group, disposeBody),
@@ -276,6 +280,7 @@ describe("a sketch left visible under its body (Thomas, 2026-11-25)", () => {
 // viewport's own handlers are on it too and stand aside: suspendPicking).
 import { ExtrudeTool } from "../features/extrudeTool";
 import { LoftTool } from "../features/loftTool";
+import { t } from "../i18n";
 
 // setPrompt and DimInput are the only DOM the pick paths touch
 (globalThis as unknown as { document: unknown }).document ??= {
@@ -409,6 +414,143 @@ for (const kind of ["extrude", "loft"] as const) {
       s.look(ABOVE);
       expect(s.ctrlClick([0, 0, 40])).toEqual([]);
       expect(s.ctrlClick([60, 0, 0])).toEqual(["beside"]);
+    });
+  });
+}
+
+// An edit whose areas are gone opens with a warning that a pick replaces them. The
+// hidden-profile prompt must not put an earlier session's text over it.
+describe("Extrude: an edit's own warning outlives the pointer", () => {
+  const NOT_FOUND = t("feature.extrude.edit.notFound", { count: 1 });
+  const extrude = (ids: string[][]) => ({
+    id: "x1", type: "extrude", sketch: "f1", distance: 5, operation: "new",
+    regions: ids.map(() => [500, 500, 0]), regionEntities: ids,
+  });
+  const open = (eye: [number, number, number], before: [number, number, number], areas: "one" | "two" | "two sketches" = "two") => {
+    const sketches = areas === "one" ? doc.features : areas === "two sketches"
+      ? [doc.features[0]!, { ...docTwo.features[0]!, id: "f2", entities: [(docTwo.features[0] as unknown as { entities: unknown[] }).entities[1]] }]
+      : docTwo.features;
+    const d = { ...docTwo, features: [...sketches, extrude([["gone1"]])] } as unknown as CadDocument;
+    const s = setup(d);
+    const store = { document: d, nextId: () => "f9", setPreview() {}, setEditPreview() {}, isParamBound: () => false, beginEditPreview() {}, endEditPreview() {}, cancelEditPreview() {} };
+    const tool = new ExtrudeTool(s.vp, s.overlay, store as never);
+    // an earlier session, left on whatever that view made it say
+    s.look(before);
+    tool.start(() => {});
+    (tool as unknown as { cancel(): void }).cancel();
+    s.look(eye);
+    expect(tool.startEdit("x1", () => {})).toBe(true);
+    const press = (p: [number, number, number], ctrl = false) => s.fire("pointerdown", s.pixel(p), 0, 1, ctrl);
+    return { ...s, press };
+  };
+
+  it.each([[ABOVE, BELOW], [BELOW, ABOVE], [ABOVE, ABOVE]])("seen from %j after a session from %j", (eye, before) => {
+    const s = open(eye, before, "one"); // all there is to pick is hidden from above
+    expect(prompts.at(-1)).toBe(NOT_FOUND);
+    for (const from of [eye, before, eye]) {
+      s.look(from);
+      for (const p of [[60, 0, 0], [0, 0, 0], [60, 0, 0]] as [number, number, number][]) {
+        s.moveTo(p);
+        expect(prompts.at(-1)).toBe(NOT_FOUND);
+      }
+    }
+  });
+
+  it("a click on a hidden area explains itself beside the warning", () => {
+    const s = open(ABOVE, BELOW);
+    s.press([0, 0, 40]);
+    expect(prompts.at(-1)).toBe(t("feature.profileHiddenToo", { prompt: NOT_FOUND }));
+  });
+
+  it("after a Ctrl-click the set it states is announced, and the old warning does not return", () => {
+    const s = open(ABOVE, BELOW);
+    s.press([60, 0, 0], true);
+    const NEW_SET = t("feature.extrude.edit.droppedNewSet", { count: 1 });
+    expect(prompts.at(-1)).toBe(NEW_SET);
+    s.press([0, 0, 40]);
+    expect(prompts.at(-1)).toBe(t("feature.profileHiddenToo", { prompt: NEW_SET }));
+    s.moveTo([60, 0, 0]);
+    expect(prompts.at(-1)).toBe(NEW_SET);
+  });
+
+  it("another sketch's area is refused, and the refusal stays while the pointer moves", () => {
+    const s = open(ABOVE, BELOW, "two sketches");
+    s.press([0, 0, 40]); // the hidden one first: its text must not come back over the refusal
+    s.press([60, 0, 0]);
+    expect(prompts.at(-1)).toBe(t("feature.extrude.edit.foreignRegion"));
+    s.moveTo([60, 0, 0]);
+    s.moveTo([0, 0, 60]);
+    expect(prompts.at(-1)).toBe(t("feature.extrude.edit.foreignRegion"));
+  });
+});
+
+it("Extrude: with an area picked, an orbit that hides the rest does not say the profile is hidden", () => {
+  const s = toolSetup("extrude");
+  s.look(ABOVE);
+  s.ctrlClick([60, 0, 0]);
+  const before = prompts.at(-1);
+  s.look([40, -50, 301]);
+  s.moveTo([-60, 0, 0]);
+  expect(prompts.at(-1)).toBe(before);
+  expect(before).toBe(t("feature.extrude.pickPrompt"));
+});
+
+it("Loft: a click on a hidden area keeps 'Enter to finish' on screen once two are picked", () => {
+  const three = structuredClone(docTwo) as unknown as { features: { entities: unknown[] }[] };
+  three.features[0]!.entities.push({ type: "rectangle", id: "e2", x: -60, y: 0, width: 40, height: 40 });
+  const s = setup(three as unknown as CadDocument);
+  s.look(ABOVE);
+  new LoftTool(s.vp, s.overlay, { nextId: () => "f9", setPreview() {}, setEditPreview() {} } as never).start(() => {});
+  for (const p of [[60, 0, 0], [-60, 0, 0], [0, 0, 40]] as [number, number, number][]) s.fire("pointerdown", s.pixel(p), 0, 1);
+  expect(s.overlay.selectedRegions().length).toBe(2);
+  expect(prompts.at(-1)).toBe(t("feature.profileHiddenToo", { prompt: t("feature.loft.profiles", { count: 2 }) }));
+});
+
+// The rule above is right, and it left a user clicking at a plain grey plate: the
+// circle they had just drawn was under it, and the prompt said "Select a profile".
+for (const kind of ["extrude", "loft"] as const) {
+  describe(`${kind === "extrude" ? "Extrude" : "Loft"}: says so when the profile is behind a body`, () => {
+    const HIDDEN = t("feature.profileHidden");
+    const ASKS = t(kind === "extrude" ? "feature.extrude.pickPrompt" : "feature.loft.first");
+    const start = (d: CadDocument, eye: [number, number, number]) => {
+      const s = setup(d);
+      s.look(eye);
+      const store = { nextId: () => "f9", setPreview() {}, setEditPreview() {} };
+      const tool = kind === "extrude" ? new ExtrudeTool(s.vp, s.overlay, store as never) : new LoftTool(s.vp, s.overlay, store as never);
+      tool.start(() => {});
+      return s;
+    };
+    const press = (s: ReturnType<typeof setup>, p: [number, number, number]) => {
+      const at = s.pixel(p);
+      s.fire("pointerdown", at, 0, 1, true);
+      s.fire("pointerup", at, 0, 0, true);
+    };
+
+    it("when the only one is hidden, until an orbit brings it into view", () => {
+      const s = start(doc, ABOVE);
+      expect(prompts.at(-1)).toBe(HIDDEN);
+      expect(s.overlay.selectedRegions(), "the click still does not go through the body").toEqual([]);
+      s.look(BELOW);
+      s.moveTo([60, 0, 0]); // anywhere: the view changed
+      expect(prompts.at(-1)).toBe(ASKS);
+      s.look(ABOVE);
+      s.moveTo([60, 0, 0]);
+      expect(prompts.at(-1)).toBe(HIDDEN);
+    });
+
+    it("not when one is in the open, until the click is aimed at the hidden one", () => {
+      const s = start(docTwo, ABOVE);
+      expect(prompts.at(-1)).toBe(ASKS);
+      press(s, [0, 0, 40]);
+      expect(s.overlay.selectedRegions()).toEqual([]);
+      expect(prompts.at(-1)).toBe(HIDDEN);
+      s.moveTo([60, 0, 0]); // over the one that can be picked
+      expect(prompts.at(-1)).toBe(ASKS);
+    });
+
+    it("not when it is seen from the open side", () => {
+      start(doc, BELOW);
+      expect(prompts.at(-1)).toBe(ASKS);
     });
   });
 }

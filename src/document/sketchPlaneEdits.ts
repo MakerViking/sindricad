@@ -28,6 +28,8 @@ import type { ResolvedEntity } from "../sketch/snap";
 import * as params from "../params/engine";
 import { renameRefs } from "../params/parse";
 import { t } from "../i18n";
+import { planeOf } from "./planeOf";
+import { areaSketchOf, isAreaFeature } from "./profileAreas";
 
 type SketchFeature = Extract<Feature, { type: "sketch" }>;
 type DatumFeature = Extract<Feature, { type: "datumPlane" }>;
@@ -101,6 +103,7 @@ export function copySketch(d: CadDocument, srcId: string, newId: string, target:
   const patterns = (src.patterns ?? []).map((p): SketchPattern => {
     const id = newPatternId();
     patIds.set(p.id, id);
+    if (p.type === "patternPath") return { ...p, id, sources: p.sources.map(op), path: p.path.map(op) };
     return "sources" in p ? { ...p, id, sources: p.sources.map(op) } : { ...p, id };
   });
 
@@ -167,6 +170,33 @@ export function copySketch(d: CadDocument, srcId: string, newId: string, target:
     }
   }
   return true;
+}
+
+// --- Delete a plane ---------------------------------------------------------
+
+/** Take feature `id` out of `d`. When it is a construction plane, the sketches
+ *  on it stay where they are: each keeps its resolved placement as its own and
+ *  drops the link. Left naming a plane that is gone they were still drawn and
+ *  shaded at the cached placement while the engine refused to build them, so an
+ *  Extrude or Loft on them failed (field report fcf47e8d).
+ *
+ *  Returns the sketches it cut loose. A sketch with a `face` keeps following it
+ *  (`face` outranks `planeId`, _sketch_plane_ref). */
+export function deleteKeepingSketches(
+  d: CadDocument,
+  id: string,
+  planes: Readonly<Record<string, PlaneDef>> | undefined,
+): string[] {
+  const cut: string[] = [];
+  const isPlane = d.features.some((f) => f.id === id && f.type === "datumPlane");
+  const features = d.features;
+  d.features = features.filter((f) => f.id !== id).map((f) => {
+    if (!isPlane || f.type !== "sketch" || f.planeId !== id) return f;
+    const { planeId: _gone, ...rest } = f;
+    cut.push(f.id);
+    return f.face ? rest : { ...rest, plane: structuredClone(planeOf(f, planes, features)) };
+  });
+  return cut;
 }
 
 // --- Move sketch plane ------------------------------------------------------
@@ -279,11 +309,13 @@ export function moveSketchPlane(
 
   // Replace, never patch in place: the wire protocol diffs features by reference.
   d.features = d.features.map((f) => {
-    if (f.type === "extrude" && f.sketch === sketchId) {
+    // every feature made from this sketch's areas (profileAreas.ts): an
+    // extrude, and a revolve or a sweep that names its areas
+    if (isAreaFeature(f) && areaSketchOf(f) === sketchId) {
       return {
         ...f,
         ...(f.regions ? { regions: f.regions.map(shift) } : {}),
-        ...(f.region ? { region: shift(f.region) } : {}),
+        ...(f.type === "extrude" && f.region ? { region: shift(f.region) } : {}),
       };
     }
     if (f.type === "loft" && f.profiles?.some((p) => p.sketch === sketchId)) {

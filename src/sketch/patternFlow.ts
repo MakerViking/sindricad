@@ -43,16 +43,18 @@ export interface PatternHost {
   dimAtCursor(x: number, y: number): void;
   refreshActive(): void;
   onState(): void;
+  /** the pattern list changed: bank an undo step for it */
+  changed(): void;
 }
 
 export class PatternFlow {
   private pendingPattern: SketchPattern | null = null; // one being placed (live)
   private patternCenter: THREE.Vector2 | null = null; // its center (first click)
-  private editOriginal: SketchPattern | null = null; // when editing, the pre-edit copy (Esc restores)
 
   constructor(private host: PatternHost) {}
 
-  /** the pattern currently being placed/edited (live), for preview/derivedEntities */
+  /** the pattern currently being placed/edited (live), for preview/derivedEntities.
+   *  One being edited is a copy: the list keeps it as it was until put() */
   get pending(): SketchPattern | null {
     return this.pendingPattern;
   }
@@ -60,56 +62,68 @@ export class PatternFlow {
     return this.pendingPattern != null;
   }
 
-  /** fresh sketch session: drop any placement state (mirrors enter()'s original
-   *  scope — editOriginal is intentionally left alone, as before: it's always
-   *  overwritten before it's next read, by editPattern()). */
+  /** fresh sketch session: drop any placement state. */
   resetForEnter() {
     this.pendingPattern = null;
     this.patternCenter = null;
   }
 
-  /** push any in-progress pattern into the committed list, nulling only the
-   *  pending pattern itself (used by finish()). */
+  /** Where the pattern in hand sits in the list, -1 for one being placed. */
+  private listIndex(): number {
+    return this.host.patterns().findIndex((p) => p.id === this.pendingPattern?.id);
+  }
+
+  /** Put the pattern in hand in the list: in the place of the one it edits, or last. */
+  private put() {
+    if (!this.pendingPattern) return;
+    const at = this.listIndex();
+    if (at >= 0) this.host.patterns()[at] = this.pendingPattern;
+    else this.host.patterns().push(this.pendingPattern);
+    this.pendingPattern = null;
+  }
+
+  /** push any in-progress pattern into the committed list (used by finish()). */
   flushOnFinish() {
-    if (this.pendingPattern) {
-      this.host.patterns().push(this.pendingPattern);
-      this.pendingPattern = null;
-    }
+    this.put();
   }
 
   /** don't lose an in-progress pattern when the tool changes: keep it, then
-   *  fully clear the placement/edit UI state (used by setTool()). */
-  flushPending() {
-    if (this.pendingPattern) this.host.patterns().push(this.pendingPattern);
-    this.pendingPattern = null;
-    this.editOriginal = null;
+   *  fully clear the placement/edit UI state (used by setTool()). True when
+   *  there was one: the caller banks the undo step. */
+  flushPending(): boolean {
+    const kept = this.hasPending();
+    this.put();
     this.patternCenter = null;
+    return kept;
   }
 
-  /** Delete/Backspace while a pattern is pending: remove it outright. */
-  deletePending() {
+  /** Let go of the pattern in hand: one being placed is gone, one being edited
+   *  stays in the list as it was. */
+  abandon() {
     this.pendingPattern = null;
-    this.editOriginal = null;
     this.patternCenter = null;
     this.host.dim().hide();
     setPrompt(null);
     this.host.refreshActive();
     this.host.onState();
+  }
+
+  /** Delete/Backspace while a pattern is pending: remove it outright. */
+  deletePending() {
+    const at = this.listIndex();
+    if (at >= 0) this.host.patterns().splice(at, 1);
+    this.abandon();
+    if (at >= 0) this.host.changed();
   }
 
   /** Escape while a pattern is pending: restore the pre-edit pattern (editing) or
    *  keep the fresh placement at its current values (new). */
   cancelPending() {
     if (!this.pendingPattern) return;
-    if (this.editOriginal) this.host.patterns().push(this.editOriginal); // restore the pre-edit pattern
-    else this.host.patterns().push(this.pendingPattern); // a fresh placement: keep it at its current values
-    this.pendingPattern = null;
-    this.editOriginal = null;
-    this.patternCenter = null;
-    this.host.dim().hide();
-    setPrompt(null);
-    this.host.refreshActive();
-    this.host.onState();
+    const placing = this.listIndex() < 0;
+    if (placing) this.put();
+    this.abandon();
+    if (placing) this.host.changed();
   }
 
   click(p: THREE.Vector2) {
@@ -221,27 +235,22 @@ export class PatternFlow {
   commit() {
     if (!this.pendingPattern) return;
     if (this.badTypedField()) return; // leave it pending, box open, so the number can be fixed
-    this.host.patterns().push(this.pendingPattern);
-    this.pendingPattern = null;
-    this.editOriginal = null;
+    this.put();
     this.patternCenter = null;
     this.host.dim().hide();
     setPrompt(null);
     const selected = this.host.selected();
     if (selected.size) selected.clear(); // the pattern now owns the copies
     this.host.setTool("select"); // finish: one pattern per invocation (refreshes + notifies)
+    this.host.changed();
   }
 
   /** Associative editing: re-open an existing pattern's placement flow with its
    *  current values, so dragging/typing re-derives it live. Esc restores it. */
   edit(patId: string) {
-    const patterns = this.host.patterns();
-    const i = patterns.findIndex((p) => p.id === patId);
-    if (i < 0) return;
-    const pat = patterns[i];
-    if (!pat) return;
-    patterns.splice(i, 1); // pull it out; commit/cancel puts it back
-    this.editOriginal = { ...pat };
+    const saved = this.host.patterns().find((p) => p.id === patId);
+    if (!saved) return;
+    const pat = structuredClone(saved);
     this.pendingPattern = pat;
     this.patternCenter = new THREE.Vector2(
       "cx" in pat ? (pat.cx as number) : 0,

@@ -19,6 +19,9 @@ import type { Feature, Selector } from "../types";
 // shell/offsetFace/thicken/draft use `faces`.
 const SELECTOR_FIELDS = ["edges", "face", "faces", "upTo"] as const;
 type SelectorField = (typeof SELECTOR_FIELDS)[number];
+// The ones the repair may write: its gesture picks a FACE, and a face stored in
+// `edges` fillets whichever edge lies nearest the click.
+const FACE_FIELDS = ["face", "faces", "upTo"] as const satisfies readonly SelectorField[];
 
 /** Where a selector lives inside a feature. `index` is null for a scalar field. */
 export interface SelectorSite {
@@ -32,19 +35,19 @@ const MATCH_TOL = 1e-4;
 
 function isNearestAt(sel: unknown, at: readonly number[]): boolean {
   if (!sel || typeof sel !== "object") return false;
-  const s = sel as { by?: string; point?: unknown };
-  if (s.by !== "nearest" || !Array.isArray(s.point) || s.point.length !== 3) return false;
+  const s = sel as { kind?: string; by?: string; point?: unknown };
+  if (s.kind === "edge" || s.by !== "nearest" || !Array.isArray(s.point) || s.point.length !== 3) return false;
   return s.point.every((v, i) => typeof v === "number" && Math.abs(v - (at[i] ?? NaN)) <= MATCH_TOL);
 }
 
 /**
- * Locate the `by:"nearest"` selector whose stored point is `at`, or null when the
+ * Locate the `by:"nearest"` FACE selector whose stored point is `at`, or null when the
  * feature no longer has one — which happens legitimately: the user may have
  * already re-picked it, or edited the feature, since the rebuild that failed.
  * Callers must treat null as "nothing to repair", not as an error.
  */
 export function findSelectorAt(feature: Feature, at: readonly number[]): SelectorSite | null {
-  for (const field of SELECTOR_FIELDS) {
+  for (const field of FACE_FIELDS) {
     const val = (feature as unknown as Record<string, unknown>)[field];
     if (val === undefined || val === null) continue;
     if (Array.isArray(val)) {
@@ -120,6 +123,10 @@ const REPAIRABLE_CODES = new Set([
  *  the same gesture, so they get the same button. Without them the "Re-pick the
  *  face" prose the sidecar writes would have nothing behind it.
  *
+ *  An EDGE reference goes ambiguous under the same code and gets no button: the
+ *  gesture picks a face. Editing the fillet or sweep is how its edges are
+ *  picked again.
+ *
  *  `at` is still required: it is the stored selector point, and without it
  *  findSelectorAt cannot say WHICH selector to swap.
  *
@@ -137,6 +144,7 @@ export function repairableDiagFor(
   return (diagnostics ?? []).find(
     (d) =>
       d.feature_id === featureId &&
+      d.kind === "face" &&
       // i18n-ignore a sidecar wire value, matched not shown
       ((d.code !== undefined && REPAIRABLE_CODES.has(d.code)) || d.reason === "ambiguous nearest pick") &&
       Array.isArray(d.at),

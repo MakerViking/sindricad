@@ -378,6 +378,26 @@ describe("profiles and the extrude they feed", () => {
     expect(p0![0]).toBeLessThan(30);
     expect(Math.hypot(p1![0] - 10, p1![1] - 10)).toBeLessThan(3);
     expect(ex).toMatchObject({ sketch: sk.id, distance: 5, operation: "new", separateBodies: true, joinTouchingOnly: true, hiddenBodies: [] });
+    // no curve here crosses itself, so the feature does not grow a key (types.ts regionModel)
+    expect("regionModel" in ex).toBe(false);
+  });
+
+  it("an extrude of areas a self-crossing curve bounds says which area model it was picked against", async () => {
+    // Round 0101 cut such a curve at its own crossings: each loop is an area.
+    // A reference saved before that names a different area with the same ids,
+    // and `regionModel` is the only thing that tells the sidecar which it has
+    // (REGION_MODEL in region.ts, `_note_region_recut` in builder.py).
+    const looped: CadDocument = { parameters: {}, features: [{
+      id: "f1", type: "sketch", plane: "XY",
+      entities: [{ type: "spline", id: "s", asDrawn: true, closed: true, points: [{ x: -10, y: 10 }, { x: -40, y: 28 }, { x: -40, y: -8 }], tangents: [{ x: 30, y: -26 }, null, null] }],
+    } as Feature] };
+    const r = rig(looped);
+    await settle();
+    const res = await r.call("doc.apply", { label: "lobes", ops: [{ op: "feature.add", feature: { type: "extrude", sketch: "f1", profiles: "all", distance: 5 } }] });
+    expect(code(res), JSON.stringify(res)).toBe("ok");
+    const ex = r.store.document.features.find((f) => f.type === "extrude") as Extract<Feature, { type: "extrude" }>;
+    expect(ex.regions).toHaveLength(2); // the lobe and the small loop
+    expect(ex.regionModel).toBe(2);
   });
 
   it("an area that is not there refuses, listing the areas there are", async () => {
@@ -405,6 +425,47 @@ describe("profiles and the extrude they feed", () => {
     });
     expect(code(res), JSON.stringify(res)).toBe("ok");
     expect(r.store.document.features.at(-1)).toMatchObject({ type: "revolve", axis: "Z", angle: 360, operation: "new", joinTouchingOnly: true, hiddenBodies: [] });
+    // no `profiles`: nothing is stored, and the sidecar takes the whole sketch as it always did
+    expect(Object.keys(r.store.document.features.at(-1)!).filter((k) => k.startsWith("region"))).toEqual([]);
+  });
+
+  it("revolve of named profiles stores them as an extrude does, holes and all", async () => {
+    const r = rig(empty());
+    await settle();
+    const ring = async (profiles: unknown) => r.call("doc.apply", {
+      label: "ring",
+      ops: [
+        { op: "sketch.create", as: "s", on: "XZ", entities: [
+          { type: "rectangle", as: "p", corner: [10, 0], width: 10, height: 10 },
+          { type: "circle", as: "hole", center: [15, 5], diameter: 4 },
+        ] },
+        { op: "feature.add", feature: { type: "revolve", sketch: "s", axis: "Z", profiles } },
+      ],
+    });
+    const res = await ring([{ bounded: ["p"] }]);
+    expect(code(res), JSON.stringify(res)).toBe("ok");
+    const id = (n: string) => (res as Ok).result.sketches[0]!.entityIds[n]!;
+    const rev = r.store.document.features.at(-1) as Extract<Feature, { type: "revolve" }>;
+    expect(rev.regionEntities).toEqual([[id("p")]]);
+    expect(rev.regionHoleEntities).toEqual([[[id("hole")]]]);
+    expect(rev.regions).toHaveLength(1);
+    // an area that is not there refuses by path, as on an extrude
+    const none = await ring([{ at: [100, 100] }]);
+    expect(code(none)).toBe("profileNotFound");
+    if (!none.ok) expect(none.error.at?.path).toBe("ops[1].feature.profiles[0]");
+  });
+
+  it("will not remove an entity a revolve's profile is bounded by", async () => {
+    const r = rig(empty());
+    await settle();
+    const res = await r.call("doc.apply", { label: "p", ops: [
+      { op: "sketch.create", as: "s", on: "XZ", entities: [{ type: "rectangle", as: "b", corner: [10, 0], width: 4, height: 4 }] },
+      { op: "feature.add", feature: { type: "revolve", sketch: "s", axis: "Z", profiles: [{ bounded: ["b"] }] } },
+    ] });
+    expect(code(res), JSON.stringify(res)).toBe("ok");
+    const rep = (res as Ok).result.sketches[0]!;
+    const gone = await r.call("doc.apply", { label: "x", ops: [{ op: "sketch.edit", id: rep.id, remove: { entities: [rep.entityIds.b!] } }] });
+    expect(code(gone)).toBe("entityInUse");
   });
 });
 
@@ -578,6 +639,24 @@ describe("a sketch deleted and redrawn in one call", () => {
     reason: "Sketch: this sketch's face reference no longer identifies one face. The sketch stayed at its saved position. Re-pick the face.",
   }));
   const circle = [{ type: "circle", as: "c", center: [0, 0], radius: 3 }];
+
+  it("deleting a plane leaves the sketch on it where it was, no longer linked", async () => {
+    const r = rig(empty());
+    await settle();
+    const made = await r.call("doc.apply", { label: "x", ops: [
+      { op: "feature.add", as: "d", feature: { type: "datumPlane", from: "XY", offset: 12 } },
+      { op: "sketch.create", as: "s", on: { datum: "d" }, entities: circle },
+    ] });
+    expect(code(made), JSON.stringify(made)).toBe("ok");
+    const [d, s] = r.store.document.features as [Feature, Extract<Feature, { type: "sketch" }>];
+    expect(s.planeId).toBe(d.id);
+    expect(code(await r.call("doc.apply", { label: "y", ops: [{ op: "feature.delete", id: d.id }] }))).toBe("ok");
+    const [after, ...rest] = r.store.document.features as Extract<Feature, { type: "sketch" }>[];
+    expect(rest).toEqual([]);
+    expect(after!.id).toBe(s.id);
+    expect("planeId" in after!).toBe(false);
+    expect(after!.plane).toMatchObject({ origin: [0, 0, 12] });
+  });
 
   it("reports the redrawn sketch's diagnostic, and gives it an id of its own", async () => {
     const r = rig(empty(), amber);

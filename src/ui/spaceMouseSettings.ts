@@ -7,6 +7,7 @@
 
 import * as THREE from "three";
 import { icon } from "./icons";
+import { ownKeyboard } from "./choice";
 import { t, setText, localeTag } from "../i18n";
 import { fmtNumber } from "./units";
 import {
@@ -37,6 +38,7 @@ export class SpaceMouseSettings {
   private bars = new Map<AxisName, HTMLDivElement>();
   private status: HTMLElement | null = null;
   private unsub: (() => void) | null = null;
+  private releaseKeys: (() => void) | null = null;
   private unsubDevice: (() => void) | null = null;
   private raf = 0;
   private three: {
@@ -54,6 +56,12 @@ export class SpaceMouseSettings {
   open() {
     if (this.overlay) return;
     this.build();
+    // i18n-ignore what an agent is told it waits for
+    this.releaseKeys = ownKeyboard("the 3D mouse settings", this.overlay!, (e) => {
+      if (e.key !== "Escape") return false;
+      this.close();
+      return true;
+    });
     // live, so plugging the device in (or fixing its permissions) while the
     // dialog is open changes the line within the reader's 3 s retry
     this.unsubDevice = onSpaceMouseDevice((d) => this.renderStatus(d));
@@ -71,6 +79,8 @@ export class SpaceMouseSettings {
   }
 
   close() {
+    this.releaseKeys?.();
+    this.releaseKeys = null;
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
     this.unsub?.();
@@ -197,6 +207,7 @@ export class SpaceMouseSettings {
     panel.appendChild(foot);
     document.body.appendChild(overlay);
     this.overlay = overlay;
+    done.focus(); // off the menu or toolbar button behind the dialog
 
     this.initTest(testCanvas);
   }
