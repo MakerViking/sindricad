@@ -452,6 +452,22 @@
       },
       "faceAmongEdges": "One of the picks here is a face where an edge belongs, so I can't tell which edge was meant. Edit this feature and pick the edge again. If its size comes from a parameter, delete it and make it again instead.",
       "featureCrashed": "I crashed building this feature, so I left it out and built the rest. Try a slightly different value.",
+      "featureTimedOut": {
+        "one": "This step did not finish in {count} second, so I stopped it, left it out and built the rest.",
+        "other": "This step did not finish in {count} seconds, so I stopped it, left it out and built the rest."
+      },
+      "shellCrashed": "Shell crashed the geometry kernel, so I left it out and built the rest. A thinner wall or another face to open may work.",
+      "shellNotHollow": "Shell did not hollow all of this shape: part of the result is still solid, so I did not keep it. Another wall thickness or another face to open may work.",
+      "shellNotOpened": "Shell did not open the face you picked: the result still has material across it, so I did not keep it. Another wall thickness or another face to open may work.",
+      "shellPiecesLeft": {
+        "one": "I left {count} piece of {body} as it was: it has no face picked to open, and Shell hollows only the pieces that do. To hollow it too, edit this Shell and pick a face on it.",
+        "other": "I left {count} pieces of {body} as they were: they have no face picked to open, and Shell hollows only the pieces that do. To hollow them too, edit this Shell and pick a face on each."
+      },
+      "shellTimedOut": {
+        "one": "Shell did not finish in {count} second, so I stopped it, left it out and built the rest. A thinner wall or another face to open may work.",
+        "other": "Shell did not finish in {count} seconds, so I stopped it, left it out and built the rest. A thinner wall or another face to open may work."
+      },
+      "shellWallsMissing": "Shell came back with walls missing: the result has no wall in places where the body has a face, so I did not keep it. Another wall thickness or another face to open may work.",
       "splitCrashed": "Split crashed the geometry kernel, so nothing was split. Moving the plane slightly with an offset may help.",
       "splitDamaged": "Split changed nothing: every part of {body} that the plane crosses is damaged, and I leave damaged parts whole rather than cut them.",
       "splitDamagedAll": {

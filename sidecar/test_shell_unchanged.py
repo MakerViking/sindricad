@@ -120,16 +120,21 @@ def test_a_plain_and_a_closed_shell_still_work():
 
 def test_a_multi_solid_body_still_shells():
     """One body can hold several solids (a pattern); the guard must compare
-    against the input's own solid count, never against 1."""
+    against the input's own solid count, never against 1.
+
+    The copy with the picked face is hollowed (4,564 mm3) and the other two
+    stay 40x40x20. This test used to pin 56,548 mm3: the two copies nobody
+    picked came back as solid 38x38x18 blocks, shrunk by the wall on every
+    side, which was the bug (test_shell_result.py has the rest)."""
     errors, bodies = build(
         BOX, {"id": "pr", "type": "patternRect", "countX": 3, "countY": 1,
               "spacingX": 60, "spacingY": 60},
         shell({"kind": "face", "by": "nearest", "point": [0, 0, 10], "body": "body1"}))
     assert errors == [], errors
     shape = body1(bodies)
-    assert len(shape.solids()) == 3 and abs(shape.volume - 56548.0) < 1e-3, (
+    assert len(shape.solids()) == 3 and abs(shape.volume - (4564.0 + 2 * 32000.0)) < 1e-3, (
         len(shape.solids()), shape.volume)
-    print(f"{PASS} a 3-solid pattern body still shells")
+    print(f"{PASS} a 3-solid pattern body still shells: the picked copy hollowed, the other two as they were")
 
 
 def main():

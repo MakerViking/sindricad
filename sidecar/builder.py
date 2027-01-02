@@ -10184,6 +10184,48 @@ def progress_tick(keep_index=False):
             pass  # a dropped progress frame must never fail the work
 
 
+# Set by server._worker_init: `on_kernel_deadline(seconds)` tells the supervisor
+# that the kernel call starting now may run for `seconds` (0.0: it is over).
+# None outside the server (tests, tools), where a call simply runs.
+on_kernel_deadline = None
+
+
+class _kernel_deadline:
+    """`with _kernel_deadline(seconds):` around ONE kernel call that can run for
+    minutes on a shape it cannot do.
+
+    OCP holds the GIL for the whole call, so nothing in this process can stop
+    it, and the heartbeat cannot tick from inside it. The supervisor's stall
+    watchdog waits STALL_TIMEOUT (180 s) before it even asks the user, and a
+    Shell of an 8-face body that ran for 126 s came in under that: the app sat
+    on "building" for two minutes. Here the worker says how long THIS call may
+    take; server._run_stall kills the worker when the call is still running
+    after that, and the build is run again with the feature left out and said
+    so (`_feature_crash_gate`), as for a crash. A call that returns in time
+    costs two writes to shared memory. `seconds` None or <= 0 arms nothing."""
+
+    def __init__(self, seconds):
+        self.seconds = float(seconds) if seconds and seconds > 0 else 0.0
+
+    def _say(self, seconds):
+        cb = globals().get("on_kernel_deadline")
+        if cb is not None:
+            try:
+                cb(seconds)
+            except Exception:
+                pass  # the deadline is a safety net: it must never fail the work
+
+    def __enter__(self):
+        if self.seconds:
+            self._say(self.seconds)
+        return self
+
+    def __exit__(self, *_exc):
+        if self.seconds:
+            self._say(0.0)
+        return False
+
+
 # True while `rebuild` runs one feature: its handler, the checks on its result
 # and its face attribution. The index that feature announced is all that names
 # it when the worker dies (server._run_stall reads it after the death, and
@@ -10202,18 +10244,48 @@ def _feature_crash_gate(f):
     `_crashed` is set by the SERVER on a retry copy of the document (never by the
     app, never stored): a worker died building this feature, so it is recorded as
     a failed feature (the build carries on past it) instead of being run again.
+    `{"deadline": seconds}` in place of True says the worker did not die: it was
+    stopped because one kernel call of this feature ran past that many seconds.
     Part of the feature's sig, so no cache or checkpoint of the normal build is
     ever reused for it, and the next unmarked rebuild runs it afresh.
 
     SINDRI_TEST_CRASH_FEATURE (comma-separated feature ids) aborts the worker at
-    those features, for the crash tests; honoured only when the variable is set."""
-    if f.get("_crashed"):
+    those features, for the crash tests; SINDRI_TEST_STALL_FEATURE hangs it there
+    under a kernel deadline. Both are honoured only when the variable is set."""
+    mark = f.get("_crashed")
+    if isinstance(mark, dict) and mark.get("deadline"):
+        # Not a crash: one kernel call ran past the time it was given
+        # (`_kernel_deadline`) and the supervisor stopped the worker.
+        secs = int(round(float(mark["deadline"])))
+        if f.get("type") == "shell":
+            raise errors_mod.GeomError(
+                f"Shell did not finish in {secs} s, so I stopped it, left it out and "
+                "built the rest. A thinner wall or another face to open may work.",
+                code=errors_mod.SHELL_TIMED_OUT, count=secs)
+        raise errors_mod.GeomError(
+            f"This step did not finish in {secs} s, so I stopped it, left it out and "
+            "built the rest.", code=errors_mod.FEATURE_TIMED_OUT, count=secs)
+    if mark:
+        if f.get("type") == "shell":
+            # "Try a slightly different value" named nothing a Shell has two
+            # of: the wall and the faces to open are what the user can change.
+            raise errors_mod.GeomError(
+                "Shell crashed the geometry kernel, so I left it out and built the "
+                "rest. A thinner wall or another face to open may work.",
+                code=errors_mod.SHELL_CRASHED)
         raise errors_mod.GeomError(
             "I crashed building this feature, so I left it out and built the rest. "
             "Try a slightly different value.", code=errors_mod.FEATURE_CRASHED)
     ids = os.environ.get("SINDRI_TEST_CRASH_FEATURE")
     if ids and f.get("id") in ids.split(","):
         os.abort()
+    ids = os.environ.get("SINDRI_TEST_STALL_FEATURE")
+    if ids and f.get("id") in ids.split(","):
+        # A kernel call that never returns, under the deadline it was given
+        # (SINDRI_TEST_STALL_SECONDS, 2 by default), for the deadline tests.
+        with _kernel_deadline(float(os.environ.get("SINDRI_TEST_STALL_SECONDS", "2"))):
+            while True:
+                time.sleep(0.05)
 
 
 # build123d's words when an OCCT operation finished without a shape: its
@@ -15286,9 +15358,21 @@ def _handle_shell(f, ctx):
         if not openings:
             raise GeomError(f"no face found to shell on {BODY_SLOT}",
                             body_id=body["id"], subject=body.get("name"))
-        staged.append((body, _shell(body["shape"], t, openings)))
-    for body, shape in staged:
+        left = []
+        staged.append((body, _shell(body["shape"], t, openings, left=left), sum(left)))
+    for body, shape, untouched in staged:
         body["shape"] = shape
+        if untouched:
+            # Pieces with no face picked are left as they were (`_shell`): said,
+            # so a hollow the user expected on them is not silently missing.
+            one = untouched == 1
+            _split_diag(ctx.diagnostics, f.get("id"), errors_mod.SHELL_PIECES_LEFT, body,
+                        count=untouched, reason=(
+                f"I left {untouched} {'piece' if one else 'pieces'} of {BODY_SLOT} as "
+                f"{'it was: it has' if one else 'they were: they have'} no face picked to "
+                "open, and Shell hollows only the pieces that do. To hollow "
+                f"{'it' if one else 'them'} too, edit this Shell and pick a face on "
+                f"{'it' if one else 'each'}."))
 
 
 def _handle_offset_face(f, ctx):
@@ -22794,8 +22878,43 @@ def _simplify_mesh(shape, tol_deg):
 # 306-face one paying 1.8 s for the fork.
 # A HEURISTIC: a smaller import that crashes BRepOffset still takes the worker
 # down, as before; server.py's out-of-process worker is the backstop.
+#
+# Round 2027-01: every body under that gate ran in-process with no deadline, and
+# small NATIVE bodies crash and stall too. 11 fuzz documents of 6 to 22 faces
+# died with SIGSEGV inside BRepOffset (a box with two chamfers and a press/pull,
+# Shell 1.3 mm), and a cylinder with a crossing pocket (5 faces, closed Shell
+# 0.8 mm) held the worker for 126 s. Sandboxing every Shell is not the answer:
+# measured, the fork costs 0.56 to 0.64 s on a Shell that takes 4 ms (a box) to
+# 0.55 s (a 102-face plate) in-process. So, for what is not a big import:
+#   * where the part has NO ROOM for the wall somewhere (`_shell_room`), the
+#     call runs in the sandbox. 10 of the 11 crashing documents measure that
+#     way (the kernel has to drop faces there, and it moves faces, it does not
+#     drop them); the screen costs a few ms, bounded by `_SHELL_SCREEN_RAYS`.
+#     The eleventh has room everywhere and a face 0.175 mm wide under a 1.6 mm
+#     wall: a face narrower than `_SHELL_SLIVER` walls goes to the sandbox too
+#     (none of 830 accepted Shells measured has one under a quarter of its
+#     wall; 12 of the 820 in fixtures/shell_good.json go to the sandbox).
+#   * everything else runs in-process as before, under `_kernel_deadline`: the
+#     supervisor stops it at `_shell_budget` and the feature is left out with a
+#     sentence that says so. The stalls measure as having room, so no screen
+#     finds them; a deadline does.
 _SHELL_SANDBOX_MAX_FACES = 300
 _SHELL_SANDBOX_TIMEOUT = 20.0
+# `_shell_budget`: seconds one kernel offset of a body that is not a big import
+# may run, by its face count. A native 1,206-face plate builds its 0.3 mm Shell
+# in 29.5 s (review 2026-11-22) and gets 140 s; the 5-face stall above gets
+# 20.5 s where a Shell that size takes milliseconds. Past `_SHELL_BUDGET_MAX`
+# nothing is armed and nothing is sandboxed: the budget would outlast the stall
+# watchdog, which asks the user to wait or stop, and that is the better judge
+# of a body with thousands of faces.
+_SHELL_BUDGET_BASE = 20.0
+_SHELL_BUDGET_PER_FACE = 0.1
+_SHELL_BUDGET_MAX = 150.0
+# Rays the "no room" screen in front of the kernel may cast (9 per face, the
+# largest faces first): every face of a body up to 66 faces, which covers all
+# the measured crashes, and 77 ms on a 102-face plate whose Shell takes 0.64 s.
+_SHELL_SCREEN_RAYS = 600
+_SHELL_SLIVER = 0.25
 _SHELL_SANDBOX_CACHE = {}
 _SHELL_SANDBOX_CACHE_MAX = 8
 # Kernel codes that say the SHAPE defeats the offset, not the wall: Thomas's
@@ -22837,9 +22956,11 @@ _SHELL_ROOM_MIN_AREA = 20.0
 _SHELL_ROOM_GRID = 3
 
 
-def _shell_room(shape, t, openings):
+def _shell_room(shape, t, openings, budget=None):
     """None when every sampled face of `shape` has room for a Shell wall of
     `t`, else (thickness, walls, point) for the thinnest that has not.
+    `budget`: at most that many rays, the largest faces first (the screen in
+    front of the kernel, `_shell_offset`); None samples every face.
 
     A hollow needs a wall of t on BOTH sides wherever the material runs
     between two faces that stay, and one where it runs to an opening face
@@ -22867,9 +22988,11 @@ def _shell_room(shape, t, openings):
         opened = [o.wrapped for o in openings or ()]
         worst = None
         k = _SHELL_ROOM_GRID
-        for f in shape.faces():
-            if f.area < _SHELL_ROOM_MIN_AREA or any(f.wrapped.IsSame(o) for o in opened):
-                continue
+        faces = [f for f in shape.faces()
+                 if f.area >= _SHELL_ROOM_MIN_AREA and not any(f.wrapped.IsSame(o) for o in opened)]
+        if budget is not None and len(faces) * k * k > budget:
+            faces = sorted(faces, key=lambda f: -f.area)[:max(1, int(budget) // (k * k))]
+        for f in faces:
             progress_tick(keep_index=True)  # 0.8-0.9 s over the case's faces
             fw = f.wrapped
             u0, u1, v0, v1 = BRepTools.UVBounds_s(fw)
@@ -22907,16 +23030,29 @@ def _shell_room(shape, t, openings):
         return None  # a screen that cannot measure lets the kernel decide
 
 
-def _shell_offset(shape, amt, openings, thickness):
-    """`_shell_kernel`, with its kernel call in a throwaway process when the
-    body is an import (`_carries_import_tolerance`) past
-    `_SHELL_SANDBOX_MAX_FACES` faces. BRepOffset on faceted import bodies
-    SEGFAULTS (edit battery 1: enclosure-0002, mixed-0001, thingi-153948, the
-    worker gone) or runs for minutes (Thomas's phone case > 400 s, thingi-447330
-    > 300 s) where the user waits on a frozen app.
+def _shell_budget(n_faces):
+    """Seconds one kernel offset of a body of `n_faces` faces may run
+    (`_SHELL_BUDGET_BASE`)."""
+    return _SHELL_BUDGET_BASE + _SHELL_BUDGET_PER_FACE * max(0, n_faces)
 
-    Only the kernel call moves: build123d's own `offset()` runs here as it
-    always does, with `Solid.offset_3d` swapped for one whose
+
+def _shell_offset(shape, amt, openings, thickness):
+    """`_shell_kernel`, run where a kernel that fails costs least (the three
+    ways are measured at `_SHELL_SANDBOX_MAX_FACES`):
+
+      * an import (`_carries_import_tolerance`) past `_SHELL_SANDBOX_MAX_FACES`
+        faces: in a throwaway process, `_SHELL_SANDBOX_TIMEOUT`. BRepOffset on
+        faceted import bodies SEGFAULTS (edit battery 1: enclosure-0002,
+        mixed-0001, thingi-153948, the worker gone) or runs for minutes
+        (Thomas's phone case > 400 s, thingi-447330 > 300 s).
+      * any other body with no room for the wall somewhere (`_shell_room`), or
+        with a face far narrower than the wall (`_SHELL_SLIVER`): in the
+        throwaway process too, for `_shell_budget` seconds. That is where the
+        small native bodies crashed.
+      * the rest: in-process, as always, under `_kernel_deadline`.
+
+    Sandboxed, only the kernel call moves: build123d's own `offset()` runs here
+    as it always does, with `Solid.offset_3d` swapped for one whose
     BRepOffsetAPI_MakeThickSolid runs in `shell_sandbox` (OCP only, a 0.3 s
     start where `import builder` was 1.65 s) and comes back as binary BREP
     (exact). So the fix-up, the compound and the result type are the worker's
@@ -22928,15 +23064,31 @@ def _shell_offset(shape, amt, openings, thickness):
         n_faces = len(shape.faces())
     except Exception:
         n_faces = 0
-    if n_faces <= _SHELL_SANDBOX_MAX_FACES or not _carries_import_tolerance(shape):
-        return _shell_kernel(shape, amt, openings)
+    thin = sliver = None
+    if n_faces > _SHELL_SANDBOX_MAX_FACES and _carries_import_tolerance(shape):
+        timeout = _SHELL_SANDBOX_TIMEOUT
+    else:
+        timeout = _shell_budget(n_faces)
+        if timeout > _SHELL_BUDGET_MAX:
+            return _shell_kernel(shape, amt, openings)
+        thin = _shell_room(shape, abs(thickness), openings, budget=_SHELL_SCREEN_RAYS)
+        if thin is None:
+            narrow = _narrowest_face(shape, openings or ())
+            if narrow is not None and narrow[0] < _SHELL_SLIVER * abs(thickness):
+                sliver = narrow
+        if thin is None and sliver is None:
+            with _kernel_deadline(timeout):
+                return _shell_kernel(shape, amt, openings)
     from build123d import Solid as _Solid
 
     unsafe = _ShellUnsafe(
         f"Shell with a wall of {abs(thickness):g}mm did not finish: I tried it in a "
         "sandbox first and the geometry kernel crashed or was still running after "
-        f"{_SHELL_SANDBOX_TIMEOUT:g}s, so it was never run on your model. A thinner "
-        "wall or another face to open may work.")
+        f"{timeout:.0f}s, so it was never run on your model. "
+        + (f"{_shell_room_words(thin, abs(thickness))} " if thin is not None else "")
+        + (f"At ({sliver[1][0]:.2f}, {sliver[1][1]:.2f}, {sliver[1][2]:.2f}) it has a face "
+           f"only {sliver[0]:.3f}mm wide, far narrower than the wall. " if sliver else "")
+        + "A thinner wall or another face to open may work.")
     joins = {Kind.ARC: "GeomAbs_Arc", Kind.INTERSECTION: "GeomAbs_Intersection"}
 
     def remote(self, openings, thickness, tolerance=0.0001, kind=Kind.ARC):
@@ -22944,7 +23096,7 @@ def _shell_offset(shape, amt, openings, thickness):
         if kind not in joins:
             raise ValueError("Kind.TANGENT not supported")
         raw = _shell_sandbox_solid(self, list(openings) if openings else [], thickness,
-                                   tolerance, joins[kind], unsafe)
+                                   tolerance, joins[kind], unsafe, timeout)
         out = self.__class__.cast(raw)
         if out.volume < 0:
             out.wrapped.Reverse()
@@ -22958,7 +23110,8 @@ def _shell_offset(shape, amt, openings, thickness):
         # equals the in-process one).
         # A refusal is worded once, by `_shell` (the measured place, the
         # kernel's code); a crash or a deadline (`_ShellUnsafe`) is said as
-        # it is: the kernel never finished, so "no room" would be a guess.
+        # it is: the kernel never finished. Where the screen measured no room
+        # for the wall, that is said beside it as the measurement it is.
         return _shell_kernel(shape, amt, openings, kinds=(Kind.INTERSECTION,))
     finally:
         if had:
@@ -22993,6 +23146,13 @@ def _shell_why_not(shape, t, openings):
     return f"Shell with a wall of {t:g}mm failed on this part. {clause}"
 
 
+def _shell_room_words(thin, t):
+    """`_shell_room`'s finding as the sentence that names the place."""
+    th, _walls, at = thin
+    return (f"At ({at[0]:.2f}, {at[1]:.2f}, {at[2]:.2f}) it is only {th:.2f}mm thick: "
+            f"no room to leave a hollow inside {t:g}mm walls.")
+
+
 def _shell_measure(shape, t, openings):
     """The measured sentence of `_shell_why_not` alone, or None. No advice
     on another wall: on the phone case the old "A wall under 0.45mm may fit"
@@ -23000,9 +23160,7 @@ def _shell_measure(shape, t, openings):
     sandbox deadline), and nothing there builds from 0.02 to 1 mm."""
     thin = _shell_room(shape, t, openings)
     if thin is not None:
-        th, _walls, at = thin
-        return (f"At ({at[0]:.2f}, {at[1]:.2f}, {at[2]:.2f}) it is only {th:.2f}mm thick: "
-                f"no room to leave a hollow inside {t:g}mm walls.")
+        return _shell_room_words(thin, t)
     progress_tick(keep_index=True)
     narrow = _narrowest_face(shape, openings or ())
     if narrow is not None and narrow[0] < t:
@@ -23058,10 +23216,11 @@ def _rim_blends(shape, openings):
     return False
 
 
-def _shell_sandbox_solid(solid, openings, amt, tol, join, unsafe):
+def _shell_sandbox_solid(solid, openings, amt, tol, join, unsafe, timeout=None):
     """One solid's kernel offset from `shell_sandbox`, as a TopoDS_Shape; the
     child's own raise as RuntimeError(kernel code); `unsafe` raised when it
-    crashed, hung or could not be asked."""
+    crashed, hung (past `timeout` seconds, `_SHELL_SANDBOX_TIMEOUT` when None)
+    or could not be asked."""
     import geomstore
 
     try:
@@ -23077,11 +23236,15 @@ def _shell_sandbox_solid(solid, openings, amt, tol, join, unsafe):
         raise
     except Exception:
         raise unsafe from None
+    if timeout is None:
+        timeout = _SHELL_SANDBOX_TIMEOUT
     digest = hashlib.sha1(data).hexdigest()
-    key = (digest, tuple(idxs), round(float(amt), 9), float(tol), join)
+    # The deadline is part of the question: "still running after 20 s" is not
+    # an answer for a body that is given 50.
+    key = (digest, tuple(idxs), round(float(amt), 9), float(tol), join, round(float(timeout), 3))
     hit = _SHELL_SANDBOX_CACHE.get(key)
     if hit is None:
-        hit = _shell_sandbox_run(data, idxs, amt, tol, join)
+        hit = _shell_sandbox_run(data, idxs, amt, tol, join, timeout)
         if len(_SHELL_SANDBOX_CACHE) >= _SHELL_SANDBOX_CACHE_MAX:
             _SHELL_SANDBOX_CACHE.clear()
         _SHELL_SANDBOX_CACHE[key] = hit
@@ -23093,10 +23256,11 @@ def _shell_sandbox_solid(solid, openings, amt, tol, join, unsafe):
     raise unsafe
 
 
-def _shell_sandbox_run(data, idxs, amt, tol, join):
+def _shell_sandbox_run(data, idxs, amt, tol, join, timeout=None):
     """("pass", BREP bytes) | ("raise", kind) | ("unsafe", None), from one child
-    run under `_SHELL_SANDBOX_TIMEOUT`, ticking the worker's heartbeat while it
-    waits (the `_probe_offsets` protocol: feed and drain from threads)."""
+    run under `timeout` seconds (`_SHELL_SANDBOX_TIMEOUT` when None), ticking
+    the worker's heartbeat while it waits (the `_probe_offsets` protocol: feed
+    and drain from threads)."""
     import subprocess
     import threading
 
@@ -23129,7 +23293,7 @@ def _shell_sandbox_run(data, idxs, amt, tol, join):
     threading.Thread(target=_feed, daemon=True).start()
     reader = threading.Thread(target=_drain, daemon=True)
     reader.start()
-    deadline = time.monotonic() + _SHELL_SANDBOX_TIMEOUT
+    deadline = time.monotonic() + (_SHELL_SANDBOX_TIMEOUT if timeout is None else timeout)
     try:
         while True:
             try:
@@ -23187,10 +23351,43 @@ def _narrowest_face(shape, skip=()):
     return best
 
 
-def _shell(shape, thickness, openings, keep=frozenset()):
-    """Hollow a solid to a wall `thickness`, removing `openings` faces (empty =
+def _shell(shape, thickness, openings, keep=frozenset(), left=None):
+    """Hollow a body to a wall `thickness`, removing `openings` faces (empty =
     a fully closed hollow). Sharp corners use the Intersection join. `keep`:
-    fingerprints of faces the closed hollow's tidy-up leaves as they are."""
+    fingerprints of faces the closed hollow's tidy-up leaves as they are.
+
+    A body can be several separate pieces (a Pattern's copies, a Mirror across
+    a gap). With openings, each piece that owns one is shelled on its own, and
+    a piece that owns none is LEFT AS IT WAS; `left`, a list, is given how many
+    were. build123d's `offset()` hands such a piece the bare inward offset, the
+    CORE a closed hollow is cut with: a 20x20x10 copy came back as a solid
+    16x16x6 block next to the copy that was opened, feature green (fuzz chain
+    c00315, 2027-01). Nothing was picked on that piece, so nothing is done to
+    it, and the feature says so (`_handle_shell`). With no opening at all every
+    piece is hollowed closed, as before."""
+    pieces = _as_compound(shape).solids() if openings else []
+    if len(pieces) < 2:
+        return _shell_one(shape, thickness, openings, keep)
+    mine = [[o for o in openings if any(o.wrapped.IsSame(f.wrapped) for f in piece.faces())]
+            for piece in pieces]
+    if not any(mine):
+        return _shell_one(shape, thickness, openings, keep)  # faces of no solid: as before
+    from build123d import Part
+
+    solids, untouched = [], 0
+    for piece, opened in zip(pieces, mine):
+        if not opened:
+            solids.append(piece)
+            untouched += 1
+            continue
+        solids.extend(_shell_one(piece, thickness, opened, keep).solids())
+    if left is not None and untouched:
+        left.append(untouched)
+    return Part(Compound(solids).wrapped)
+
+
+def _shell_one(shape, thickness, openings, keep=frozenset()):
+    """`_shell` for one piece with its openings, or a whole body with none."""
     amt = -abs(thickness)  # negative = hollow inward
     try:
         if openings:
@@ -23259,6 +23456,20 @@ def _shell(shape, thickness, openings, keep=frozenset()):
     from OCP.BRepCheck import BRepCheck_Analyzer
 
     broken = not out.solids() or not BRepCheck_Analyzer(out.wrapped).IsValid()
+    # ...or a solid with a loose surface beside it (a boss running past a
+    # block's side: the 3-face bubble as the solid, 1,362 mm3, and the 8 outer
+    # faces as an open surface the export then writes with open edges), or a
+    # face wound inside out (negative area: the peanut hole), or a face with no
+    # area at all (a pointed cone, its side open, shelled a second time: the rim
+    # came back without its seam, area 0.0, and the volume read 94.5 mm3 for
+    # 298.7), all valid by BRepCheck.
+    if not broken:
+        try:
+            faces = out.faces()
+            broken = (sum(len(x.faces()) for x in out.solids()) != len(faces)
+                      or any(f.area <= _SHELL_NO_AREA for f in faces))
+        except Exception:
+            pass
     # ...or a valid solid with almost nothing in it (recognition check 3: an
     # imported mixed-0001 shelled at 1 mm kept 0.28 mm3 of 12,769, where the
     # native part keeps 4,984). The walls hold about the kept surface times
@@ -23279,7 +23490,302 @@ def _shell(shape, thickness, openings, keep=frozenset()):
             "could not build closed walls around this shape. Try a smaller "
             "thickness or open a different face."
         )
+    # ...or a valid solid that is not a shell of this body: still solid where a
+    # hollow belongs, walls missing, the picked face still closed
+    # (`_shell_flaw`). Refused only on a sound input, like the broken walls.
+    if not broken:
+        flaw = _shell_flaw(shape, out, abs(thickness), openings)
+        if flaw is not None and BRepCheck_Analyzer(shape.wrapped).IsValid():
+            if flaw == errors_mod.SHELL_NOT_OPENED and _rim_blends(shape, openings):
+                # The kernel's own limit, and the user can act on it: a fillet
+                # face picked as the opening came back 84 % still there, a slit
+                # cut where the hollow's sharp corner pokes through it.
+                raise ValueError(
+                    "Shell did not open the face you picked: the kernel cannot open a "
+                    "face whose rim blends smoothly into the faces around it (a fillet, "
+                    "a rounded sketch corner, the flat side of a slot). Shell first and "
+                    "round the edges afterwards, or open a face with sharp edges.")
+            why = _shell_why_not(shape, abs(thickness), openings)
+            if why is not None:
+                raise ValueError(why)
+            if flaw == _SHELL_BROKEN:
+                raise ValueError(
+                    f"Shell with a wall of {abs(thickness):g}mm came back broken: the "
+                    "kernel could not build closed walls around this shape. Try a "
+                    "smaller thickness or open a different face.")
+            raise GeomError(_SHELL_FLAW_WORDS[flaw].format(t=abs(thickness)), code=flaw)
     return out
+
+
+# --- Shell: is what came back a shell of this body? --------------------------
+# BRepOffset hands back, with no error and valid by BRepCheck, bodies that are
+# not the Shell that was asked for (fuzz round 2027-01, about 30 of 330 chains):
+#   * a block with a round boss flush with its side, 1 mm, top open: the block
+#     untouched (16,668 mm3) with a sealed bubble in it, the top still closed;
+#   * the same with the boss end open: only the boss hollowed, 15,079 mm3 kept;
+#   * a disc with two cuts, wall 2: 0.02 % removed;
+#   * a cup with 1 mm walls and one inner edge filleted, closed Shell 2 mm: the
+#     core came back bigger than the cup's own cavity and the cut ate the walls
+#     (3,104 -> 232 mm3);
+#   * a block with a peanut-shaped hole: the hole's wall gone and a face wound
+#     inside out across it; a boss past the block's side: a solid and a loose
+#     open surface.
+# What a Shell of wall t IS can be checked on the result without knowing how
+# the kernel got there:
+#   hollow  no point of the result has more than t of material on every side.
+#           Checked at the middle of each stretch of material longer than two
+#           walls (`_SHELL_CHECK_SLACK`), by the exact distance to the result's
+#           own boundary. Material a Shell rightly leaves solid (a rib thinner
+#           than two walls, a wall running along the ray) is within t of a face.
+#   walls   just under every face that stays there is material.
+#   mouths  just under a picked face there is none, except what a wall of a
+#           face that stays accounts for (the rim), and a hollow the result
+#           seals has a way in under the picked faces.
+#   within  no face of the result lies outside the body: hollowing inward never
+#           adds any. A half bowl (a profile revolved 180 degrees), top open,
+#           came back with its inner cone and inner flat wall running 8 mm out
+#           through its own floor, no inner floor at all, valid by BRepCheck.
+# Cost, measured: 2 to 10 ms on bodies under 20 faces, bounded by
+# `_SHELL_CHECK_PROBES` points per test on larger ones: 0.11 s on a plate of
+# 102 faces (kernel 0.36 s), 0.54 s at 306 (3.0 s), 0.93 s at 822 (24.5 s).
+# Tested against the 820 Shells of fixtures/shell_good.json, which another
+# judge calls right (tools/gen_shell_good.py): none is refused, and each has
+# the volume it had before the checks existed.
+_SHELL_CHECK_PROBES = 150
+_SHELL_CHECK_SLACK = 1.25
+# A point under an opening counts as rim when a face that stays is within this
+# many walls of it. Tighter than the slack above: a 2 mm slot side picked as
+# the opening has every point within 1.25 walls of a neighbour.
+_SHELL_MOUTH_SLACK = 1.05
+
+# `_shell_flaw`'s answer for a result that is broken rather than one of the
+# three coded ways it is not a shell: said with the broken walls' own sentence.
+_SHELL_BROKEN = "broken"
+# A face of the result with this area (mm2) or less is no face: far under what
+# the kernel can resolve (1e-7 mm), and zero or negative is what the broken ones
+# measure.
+_SHELL_NO_AREA = 1e-9
+
+_SHELL_FLAW_WORDS = {
+    errors_mod.SHELL_NOT_HOLLOW: (
+        "Shell with a wall of {t:g}mm did not hollow all of this shape: part of the "
+        "result is still solid, so I did not keep it. Another wall thickness or "
+        "another face to open may work."),
+    errors_mod.SHELL_WALLS_MISSING: (
+        "Shell with a wall of {t:g}mm came back with walls missing: the result has no "
+        "wall in places where the body has a face, so I did not keep it. Another "
+        "wall thickness or another face to open may work."),
+    errors_mod.SHELL_NOT_OPENED: (
+        "Shell with a wall of {t:g}mm did not open the face you picked: the result "
+        "still has material across it, so I did not keep it. Another wall "
+        "thickness or another face to open may work."),
+}
+
+
+class _ShellRays:
+    """Rays against one shape's faces, and the exact tests they stand in for."""
+
+    def __init__(self, shape):
+        from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
+
+        self.shape = shape
+        self._x = IntCurvesFace_ShapeIntersector()
+        self._x.Load(shape.wrapped, 1e-7)
+        self._cls = None
+
+    def hits(self, p, d, start=0.0):
+        """Sorted distances w >= start at which p + w d meets a face, a hit on
+        the edge two faces share counted once."""
+        from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
+
+        self._x.Perform(gp_Lin(gp_Pnt(*p), gp_Dir(*d)), start, 1e6)
+        ws = sorted(self._x.WParameter(i) for i in range(1, self._x.NbPnt() + 1))
+        return [w for i, w in enumerate(ws) if i == 0 or w - ws[i - 1] > 1e-6]
+
+    def seems_inside(self, p, d):
+        """Whether p is in material, by how many faces the ray along d crosses.
+        Fast, and wrong where the ray grazes an edge: `inside` decides."""
+        return len(self.hits(p, d)) % 2 == 1
+
+    def where(self, p):
+        """"in" material, "on" its boundary, or "out" (the solid classifier:
+        exact, slow). Every test reads "on" as no evidence either way."""
+        from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+        from OCP.TopAbs import TopAbs_IN, TopAbs_OUT
+        from OCP.gp import gp_Pnt
+
+        if self._cls is None:
+            self._cls = [BRepClass3d_SolidClassifier(x.wrapped) for x in self.shape.solids()]
+        found = "out"
+        for c in self._cls:
+            c.Perform(gp_Pnt(*p), 1e-6)
+            state = c.State()
+            if state == TopAbs_IN:
+                return "in"
+            if state != TopAbs_OUT:
+                found = "on"
+        return found
+
+
+def _shell_face_points(face, k):
+    """[(point, inward unit direction)] at the interior points of a k x k grid
+    over `face`'s parameter range (`_shell_room`'s sampling)."""
+    from OCP.BRepGProp import BRepGProp_Face
+    from OCP.BRepTools import BRepTools
+    from OCP.BRepTopAdaptor import BRepTopAdaptor_FClass2d
+    from OCP.TopAbs import TopAbs_IN
+    from OCP.gp import gp_Pnt, gp_Pnt2d, gp_Vec
+
+    fw = face.wrapped
+    u0, u1, v0, v1 = BRepTools.UVBounds_s(fw)
+    gf, cls = BRepGProp_Face(fw), BRepTopAdaptor_FClass2d(fw, 1e-9)
+    out = []
+    for i in range(1, k + 1):
+        for j in range(1, k + 1):
+            u, v = u0 + (u1 - u0) * i / (k + 1), v0 + (v1 - v0) * j / (k + 1)
+            if cls.Perform(gp_Pnt2d(u, v)) != TopAbs_IN:
+                continue
+            p, nn = gp_Pnt(), gp_Vec()
+            gf.Normal(u, v, p, nn)
+            if nn.Magnitude() < 1e-12:
+                continue
+            nn.Normalize()
+            out.append(((p.X(), p.Y(), p.Z()), (-nn.X(), -nn.Y(), -nn.Z())))
+    return out
+
+
+def _shell_probe_plan(faces, budget=None):
+    """(faces, k): the grid that samples `faces` within `budget` points, every
+    face while that fits (3 x 3, then 2 x 2, then its middle), else the largest."""
+    budget = _SHELL_CHECK_PROBES if budget is None else budget
+    faces = list(faces)
+    for k in (_SHELL_ROOM_GRID, 2, 1):
+        if len(faces) * k * k <= budget:
+            return faces, k
+    return sorted(faces, key=lambda f: -abs(f.area))[:budget], 1
+
+
+def _shell_step(p, d, w):
+    return (p[0] + d[0] * w, p[1] + d[1] * w, p[2] + d[2] * w)
+
+
+def _shell_point_gap(p, wrapped):
+    """Distance from point p to the TopoDS shape `wrapped`, or None."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCP.gp import gp_Pnt
+
+    dss = BRepExtrema_DistShapeShape(BRepBuilderAPI_MakeVertex(gp_Pnt(*p)).Vertex(), wrapped)
+    return dss.Value() if dss.IsDone() else None
+
+
+def _shell_flaw(shape, out, t, openings):
+    """The code of the first way `out` is not a Shell of `shape` with wall `t`
+    (the tests above; `_SHELL_BROKEN` for a face outside the body), or None.
+    None too when it cannot measure: a check that cannot tell lets the result
+    stand, as before it existed."""
+    try:
+        opened = [o.wrapped for o in openings or ()]
+        kept = [f for f in shape.faces() if not any(f.wrapped.IsSame(o) for o in opened)]
+        was, now = _ShellRays(shape), _ShellRays(out)
+        slack = _SHELL_CHECK_SLACK * t
+
+        # walls: under every face that stays
+        faces, k = _shell_probe_plan(kept)
+        probes = gone = 0
+        for f in faces:
+            progress_tick(keep_index=True)
+            for p, d in _shell_face_points(f, k):
+                through = was.hits(p, d, 1e-4)
+                if not through or through[0] < 1e-3:
+                    continue
+                q = _shell_step(p, d, min(0.5 * t, 0.45 * through[0]))
+                probes += 1
+                if not now.seems_inside(q, d) and now.where(q) == "out":
+                    gone += 1
+        if gone >= 2 or (gone and 2 * gone >= probes):
+            return errors_mod.SHELL_WALLS_MISSING
+
+        # mouths: under every picked face
+        if opened:
+            from OCP.BRep import BRep_Builder
+            from OCP.TopoDS import TopoDS_Compound
+
+            stay = TopoDS_Compound()
+            bld = BRep_Builder()
+            bld.MakeCompound(stay)
+            for f in kept:
+                bld.Add(stay, f.wrapped)
+            faces, k = _shell_probe_plan(openings)
+            under = opened_at = 0
+            for f in faces:
+                shut = clear = 0
+                for p, d in _shell_face_points(f, k):
+                    through = was.hits(p, d, 1e-4)
+                    if not through or through[0] < 1e-3:
+                        continue
+                    depth = min(0.5 * t, 0.45 * through[0])
+                    q = _shell_step(p, d, depth)
+                    under += 1
+                    if not (now.seems_inside(q, d) and now.where(q) == "in"):
+                        clear += 1
+                        # a way in only when nothing of the result lies between
+                        # the picked face and that point (a sealed hollow is
+                        # empty there too, behind a wall)
+                        first = now.hits(p, d, -1e-4)
+                        if not first or first[0] > depth:
+                            opened_at += 1
+                        continue
+                    gap = _shell_point_gap(q, stay)
+                    if gap is not None and gap > _SHELL_MOUTH_SLACK * t:
+                        shut += 1
+                if shut > clear:
+                    return errors_mod.SHELL_NOT_OPENED
+            # ...and a hollow the result closes in has a way in under the
+            # picked faces. A 5 mm fillet picked alone, wall 2: every point
+            # under it is within a wall of its two neighbours, so each is
+            # excused as rim, and what came back was a sealed hollow with the
+            # fillet still whole. Only with a sealed hollow to show for it:
+            # a wedge opened at 3.5 mm has a mouth narrower than the grid, no
+            # probe finds it, and its one boundary says it is open.
+            if under and not opened_at and len(out.shells()) > len(shape.shells()):
+                return errors_mod.SHELL_NOT_OPENED
+
+        # within, and hollow: the middle of every stretch of material longer
+        # than two walls
+        faces, k = _shell_probe_plan(out.faces())
+        for f in faces:
+            progress_tick(keep_index=True)
+            for p, d in _shell_face_points(f, k):
+                own = was.hits(p, d, -1e-5)
+                if not (own and abs(own[0]) < 1e-5) and len(own) % 2 == 0 and was.where(p) == "out":
+                    return _SHELL_BROKEN
+                through = now.hits(p, d, 1e-4)
+                if not through or through[0] <= 2 * slack:
+                    continue
+                m = _shell_step(p, d, through[0] / 2)
+                # Sideways first: a ray running along a wall has that wall's
+                # two faces right beside it, and that settles it without the
+                # exact distance.
+                ax = (1.0, 0.0, 0.0) if abs(d[0]) < 0.9 else (0.0, 1.0, 0.0)
+                u = (d[1] * ax[2] - d[2] * ax[1], d[2] * ax[0] - d[0] * ax[2], d[0] * ax[1] - d[1] * ax[0])
+                n = math.sqrt(u[0] ** 2 + u[1] ** 2 + u[2] ** 2)
+                u = (u[0] / n, u[1] / n, u[2] / n)
+                v = (d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0])
+                near = False
+                for side in (u, (-u[0], -u[1], -u[2]), v, (-v[0], -v[1], -v[2])):
+                    beside = now.hits(m, side)
+                    if beside and beside[0] <= slack:
+                        near = True
+                        break
+                if near:
+                    continue
+                gap = _shell_point_gap(m, out.wrapped)
+                if gap is not None and gap > slack and now.where(m) == "in":
+                    return errors_mod.SHELL_NOT_HOLLOW
+    except Exception:
+        return None
+    return None
 
 
 def _rot_for(axis, deg):

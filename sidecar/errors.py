@@ -65,6 +65,15 @@ LOFT_TOO_MANY_HOLES = "loftTooManyHoles"     # the areas of a loft have the same
 SPLIT_FACE_GONE = "splitFaceGone"           # the face its plane is anchored to belongs to a body not there
 SPLIT_CRASHED = "splitCrashed"              # the worker died while a split was cutting
 FEATURE_CRASHED = "featureCrashed"          # the worker died building this feature; the build was rerun without it
+FEATURE_TIMED_OUT = "featureTimedOut"       # one kernel call of this feature ran past its deadline (`count` seconds); the worker was stopped and the build rerun without it
+# Shell. Errors (the feature changed nothing, so it is red):
+SHELL_CRASHED = "shellCrashed"              # the worker died building this Shell; the build was rerun without it
+SHELL_TIMED_OUT = "shellTimedOut"           # this Shell's kernel call ran past its deadline (`count` seconds); the build was rerun without it
+SHELL_NOT_HOLLOW = "shellNotHollow"         # the kernel's result is still solid where a hollow belongs; refused
+SHELL_WALLS_MISSING = "shellWallsMissing"   # the kernel's result has no wall under faces that stay; refused
+SHELL_NOT_OPENED = "shellNotOpened"         # the kernel's result still has material across a picked face; refused
+# Shell warning (amber):
+SHELL_PIECES_LEFT = "shellPiecesLeft"       # `count` separate pieces of {body} have no face picked to open and were left as they were
 KERNEL_NO_SHAPE = "kernelNoShape"           # the kernel finished the step but gave back no shape (out of memory, or input it cannot take)
 SPLIT_NO_BODY = "splitNoBody"               # none of the bodies it names exists at its place in the timeline
 SPLIT_LEGACY_FAILED = "splitLegacyFailed"   # a split saved by an older version, whose way of cutting fails on {body}
@@ -133,6 +142,8 @@ ALL = frozenset({
     PLANE_START_UNSURE, PLANE_CORNER_UNSURE, KERNEL_NO_SHAPE, DRAFT_BROKEN,
     TEXTURE_FACE_LOST,
     FACE_AMONG_EDGES,
+    FEATURE_TIMED_OUT, SHELL_CRASHED, SHELL_TIMED_OUT, SHELL_NOT_HOLLOW, SHELL_WALLS_MISSING,
+    SHELL_NOT_OPENED, SHELL_PIECES_LEFT,
 })
 
 # --- import result gate (import_gate.py) --------------------------------------

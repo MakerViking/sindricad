@@ -271,6 +271,18 @@ _HB_IDX = None  # feature index the worker last started (Value 'q'; -1 = meshing
 # Both are -1 when no meshing is in flight.
 _HB_MESH = None       # bodies meshed so far (Value 'q')
 _HB_MESH_TOTAL = None  # bodies to mesh in this pass (Value 'q')
+# A deadline for the ONE kernel call the worker is inside, in seconds (0.0 =
+# none). The stall watchdog cannot tell a long call from a wedged one and waits
+# STALL_TIMEOUT before it even asks; some calls know better. A Shell of a
+# 5-face body takes milliseconds, so one still running after 20 s is not going
+# to be worth the wait, and the one measured (126 s, fuzz round 2027-01) sat
+# under the watchdog's 180 s the whole time. The worker publishes the budget
+# around such a call (builder._kernel_deadline) with a heartbeat tick, so the
+# supervisor's own clock restarts there; _run_stall stops the worker when the
+# clock passes it. A raw double, no lock: one writer (the worker), one reader
+# (the server), and a locked Value could deadlock the read when the worker is
+# killed mid-write (the _INIT_ERR reasoning).
+_HB_LIMIT = None
 
 # --- pool bring-up health --------------------------------------------------
 # A worker that dies DURING startup is a different failure from one that
@@ -301,7 +313,7 @@ _INIT_FAIL_MSG = (
 # --- worker process (separate interpreter) ---------------------------------
 
 
-def _worker_init(hb=None, hb_idx=None, err_buf=None, mesh=None, mesh_total=None):
+def _worker_init(hb=None, hb_idx=None, err_buf=None, mesh=None, mesh_total=None, limit=None):
     """Runs once when a worker process starts: die with the server (anti-orphan),
     pin OCCT to all cores, and warm the heavy imports so the first real rebuild
     isn't paying build123d's import cost. `hb` is the shared heartbeat counter;
@@ -322,9 +334,10 @@ def _worker_init(hb=None, hb_idx=None, err_buf=None, mesh=None, mesh_total=None)
         # anything else running in this process needs the error buffer, and the
         # parent's _HB/_HB_IDX are set in main(), which never runs in a spawned
         # worker (so these are None here without this).
-        global _WORKER_ERR_BUF, _HB, _HB_IDX, _HB_MESH, _HB_MESH_TOTAL
+        global _WORKER_ERR_BUF, _HB, _HB_IDX, _HB_MESH, _HB_MESH_TOTAL, _HB_LIMIT
         _WORKER_ERR_BUF, _HB, _HB_IDX = err_buf, hb, hb_idx
         _HB_MESH, _HB_MESH_TOTAL = mesh, mesh_total
+        _HB_LIMIT = limit
         occt_smp.configure()
         # MUST precede `import builder`, which pulls in build123d. build123d
         # scans the system font folders at import time and one unreadable file
@@ -377,6 +390,8 @@ def _worker_init(hb=None, hb_idx=None, err_buf=None, mesh=None, mesh_total=None)
 
         if hb is not None:
             builder.on_feature_tick = _heartbeat_hook(hb, hb_idx)
+            if limit is not None:
+                builder.on_kernel_deadline = _deadline_hook(hb, limit)
     except BaseException:
         _publish_init_error(err_buf)
         # MUST re-raise: this is what breaks the pool. Swallowing it would leave
@@ -409,6 +424,21 @@ def _heartbeat_hook(hb, hb_idx):
             hb_idx.value = i
 
     return _tick
+
+
+def _deadline_hook(hb, limit):
+    """The worker's `builder.on_kernel_deadline`: publish how long the kernel
+    call starting now may run (0.0 when it is over), and tick. The tick is what
+    starts the supervisor's clock at the call: _run_stall measures the silence
+    since the counter last moved against the published limit, with its own
+    clock, so the two processes never compare clocks. Module level for the
+    reason _heartbeat_hook is: a test drives the real hook over stub Values."""
+
+    def _arm(seconds):
+        limit.value = float(seconds) if seconds and seconds > 0 else 0.0
+        hb.value += 1  # single writer (this worker), like _heartbeat_hook
+
+    return _arm
 
 
 def _publish_init_error(err_buf):
@@ -1374,17 +1404,29 @@ def _rebuild_delta_job(payload, tolerance, known=None):
     return _rebuild_job(doc, tolerance, known)
 
 
-def _rebuild_retry_job(payload, tolerance, known, crashed):
-    """Worker: the rebuild again after a worker death, with the features at the
-    indices in `crashed` marked so the builder records each as a failed feature
-    (builder._feature_crash_gate) instead of running it. The held document is the
-    UNMARKED one, so the client's next delta patches onto the real document; the
-    marked copy lives for this build only."""
-    doc = _apply_doc_ops(payload)
+def _marked_crashed(doc, crashed, slow=None):
+    """`doc` with the features at the indices in `crashed` marked, so the builder
+    records each as a failed feature (builder._feature_crash_gate) instead of
+    running it. An index in `slow` (index -> seconds) did not kill the worker:
+    the worker was stopped when one kernel call of that feature ran past its
+    deadline, and the mark says so. ONE function for every build of a marked
+    document, because the mark is part of the feature's signature: a read-only
+    op that marked differently would miss the retry build's cache and run the
+    feature after all."""
     feats = list(doc.get("features") or [])
     for i in crashed:
-        feats[i] = {**feats[i], "_crashed": True}
-    return _rebuild_job({**doc, "features": feats}, tolerance, known)
+        secs = (slow or {}).get(i)
+        feats[i] = {**feats[i], "_crashed": {"deadline": secs} if secs else True}
+    return {**doc, "features": feats}
+
+
+def _rebuild_retry_job(payload, tolerance, known, crashed, slow=None):
+    """Worker: the rebuild again after a worker death (or a kernel call stopped
+    at its deadline, `slow`), with those features marked (_marked_crashed). The
+    held document is the UNMARKED one, so the client's next delta patches onto
+    the real document; the marked copy lives for this build only."""
+    doc = _apply_doc_ops(payload)
+    return _rebuild_job(_marked_crashed(doc, crashed, slow), tolerance, known)
 
 
 # A worker death in one feature costs that feature, not the model. Three deaths
@@ -1451,7 +1493,8 @@ def _prefix_sig_fn(doc):
 
 
 def _known_crashed_indices(doc):
-    """Indices of `doc`'s features whose signature already killed a worker."""
+    """Indices of `doc`'s features whose signature already killed a worker (or
+    ran past a kernel deadline, _known_deadlines)."""
     feats = (doc or {}).get("features") if isinstance(doc, dict) else None
     if not _CRASHED_SIGS or not feats:
         return []
@@ -1459,14 +1502,56 @@ def _known_crashed_indices(doc):
     return [i for i in range(len(feats)) if at(i) in _CRASHED_SIGS]
 
 
-def _remember_crash(sig):
-    _CRASHED_SIGS[sig] = True
+def _known_deadlines(doc, indices):
+    """index -> seconds for those of `indices` (from _known_crashed_indices)
+    that were stopped at a kernel deadline rather than died."""
+    if not indices:
+        return {}
+    at = _prefix_sig_fn(doc)
+    out = {}
+    for i in indices:
+        secs = _CRASHED_SIGS.get(at(i))
+        if secs is not True and secs:
+            out[i] = secs
+    return out
+
+
+def _with_known_crashes(doc):
+    """`doc` as the last rebuild built it: the features that killed a worker, or
+    ran past a deadline, marked. For every op that rebuilds a document it is
+    handed (export, mass properties, queries): unmarked, its rebuild ran the
+    feature the rebuild had just left out, so an export of a model with one red
+    crashed feature took the worker down again and exported nothing. The very
+    same marks as the retry build (_marked_crashed), so the worker's cache
+    answers. `doc` itself when nothing is known, which is nearly always."""
+    try:
+        idxs = _known_crashed_indices(doc)[:_MAX_CRASH_RETRIES]
+        if not idxs:
+            return doc
+        return _marked_crashed(doc, idxs, _known_deadlines(doc, idxs))
+    except Exception:
+        return doc  # a malformed document is the job's to refuse, in its own words
+
+
+def _remember_crash(sig, deadline=None):
+    """`deadline`: the seconds of the kernel deadline the feature ran past, when
+    that and not a death is what stopped the worker."""
+    _CRASHED_SIGS[sig] = float(deadline) if deadline else True
     _CRASHED_SIGS.move_to_end(sig)
     while len(_CRASHED_SIGS) > _CRASHED_SIGS_MAX:
         _CRASHED_SIGS.popitem(last=False)
 
 
-async def _survive_crashes(loop, ws, req_id, res, req, tol, crashed=None, *, doc):
+def _is_kernel_deadline(res):
+    """True iff `res` is _run_stall's reply for a kernel call stopped at the
+    deadline its worker published (`deadline` seconds, internal: _reply_for
+    does not forward it)."""
+    err = (res or {}).get("error")
+    secs = err.get("deadline") if isinstance(err, dict) else None
+    return isinstance(secs, (int, float)) and not isinstance(secs, bool) and secs > 0
+
+
+async def _survive_crashes(loop, ws, req_id, res, req, tol, crashed=None, *, doc, slow=None):
     """When the worker died during a rebuild and the heartbeat named the feature
     it died on, run the rebuild again with that feature marked crashed, up to
     _MAX_CRASH_RETRIES times (the disk checkpoints make each run start at the
@@ -1475,28 +1560,40 @@ async def _survive_crashes(loop, ws, req_id, res, req, tol, crashed=None, *, doc
     environment failure, a death that names no feature) is returned untouched.
     The caller still runs _crash_feature on the result.
 
+    A kernel call stopped at its deadline (_is_kernel_deadline) is survived the
+    same way, and the feature says that instead: `slow` maps such an index to
+    the seconds it was given.
+
     `doc` is the effective document of THIS request (the full document, or what
     the parent's mirror returned for the delta), None when there is none: then a
     crash is reported, not retried. Not looked up from the mirror by revision
     here, for the reason in _dispatch's rebuild branch."""
     feats = (doc or {}).get("features") if isinstance(doc, dict) else None
     crashed = list(crashed or [])
+    slow = dict(slow or {})
     sig_at = _prefix_sig_fn(doc) if feats else None
-    while feats and _is_worker_crash(res) and len(crashed) < _MAX_CRASH_RETRIES:
+    while (feats and (_is_worker_crash(res) or _is_kernel_deadline(res))
+           and len(crashed) < _MAX_CRASH_RETRIES):
         idx = res["error"].get("feature_index")
         if (not isinstance(idx, int) or isinstance(idx, bool) or not 0 <= idx < len(feats)
                 or idx in crashed):
             break
         crashed.append(idx)
-        _remember_crash(sig_at(idx))
+        secs = res["error"]["deadline"] if _is_kernel_deadline(res) else None
+        if secs:
+            slow[idx] = secs
+        _remember_crash(sig_at(idx), secs)
         f = feats[idx] or {}
-        print(f"[crash] worker died building feature {f.get('id')} ({f.get('type')}) at "
-              f"index {idx}; rebuilding with it marked crashed "
+        what = (f"a kernel call of feature {f.get('id')} ({f.get('type')}) ran past its "
+                f"{secs:g} s deadline" if secs else
+                f"worker died building feature {f.get('id')} ({f.get('type')})")
+        print(f"[crash] {what} at index {idx}; rebuilding with it marked "
+              f"{'stopped' if secs else 'crashed'} "
               f"(retry {len(crashed)} of {_MAX_CRASH_RETRIES})", file=sys.stderr, flush=True)
         res = await _run_stall(
             loop, _rebuild_retry_job,
             {"document": doc, "revision": req.get("revision")}, tol, req.get("known"),
-            list(crashed), on_progress=_building_frame(ws, req_id, doc),
+            list(crashed), dict(slow), on_progress=_building_frame(ws, req_id, doc),
         )
     return res
 
@@ -2654,10 +2751,17 @@ def _new_pool():
             _INIT_ERR.value = b""  # drop the previous generation's traceback
         except Exception:
             pass
+    if _HB_LIMIT is not None:
+        try:
+            # a worker killed inside a kernel call leaves its deadline armed;
+            # the next generation starts with none (its writer is dead)
+            _HB_LIMIT.value = 0.0
+        except Exception:
+            pass
     pool = ProcessPoolExecutor(
         max_workers=1, mp_context=_mp_ctx,
         initializer=_worker_init,
-        initargs=(_HB, _HB_IDX, _INIT_ERR, _HB_MESH, _HB_MESH_TOTAL),
+        initargs=(_HB, _HB_IDX, _INIT_ERR, _HB_MESH, _HB_MESH_TOTAL, _HB_LIMIT),
     )
     try:
         # Submitted at creation to force the lazy spawn — and KEPT, because this
@@ -3107,6 +3211,11 @@ def _job_entry(fn, *args):
         except Exception:
             pass  # progress bookkeeping must never fail the job
     _set_mesh_progress(-1, -1)
+    if _HB_LIMIT is not None:
+        try:
+            _HB_LIMIT.value = 0.0  # no kernel call of THIS job is under a deadline yet
+        except Exception:
+            pass
     return fn(*args)
 
 
@@ -3210,6 +3319,39 @@ async def _run_stall(loop, fn, *args, stall=STALL_TIMEOUT, on_progress=None, ask
             if warm is not None and not warm.done():
                 last_t = loop.time()
                 continue
+            limit = 0.0
+            if _HB_LIMIT is not None:
+                try:
+                    limit = float(_HB_LIMIT.value)
+                except Exception:
+                    limit = 0.0
+            if limit > 0 and loop.time() - last_t > limit:
+                # The worker is inside ONE kernel call it gave `limit` seconds
+                # (builder._kernel_deadline; the tick that armed it restarted
+                # `last_t`), and the call is still running. Nobody is asked:
+                # the budget is far above what the call takes when it works,
+                # and waiting is what the deadline exists to end. Recovery
+                # first, the line after, as for the stall below.
+                idx = int(_HB_IDX.value) if _HB_IDX is not None else -1
+                line = (f"DEADLINE: a kernel call was still running after the {limit:g}s "
+                        f"it was given, in {getattr(fn, '__name__', fn)!r} (feature index "
+                        f"{idx}); recycling the worker pool")
+                try:
+                    _kill_pool(_pool)
+                    _pool = _new_pool()
+                    fut.cancel()
+                finally:
+                    try:
+                        print(line, flush=True)
+                    except Exception:
+                        pass  # a diagnostic must never be able to fail recovery
+                # STALLED is what it is to a caller that does not retry (an
+                # export, a query); `deadline` is what lets a rebuild run again
+                # with the feature left out (_survive_crashes).
+                return {"error": {"message": (
+                    "one step did not finish in %d s, so it was stopped and the geometry "
+                    "kernel was restarted" % int(round(limit))),
+                    "code": errors_mod.STALLED, "feature_index": idx, "deadline": limit}}
             if loop.time() - last_t > stall and listening and ask_user:
                 # The app saw the `stalled` frame and offers Cancel: leave the
                 # decision to the user. Say so in the log once, so a field
@@ -3987,12 +4129,13 @@ async def _dispatch(ws, loop, req, req_id, op):
                 eff = None
             # features that already killed a worker go in marked, not tried again
             pre = _known_crashed_indices(eff)[:_MAX_CRASH_RETRIES]
+            pre_slow = _known_deadlines(eff, pre)
             if pre:
                 print(f"[crash] skipping {len(pre)} feature(s) that crashed a worker before",
                       file=sys.stderr, flush=True)
                 res = await _run_stall(
                     loop, _rebuild_retry_job, {"document": eff, "revision": req.get("revision")},
-                    tol, req.get("known"), list(pre),
+                    tol, req.get("known"), list(pre), dict(pre_slow),
                     on_progress=_building_frame(ws, req_id, req.get("document")),
                 )
             else:
@@ -4000,7 +4143,8 @@ async def _dispatch(ws, loop, req, req_id, op):
                     loop, _rebuild_delta_job, payload, tol, req.get("known"),
                     on_progress=_building_frame(ws, req_id, req.get("document")),
                 )
-            res = await _survive_crashes(loop, ws, req_id, res, req, tol, pre, doc=eff)
+            res = await _survive_crashes(loop, ws, req_id, res, req, tol, pre, doc=eff,
+                                         slow=pre_slow)
             res = _crash_feature(res, eff)
         await _send_reply(ws, req_id, res, bool(req.get("binary")), bool(req.get("chunked")))
 
@@ -4016,7 +4160,7 @@ async def _dispatch(ws, loop, req, req_id, op):
         await _send_reply(ws, req_id, res, bool(req.get("binary")), bool(req.get("chunked")))
 
     elif op == "export":
-        res = await _run_stall(loop, _export_job, req["document"], req["format"], req["path"], req.get("body"), req.get("separate", False), req.get("palette") or [], req.get("bodyColors") or {}, req.get("appearance") or {}, stall=_export_stall_budget(req["document"]))
+        res = await _run_stall(loop, _export_job, _with_known_crashes(req["document"]), req["format"], req["path"], req.get("body"), req.get("separate", False), req.get("palette") or [], req.get("bodyColors") or {}, req.get("appearance") or {}, stall=_export_stall_budget(req["document"]))
         await ws.send(_reply_for(req_id, res))
 
     elif op == "exportProject":
@@ -4028,7 +4172,7 @@ async def _dispatch(ws, loop, req, req_id, op):
                                 code=errors_mod.BAD_REQUEST))
             return
         res = await _run_stall(
-            loop, _export_project_job, req["document"], req["path"],
+            loop, _export_project_job, _with_known_crashes(req["document"]), req["path"],
             req.get("palette") or [], req.get("bodyColors") or {},
             req.get("bodyNames") or {}, settings,
             stall=_export_stall_budget(req["document"]),
@@ -4061,7 +4205,7 @@ async def _dispatch(ws, loop, req, req_id, op):
             except Exception:
                 pass  # a dropped progress frame must never fail the work
 
-        res = await _run_stall(loop, _mass_properties_job, req["document"], ids,
+        res = await _run_stall(loop, _mass_properties_job, _with_known_crashes(req["document"]), ids,
                                bool(req.get("checks")), bool(req.get("prefix")),
                                # The app has no "wait, or Stop?" for a measure,
                                # so a wedged one is still reaped at the limit.
@@ -4078,7 +4222,7 @@ async def _dispatch(ws, loop, req, req_id, op):
         ):
             await ws.send(_err(req_id, "query: bad items", code=errors_mod.BAD_REQUEST))
             return
-        res = await _run_stall(loop, _query_job, req["document"], items,
+        res = await _run_stall(loop, _query_job, _with_known_crashes(req["document"]), items,
                                bool(req.get("prefix")),
                                # strict is ON unless the caller opts out: the
                                # lazy reading of a reply must be the correct one.
@@ -4086,7 +4230,7 @@ async def _dispatch(ws, loop, req, req_id, op):
         await ws.send(_reply_for(req_id, res))
 
     elif op == "interference":
-        res = await _run_stall(loop, _interference_job, req["document"])
+        res = await _run_stall(loop, _interference_job, _with_known_crashes(req["document"]))
         await ws.send(_reply_for(req_id, res))
 
     elif op in ("import", "reimport"):
@@ -4282,7 +4426,7 @@ async def _dispatch(ws, loop, req, req_id, op):
         # prefix like export/interference do — and that replay ticks, so a long
         # one is no longer mistaken for a hang.
         res = await _run_stall(
-            loop, _project_geometry_job, req["document"], req["plane"],
+            loop, _project_geometry_job, _with_known_crashes(req["document"]), req["plane"],
             req.get("sources") or [],
         )
         await ws.send(_reply_for(req_id, res))
@@ -4470,7 +4614,7 @@ async def handle(ws):
 
 
 async def main():
-    global _pool, _mp_ctx, _TOKEN, _HB, _HB_IDX, _INIT_ERR, _HB_MESH, _HB_MESH_TOTAL
+    global _pool, _mp_ctx, _TOKEN, _HB, _HB_IDX, _INIT_ERR, _HB_MESH, _HB_MESH_TOTAL, _HB_LIMIT
     _die_with_parent()
     _TOKEN = os.environ.get("SINDRI_SIDECAR_TOKEN") or _mint_token()
     _mp_ctx = mp.get_context("spawn")
@@ -4479,6 +4623,7 @@ async def main():
     # meshing progress; -1/-1 means "not meshing" (see the _HB_MESH comment above)
     _HB_MESH = _mp_ctx.Value("q", -1)
     _HB_MESH_TOTAL = _mp_ctx.Value("q", -1)
+    _HB_LIMIT = _mp_ctx.Value("d", 0.0, lock=False)  # see the _HB_LIMIT comment
     # lock=False deliberately: a locked Array could deadlock the parent's read if
     # _kill_pool SIGKILLs a worker mid-write. One writer (the dying worker), one
     # reader (us, after it is dead) — the same reasoning as _HB's single-writer

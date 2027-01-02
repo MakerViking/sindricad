@@ -143,6 +143,10 @@ jobs:
           # A refused Shell names what the part measures (no room for the wall,
           # or a face narrower than it), and the words are no screen.
           uv run python test_shell_room.py
+          # A Shell is what was asked for or it is refused: pieces with no face
+          # picked are left alone, results that are not shells are not kept,
+          # and none of the Shells in fixtures/shell_good.json is refused.
+          uv run python test_shell_result.py
           # Press/Pull that moved almost nothing, and Mirror of an imported
           # body that came back broken, are refused instead of going green.
           uv run python test_press_pull_too_little.py
@@ -194,6 +198,9 @@ jobs:
           uv run python test_cancel.py
           # A worker death costs the one feature it died on, not the model.
           uv run python test_crash_one_feature.py
+          # A kernel call that never returns is stopped at its deadline and
+          # costs that one feature, with the time said.
+          uv run python test_shell_deadline.py
           # After a fatal crash reply the next document (File > New) is the one built.
           uv run python test_crash_stale_doc.py
           uv run python test_blobstore.py
