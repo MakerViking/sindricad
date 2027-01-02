@@ -1038,6 +1038,7 @@ describe("a point placed with the Point tool is joined to what it snapped onto",
       history: SketchHistory; lastDof: number; armPreEdit(): void; undoEdit(): boolean; redoEdit(): boolean;
     };
     s.history = new SketchHistory();
+    Object.assign(s, { patternFlow: { hasPending: () => false } });
     s.armPreEdit();
     d.click(5, 0);
     await wait();

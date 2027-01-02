@@ -6,7 +6,7 @@
 import type { DocumentStore } from "../document/store";
 import type { GeometryBackend } from "../geometry/client";
 import type { Viewport } from "../viewport/viewport";
-import { pushModal, popModal, choose, listModal } from "../ui/choice";
+import { ownKeyboard, choose, listModal } from "../ui/choice";
 import { esc } from "../ui/escape";
 import { toast } from "../ui/toast";
 import { t } from "../i18n";
@@ -101,9 +101,8 @@ export async function publishToTinkerAtlas(
   }
 }
 
-function publishForm(defaultTitle: string): Promise<PublishMeta | null> {
+export function publishForm(defaultTitle: string): Promise<PublishMeta | null> {
   return new Promise((resolve) => {
-    pushModal("the TinkerAtlas publish form"); // i18n-ignore what an agent is told it waits for
     const backdrop = document.createElement("div");
     backdrop.className = "choice-backdrop";
     const card = document.createElement("div");
@@ -162,32 +161,23 @@ function publishForm(defaultTitle: string): Promise<PublishMeta | null> {
       }
       done({ title: titleText, description: desc.value.trim(), publish: pubCb.checked });
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        done(null);
-        return;
-      }
-      if (e.key === "Enter" && document.activeElement !== desc) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        submit();
-        return;
-      }
-      // typing reaches the fields; global shortcuts stay gated by pushModal.
-      e.stopPropagation();
-    };
+    // i18n-ignore what an agent is told it waits for
+    const release = ownKeyboard("the TinkerAtlas publish form", card, (e) => {
+      const at = document.activeElement;
+      if (e.key === "Escape") done(null);
+      // (Enter on Cancel presses Cancel: it used to publish)
+      else if (e.key === "Enter" && at !== desc && at !== cancel) submit();
+      else return false;
+      return true;
+    });
     backdrop.addEventListener("pointerdown", (e) => {
       if (e.target === backdrop) done(null);
     });
-    window.addEventListener("keydown", onKey, true);
     cancel.addEventListener("click", () => done(null));
     ok.addEventListener("click", submit);
 
     function done(value: PublishMeta | null) {
-      window.removeEventListener("keydown", onKey, true);
-      popModal();
+      release();
       backdrop.remove();
       resolve(value);
     }

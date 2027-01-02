@@ -277,6 +277,7 @@ describe("a hole pattern refuses a count or diameter it cannot read", () => {
       dimAtCursor: () => {},
       refreshActive: () => {},
       onState: () => {},
+      changed: () => {},
     } as never);
     return { flow, patterns, tools };
   }

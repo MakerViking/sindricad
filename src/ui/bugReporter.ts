@@ -11,7 +11,7 @@ import { icon } from "./icons";
 import type { GeometryBackend } from "../geometry/client";
 import { esc } from "./escape";
 import { toast } from "./toast";
-import { pushModal, popModal } from "./choice";
+import { ownKeyboard } from "./choice";
 import { appVersion } from "./updates";
 import { breadcrumbs } from "../diagnostics/breadcrumbs";
 import { getLocale, hoveredKey, t } from "../i18n";
@@ -19,7 +19,6 @@ import { taBugReport, taReason } from "../tinkeratlas/client";
 import type { Viewport } from "../viewport/viewport";
 import type { SketchMode } from "../sketch/sketchMode";
 import type { Feature } from "../types";
-import { isImeComposing } from "./focus";
 
 const isTauri = () => "__TAURI_INTERNALS__" in window;
 
@@ -90,7 +89,6 @@ export function createBugReporter(deps: {
     // onto the dialog's own translated elements.
     const lookedAt = hoveredKey();
 
-    pushModal("the bug report form"); // i18n-ignore what an agent is told it waits for
     const backdrop = document.createElement("div");
     backdrop.className = "choice-backdrop";
     const card = document.createElement("div");
@@ -140,28 +138,20 @@ export function createBugReporter(deps: {
     });
     desc.focus();
 
-    let closed = false;
+    // Cancel and Escape work while a report is being sent, and the send closes
+    // the dialog again when it lands: both calls here are safe to make twice.
     const close = () => {
-      // Cancel and Escape work while a report is being sent, and the send closes
-      // the dialog again when it lands: pop the modal once.
-      if (closed) return;
-      closed = true;
       backdrop.remove();
-      window.removeEventListener("keydown", onKey, true);
-      popModal();
+      release();
     };
-    const onKey = (e: KeyboardEvent) => {
-      // The description box is free text, so a Japanese user spends most of
-      // their time in this dialog mid-composition — where Escape CANCELS the
-      // conversion. Closing on it would throw the report away mid-sentence.
-      if (isImeComposing(e)) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        close();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
+    // (an Escape that cancels an IME conversion in the description is kept from
+    // this: closing on it would throw the report away mid-sentence)
+    // i18n-ignore what an agent is told it waits for
+    const release = ownKeyboard("the bug report form", card, (e) => {
+      if (e.key !== "Escape") return false;
+      close();
+      return true;
+    });
     (card.querySelector(".bug-cancel") as HTMLButtonElement).addEventListener("click", close);
     // Close on a click that is a click on the BACKDROP, not merely one the DOM
     // reported there. `click` is dispatched at the nearest common ancestor of

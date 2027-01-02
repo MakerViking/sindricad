@@ -5,7 +5,7 @@
 // shown to the user; pasting a desktop token remains a tucked-away fallback
 // for machines where the browser handoff can't work.
 
-import { pushModal, popModal, choose } from "../ui/choice";
+import { ownKeyboard, choose } from "../ui/choice";
 import { toast } from "../ui/toast";
 import { esc } from "../ui/escape";
 import { setText, t } from "../i18n";
@@ -22,7 +22,6 @@ import {
 
 export function openSignInDialog(): Promise<TaUser | null> {
   return new Promise((resolve) => {
-    pushModal("the TinkerAtlas sign-in"); // i18n-ignore what an agent is told it waits for
     let waiting = false;
 
     const backdrop = document.createElement("div");
@@ -149,33 +148,22 @@ export function openSignInDialog(): Promise<TaUser | null> {
     };
     tokenBtn.onclick = () => void tokenFlow();
 
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        done(null);
-        return;
-      }
-      if (e.key === "Enter" && !tokenRow.hidden && document.activeElement === input) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        void tokenFlow();
-        return;
-      }
-      // typing reaches the input; global shortcuts stay gated by pushModal.
-      e.stopPropagation();
-    };
+    // i18n-ignore what an agent is told it waits for
+    const release = ownKeyboard("the TinkerAtlas sign-in", card, (e) => {
+      if (e.key === "Escape") done(null);
+      else if (e.key === "Enter" && !tokenRow.hidden && document.activeElement === input) void tokenFlow();
+      else return false;
+      return true;
+    });
     backdrop.addEventListener("pointerdown", (e) => {
       if (e.target === backdrop) done(null);
     });
-    window.addEventListener("keydown", onKey, true);
     cancel.addEventListener("click", () => done(null));
 
     function done(user: TaUser | null) {
       const wasWaiting = waiting;
       waiting = false;
-      window.removeEventListener("keydown", onKey, true);
-      popModal();
+      release();
       backdrop.remove();
       if (user) {
         toast(t("tinkeratlas.signedInAs", { name: user.display_name || user.username }), { kind: "info" });

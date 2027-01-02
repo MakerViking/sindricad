@@ -113,6 +113,7 @@ beforeEach(() => {
     listModal: async () => {},
     pushModal() {},
     popModal() {},
+    ownKeyboard: () => () => {},
   }));
   vi.doMock("../ui/toast", () => ({ toast: (m: string) => void toasts.push(m) }));
   vi.doMock("../print/printerClient", () => ({

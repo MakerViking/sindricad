@@ -50,6 +50,9 @@ const MODAL_NAV_KEYS = new Set([
   "Tab", "Enter", " ", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End",
 ]);
 
+/** ...and, with Ctrl or Cmd, the ones that edit the text of a field in it. */
+const FIELD_EDIT_KEYS = new Set(["v", "x", "z", "y", "backspace", "delete"]);
+
 type KeyListener = (e: KeyboardEvent) => void;
 /** The modals that hold the keyboard, innermost last; `level` is how many were
  *  open with it, so a modal counted in later (Settings) is known to be on top. */
@@ -94,7 +97,7 @@ function takeKeys(listener: KeyListener): () => void {
  *  skips buttons, so the browser would leave from the last text field. */
 function tabWithin(root: Element, e: KeyboardEvent) {
   // i18n-ignore a selector
-  const stops = [...root.querySelectorAll<HTMLElement>("button, input, select, textarea, a[href], [tabindex]")]
+  const stops = [...root.querySelectorAll<HTMLElement>("button, input, select, textarea, summary, a[href], [tabindex]")]
     .filter((el) => el.tabIndex >= 0 && !(el as HTMLButtonElement).disabled && el.getClientRects().length > 0);
   e.preventDefault();
   const at = stops.indexOf(document.activeElement as HTMLElement);
@@ -114,8 +117,13 @@ export function ownKeyboard(name: string, root: Element, onKey: (e: KeyboardEven
     if (onKey(e)) return e.preventDefault();
     const ctrl = e.ctrlKey || e.metaKey;
     if (e.key === "Tab" && !ctrl) return tabWithin(root, e);
-    const copies = ctrl && ["a", "c"].includes(e.key.toLowerCase());
-    if (!copies && !MODAL_NAV_KEYS.has(e.key) && (ctrl || !isEditableTarget(e.target))) e.preventDefault();
+    if (MODAL_NAV_KEYS.has(e.key)) return;
+    const k = e.key.toLowerCase();
+    // Ctrl+Insert is the other Copy
+    const copies = ctrl && (k === "a" || k === "c" || k === "insert");
+    // Ctrl+Alt is AltGr on Windows: it types @ or { on many layouts
+    const edits = isEditableTarget(e.target) && (!ctrl || e.altKey || FIELD_EDIT_KEYS.has(k));
+    if (!copies && !edits) e.preventDefault();
   });
   let released = false;
   return () => {

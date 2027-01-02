@@ -19,8 +19,6 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 vi.mock("./updates", () => ({ appVersion: async () => "0.0.0" }));
 const toasts = vi.hoisted(() => [] as string[]);
 vi.mock("./toast", () => ({ toast: (m: string) => { toasts.push(m); return () => {}; } }));
-const modal = vi.hoisted(() => ({ depth: 0 }));
-vi.mock("./choice", () => ({ pushModal: () => { modal.depth++; }, popModal: () => { modal.depth--; } }));
 
 /** An element whose `.class` lookups answer with one stand-in per class. */
 class CardEl extends FakeEl {
@@ -46,6 +44,7 @@ vi.stubGlobal("navigator", {
 });
 
 const { createBugReporter } = await import("./bugReporter");
+const { isChoiceOpen, popModal, pushModal } = await import("./choice");
 const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 
 async function openReport(sketch?: { snapshotFeature: () => unknown }) {
@@ -68,7 +67,7 @@ beforeEach(() => {
   shell.answer = () => Promise.resolve({ bug_id: "1", deduplicated: false });
   toasts.length = 0;
   copied.length = 0;
-  modal.depth = 0;
+  while (isChoiceOpen()) popModal(); // a test that leaves its dialog open
   doc.body.children.length = 0;
 });
 
@@ -89,11 +88,14 @@ describe("sending a bug report", () => {
     await send();
     // a browser delivers no click to a disabled button
     expect(part(".bug-send").disabled).toBe(true);
-    // closing meanwhile must not release the modal gate twice
+    // closing meanwhile must not release the modal gate twice, which would
+    // let go of whatever dialog was opened since
     part(".bug-cancel").dispatch("click");
+    expect(isChoiceOpen()).toBe(false);
+    pushModal("another dialog");
     land({ bug_id: "1", deduplicated: false });
     await settle();
-    expect(modal.depth).toBe(0);
+    expect(isChoiceOpen()).toBe(true);
   });
 
   it("names a timeout, and leaves category and string on the clipboard", async () => {

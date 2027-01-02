@@ -515,6 +515,13 @@ export class DocumentStore {
   get generation(): number {
     return this.gen;
   }
+  /** How many times New or Open has replaced the document. Work that waits (an
+   *  agent's batch) compares it to tell an edit, which it may follow, from
+   *  another document, which it must not touch. */
+  private replaced = 0;
+  get replacements(): number {
+    return this.replaced;
+  }
   private docListeners = new Set<DocListener>();
   private buildListeners = new Set<BuildListener>();
   private busyListeners = new Set<BusyListener>();
@@ -926,6 +933,7 @@ export class DocumentStore {
    *  old rebuild; cancelling alone would leave the stale model up until the
    *  replacement's rebuild returned. */
   private discardModelForReplacement() {
+    this.replaced++;
     this.build = {
       ...this.build,
       building: false,
@@ -3342,7 +3350,10 @@ export class DocumentStore {
     this.rearmProjectionValve(); // valve state must never cross documents
     // split persisted project state back out of the document; keep `this.doc`
     // pure geometry (+ viewOverrides) so undo/rebuild stay unaffected by it.
-    this.suppressed = new Set(parsed.suppressed ?? []);
+    // Only ids of features the file has: an id nothing has yet goes to the next
+    // feature made, which was then born suppressed.
+    const live = new Set((parsed.features ?? []).map((f) => f.id));
+    this.suppressed = new Set([...(parsed.suppressed ?? [])].filter((id) => live.has(id)));
     this.rollback = parsed.rollback ?? null;
     this.carried.clear(); // before the overlay is replaced: see `carried`
     for (const { overlay, mapValue } of this.overlays) overlay.loadFrom(parsed as unknown as Record<string, unknown>, mapValue);
