@@ -8,7 +8,7 @@ import { isDriven, TRIMMED_AWAY } from "../types";
 import type { AgentProvenance, CadDocument, CanvasRef, DimField, Feature, ParamDef, ParamTarget, PlaneCacheRefresh, PlaneDef, PlaneSpec, ProjectionUpdate, RebuildReply, RebuildResult, RegionPointRefresh, Selector, SelectorUpgrade, SketchConstraint, SketchEntity, ViewCubeSide, ViewOverride } from "../types";
 import { highestFeatureNumber, nextFeatureId } from "./featureIds";
 import type { BuildStall, GeometryBackend, ImportPreview, ImportStall, ProjectionRequest, ProjectionResult, QueryResult } from "../geometry/client";
-import { featureErrorText } from "../geometry/featureErrorText";
+import { asSentence, featureErrorText } from "../geometry/featureErrorText";
 import { migrateDocument, savedVersion } from "./migrate";
 import { applyDrivingDimsDirect, dimBindingFor, planDimEdit, upsertDrivingDim, type DimBinding } from "../sketch/directDims";
 import { rowConstraintAt, type SketchDimRow } from "../sketch/dimRows";
@@ -3508,7 +3508,7 @@ export class DocumentStore {
         errorFeatureId: reply.error.feature_id ?? null,
         // This reply carries no model, so the screen keeps the previous build:
         // say so, or the model on screen reads as the result of this edit.
-        errorMessage: this.build.result ? t("status.buildErrorKept", { message: text }) : text,
+        errorMessage: this.build.result ? t("status.buildErrorKept", { message: asSentence(text) }) : text,
       };
     }
     const fe = reply.result.featureError;

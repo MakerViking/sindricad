@@ -2192,13 +2192,18 @@ def _err_entry(e):
     return {k: e[k] for k in _ERR_FIELDS if k in e}
 
 
-def _err(req_id, message, feature_id=None, code=None):
+def _err(req_id, message, feature_id=None, code=None, more=None):
+    """An error reply. `more` is a feature-error dict whose other wire fields ride
+    along: without them a document in which nothing built could not name the
+    sketch or the body its error is about, where a partial build could."""
     error = {"message": untrusted.clean(message, untrusted.MAX_MESSAGE)
              or "internal error (no message)"}
     if feature_id is not None:
         error["feature_id"] = feature_id
     if code:
         error["code"] = code
+    for k, v in _err_entry(more or {}).items():
+        error.setdefault(k, v)
     return json.dumps({"id": req_id, "ok": False, "error": error})
 
 
@@ -2242,11 +2247,10 @@ def _reply_for(req_id, res):
             "error": {"message": "cancelled", "code": errors_mod.CANCELLED},
         })
     if "error" in res:
-        # NOTE: forward `code` by name. Anything this function does not name is
-        # silently dropped, which is what made the field inert on its first
-        # three attempts.
+        # The whole dict goes along: what was not named here used to be dropped
+        # in silence, first `code`, then `feature_ref` and `body_id`.
         return _err(req_id, res["error"]["message"], res["error"].get("feature_id"),
-                    res["error"].get("code"))
+                    res["error"].get("code"), res["error"])
     return _ok(req_id, res)
 
 

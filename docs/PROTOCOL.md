@@ -120,6 +120,8 @@ and on `ResolveDiag` entries.
 | `sketchPlaneLater` | the same, and the plane comes after the sketch in the timeline |
 | `sketchPlaneFailed` | the same, and the plane is there but did not build |
 | `sketchNotBuilt` | an extrude, revolve, sweep or loft uses the sketch `feature_ref`, which did not build; the app's sentence names it as its Browser does |
+| `sketchGone` | the same, and that sketch is not in the document sent: deleted, suppressed or rolled back. The app's sentence says which, since it holds the whole document |
+| `sketchLater` | the same, and that sketch comes after the feature in the timeline |
 | `loftHolesDiffer` | the areas of a loft have different numbers of holes, and a loft pairs them one to one |
 | `loftTooManyHoles` | the areas of a loft have the same number of holes, but more than the one a loft carries |
 | `blendCornerTaken` | a fillet or chamfer failed, and an edge it could not blend runs into a corner the earlier fillet or chamfer `feature_ref` already shaped: at one end of the edge, two or more faces other than the edge's own two belong to that feature (two fillets meeting in a mitre over a tip). Takes the place of OCCT's "try a smaller value", which is little help there: on the measured case only about a tenth of the size builds, while both edges in one feature, or this one first, build at the size asked for. The app's sentence names that feature as its timeline does, through a `{feature}` slot it fills from the document (featureErrorText); the reply carries only the id |

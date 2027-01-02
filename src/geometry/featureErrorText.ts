@@ -95,6 +95,15 @@ function sketchNameOf(features: readonly SketchedFeature[] | undefined, featureI
   return sketch ? sketchLabel(sketch, i) : undefined;
 }
 
+/** Feature `id` in a list of names: a sketch as the Browser lists it, anything
+ *  else as the timeline does ("Extrude (step 2)"). */
+export function featureListName(features: readonly SketchedFeature[], id: string): string | undefined {
+  const f = features.find((x) => x.id === id);
+  if (f?.type === "sketch") return refNameOf(features, id);
+  const step = featureStep(features, id);
+  return step && t("timeline.featureStep", step);
+}
+
 /** The feature a `{feature}` slot names: a sketch as the Browser lists it, which
  *  is where the user goes to open it, anything else by its timeline step. */
 function refNameOf(features: readonly SketchedFeature[] | undefined, id: string | undefined): string | undefined {
@@ -138,6 +147,23 @@ export function buildErrorStatus(
   return step ? t("status.buildError", { ...step, message }) : t("status.buildErrorNoStep", { message });
 }
 
+/** The code whose sentence to show. The sidecar cannot tell a deleted sketch from
+ *  one that is suppressed or rolled back (`sketchGone`: it is sent neither), and
+ *  they want different advice. The document here can: a sketch still in it is
+ *  only switched off. Without the document, the sidecar's own words, which cover
+ *  both, stand. */
+function codeFor(e: FeatureErrorLike, features: readonly SketchedFeature[] | undefined): string | undefined {
+  if (e.code !== "sketchGone") return e.code;
+  if (!features) return undefined;
+  return features.some((f) => f.id === e.feature_ref) ? "sketchOff" : "sketchGone";
+}
+
+/** `text` closed with a full stop when it has no end mark, so that a sentence can
+ *  follow it. The engine's own messages do not all have one. */
+export function asSentence(text: string): string {
+  return /[.!?\u2026\u3002\uff01\uff1f]["')\]]*$/.test(text.trimEnd()) ? text : `${text.trimEnd()}.`;
+}
+
 /**
  * `e.message` with its `{body}` and `{sketch}` slots filled in.
  *
@@ -155,7 +181,7 @@ export function featureErrorText(
   bodies: readonly NamedBody[] | undefined,
   features?: readonly SketchedFeature[],
 ): string {
-  const codeText = `engine.error.${e.code}`;
+  const codeText = `engine.error.${codeFor(e, features)}`;
   // `{body}` is handed back to t() as itself: the split codes are the first
   // translations to carry the slot, and t() warns on any placeholder it is not
   // given a value for. The name goes in below, by function, not through t().
@@ -163,7 +189,7 @@ export function featureErrorText(
   if (typeof e.count === "number") params.count = e.count;
   if (typeof e.parts === "number") params.parts = e.parts;
   if (typeof e.angle === "number" && Number.isFinite(e.angle)) params.angle = Number(e.angle.toPrecision(6));
-  const coded = e.code && hasKey(codeText) ? t(codeText, params) : undefined;
+  const coded = hasKey(codeText) ? t(codeText, params) : undefined;
   const msg = coded ?? e.message ?? "";
   if (!msg.includes(BODY_SLOT) && !msg.includes(SKETCH_SLOT) && !msg.includes(FEATURE_SLOT)) return msg;
 
@@ -173,7 +199,7 @@ export function featureErrorText(
   // collapse to nothing, skipping `subject` entirely.
   const name = (live?.trim() || e.subject?.trim() || "").slice(0, MAX_NAME).trim() || t("common.thisBody");
   const sketch = (sketchNameOf(features, e.feature_id)?.trim() ?? "").slice(0, MAX_NAME).trim() || t("common.itsSketch");
-  const feature = refNameOf(features, e.feature_ref) ?? t(e.code === "sketchNotBuilt" ? "common.aSketch" : "common.anEarlierBlend");
+  const feature = refNameOf(features, e.feature_ref) ?? t(e.code?.startsWith("sketch") ? "common.aSketch" : "common.anEarlierBlend");
 
   // The replacement MUST go through a function. A plain string replacement
   // interprets $&, $`, $' and $$ as patterns, so a body named `$&` would splice

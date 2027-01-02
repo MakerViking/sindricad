@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { setMissingKeyReporter } from "../i18n";
-import { BODY_SLOT, featureErrorText } from "./featureErrorText";
+import { BODY_SLOT, asSentence, featureErrorText } from "./featureErrorText";
 
 /**
  * The sidecar leaves a `{body}` slot where a body's name belongs, because the
@@ -202,6 +202,25 @@ describe("featureErrorText on a feature whose sketch did not build", () => {
   it("names the sketch by its Browser row, or the name it was given", () => {
     expect(featureErrorText(e, BODIES, two())).toBe("This is made from Sketch2, which did not build. Fix that sketch first.");
     expect(featureErrorText(e, BODIES, two("Top $&"))).toContain("made from Top $&, which");
+  });
+
+  // Deleting a sketch an extrude used said the sketch "did not build. Fix that
+  // sketch first": it was gone. The engine is sent neither a deleted sketch nor a
+  // suppressed one, so which of the two it is comes from the document.
+  it("tells a deleted sketch from one that is switched off, and never shows an id", () => {
+    const gone = { ...e, message: "The sketch this loft is made from is not in the document: ...", code: "sketchGone" };
+    const deleted = featureErrorText(gone, BODIES, []);
+    expect(deleted).toContain("was deleted");
+    expect(deleted).toContain("Undo");
+    expect(deleted).not.toMatch(/did not build|f5/);
+    expect(featureErrorText(gone, BODIES, two())).toBe("This is made from Sketch2, which is suppressed or rolled back. Turn it back on, or delete this feature too.");
+    expect(featureErrorText(gone, BODIES), "without the document, the engine's own words").toBe(gone.message);
+    expect(featureErrorText({ ...gone, code: "sketchLater" }, BODIES, two())).toContain("Move Sketch2 in front of it");
+  });
+
+  it("closes a message with a full stop before another sentence follows", () => {
+    expect(asSentence("fix it first")).toBe("fix it first.");
+    for (const done of ["Fix it first.", "Really?", "(see below.)"]) expect(asSentence(done)).toBe(done);
   });
 
   it("names no id when the sketch is not in the document", () => {
