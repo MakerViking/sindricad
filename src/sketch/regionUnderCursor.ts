@@ -103,23 +103,37 @@ export class ProfilePrompt {
   private text = "";
   private hidden = false;
   private seenFrom = "";
-  /** another profile is welcome but not needed: only a click can say one is hidden */
+  /** `text` has to stay readable: only a click can say that one is hidden, and
+   *  then beside `text` */
   private optional = false;
 
   constructor(
     private overlay: Pick<SketchOverlay, "regions" | "committedRegionAtRay">,
     private view: ProfileView,
-    /** areas the tool has picked already: they are not what the user looks for */
-    private picked: (wr: WorldRegion) => boolean = () => false,
+    /** areas the user is not looking for: picked already, or not this tool's to take */
+    private skip: (wr: WorldRegion) => boolean,
   ) {}
 
   /** Ask for a profile with `text`, or say that they are all hidden. `optional`:
-   *  the tool has enough already, so `text` is shown whatever is hidden. */
+   *  the tool has enough already, or `text` is a warning the user must get to
+   *  read, so it is shown whatever is hidden. Every way into a pick phase goes
+   *  through here: a prompt set past it is replaced by the last session's. */
   ask(text: string, optional = false): void {
     this.text = text;
     this.optional = optional;
     this.look();
     this.say();
+  }
+
+  /** A pick changed what is still needed; the request itself stays. */
+  again(optional: boolean): void {
+    this.ask(this.text, optional);
+  }
+
+  /** Answer one click with `text`. It stays until there is something new to say. */
+  answer(text: string): void {
+    this.hidden = false;
+    setPrompt(text);
   }
 
   /** The pointer moved over `hit` (what a click would take). Looks again when the
@@ -134,14 +148,14 @@ export class ProfilePrompt {
   /** A click took nothing. When a profile lies under it behind the body, say so. */
   missed(clientX: number, clientY: number): void {
     const wr = this.overlay.committedRegionAtRay(this.view.rayFrom(clientX, clientY).ray);
-    if (!wr || this.picked(wr)) return;
+    if (!wr || this.skip(wr)) return;
     this.hidden = true;
     this.say();
   }
 
   private look(): void {
     this.seenFrom = this.viewKey();
-    this.hidden = !this.optional && allRegionsHidden(this.overlay.regions.filter((wr) => !this.picked(wr)), this.view);
+    this.hidden = !this.optional && allRegionsHidden(this.overlay.regions.filter((wr) => !this.skip(wr)), this.view);
   }
 
   private viewKey(): string {
@@ -150,6 +164,7 @@ export class ProfilePrompt {
   }
 
   private say(): void {
-    setPrompt(this.hidden ? t("feature.profileHidden") : this.text);
+    if (!this.hidden) setPrompt(this.text);
+    else setPrompt(this.optional ? t("feature.profileHiddenToo", { prompt: this.text }) : t("feature.profileHidden"));
   }
 }

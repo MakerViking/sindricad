@@ -761,6 +761,7 @@
       "pickPrompt": "Click a face to Press/Pull · a sketch profile to Extrude · an edge to Fillet"
     },
     "profileHidden": "The sketch profile is behind a body, so it can't be clicked from here. Orbit around to it, or hide the body in the Browser, then click it · Esc to cancel",
+    "profileHiddenToo": "The area you clicked is behind a body. Orbit around to it, or hide the body in the Browser · {prompt}",
     "repickFace": "Re-pick face",
     "rollingBack": "Rolling back to edit… (later features are hidden while editing)",
     "section": {

@@ -418,6 +418,92 @@ for (const kind of ["extrude", "loft"] as const) {
   });
 }
 
+// An edit whose areas are gone opens with a warning that a pick replaces them. The
+// hidden-profile prompt must not put an earlier session's text over it.
+describe("Extrude: an edit's own warning outlives the pointer", () => {
+  const NOT_FOUND = t("feature.extrude.edit.notFound", { count: 1 });
+  const extrude = (ids: string[][]) => ({
+    id: "x1", type: "extrude", sketch: "f1", distance: 5, operation: "new",
+    regions: ids.map(() => [500, 500, 0]), regionEntities: ids,
+  });
+  const open = (eye: [number, number, number], before: [number, number, number], other = false) => {
+    const sketches = other
+      ? [doc.features[0]!, { ...docTwo.features[0]!, id: "f2", entities: [(docTwo.features[0] as unknown as { entities: unknown[] }).entities[1]] }]
+      : docTwo.features;
+    const d = { ...docTwo, features: [...sketches, extrude([["gone1"]])] } as unknown as CadDocument;
+    const s = setup(d);
+    const store = { document: d, nextId: () => "f9", setPreview() {}, setEditPreview() {}, isParamBound: () => false, beginEditPreview() {}, endEditPreview() {}, cancelEditPreview() {} };
+    const tool = new ExtrudeTool(s.vp, s.overlay, store as never);
+    // an earlier session, left on whatever that view made it say
+    s.look(before);
+    tool.start(() => {});
+    (tool as unknown as { cancel(): void }).cancel();
+    s.look(eye);
+    expect(tool.startEdit("x1", () => {})).toBe(true);
+    const press = (p: [number, number, number], ctrl = false) => s.fire("pointerdown", s.pixel(p), 0, 1, ctrl);
+    return { ...s, press };
+  };
+
+  it.each([[ABOVE, BELOW], [BELOW, ABOVE], [ABOVE, ABOVE]])("seen from %j after a session from %j", (eye, before) => {
+    const s = open(eye, before);
+    expect(prompts.at(-1)).toBe(NOT_FOUND);
+    s.moveTo([0, 0, 60]);
+    s.moveTo([60, 0, 0]);
+    s.look(before);
+    s.moveTo([0, 0, 60]);
+    expect(prompts.at(-1)).toBe(NOT_FOUND);
+  });
+
+  it("a click on a hidden area explains itself beside the warning", () => {
+    const s = open(ABOVE, BELOW);
+    s.press([0, 0, 40]);
+    expect(prompts.at(-1)).toBe(t("feature.profileHiddenToo", { prompt: NOT_FOUND }));
+  });
+
+  it("after a Ctrl-click the set it states is announced, and the old warning does not return", () => {
+    const s = open(ABOVE, BELOW);
+    s.press([60, 0, 0], true);
+    const NEW_SET = t("feature.extrude.edit.droppedNewSet", { count: 1 });
+    expect(prompts.at(-1)).toBe(NEW_SET);
+    s.look(BELOW);
+    s.moveTo([0, 0, 60]);
+    s.moveTo([60, 0, 0]);
+    expect(prompts.at(-1)).toBe(NEW_SET);
+  });
+
+  it("another sketch's area is refused, and the refusal stays while the pointer moves", () => {
+    const s = open(ABOVE, BELOW, true);
+    s.press([0, 0, 40]); // the hidden one first: its text must not come back over the refusal
+    s.press([60, 0, 0]);
+    expect(prompts.at(-1)).toBe(t("feature.extrude.edit.foreignRegion"));
+    s.moveTo([60, 0, 0]);
+    s.moveTo([0, 0, 60]);
+    expect(prompts.at(-1)).toBe(t("feature.extrude.edit.foreignRegion"));
+  });
+});
+
+it("Extrude: with an area picked, an orbit that hides the rest does not say the profile is hidden", () => {
+  const s = toolSetup("extrude");
+  s.look(ABOVE);
+  s.ctrlClick([60, 0, 0]);
+  const before = prompts.at(-1);
+  s.look([40, -50, 301]);
+  s.moveTo([-60, 0, 0]);
+  expect(prompts.at(-1)).toBe(before);
+  expect(before).toBe(t("feature.extrude.pickPrompt"));
+});
+
+it("Loft: a click on a hidden area keeps 'Enter to finish' on screen once two are picked", () => {
+  const three = structuredClone(docTwo) as unknown as { features: { entities: unknown[] }[] };
+  three.features[0]!.entities.push({ type: "rectangle", id: "e2", x: -60, y: 0, width: 40, height: 40 });
+  const s = setup(three as unknown as CadDocument);
+  s.look(ABOVE);
+  new LoftTool(s.vp, s.overlay, { nextId: () => "f9", setPreview() {}, setEditPreview() {} } as never).start(() => {});
+  for (const p of [[60, 0, 0], [-60, 0, 0], [0, 0, 40]] as [number, number, number][]) s.fire("pointerdown", s.pixel(p), 0, 1);
+  expect(s.overlay.selectedRegions().length).toBe(2);
+  expect(prompts.at(-1)).toBe(t("feature.profileHiddenToo", { prompt: t("feature.loft.profiles", { count: 2 }) }));
+});
+
 // The rule above is right, and it left a user clicking at a plain grey plate: the
 // circle they had just drawn was under it, and the prompt said "Select a profile".
 for (const kind of ["extrude", "loft"] as const) {
