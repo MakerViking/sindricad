@@ -3,6 +3,8 @@
 // About, the export report and the publish notes (listModal), 3D Mouse Settings
 // and the print mapping dialog did not count as open, so Delete removed the
 // selected feature behind the report and a tool key started a tool under it.
+// Settings, Customize Shortcuts, the bug report, the TinkerAtlas sign-in and the
+// publish form counted, but listened for themselves, after an open tool did.
 // The real dialogs run here against the element stub and a real EventTarget,
 // with a bubble-phase listener standing in for the app's own. In a browser:
 // e2e/modal_gating_e2e.cjs.
@@ -28,12 +30,16 @@ class MarkupEl extends FakeEl {
     this.found.set(sel, hit);
     return hit;
   }
+  get firstElementChild() { return this.querySelector("first child"); }
   querySelectorAll() { return []; }
   insertAdjacentHTML() {}
 }
 
 installFakeDocument();
-(globalThis.document as unknown as { createElement: unknown }).createElement = (tag: string) => new MarkupEl(tag);
+Object.assign(globalThis.document, {
+  createElement: (tag: string) => new MarkupEl(tag),
+  querySelector: () => null, // "is this dialog open already?": never, here
+});
 const g = globalThis as unknown as Record<string, unknown>;
 // A keydown goes down through the capture listeners and back up through the
 // others. Node runs a lone target's listeners in the order they were added, so
@@ -51,11 +57,11 @@ g.requestAnimationFrame = () => 1;
 g.cancelAnimationFrame = () => {};
 for (const c of ["HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement", "HTMLElement"]) g[c] ??= class {};
 
-function press({ key, ctrlKey = false, shiftKey = false }: Key) {
+function press({ key, ctrlKey = false, shiftKey = false, ...over }: Key & { altKey?: boolean; target?: unknown }) {
   let stopped = false;
   let now = false;
   const e = {
-    key, ctrlKey, shiftKey, metaKey: false, target: null, defaultPrevented: false,
+    key, ctrlKey, shiftKey, altKey: false, metaKey: false, target: null as unknown, ...over, defaultPrevented: false,
     preventDefault() { e.defaultPrevented = true; },
     stopPropagation() { stopped = true; },
     stopImmediatePropagation() { stopped = now = true; },
@@ -72,7 +78,25 @@ const { choose, chooseAfterList, chooseMulti, isChoiceOpen, listModal, openModal
 const { SpaceMouseSettings } = await import("./spaceMouseSettings");
 const { filamentMappingDialog } = await import("../print/printDialog");
 
-const DIALOGS: Record<string, () => void> = {
+const { ShortcutSettings } = await import("./shortcutSettings");
+const { openLanguageSettings } = await import("./languageSettings");
+const { createBugReporter } = await import("./bugReporter");
+const { openSignInDialog } = await import("../tinkeratlas/account");
+const { publishForm } = await import("../tinkeratlas/publish");
+
+async function openBugReport() {
+  const body = globalThis.document.body as unknown as FakeEl;
+  createBugReporter({ store: { toJSON: () => "{}" }, geometry: { connected: true } } as never);
+  body.children.filter((c) => c.className === "bug-report-btn").pop()!.dispatch("click");
+  await vi.waitFor(() => expect(isChoiceOpen()).toBe(true)); // it asks for the version first
+}
+
+const DIALOGS: Record<string, () => void | Promise<void>> = {
+  "Settings": () => openLanguageSettings({ isDirty: () => false, agentWrites: false }),
+  "Customize Shortcuts": () => new ShortcutSettings().open(),
+  "the bug report": openBugReport,
+  "the TinkerAtlas sign-in": () => void openSignInDialog(),
+  "the publish form": () => void publishForm("A model"),
   "a list (About, the export report)": () => void listModal("Exported", ["a.stl"]),
   "3D Mouse Settings": () => new SpaceMouseSettings().open(),
   "the print mapping dialog": () =>
@@ -83,8 +107,8 @@ beforeEach(() => { reachedApp = []; });
 
 describe("a dialog owns the keyboard", () => {
   for (const [name, open] of Object.entries(DIALOGS)) {
-    it(`${name}: no key reaches the model, and Esc closes it`, () => {
-      open();
+    it(`${name}: no key reaches the model, and Esc closes it`, async () => {
+      await open();
       expect(isChoiceOpen(), "not counted, so toolBusy() says nothing is open").toBe(true);
       expect(openModalName(), "an agent told to wait is not told for what").toBeTruthy();
       for (const key of ["Delete", "Backspace", "e", "?"]) press({ key });
@@ -102,20 +126,20 @@ describe("a dialog owns the keyboard", () => {
   }
 
   // An open sketch or tool listens in the capture phase too, and was there first.
-  const overATool: Record<string, () => void> = {
+  const overATool: typeof DIALOGS = {
     ...DIALOGS,
     "a choice (Save changes?)": () => void choose("Save changes?", [{ value: "save", label: "Save" }]),
     "a checklist": () => void chooseMulti("Combine", [{ value: "b1", label: "Body 1" }]),
     "the update list": () => void chooseAfterList("Update import", ["a"], [{ value: "no", label: "No" }]),
   };
   for (const [name, open] of Object.entries(overATool)) {
-    it(`${name}: a sketch or tool already open gets no key either`, () => {
+    it(`${name}: a sketch or tool already open gets no key either`, async () => {
       const tool: string[] = [];
       const onKey = (e: unknown) => void tool.push((e as Key).key);
       window.addEventListener("keydown", onKey, true);
       try {
-        open();
-        for (const key of ["Delete", "l", "Tab"]) press({ key });
+        await open();
+        for (const key of ["Delete", "l", "Tab", "ArrowDown"]) press({ key });
         expect(press({ key: "F5" }).defaultPrevented, "main.ts's own F5 guard no longer sees it").toBe(true);
         press({ key: "Escape" });
         expect(isChoiceOpen(), "Esc did not close it").toBe(false);
@@ -142,6 +166,38 @@ describe("a dialog owns the keyboard", () => {
     });
     release();
     expect(seen).toEqual(["first", "last", "first", "last", "first"]);
+  });
+
+  it("a field in a dialog can be edited: paste, cut, undo, AltGr", () => {
+    const Field = g.HTMLTextAreaElement as new () => object;
+    const release = ownKeyboard("x", new MarkupEl("div") as never, () => false);
+    const kept = (k: Key & { altKey?: boolean }, target: unknown) => !press({ ...k, target }).defaultPrevented;
+    for (const key of ["v", "x", "z", "V", "a", "Backspace"]) expect(kept({ key, ctrlKey: true }, new Field()), `Ctrl+${key}`).toBe(true);
+    expect(kept({ key: "@", ctrlKey: true, altKey: true }, new Field()), "AltGr").toBe(true);
+    expect(kept({ key: "é" }, new Field())).toBe(true);
+    for (const key of ["w", "r", "s", "p"]) expect(kept({ key, ctrlKey: true }, new Field()), `Ctrl+${key}`).toBe(false);
+    expect(kept({ key: "z", ctrlKey: true }, null), "no field, nothing to undo").toBe(false);
+    release();
+    expect(reachedApp).toEqual([]);
+  });
+
+  it("Customize Shortcuts ends a recording with Esc before any tool sees it", () => {
+    const tool: string[] = [];
+    const onKey = (e: unknown) => void tool.push((e as Key).key);
+    window.addEventListener("keydown", onKey, true);
+    const dlg = new ShortcutSettings();
+    dlg.open();
+    const inner = dlg as unknown as { capturing: string | null };
+    inner.capturing = "no-such-shortcut";
+    press({ key: "Shift" });
+    expect(inner.capturing, "a modifier alone is not the key yet").not.toBeNull();
+    press({ key: "Escape" });
+    expect(inner.capturing).toBeNull();
+    expect(isChoiceOpen(), "Esc ends the recording, not the dialog").toBe(true);
+    press({ key: "Escape" });
+    expect(isChoiceOpen()).toBe(false);
+    window.removeEventListener("keydown", onKey, true);
+    expect(tool).toEqual([]);
   });
 
   it("names the update list while it waits", () => {

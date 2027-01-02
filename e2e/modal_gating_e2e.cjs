@@ -110,8 +110,15 @@ const FAILING = { ...DOC, features: [...DOC.features, { id: "f3", type: "extrude
   await page.keyboard.press("Escape");
 
   console.log("\n=== keys under a dialog opened over a sketch ===");
-  // Settings and the bug report have key handling of their own.
-  const overSketch = { ...dialogs, "Settings": [() => menu("Edit", "Settings"), ".settings-card"] };
+  const forms = {
+    "Settings": [() => menu("Edit", "Settings"), ".settings-card"],
+    "Customize Shortcuts": [() => menu("Help", "Customize"), ".modal-overlay"],
+    "the bug report": [() => page.locator(".bug-report-btn").click(), ".bug-report-card"],
+  };
+  const inModule = (path, call) => page.evaluate(`import(${JSON.stringify(path)}).then((m) => void m.${call})`);
+  forms["the TinkerAtlas sign-in"] = [() => inModule("/src/tinkeratlas/account.ts", "openSignInDialog()"), ".ta-signin"];
+  forms["the publish form"] = [() => inModule("/src/tinkeratlas/publish.ts", 'publishForm("A model")'), ".ta-publish"];
+  const overSketch = { ...dialogs, ...forms };
   for (const [name, [open, sel]] of Object.entries(overSketch)) {
     await load(DOC);
     await chip("f1").dblclick();
@@ -133,6 +140,47 @@ const FAILING = { ...DOC, features: [...DOC.features, { id: "f3", type: "extrude
     if (name === "About") check(await state() === "false/select/", "control: with no dialog, Delete does remove it", await state());
     await page.evaluate(() => window.__sindri.sketch.cancel());
   }
+
+  console.log("\n=== keys under a dialog opened over a running tool ===");
+  // Enter commits a tool and Esc cancels it: the dialog's, not the tool's.
+  for (const [name, [open, sel]] of Object.entries(forms)) {
+    await load(DOC);
+    await page.evaluate(() => window.__sindri.viewport.setSelectedBodies([window.__sindri.store.buildState.result.bodies[0].id]));
+    await page.evaluate(() => window.__sindri.handleAction("move"));
+    await page.waitForTimeout(150); // the tool focuses its box once more a frame later
+    await open();
+    await page.waitForSelector(sel, { timeout: 5000 });
+    let held = true;
+    for (let i = 0; i < 16; i++) {
+      await page.keyboard.press(i < 8 ? "Tab" : "Shift+Tab");
+      held &&= await page.evaluate((q) => !!document.activeElement?.closest(q), sel);
+    }
+    check(held, `${name}: Tab stays inside`);
+    await page.evaluate(() => document.activeElement?.blur());
+    if (name !== "the publish form") await page.keyboard.press("Enter"); // (there it submits)
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(100);
+    check(await page.locator(sel).count() === 0, `${name}: Esc closes it`);
+    check(await busy() === "move" && await ids() === "f1,f2", `${name}: Move is still running`, `${await busy()} ${await ids()}`);
+    await page.evaluate((q) => document.querySelector(q)?.remove(), sel);
+    await page.keyboard.press("Escape");
+  }
+
+  console.log("\n=== the bug report's text can be edited ===");
+  await load(DOC);
+  await forms["the bug report"][0]();
+  await page.waitForSelector(".bug-desc", { timeout: 5000 });
+  const text = () => page.locator(".bug-desc").inputValue();
+  await page.keyboard.type("hole");
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Control+x");
+  check(await text() === "", "Ctrl+X cuts", await text());
+  await page.keyboard.press("Control+v");
+  await page.keyboard.press("Control+v");
+  check(await text() === "holehole", "Ctrl+V pastes", await text());
+  await page.keyboard.press("Control+z");
+  check(await text() === "hole", "Ctrl+Z undoes the typing, not the model", `${await text()} ${await ids()}`);
+  await page.keyboard.press("Escape");
 
   console.log("\n=== the sketch being edited cannot be deleted under it ===");
   await load(DOC);

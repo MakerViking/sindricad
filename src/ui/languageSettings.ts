@@ -8,7 +8,7 @@
 // of switching, not discovered.
 
 import { invoke } from "@tauri-apps/api/core";
-import { pushModal, popModal } from "./choice";
+import { ownKeyboard } from "./choice";
 import { LOCALES, clearStoredLocale, detectLocale, getLocale, hasStoredLocale, setLocale, setText, t, asLocale, type LocaleCode } from "../i18n";
 import { esc } from "./escape";
 import { getKeepSketchVisibleAfterExtrude, setKeepSketchVisibleAfterExtrude } from "../features/extrudeTool";
@@ -31,7 +31,6 @@ export interface LanguageSettingsDeps {
 export function openLanguageSettings(deps: LanguageSettingsDeps): void {
   if (document.querySelector(".settings-card")) return;
   const startedOn = getLocale();
-  pushModal("the settings"); // i18n-ignore what an agent is told it waits for
   const backdrop = document.createElement("div");
   backdrop.className = "choice-backdrop";
   const card = document.createElement("div");
@@ -112,17 +111,16 @@ export function openLanguageSettings(deps: LanguageSettingsDeps): void {
 
   const close = () => {
     backdrop.remove();
-    window.removeEventListener("keydown", onKey, true);
-    popModal();
+    release();
   };
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      close();
-    }
-  };
-  window.addEventListener("keydown", onKey, true);
+  // i18n-ignore what an agent is told it waits for
+  const release = ownKeyboard("the settings", card, (e) => {
+    if (e.key !== "Escape") return false;
+    close();
+    return true;
+  });
+  // not left on whatever opened this, which Enter would press again
+  closeBtn.focus();
   closeBtn.addEventListener("click", close);
   backdrop.addEventListener("click", (e) => {
     if (e.target === backdrop) close();
