@@ -191,7 +191,10 @@ const WORST_TANGENCY = `(() => {
     await page.evaluate(() => {
       const s = window.__sindri;
       s.sketch.enter("XY", s.store, "f1");
-      s.viewport.fitView?.();
+      // about the origin (an empty box): the presses below are aimed for that
+      // framing, and the Fit command, which frames the drawing, puts some of
+      // them under the Sketch Palette, the model tree or the timeline
+      s.viewport.rig.fit(s.sketch.drawnBox().makeEmpty(), true);
     });
     await page.waitForTimeout(1000); // camera settle + the sketch's first solve
   };

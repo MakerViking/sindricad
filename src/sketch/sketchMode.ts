@@ -3214,6 +3214,15 @@ export class SketchMode {
     return double;
   }
 
+  /** A press that has no place on the sketch plane (seen edge-on, or off its
+   *  horizon in perspective) is refused, and says so: a click that does nothing
+   *  looks like a broken tool. One message, however often it is pressed. */
+  private offPlaneToast: (() => void) | null = null;
+  private sayOffPlane() {
+    this.offPlaneToast?.();
+    this.offPlaneToast = toast(t("sketch.offPlane"));
+  }
+
   private onPointerDown(e: PointerEvent) {
     // A label stops propagation on its own pointerdown, so reaching here means
     // the click landed away from every dimension: drop the label selection so a
@@ -3240,7 +3249,7 @@ export class SketchMode {
     // otherwise swallow the click entirely.
     if (this.tool === "dimension") {
       const raw = this.planePoint(e);
-      if (!raw) return;
+      if (!raw) return this.sayOffPlane();
       e.preventDefault();
       this.dimensionClick(raw, e);
       return;
@@ -3258,7 +3267,7 @@ export class SketchMode {
     // nothing to snap to must still trim.
     if (this.tool === "trim") {
       const raw = this.planePoint(e);
-      if (!raw) return;
+      if (!raw) return this.sayOffPlane();
       e.preventDefault();
       this.trimClick(raw);
       return;
@@ -3267,7 +3276,7 @@ export class SketchMode {
     // cursor, for the same reason as Lock Dimension below.
     if (this.tool === "patternPath") {
       const raw = this.planePoint(e);
-      if (!raw) return;
+      if (!raw) return this.sayOffPlane();
       e.preventDefault();
       this.pathFlow.click(raw, e.shiftKey || e.ctrlKey || e.metaKey);
       return;
@@ -3276,7 +3285,7 @@ export class SketchMode {
     // reason: a grid snap can pull the point off the curve it was aimed at.
     if (this.tool === "lockDimension") {
       const raw = this.planePoint(e);
-      if (!raw) return;
+      if (!raw) return this.sayOffPlane();
       e.preventDefault();
       this.lockDimensionClick(raw);
       return;
@@ -3289,7 +3298,7 @@ export class SketchMode {
     // drawn first: the hover lit the line and the click blamed the polygon.
     if (this.tool === "fillet" || this.tool === "chamfer") {
       const raw = this.planePoint(e);
-      if (!raw) return;
+      if (!raw) return this.sayOffPlane();
       e.preventDefault();
       if (this.tool === "fillet") this.filletClick(raw);
       else this.chamferClick(raw);
@@ -3301,7 +3310,7 @@ export class SketchMode {
     // click, and only then say to select something first (Paul, 269bfb81).
     if (this.choosingTargets) {
       const raw = this.planePoint(e);
-      if (!raw) return;
+      if (!raw) return this.sayOffPlane();
       e.preventDefault();
       this.chooseTarget(raw, e.shiftKey || e.ctrlKey || e.metaKey, this.onPivotPoint(e));
       return;
@@ -3323,7 +3332,7 @@ export class SketchMode {
     // for first (GH #17). A select press picks by distance (pickPoint,
     // pickEntity), so it never needed the snap turned off.
     const hit = this.snapAt(e.clientX, e.clientY, e.ctrlKey && this.tool !== "select");
-    if (!hit) return;
+    if (!hit) return this.sayOffPlane();
     e.preventDefault();
     const p = hit.p;
     this.lastSnapKind = hit.kind;
@@ -7461,6 +7470,10 @@ export class SketchMode {
       return false;
     }
     const at = this.lastPointer ? this.planePointAt(this.lastPointer.x, this.lastPointer.y) : null;
+    if (this.lastPointer && !at) { // not on top of the originals, where nobody would see them
+      this.sayOffPlane();
+      return false;
+    }
     const dx = at ? at.x - from.anchor.x : 0, dy = at ? at.y - from.anchor.y : 0;
     this.placeCopies(from.entities, from.constraints, dx, dy, from.bindings);
     return true;

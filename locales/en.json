@@ -2275,6 +2275,7 @@
       },
       "nothing": "Nothing to lock: every dimension on that geometry is already held, or it has none"
     },
+    "offPlane": "From this angle I can't tell where on the sketch you are pointing. Press Look At in the Sketch Palette to face it.",
     "originDim": {
       "allHeld": {
         "one": "Not added: that point is already held in that direction",

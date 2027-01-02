@@ -10,6 +10,9 @@
 //     no frame had refreshed (src/viewport/sketchViewEntry.test.ts has the sums).
 // (3) Drawing still lands under the cursor in perspective, now that the
 //     projection button works inside a sketch.
+// (4) Front in an XY sketch leaves the plane edge-on. A click there has no place
+//     on it, and used to store a point about 1e15 mm away: it must be refused,
+//     with a message, and Look At must make drawing work again.
 //
 // Usage (from the repo root), with vite on 5173 and the sidecar on 8765:
 //   SC_TOKEN=<the sidecar token> node e2e/sketch_view_controls_e2e.cjs
@@ -184,6 +187,41 @@ const BOX = {
     await still();
     check((await state()).proj === "Persp" && !(await state()).ortho, `${name}: and the model view stays in perspective`);
     await page.click("#proj"); await page.click("#proj"); // back to Auto
+  }
+
+  console.log("\n=== a sketch turned edge-on takes no clicks ===");
+  // The wall only flat: in perspective the camera over the box stands off the
+  // wall's plane, so a click there does have a place on it.
+  for (const [name, doc, plane, view, modes] of [
+    ["XY plane", EMPTY, "XY plane", "front", ["flat", "perspective"]],
+    ["front face", BOX, [5, -20, 4], "top", ["flat"]],
+  ]) {
+    for (const mode of modes) {
+      await open(doc, "iso", plane);
+      if (mode === "perspective") await page.click("#proj");
+      await page.click(`#viewcontrols [data-view="${view}"]`);
+      await still();
+      const drawn = () => page.evaluate(() => window.__sindri.sketch.entities.filter((e) => !String(e.id).startsWith("__")).length);
+      const c0 = await at(0, 0); // on the plane's own line across the screen
+      const under = await page.evaluate(({ x, y }) => [x - 60, x + 60].map((px) => document.elementFromPoint(px, y)?.tagName), c0);
+      check(String(under) === "CANVAS,CANVAS", `${name}, ${view}, ${mode}: the presses are on the canvas`, JSON.stringify({ c0, under }));
+      await page.evaluate(() => window.__sindri.handleAction("line"));
+      await click({ x: c0.x - 60, y: c0.y });
+      await click({ x: c0.x + 60, y: c0.y });
+      const said = await page.evaluate(() => [...document.querySelectorAll(".toast-msg")].map((e) => e.textContent));
+      check((await state()).open && (await drawn()) === 0, `${name}, ${view}, ${mode}: nothing is drawn`);
+      check(said.filter((m) => m.includes("Look At")).length === 1, "and the refusal is said, once", JSON.stringify(said));
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => window.__sindri.sketch.lookAt());
+      await still();
+      await page.evaluate(() => window.__sindri.handleAction("rectangle"));
+      await click(await at(-20, -10));
+      await click(await at(-10, 10));
+      await page.keyboard.press("Escape");
+      const r1 = (await rects())[0];
+      check(r1 && Math.abs(r1.x + 15) < 1e-3 && Math.abs(r1.y) < 1e-3, "Look At makes it drawable again", JSON.stringify(r1));
+      if (mode === "perspective") { await page.click("#proj"); await page.click("#proj"); }
+    }
   }
 
   await browser.close();

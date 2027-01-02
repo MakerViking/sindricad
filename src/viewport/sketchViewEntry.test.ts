@@ -120,3 +120,43 @@ describe("the projection button inside a sketch", () => {
     expect(rig.projectionMode()).toBe("auto");
   });
 });
+
+describe("where a pixel is on the sketch plane", () => {
+  const W = 800, H = 600;
+  const at = (x: number, y: number, p: SketchPlane) => {
+    rig.active.updateMatrixWorld();
+    return vp.screenToPlane(x, y, p.plane);
+  };
+  beforeEach(() => {
+    Object.assign(vp, {
+      canvas: { getBoundingClientRect: () => ({ left: 0, top: 0, width: W, height: H }) },
+      ndc: new THREE.Vector2(),
+      sharedRaycaster: new THREE.Raycaster(),
+    });
+  });
+
+  for (const [name, spec, edgeOn] of [["XY", "XY", "front"], ["XZ", "XZ", "top"], ["a wall face", WALL, "right"]] as const) {
+    for (const mode of ["ortho", "persp"] as const) {
+      it(`${name} in ${mode}: a place when it is faced or tilted, none when it is edge-on`, () => {
+        rig.setProjectionMode(mode);
+        const p = enter(spec);
+        rig.setProjectionMode(mode); // the sketch forces ortho; the button undoes it
+        frame(5);
+        expect(at(W / 2, H / 2, p)!.distanceTo(p.origin)).toBeLessThan(1e-3);
+        view("iso");
+        expect(at(W / 2 + 40, H / 2 + 30, p)).not.toBeNull();
+        view(edgeOn);
+        expect(at(W / 2, H / 2, p)).toBeNull();
+      });
+    }
+  }
+
+  it("a plane tilted two degrees from edge-on still takes a click", () => {
+    rig.setProjectionMode("ortho");
+    const p = enter("XY");
+    const a = (2 * Math.PI) / 180;
+    rig.setViewDir(new THREE.Vector3(0, -Math.cos(a), Math.sin(a)), new THREE.Vector3(0, 0, 1));
+    frame(400);
+    expect(at(W / 2, H / 2, p)).not.toBeNull();
+  });
+});

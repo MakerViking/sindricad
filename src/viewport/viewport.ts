@@ -208,6 +208,10 @@ export function datumQuadGeometry(box: THREE.Box3 | null): THREE.PlaneGeometry {
   return new THREE.PlaneGeometry(size, size);
 }
 
+/** Under one degree between the line of sight and a plane, a pixel covers more
+ *  than 57 times its flat-on length of it: no cursor can mean a place there. */
+const EDGE_ON_SIN = Math.sin(Math.PI / 180);
+
 /** Body i's colour under Component analysis, one hue per body. Shared by the
  *  overlay and the section caps, so a cut body's cap matches what it shows. */
 function componentHue(i: number): THREE.Color {
@@ -3111,13 +3115,17 @@ export class Viewport {
     return { x: p.x, y: p.y, width: size.width, height: size.height };
   }
 
-  /** unproject screen (client) coords onto a plane; null if no hit */
+  /** unproject screen (client) coords onto a plane; null if no hit, and null
+   *  when the plane is seen edge-on (EDGE_ON_SIN): with Front pressed in an XY
+   *  sketch the two are parallel but for float noise, and the "hit" that
+   *  divides by it was stored as a point 1e15 mm away. */
   screenToPlane(
     clientX: number,
     clientY: number,
     plane: THREE.Plane,
   ): THREE.Vector3 | null {
     const ray = this.rayFrom(clientX, clientY).ray;
+    if (Math.abs(ray.direction.dot(plane.normal)) < EDGE_ON_SIN) return null;
     const out = new THREE.Vector3();
     return ray.intersectPlane(plane, out) ? out : null;
   }
