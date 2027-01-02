@@ -208,6 +208,10 @@ export function datumQuadGeometry(box: THREE.Box3 | null): THREE.PlaneGeometry {
   return new THREE.PlaneGeometry(size, size);
 }
 
+/** Under one degree between the line of sight and a plane, a pixel covers more
+ *  than 57 times its flat-on length of it: no cursor can mean a place there. */
+const EDGE_ON_SIN = Math.sin(Math.PI / 180);
+
 /** Body i's colour under Component analysis, one hue per body. Shared by the
  *  overlay and the section caps, so a cut body's cap matches what it shows. */
 function componentHue(i: number): THREE.Color {
@@ -2074,7 +2078,7 @@ export class Viewport {
   }
 
   /** More for the Fit command to frame beside the visible bodies: the visible
-   *  canvases' box (main.ts wires it to the canvas layer). Only the command
+   *  canvases and the open sketch's drawing (main.ts wires it). Only the command
    *  reads it, not the load fit or the resize re-fit, which frame the model. */
   fitExtra: (() => THREE.Box3 | null) | null = null;
 
@@ -2849,10 +2853,16 @@ export class Viewport {
   }
 
   cycleProjection(): ProjectionMode {
-    const mode = this.rig.projectionMode();
+    // A sketch forces ortho over the user's own mode and puts that back on the
+    // way out, so in a sketch the button steps the user's mode: the one its
+    // label shows, and the one the sketch must leave behind.
+    const mode = this.sketchOrtho ? this.sketchPrevMode : this.rig.projectionMode();
     const next: ProjectionMode =
       mode === "persp" ? "ortho" : mode === "ortho" ? "auto" : "persp";
-    this.rig.setProjectionMode(next);
+    if (this.sketchOrtho) this.sketchPrevMode = next;
+    // Auto means flat when straight-on, and a sketch is, on any plane: the rig's
+    // own Auto only knows the world axes and would tip a slanted one into persp.
+    this.rig.setProjectionMode(this.sketchOrtho && next === "auto" ? "ortho" : next);
     this.requestRender();
     return next;
   }
@@ -3185,13 +3195,17 @@ export class Viewport {
     return { x: p.x, y: p.y, width: size.width, height: size.height };
   }
 
-  /** unproject screen (client) coords onto a plane; null if no hit */
+  /** unproject screen (client) coords onto a plane; null if no hit, and null
+   *  when the plane is seen edge-on (EDGE_ON_SIN): with Front pressed in an XY
+   *  sketch the two are parallel but for float noise, and the "hit" that
+   *  divides by it was stored as a point 1e15 mm away. */
   screenToPlane(
     clientX: number,
     clientY: number,
     plane: THREE.Plane,
   ): THREE.Vector3 | null {
     const ray = this.rayFrom(clientX, clientY).ray;
+    if (Math.abs(ray.direction.dot(plane.normal)) < EDGE_ON_SIN) return null;
     const out = new THREE.Vector3();
     return ray.intersectPlane(plane, out) ? out : null;
   }
@@ -3203,8 +3217,19 @@ export class Viewport {
     // the one closest to the camera's current visual up — entering a sketch
     // keeps your bearings instead of snapping to the plane's canonical v
     // (which could be 90°/180° off and forced Q/E view-rolling to fix it).
-    const camUp = new THREE.Vector3().setFromMatrixColumn(
-      this.rig.active.matrixWorld, 1);
+    //
+    // Refresh the world matrix first: only a render writes it, and SketchMode
+    // squares up twice on entry with no frame between. The second pass reads the
+    // ortho camera the first one switched to, whose matrix is still from
+    // whenever ortho was last drawn, which opened sketches upside down.
+    const cam = this.rig.active;
+    cam.updateMatrixWorld();
+    const camUp = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1);
+    // A hair of world +Z, then +Y, so float noise never decides a tie. Ties are
+    // ordinary: ISO onto a top face (+Y against -X), or Top onto a wall, which
+    // the camera's up is square to (all four). Not the plane's own v: a picked
+    // face's frame can lie on its side.
+    camUp.add(new THREE.Vector3(0, 0.5e-3, 1e-3));
     const n = normal.clone().normalize();
     const v = up.clone().normalize();
     const u = new THREE.Vector3().crossVectors(n, v).normalize();

@@ -1133,8 +1133,13 @@ canvasTool = new CanvasTool({
   // when the editor opens or closes and when an image turns out to be missing
   ct.onStateChange = () => tree.refresh();
   tree.canvasWarning = (id) => ct.faceProblem(id);
-  // Fit frames the visible canvases too (an empty model with a canvas on it)
-  viewport.fitExtra = () => ct.layer.boundingBox();
+  // Fit frames the visible canvases too (an empty model with a canvas on it),
+  // and the drawing in an open sketch, which is in no body yet
+  viewport.fitExtra = () => {
+    const box = sketch.drawnBox();
+    const canvases = ct.layer.boundingBox();
+    return canvases ? box.union(canvases) : box;
+  };
 }
 
 /** A datum plane's world placement, against the LAST build's resolved planes.
@@ -2087,6 +2092,65 @@ async function cancelSketch() {
   setStatus(t("status.sketchCancelled"), "");
 }
 
+/** The actions that change only what is on screen: the view bar, the selection
+ *  filter, body visibility, the shortcut list. None of them is a modelling
+ *  command, so handleAction answers them before the line that finishes an open
+ *  sketch: pressing Fit to see the whole drawing used to close it. True when
+ *  `action` was one of them. */
+function handleViewAction(action: string): boolean {
+  switch (action) {
+    case "fit":
+      viewport.fitView();
+      return true;
+    case "iso":
+    case "top":
+    case "front":
+    case "right":
+      viewport.setStandardView(action as StandardView);
+      return true;
+    case "persp": {
+      const mode = viewport.cycleProjection();
+      setText(projBtn, mode === "auto" ? "menu.view.projection.auto" : mode === "ortho" ? "menu.view.projection.ortho" : "menu.view.projection.persp");
+      return true;
+    }
+    case "selmode": {
+      const next = viewport.selecting === "faces" ? "bodies" : "faces";
+      viewport.setSelectionMode(next);
+      splitTool.selectionModeChanged(); // the switch cleared the targets' paint
+      setText(selBtn, next === "bodies" ? "menu.view.select.bodies" : "menu.view.select.faces");
+      selBtn.classList.toggle("active", next === "bodies");
+      return true;
+    }
+    case "selmode-faces":
+    case "selmode-bodies": {
+      const mode = action === "selmode-bodies" ? "bodies" : "faces";
+      viewport.setSelectionMode(mode);
+      splitTool.selectionModeChanged();
+      setText(selBtn, mode === "bodies" ? "menu.view.select.bodies" : "menu.view.select.faces");
+      selBtn.classList.toggle("active", mode === "bodies");
+      return true;
+    }
+    case "hide-selected": {
+      const ids = viewport.getSelectedBodies();
+      if (!ids.length) {
+        setStatus(t("status.hideSelectFirst"), "");
+        return true;
+      }
+      store.setBodiesVisibility(new Map(ids.map((id) => [id, false])));
+      return true;
+    }
+    case "show-all-bodies":
+      store.setBodiesVisibility(
+        new Map((store.buildState.result?.bodies ?? []).map((b) => [b.id, true])),
+      );
+      return true;
+    case "shortcut-help":
+      toggleShortcutHUD();
+      return true;
+  }
+  return false;
+}
+
 function handleAction(action: string) {
   // The command palette (S, GH #77) runs nothing by opening: it must not become
   // "Repeat", end a section cut, or finish the sketch it was opened from, so it
@@ -2205,6 +2269,7 @@ function handleAction(action: string) {
     return void repaintAppearance();
   }
   if (action === "save-image") return void saveImagePanel.show();
+  if (handleViewAction(action)) return;
   // Undo/redo must be handled BEFORE the finish-the-sketch line below. They are
   // not 3D modeling commands: letting Ctrl+Z fall through would commit the sketch
   // and THEN undo it as a whole — which is the exact bug in-sketch undo exists to
@@ -2448,54 +2513,6 @@ function handleAction(action: string) {
       break;
     case "saveas":
       void saveDocumentAs(store);
-      break;
-    case "fit":
-      viewport.fitView();
-      break;
-    case "iso":
-    case "top":
-    case "front":
-    case "right":
-      viewport.setStandardView(action as StandardView);
-      break;
-    case "persp": {
-      const mode = viewport.cycleProjection();
-      setText(projBtn, mode === "auto" ? "menu.view.projection.auto" : mode === "ortho" ? "menu.view.projection.ortho" : "menu.view.projection.persp");
-      break;
-    }
-    case "selmode": {
-      const next = viewport.selecting === "faces" ? "bodies" : "faces";
-      viewport.setSelectionMode(next);
-      splitTool.selectionModeChanged(); // the switch cleared the targets' paint
-      setText(selBtn, next === "bodies" ? "menu.view.select.bodies" : "menu.view.select.faces");
-      selBtn.classList.toggle("active", next === "bodies");
-      break;
-    }
-    case "selmode-faces":
-    case "selmode-bodies": {
-      const mode = action === "selmode-bodies" ? "bodies" : "faces";
-      viewport.setSelectionMode(mode);
-      splitTool.selectionModeChanged();
-      setText(selBtn, mode === "bodies" ? "menu.view.select.bodies" : "menu.view.select.faces");
-      selBtn.classList.toggle("active", mode === "bodies");
-      break;
-    }
-    case "hide-selected": {
-      const ids = viewport.getSelectedBodies();
-      if (!ids.length) {
-        setStatus(t("status.hideSelectFirst"), "");
-        break;
-      }
-      store.setBodiesVisibility(new Map(ids.map((id) => [id, false])));
-      break;
-    }
-    case "show-all-bodies":
-      store.setBodiesVisibility(
-        new Map((store.buildState.result?.bodies ?? []).map((b) => [b.id, true])),
-      );
-      break;
-    case "shortcut-help":
-      toggleShortcutHUD();
       break;
     case "compute-all":
       setStatus(t("status.computeAll"), "");
