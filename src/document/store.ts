@@ -515,6 +515,13 @@ export class DocumentStore {
   get generation(): number {
     return this.gen;
   }
+  /** How many times New or Open has replaced the document. Work that waits (an
+   *  agent's batch) compares it to tell an edit, which it may follow, from
+   *  another document, which it must not touch. */
+  private replaced = 0;
+  get replacements(): number {
+    return this.replaced;
+  }
   private docListeners = new Set<DocListener>();
   private buildListeners = new Set<BuildListener>();
   private busyListeners = new Set<BusyListener>();
@@ -926,6 +933,7 @@ export class DocumentStore {
    *  old rebuild; cancelling alone would leave the stale model up until the
    *  replacement's rebuild returned. */
   private discardModelForReplacement() {
+    this.replaced++;
     this.build = {
       ...this.build,
       building: false,

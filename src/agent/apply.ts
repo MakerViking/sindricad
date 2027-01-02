@@ -424,6 +424,14 @@ export function nearestRefusal(params: unknown): ToolResult | null {
   });
 }
 
+/** The user opened another document (New, Open) while a batch waited. The batch
+ *  was written against the old one, whose ids mean other features here. */
+const documentReplaced = (landed = false): ToolResult => fail("documentReplaced", landed
+  ? "this batch landed, but the user opened another document while it was building, so how it built is not known. The document open now does not have it"
+  : "the user opened another document before this landed; nothing was changed", {
+  fix: "call doc_read: the document open now is a different one",
+});
+
 export async function docApply(deps: WriteDeps, s: AgentSession, args: ApplyArgs, writes: boolean, trace: WriteTrace): Promise<ToolResult> {
   trace.ops = args.ops.map((o) => (o.op === "feature.add" ? `${o.op}:${(o as Extract<FeatureOp, { op: "feature.add" }>).feature.type}` : o.op));
   const blocked = gate(deps, writes) ?? rateLimited(deps.sessions, s);
@@ -436,12 +444,15 @@ export async function docApply(deps: WriteDeps, s: AgentSession, args: ApplyArgs
       details: { generation: deps.store.generation },
     });
   }
+  const opened = deps.store.replacements;
+  const replaced = () => deps.store.replacements !== opened;
   // the dry run: every refusal a batch can earn from the document alone, on a copy
   let ctx: OpContext;
   try {
     ctx = contextFor(deps, s, await facePoints(deps, args));
     await runOps(deps, structuredClone(deps.store.document), args, ctx);
   } catch (e) {
+    if (replaced()) return documentReplaced();
     if (e instanceof OpRefusal) return refused(e.refusal);
     throw e;
   }
@@ -452,21 +463,27 @@ export async function docApply(deps: WriteDeps, s: AgentSession, args: ApplyArgs
   try {
     resolved = await preflight(deps.geometry, deps.store.buildDocument(), ctx.used, deps.issued);
   } catch (e) {
+    if (replaced()) return documentReplaced();
     if (e instanceof OpRefusal) return refused(e.refusal);
     throw e;
   }
+  if (replaced()) return documentReplaced(); // before the user is asked about it
   trace.ids = [...ctx.touched];
-  return maybeAsk(deps, s, "edit", ctx.asks, true, () => commitBatch(deps, s, args, resolved, trace), trace);
+  return maybeAsk(deps, s, "edit", ctx.asks, true, () => commitBatch(deps, s, args, resolved, trace, opened), trace);
 }
 
 /** Steps 5 and 6. Runs again from the top on the document as it is NOW (an
- *  approval may have waited minutes), so nothing checked earlier is trusted. */
-async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, resolved: Resolved[], trace: WriteTrace): Promise<ToolResult> {
+ *  approval may have waited minutes), so nothing checked earlier is trusted.
+ *  `opened` is DocumentStore.replacements as the batch was checked: the waits
+ *  below are long enough for the user to open another document. */
+async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, resolved: Resolved[], trace: WriteTrace, opened: number): Promise<ToolResult> {
   const { store } = deps;
   const again = gate(deps, s.writes);
   if (again) return again;
+  const replaced = () => store.replacements !== opened;
   const epoch = deps.stopEpoch();
   const before = await settledBaseline(store);
+  if (replaced()) return documentReplaced();
   const paramsBefore = { ...(store.document.paramDefs ?? {}) };
   let ctx: OpContext | null = null;
   let r;
@@ -474,16 +491,20 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
     // the faces again: an approval may have waited while the model changed
     const faces = await facePoints(deps, args);
     r = await store.transact(args.label, `agent:${s.client}`, async (draft) => {
+      // asked as the draft is taken: nothing can come between this and the copy
+      if (replaced()) refuse("documentReplaced", "the user opened another document");
       const c = contextFor(deps, s, faces);
       await runOps(deps, draft, args, c);
       if (deps.stopEpoch() !== epoch) throw new OpRefusal({ code: "stopped", message: "the user stopped agent access before this landed; nothing was changed" });
       ctx = c;
     }, args.ifGeneration !== undefined ? { ifGeneration: args.ifGeneration } : {});
   } catch (e) {
+    if (replaced()) return documentReplaced();
     if (e instanceof OpRefusal) return refused(e.refusal);
     throw e;
   }
   if (!r.committed) {
+    if (replaced()) return documentReplaced();
     if (r.reason === "blocked") {
       return fail("sketchConflict", "a sketch this batch drives cannot satisfy it, so nothing was changed", { details: { notes: r.notes ?? [] } });
     }
@@ -512,6 +533,7 @@ async function commitBatch(deps: WriteDeps, s: AgentSession, args: ApplyArgs, re
   for (const name of [...s.params]) if (!(name in now)) s.params.delete(name);
 
   const settled = args.wait === "none" ? "timeout" : await store.awaitSettled(r.generation, BUILD_WAIT_MS);
+  if (replaced()) return documentReplaced(true); // the build that settled is the new document's
   if (deps.stopEpoch() !== epoch) {
     const undone = store.undoAndForget(r.step);
     return fail("stopped", undone

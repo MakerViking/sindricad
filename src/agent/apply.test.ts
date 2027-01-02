@@ -557,6 +557,68 @@ describe("Stop", () => {
   });
 });
 
+describe("another document opened while a batch waits", () => {
+  const add = { label: "a", ops: [{ op: "feature.add", feature: { type: "sphere", radius: 3 } }] };
+  const other = (): CadDocument => ({ parameters: {}, features: [{ id: "f1", type: "box", length: 5, width: 5, height: 5 }] });
+  /** Open `doc` the way the app does, main.ts's onReplace wiring included. */
+  const open = (r: Rig, doc: CadDocument) => {
+    r.store.loadDocument(doc);
+    agentState(r.deps).documentReplaced();
+  };
+
+  it("a batch waiting for a running build does not land in the new document", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    r.hold = true;
+    void r.store.rebuildNow(); // the build the batch has to wait for
+    const pending = r.call("doc.apply", add);
+    await settle(100);
+    expect(r.store.document.features.length, "it is still waiting").toBe(2);
+    open(r, other());
+    const opened = r.store.toJSON();
+    r.hold = false;
+    r.release();
+    const res = await pending;
+    expect(r.store.toJSON()).toBe(opened);
+    expect(code(res)).toBe("documentReplaced");
+    expect(r.store.undoHistory(50)).toEqual([]);
+  });
+
+  it("nor does one still being checked against its references", async () => {
+    const r = rig(humanDoc());
+    await settle();
+    await issue(r);
+    const query = r.deps.geometry.queryForAgent!.bind(r.deps.geometry);
+    let answer!: () => void;
+    const held = new Promise<void>((res) => { answer = res; });
+    r.deps.geometry.queryForAgent = async (...a) => { await held; return query(...a); };
+    const pending = r.call("doc.apply", { label: "x", ops: [{ op: "feature.add", feature: { type: "fillet", radius: 1, edges: [{ body: "body1", sel: { kind: "edge", by: "match", fp: FP_EDGE } }] } }] });
+    await settle(50);
+    open(r, humanDoc()); // the same ids and bodies, another file
+    const opened = r.store.toJSON();
+    answer();
+    const res = await pending;
+    expect(r.store.toJSON()).toBe(opened);
+    expect(code(res)).toBe("documentReplaced");
+  });
+
+  it("one that landed just before is not judged by the new document's build", async () => {
+    const r = rig(humanDoc(), { errors: (d) => d.features.length === 1 ? [{ feature_id: "f1", message: "box failed" } as FeatureError] : [] });
+    await settle();
+    r.hold = true;
+    const pending = r.call("doc.apply", add);
+    await settle(200);
+    expect(r.store.document.features.length, "it landed and is building").toBe(3);
+    open(r, other()); // whose own f1 fails
+    const opened = r.store.toJSON();
+    r.hold = false;
+    r.release();
+    const res = await pending;
+    expect(code(res)).toBe("documentReplaced");
+    expect(r.store.toJSON()).toBe(opened);
+  });
+});
+
 describe("save and export: always asked, never a dialog", () => {
   it("saves to the current path only after approval", async () => {
     const r = rig(humanDoc(), { path: "/tmp/enclosure.sindri" });

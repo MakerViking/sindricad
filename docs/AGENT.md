@@ -100,6 +100,11 @@ body by up to 1.4%.
    document while it was building, it cannot be taken back: the answer is the
    refusal `revertBlocked`, with the errors.
 
+Step 5 waits for a build already running (up to 45 s), and an approval can wait
+for minutes. A batch never follows the user into another document: when they
+open one meanwhile, the answer is `documentReplaced` and the document now open
+is untouched.
+
 **Stop** (on the connected-agent chip) turns agent edits off and saved off,
 rotates the token, ends every pending approval, and takes back a batch that is
 still building. The shim re-reads the handshake on every call, so a new token
