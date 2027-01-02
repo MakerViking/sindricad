@@ -13491,9 +13491,10 @@ def _note_distance_limited(f, ctx, asked, limited):
     if not limited or ctx.diagnostics is None:
         return
     built = min(limited, key=abs)
-    what = (f"The face moved {built:.6g} mm instead of {asked:.6g} mm." if len(limited) == 1
-            else f"{len(limited)} of the faces moved less than the {asked:.6g} mm asked for, "
-                 f"the one that moved least by {built:.6g} mm.")
+    moved, typed = f"{round(built, 3):.12g}", f"{round(asked, 3):.12g}"
+    what = (f"The face moved {moved} mm instead of {typed} mm." if len(limited) == 1
+            else f"{len(limited)} of the faces moved less than the {typed} mm asked for, "
+                 f"the one that moved least by {moved} mm.")
     ctx.diagnostics.append({
         "feature_id": f.get("id"),
         "kind": errors_mod.DISTANCE_LIMITED,
@@ -13637,18 +13638,23 @@ def _handle_revolve(f, ctx):
     # An axis square to the sketch only spins the profile in its own plane. OCCT
     # hands that back as a valid two-face "solid" of volume 0, so it used to be
     # a body in the Browser under a green chip.
-    profile = sk.faces()
-    if profile and all(abs(fc.normal_at().dot(axis.direction)) > 1 - 1e-12 for fc in profile):
+    profile = sk.faces() if sk is not None else []
+    if not profile:
+        raise ValueError(
+            "Revolve: this sketch has no closed area to turn around the axis. Close the "
+            "outline, or draw a shape in the sketch.")
+    if all(abs(fc.normal_at().dot(axis.direction)) > 1 - 1e-12 for fc in profile):
         raise _no_body_made(
             f, ctx,
             "Revolve: this axis points straight out of the sketch, so turning the profile "
             "around it only spins it flat and makes no solid. Pick an axis that lies in "
             "the sketch's plane.", errors_mod.REVOLVE_FLAT)
     # build123d takes the angle modulo a turn: 400 builds 40 degrees. A rounding
-    # hair over the full turn (an expression) would leave a sliver of volume 0.
+    # hair over whole turns (an expression) would leave a sliver of volume 0.
     turn = math.copysign(360.0, angle)
-    if 0 < abs(angle) - 360 < 1e-6:
-        angle = turn
+    whole = 360.0 * round(angle / 360.0)
+    if whole and 0 < abs(angle) - abs(whole) < 1e-6:
+        angle = whole
     try:
         solid = revolve(sk, axis=axis, revolution_arc=angle)
     except Exception as ex:
@@ -24418,8 +24424,10 @@ def _distance_to_target(src_face, target_pt, target_n, offset=0.0, label="Press/
 
 
 def _was_limited(asked, built):
-    """True when a cap below shortened the distance, past rounding."""
-    return abs(asked - built) > 1e-6
+    """True when a cap below shortened the distance by enough to name: over
+    0.01 mm, the coarsest step a length is shown to in any display unit (cm, 3
+    decimals). Less would read "moved by -18 mm instead of -18 mm"."""
+    return abs(asked - built) > 0.01
 
 
 def _clamp_cylinder(face, d):

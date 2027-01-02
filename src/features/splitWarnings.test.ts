@@ -97,10 +97,10 @@ describe("split warnings", () => {
     const other = splitWarningsToShow([{ ...list[0]!, body_id: "body2" }], isSplit, new Set(), text, name)[0]!;
     const more = splitWarningsToShow([{ ...list[0]!, count: 3 }], isSplit, new Set(), text, name)[0]!;
     expect(new Set([before.key, other.key, more.key]).size).toBe(3);
-    // and main.ts (which cannot be imported in a test) dedupes on the key
+    // and main.ts (which cannot be imported in a test) leaves it to WarningToasts, which goes by the key
     const at = mainSrc.indexOf("splitWarningsToShow(");
-    const block = mainSrc.slice(at, mainSrc.indexOf("prevSplitWarnings = warned", at));
-    expect(block, "main.ts no longer says each split warning once by its key").toContain("prevSplitWarnings.has(w.key)");
+    const block = mainSrc.slice(at, mainSrc.indexOf("of failureToasts)", at));
+    expect(block, "main.ts no longer says each split warning once by its key").toContain("warningToasts.sync(warnings, ");
     expect(block, "main.ts keys the toast on its rendered words again").not.toMatch(/w\.text\}|\$\{w\.text/);
   });
 });

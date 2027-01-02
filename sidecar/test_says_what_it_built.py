@@ -112,6 +112,15 @@ def test_a_distance_inside_the_cap_says_nothing():
     print(PASS, "up to the limit, and pulling a flat face out: exact, no note")
 
 
+def test_a_shortfall_too_small_to_show_says_nothing():
+    for kind in ("press-pull", "offsetFace"):
+        errs, diag, bodies = _build([*BLOCK, _push(kind, TOP, -18.00001)])
+        assert not errs and not diag and abs(_height(bodies) - 2) < 1e-4, (kind, errs, diag)
+        errs, diag, _b = _build([*BLOCK, _push(kind, TOP, -18.02)])
+        assert not errs and "moved -18 mm instead of -18.02 mm." in diag[0]["reason"], (kind, errs, diag)
+    print(PASS, "no note with the same number twice; 0.02 mm short is said")
+
+
 def test_the_second_step_the_note_suggests_gets_there():
     errs, diag, bodies = _build([*PLATE, _push("press-pull", _wall(2, 5), -1.8),
                                  _push("press-pull", _wall(3.8, 5), -1.2, "pp2")])
@@ -162,6 +171,15 @@ def test_a_revolve_about_the_sketch_normal_is_refused():
     print(PASS, "an axis square to the sketch is refused; one in its plane builds the ring")
 
 
+def test_a_revolve_without_a_closed_area_says_so():
+    line = {"id": "l", "type": "line", "x1": 5, "y1": 0, "x2": 10, "y2": 5}
+    for entities in ([line], []):
+        errs, _d, bodies = _build([{"id": "s1", "type": "sketch", "plane": "XZ", "entities": entities},
+                                   _revolve("Z")])
+        assert "no closed area" in errs["r"]["message"] and not bodies, (entities, errs, bodies)
+    print(PASS, "an open line and an empty sketch: the revolve names what is missing")
+
+
 def test_a_loft_in_one_plane_is_refused():
     errs, _d, bodies = _build([_rect("s1"), _rect("s2", 40, 10, 10),
                                _loft(("s1", [0, 0, 0]), ("s2", [40, 0, 0]))])
@@ -203,6 +221,10 @@ def test_a_revolve_past_a_full_turn_says_what_it_built():
     for angle in (360, -360, 360.0000001):
         errs, diag, bodies = _build([_rect("s1", 10, 5, 10, "XZ"), _revolve("Z", angle)])
         assert not errs and not diag and abs(_vol(bodies) - ring) < 1e-3, (angle, errs, diag, _vol(bodies))
+    for angle in (720.0000001, -1080.0000001):
+        errs, diag, bodies = _build([_rect("s1", 10, 5, 10, "XZ"), _revolve("Z", angle)])
+        assert not errs and abs(_vol(bodies) - ring) < 1e-3, (angle, errs, _vol(bodies))
+        assert [(d["code"], d["angle"]) for d in diag] == [("revolveOverTurn", math.copysign(360, angle))], diag
     print(PASS, "400 degrees builds 40 as before, and says so; 360 either way is quiet")
 
 

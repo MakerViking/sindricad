@@ -196,7 +196,7 @@ describe("main.ts", () => {
     const at = mainSrc.indexOf("store.onReplace(() => {\n  for (const dismiss of failureToasts");
     const body = mainSrc.slice(at, mainSrc.indexOf("\n});", at));
     // (the note about the user's own commit ends in OwnCommit, with its own tests)
-    for (const s of ["prevErrorIds = new Set()", "prevSplitWarnings = new Set()", "failedEdgeMids.clear()", "selectFeature(null)"]) {
+    for (const s of ["prevErrorIds = new Set()", "warningToasts.clear()", "failedEdgeMids.clear()", "selectFeature(null)"]) {
       expect(body).toContain(s);
     }
   });

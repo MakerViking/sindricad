@@ -77,10 +77,37 @@ export interface SplitWarning {
   featureId: string;
   text: string;
   /** What the toast is ABOUT, to say it once: the feature, and per note its
-   *  code, body, count and what was asked for (a new distance typed is news). Not the text: renaming a body after the split
-   *  changes the words, not the news, and keyed on the words the same warning
-   *  toasted again on every rename. */
+   *  code, body, count and what was asked for (a new distance typed is news).
+   *  Not the text: renaming a body after the split changes the words, not the
+   *  news, and keyed on the words the same warning toasted again on every
+   *  rename. */
   key: string;
+}
+
+/** The warning each feature gave in the last build, and its toast. A warning is
+ *  toasted once, not on every rebuild that repeats it, and its toast goes when
+ *  it stops being true: typing 7, 8 and 9 into a capped Press/Pull left three
+ *  toasts up, two of them about distances no longer in the document. */
+export class WarningToasts {
+  private readonly last = new Map<string, { key: string; dismiss: () => void }>();
+
+  /** The warnings of a finished build; `raise` toasts one and returns its dismiss. */
+  sync(warnings: readonly SplitWarning[], raise: (w: SplitWarning) => () => void): void {
+    const now = new Map(warnings.map((w) => [w.featureId, w.key]));
+    for (const [id, said] of this.last) {
+      if (now.get(id) === said.key) continue;
+      said.dismiss();
+      this.last.delete(id);
+    }
+    for (const w of warnings) {
+      if (!this.last.has(w.featureId)) this.last.set(w.featureId, { key: w.key, dismiss: raise(w) });
+    }
+  }
+
+  /** Another document: nothing said about the old one holds. */
+  clear(): void {
+    this.sync([], () => () => {});
+  }
 }
 
 /** Bodies a toast names per kind before "and N more": it is three lines tall. */

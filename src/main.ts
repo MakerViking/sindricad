@@ -79,7 +79,7 @@ import { TextureTool } from "./features/textureTool";
 import { TextOnFaceTool } from "./features/textOnFaceTool";
 import { ThreadTool } from "./features/threadTool";
 import { SplitTool } from "./features/splitTool";
-import { diagBodyName, diagnosticText, splitWarningsToShow, toastsWarnings } from "./features/splitWarnings";
+import { diagBodyName, diagnosticText, splitWarningsToShow, toastsWarnings, WarningToasts } from "./features/splitWarnings";
 import { createFeatureStarters, TOOL_BUSY_MESSAGE } from "./features/featureStarters";
 import { OwnCommit } from "./features/ownCommit";
 import { repairableDiagFor } from "./features/repickReference";
@@ -1517,7 +1517,7 @@ store.onReplace(() => {
   // What was already said was about the old document's features. The new one
   // has ids of its own, so its failing f5 is news even if the old f5 failed.
   prevErrorIds = new Set();
-  prevSplitWarnings = new Set();
+  warningToasts.clear();
   failedEdgeMids.clear();
 });
 // a sketch copy's parameter bindings belong to the document it was copied from
@@ -1532,7 +1532,8 @@ store.onImportPreview((p) => {
 // toasted (toastsWarnings in splitWarnings.ts), by what they are about (feature,
 // and per note its code, body and count; SplitWarning.key), so each is said once
 // rather than on every rebuild that repeats it, a rename of the body included.
-let prevSplitWarnings = new Set<string>();
+// A toast goes with its warning, and with its document.
+const warningToasts = new WarningToasts();
 // Failed fillet/chamfer edges (midpoints per feature id) — survives sidecar
 // cache-hit rebuilds that re-emit the error without its diagnostics.
 const failedEdgeMids = new Map<string, [number, number, number][]>();
@@ -1642,7 +1643,6 @@ store.onBuild((s) => {
       // keeps 3 and drops the oldest, so a warning toasted after an error would
       // be what pushes it out.
       const named = store.namedBodies(s.result.bodies);
-      const warned = new Set<string>();
       const typeOf = (fid: string) => store.document.features.find((x) => x.id === fid)?.type;
       const warnings = splitWarningsToShow(
         s.result.diagnostics,
@@ -1651,19 +1651,16 @@ store.onBuild((s) => {
         (d) => diagnosticText(d, named),
         (d) => diagBodyName(d, named),
       );
-      for (const w of warnings) {
-        warned.add(w.key);
-        if (prevSplitWarnings.has(w.key)) continue;
+      warningToasts.sync(warnings, (w) => {
         const fid = w.featureId;
         const type = typeOf(fid);
         const label = type ? (FEATURE_META[type]?.label ?? type) : fid;
-        toast(t("feature.warned", { name: label, reason: w.text }), {
+        return toast(t("feature.warned", { name: label, reason: w.text }), {
           kind: "warning",
           action: { label: t("common.show"), onClick: () => showFeature(fid) },
           keepOnAction: true,
         });
-      }
-      prevSplitWarnings = warned;
+      });
       for (const [id, dismiss] of failureToasts) {
         if (ids.has(id)) continue;
         dismiss();
