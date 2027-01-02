@@ -13607,6 +13607,95 @@ _PATTERN_BROKEN = (
 )
 
 
+# The whole-body tools that can say which body they work on (`_own_body`), and
+# what each is called in a sentence.
+_OWN_BODY_TOOLS = {"mirror": "Mirror", "patternRect": "Pattern", "patternCircular": "Pattern",
+                   "scale": "Scale", "simplifyMesh": "Simplify Mesh"}
+
+
+def _lineage(*bodies):
+    """The lineage keys (`lineage`) of `bodies` as one list, in order, each
+    once: what a body joined from them carries. A new list every time, because
+    snapshots share the ones on the bodies."""
+    out = []
+    for b in bodies:
+        for k in b.get("lineage") or ():
+            if k not in out:
+                out.append(k)
+    return out
+
+
+def _lineage_pieces(target, pieces, fid):
+    """Give the pieces feature `fid` (a Split, a Separate) cut body `target`
+    into their lineage: each keeps every key the whole body had and gains one
+    of its own, "<the body's first key>><fid>/<n>". `target` is piece 1 (it
+    stays the body it was), `pieces` are the new bodies, 2 and up.
+
+    The key names the body that was cut, not only the feature and a number: one
+    Split cuts several bodies, and "piece 2" of one must never be taken for
+    "piece 2" of another when the first is gone. A tool made on the whole body
+    finds every piece holding its keys equally, which is a refusal
+    (`_body_by_lineage`), not a guess at the piece."""
+    whole = list(target.get("lineage") or ())
+    if not whole or not pieces:
+        return
+    for k, b in enumerate([target, *pieces], start=1):
+        b["lineage"] = whole + [f"{whole[0]}>{fid}/{k}"]
+
+
+def _body_by_lineage(bodies, keys):
+    """(body, 1) for the one body that holds more of the lineage `keys` than
+    any other, else (None, how many bodies tie for it); (None, 0) when no body
+    holds any.
+
+    `keys` is a body's `lineage` as it was when a tool was made on it. The body
+    is then found again by where it comes from, not by its id, which is a
+    creation counter: add a Join boss to the part earlier in the timeline and
+    the part is a new body with a new id; delete an earlier body and every id
+    after it names the next body along (review of r0101/w2-target: a Mirror made
+    on the only body failed after a boss was joined on, and with three bodies a
+    Mirror moved from one to another without a word). A joined body holds the
+    keys of everything joined into it, so it is still found; a body cut into
+    pieces leaves several bodies holding the same keys, and a tie is not
+    guessed at."""
+    want = {k for k in keys if isinstance(k, str)}
+    best, tied = 0, []
+    for b in bodies:
+        n = len(want.intersection(b.get("lineage") or ()))
+        if n > best:
+            best, tied = n, [b]
+        elif n and n == best:
+            tied.append(b)
+    return (tied[0], 1) if len(tied) == 1 else (None, len(tied))
+
+
+def _aimed(f, bodies):
+    """Feature `f` as its handler is to see it: itself, or, for a whole-body
+    tool that carries `bodyLineage`, a copy whose `body` is the id that body has
+    in THIS build (`_body_by_lineage`). `body` alone, on a feature written by
+    hand, is the plain id it always was for every feature that names a body.
+
+    Done once, ahead of the handler, so that everything reading `body` (the
+    private copies, `_own_body`) is aimed at the same body. Raises in words
+    when the body is gone or has become several: falling back to the id, or to
+    the newest body, would change a body nobody picked."""
+    label = _OWN_BODY_TOOLS.get(f.get("type"))
+    keys = f.get("bodyLineage")
+    if label is None or not isinstance(keys, list) or not keys:
+        return f
+    body, tied = _body_by_lineage(bodies, keys)
+    if body is None and tied:
+        raise ValueError(
+            f"{label}: the body it was made on is {tied} bodies at this point in the "
+            f"timeline, and I cannot tell which one it should work on. Delete it and "
+            f"make it again on the body you want.")
+    if body is None:
+        raise ValueError(
+            f"{label}: the body it was made on no longer exists at this point in "
+            f"the timeline. Delete it and make it again on the body you want.")
+    return f if f.get("body") == body["id"] else {**f, "body": body["id"]}
+
+
 def _own_body(f, ctx, label):
     """The body a whole-body tool (Mirror, Pattern, Scale, Simplify Mesh) works
     on: the one it names in `body`, which the tool stamps from the body that was
@@ -13616,7 +13705,10 @@ def _own_body(f, ctx, label):
     selected, and said nothing about it. Absent on every such feature saved
     before the field existed, which keeps the active body and so rebuilds
     exactly as it did. A named body that is not there any more is refused in
-    words: falling back to the newest one would change a body nobody picked."""
+    words: falling back to the newest one would change a body nobody picked.
+
+    The tool stamps `bodyLineage` beside `body`, and the rebuild loop has
+    already pointed `body` at that body's id in this build (`_aimed`)."""
     bid = f.get("body")
     if not bid:
         return ctx.require_active(label)
@@ -16152,14 +16244,17 @@ def _handle_separate(f, ctx):
     has_solid = bool(whole.solids())
     dropped = _loose_parts_left_out(whole, has_solid=has_solid)
     b["shape"] = pieces[0]
+    made = []
     for i, piece in enumerate(pieces[1:], start=2):
         nb = ctx.new_body(piece, f"{b['name']} ({i})", node_ref=b.get("node_ref"))
+        made.append(nb)
         # Body state that lives beside the shape travels with each piece: its
         # textures and face colours are keyed by face. (`_intact` does not need
         # to: the debris pass never touches a single-solid body.)
         for key in ("_textures", "_faceSlots"):
             if b.get(key):
                 nb[key] = b[key]
+    _lineage_pieces(b, made, f.get("id"))
     if not dropped:
         return
     one = dropped == 1
@@ -17095,6 +17190,9 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
     bodies = []  # ordered [{id, name, shape}]
     counter = {"n": 0}
     errors = []
+    # The feature that is running, and how many bodies it has made so far: what
+    # a body's own lineage key is made of (`lineage`, see `_body_by_lineage`).
+    making = {"fid": None, "k": 0}
 
     def new_body(shape, name=None, node_ref=None, mesh=None):
         counter["n"] += 1
@@ -17121,6 +17219,15 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
         # Omitted otherwise, like node_ref, so every other body dict is unchanged.
         if mesh is not None:
             entry["mesh"] = mesh
+        # Where this body comes from, as "<feature id>/<n>": the n-th body that
+        # feature made. The id above is a creation counter, so it moves to
+        # another body when an earlier feature makes one more or one fewer;
+        # this key does not. A Join, a Split and a Separate extend the list
+        # (`_lineage`, `_lineage_pieces`). Never changed in place: snapshots
+        # share it.
+        if making["fid"] is not None:
+            entry["lineage"] = [f"{making['fid']}/{making['k']}"]
+            making["k"] += 1
         bodies.append(entry)
         return bodies[-1]
 
@@ -17266,6 +17373,7 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
 
     for i in range(start, len(features)):
         f = features[i]
+        making["fid"], making["k"] = f.get("id"), 0
         t_feat = time.monotonic()
         # Announce the feature BEFORE running it, not only after. The tick at the
         # bottom of this loop fires once a feature has finished, so the one that
@@ -17303,6 +17411,10 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
             handler = _FEATURE_HANDLERS.get(t)
             if handler is None:
                 raise ValueError(f"unknown feature type: {t}")
+            # A whole-body tool that says where its body comes from is aimed
+            # at that body, whatever id it has in this build (`_aimed`). Before
+            # the private copies, which are taken of the bodies it names.
+            f = _aimed(f, bodies)
             # The bodies it names run on private copies: what OCCT writes into
             # its arguments never reaches a shape a snapshot holds.
             swapped = _swap_in_private_copies(f, bodies, active) if t in _COPY_FIRST else ()
@@ -17469,6 +17581,10 @@ def rebuild(document, diagnostics=None, resume=None, snapshots_out=None, persist
             entry["node_ref"] = b["node_ref"]
         if b.get("piece_of"):
             entry["piece_of"] = b["piece_of"]
+        # Where the body comes from (`_body_by_lineage`): the app stamps it on
+        # a tool made on this body, so it has to reach the wire.
+        if b.get("lineage"):
+            entry["lineage"] = b["lineage"]
         if b.get("mesh"):
             entry["mesh"] = b["mesh"]
         out_bodies.append(entry)
@@ -17886,6 +18002,11 @@ def _save_checkpoint(persist, i, bodies, datums, errors, counter_n, diagnostics=
             # show the pieces under their import's name instead.
             if b.get("piece_of"):
                 entry["piece_of"] = b["piece_of"]
+            # And for where the body comes from (lineage): dropped here, a
+            # Mirror made on a picked body would find no body after a resume
+            # from disk and fail on a document that built a minute ago.
+            if b.get("lineage"):
+                entry["lineage"] = list(b["lineage"])
             if b.get("mesh"):
                 # A scan has no shape to serialise, but it is NOT shapeless
                 # debris: its hash and transform are the whole body. Without
@@ -17986,6 +18107,8 @@ def _restore_from_disk(store, chain_keys):
                     shapeless["_intact"] = True
                 if ent.get("piece_of"):
                     shapeless["piece_of"] = ent["piece_of"]
+                if ent.get("lineage"):
+                    shapeless["lineage"] = ent["lineage"]
                 if ent.get("mesh"):
                     shapeless["mesh"] = ent["mesh"]
                 bodies.append(shapeless)
@@ -18032,6 +18155,8 @@ def _restore_from_disk(store, chain_keys):
                 body["_intact"] = True
             if ent.get("piece_of"):
                 body["piece_of"] = ent["piece_of"]
+            if ent.get("lineage"):
+                body["lineage"] = ent["lineage"]
             bodies.append(body)
             mod[ent["body_id"]] = (shape, ent["blob_key"])
         snap = {
@@ -20998,11 +21123,15 @@ def _boolean_on_bodies(bodies, solid, op, new_body, hidden=frozenset(), split_di
         only = hits[0] if len(hits) == 1 else None
         if touching_only:
             joined = new_body(_unify_body(merged, drop_debris=False), name)
+            joined["lineage"] = _lineage(*hits, joined)
             _state_into_join(joined, hits, only)
             _keep_join_pieces(diag, feature_id, joined, parts, any(b.get("_intact") for b in hits))
             return
         left_out = []
         joined = new_body(_unify_body(merged, dropped=left_out), name)
+        # Where the joined body comes from: everything joined into it, then
+        # this join. A tool made on one of those bodies finds it here.
+        joined["lineage"] = _lineage(*hits, joined)
         _state_into_join(joined, hits, only)
         # The prism is new geometry, so every solid of it is the user's. A hit
         # body can go whole: its box overlapping the prism's is enough to be
@@ -22500,8 +22629,10 @@ def _do_split(f, ctx):
             errors_mod.SPLIT_MISSED_ALL)
 
     for target, r in changed:
+        n_before = len(ctx.bodies)
         if r.get("legacy"):
             _commit_legacy(target, r, keep, grouped, plane, ctx.new_body)
+            _lineage_pieces(target, ctx.bodies[n_before:], f.get("id"))
             continue
         pieces = r["pieces"]
         if keep == "both":
@@ -22533,6 +22664,7 @@ def _do_split(f, ctx):
                 # stayed behind on whatever body later took the positional id
                 # (an edit to fewer pieces, an undo; lost on redo and reopen).
                 nb["piece_of"] = [target["id"], k]
+            _lineage_pieces(target, ctx.bodies[n_before:], f.get("id"))
         else:
             want = 1 if keep == "top" else -1
             kept = [_wrap_topods(p) for p, side, whole in pieces if side == want or whole]
@@ -22801,6 +22933,11 @@ def _do_combine(f, bodies, find_body, diag=None):
     # Thread registry of a hole in one were lost by joining them in.
     if op == "join":
         _state_into_join(target, tools)
+        # A tool body joined in and gone lives on in the target, lineage too. A
+        # tool that is kept is still its own body, and the only one a tool made
+        # on it may find.
+        if not f.get("keepTools"):
+            target["lineage"] = _lineage(target, *tools)
 
     if not f.get("keepTools"):
         consumed = {t["id"] for t in tools}

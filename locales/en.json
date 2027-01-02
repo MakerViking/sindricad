@@ -1410,7 +1410,7 @@
     "onBody": {
       "label": "Body",
       "newest": "Newest body",
-      "newestTitle": "No body was selected when this was made, so it works on the newest body at this point in the timeline. To use another body, delete it, select that body and make it again.",
+      "newestTitle": "This works on the newest body at this point in the timeline: no other body was selected when it was made. To use another body, delete it, select that body and make it again.",
       "picked": "Selected body",
       "pickedTitle": "The body that was selected when this was made."
     },

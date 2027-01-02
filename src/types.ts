@@ -645,6 +645,15 @@ export interface ProfileAreas {
   regionHoleEntities: string[][][];
 }
 
+/** The body a whole-body tool (Mirror, a body Pattern, Scale, Simplify Mesh)
+ *  was made on: its id then, and where it comes from (the build's `lineage` for
+ *  it, see `RebuildResult.bodies`). Both absent = the newest body. Documented
+ *  on `mirror` below; read through document/bodyLineage. */
+export interface BodyPick {
+  body?: string;
+  bodyLineage?: string[];
+}
+
 export type Feature =
   // `planeId` (optional) is a by-id reference to a datumPlane feature, and takes
   // precedence over `plane` on rebuild. It follows the `split` precedent rather
@@ -834,7 +843,16 @@ export type Feature =
   // all these tools could reach before the field existed, so every older
   // document builds exactly as it did. A named body that is gone by then is an
   // error in the sidecar (`_own_body`), never a quiet fall back to the newest.
-  | { id: string; type: "mirror"; plane: Plane3 | string; body?: string }
+  //
+  // `bodyLineage`, written beside `body`: where that body comes from, the
+  // build's `lineage` for it when the tool was made (`BodyPick`). A body id is a
+  // creation counter, so it names another body once an earlier feature makes
+  // one more or one fewer (a Join boss added to the part, an earlier body
+  // deleted); the sidecar finds the body by these keys instead and uses `body`
+  // only when they are absent (`_aimed`, `_body_by_lineage`). The tool writes
+  // neither field when the selected body is the newest one anyway, so the
+  // usual one-body part keeps building as it always did.
+  | ({ id: string; type: "mirror"; plane: Plane3 | string } & BodyPick)
   // `operation` is threaded through the same New/Join/Cut/Intersect boolean as
   // extrude (`_boolean_into_bodies`); absent = legacy feature, defaults to "new"
   // in the builder (old behavior was a silent overwrite of the active body's
@@ -1145,15 +1163,15 @@ export type Feature =
     }
   // Replicate a body on a grid / around an axis (copies are unioned): `body`,
   // or the active body without one (see mirror).
-  | { id: string; type: "patternRect"; countX: Num; countY: Num; spacingX: Num; spacingY: Num; body?: string }
-  | { id: string; type: "patternCircular"; count: Num; angle: Num; axis: Axis3; body?: string }
+  | ({ id: string; type: "patternRect"; countX: Num; countY: Num; spacingX: Num; spacingY: Num } & BodyPick)
+  | ({ id: string; type: "patternCircular"; count: Num; angle: Num; axis: Axis3 } & BodyPick)
   // Merge near-coplanar facets of an imported mesh (angular tolerance, degrees):
   // recovers planar faces / reduces facet count. Coarsens curved regions.
   // `body`, or the active body without one (see mirror).
-  | { id: string; type: "simplifyMesh"; tolerance: Num; body?: string }
+  | ({ id: string; type: "simplifyMesh"; tolerance: Num } & BodyPick)
   // Scale `body` (the active body without one, see mirror) uniformly about the
   // origin (factor; 1 = unchanged).
-  | { id: string; type: "scale"; factor: Num; body?: string }
+  | ({ id: string; type: "scale"; factor: Num } & BodyPick)
   // Move the active body — or the bodies listed in `bodies` (multi-select) —:
   // translate (dx,dy,dz mm) + rotate (rx,ry,rz degrees, three.js Euler "XYZ" =
   // build123d Rot). The rotation turns about `pivot` [x,y,z] mm when it is set:
@@ -1631,7 +1649,13 @@ export interface RebuildResult {
   // `pieceOf`: a piece a Split Body made, as [the body it came from, its
   // number (2, 3, ...)]. The Browser shows it as "<that body's rename> (n)"
   // when the source was renamed and the piece was not (DocumentStore.bodyName).
-  bodies?: { id: string; name: string; faceStart: number; faceCount: number; faceOwners?: (string | null)[]; textureColorSlots?: (number | null)[]; etag?: string; nodeRef?: string; pieceOf?: [string, number];
+  // `lineage`: where the body comes from, as lineage keys ("<feature id>/<n>",
+  // the n-th body that feature made; a joined body holds the keys of all that
+  // was joined into it, a split piece its whole body's and one of its own).
+  // Unlike `id`, a creation counter, they stay with the body when an earlier
+  // feature is added or deleted: a tool made on a picked body stores them
+  // (`BodyPick`). Absent from a backend that does not track them.
+  bodies?: { id: string; name: string; faceStart: number; faceCount: number; faceOwners?: (string | null)[]; textureColorSlots?: (number | null)[]; etag?: string; nodeRef?: string; pieceOf?: [string, number]; lineage?: string[];
     // An imported scan (mesh reference body): triangles with no B-rep behind
     // them, ONE face id. Picking, tools and snapping branch on this.
     meshOnly?: true }[];

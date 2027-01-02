@@ -47,6 +47,8 @@ interface Picked {
   bodies?: string[];
   faces?: number[];
   edges?: Selector[];
+  /** the bodies of the build, when not the usual three */
+  built?: { id: string; name: string; lineage?: string[]; meshOnly?: true }[];
 }
 
 function rig(sel: Picked = {}) {
@@ -58,7 +60,13 @@ function rig(sel: Picked = {}) {
       nextId: () => "new1",
       addFeature: (f: Feature) => written.push(f),
       document: { features: [{ id: "s1", type: "sketch", entities: [] }, { id: "s2", type: "sketch", entities: [] }], parameters: {} },
-      buildState: { result: { bodies: [{ id: "body1", name: "Body1" }, { id: "body2", name: "Body2" }, { id: "body3", name: "Body3" }] } },
+      // `lineage`: where each body comes from, as the build says it (body2 is
+      // body1's neighbour with a boss joined on by feature f7)
+      buildState: { result: { bodies: sel.built ?? [
+        { id: "body1", name: "Body1", lineage: ["f2/0"] },
+        { id: "body2", name: "Body2", lineage: ["f4/0", "f7/0"] },
+        { id: "body3", name: "Body3", lineage: ["f6/0"] },
+      ] } },
       bodyName: () => undefined,
       rollbackIndex: 2,
       isSuppressed: () => false,
@@ -81,7 +89,7 @@ function rig(sel: Picked = {}) {
     refreshInspector() {},
     noteCommitted() {},
   };
-  return { starters: createFeatureStarters(deps as never), written, status, started };
+  return { starters: createFeatureStarters(deps as never), written, status, started, deps };
 }
 
 beforeEach(() => {
@@ -182,12 +190,49 @@ describe.each(BODY_TOOLS)("%s works on the selected body", (_name, type, start) 
     answers.set(t("feature.starters.pattern.title"), "rect");
   });
   const body = (h: ReturnType<typeof rig>) => (h.written[0] as { body?: string } | undefined)?.body;
+  const lineage = (h: ReturnType<typeof rig>) => (h.written[0] as { bodyLineage?: string[] } | undefined)?.bodyLineage;
 
   it("stamps the body selected in the Browser, not the newest", async () => {
     const h = rig({ bodies: ["body1"] });
     await start(h.starters);
     expect(h.written.map((f) => f.type)).toEqual([type]);
     expect(body(h)).toBe("body1");
+  });
+
+  // A body id is a creation counter: with the id alone, a Join boss added to
+  // the part later left the tool without its body, and deleting an earlier
+  // body moved it to the next body along without a word.
+  it("stamps where that body comes from beside its id, every key the build gave", async () => {
+    const h = rig({ faces: [12] }); // on body2, which is not the newest
+    await start(h.starters);
+    expect(lineage(h)).toEqual(["f4/0", "f7/0"]);
+    expect(lineage(h), "a copy, not the build's own list").not.toBe(h.deps.store.buildState.result.bodies[1]!.lineage);
+  });
+
+  // The usual part is ONE body, and a face click on it before the tool is the
+  // natural way in. That body is the one the tool takes with nothing selected,
+  // so the feature is written exactly as it always was and keeps building
+  // through everything a bodiless one does.
+  it("writes no body when the selected body is the newest one anyway", async () => {
+    for (const sel of [{ bodies: ["body3"] }, { faces: [25] }] as Picked[]) {
+      const h = rig(sel);
+      await start(h.starters);
+      expect(h.written.map((f) => f.type)).toEqual([type]);
+      expect("body" in h.written[0]! || "bodyLineage" in h.written[0]!, JSON.stringify(h.written[0])).toBe(false);
+    }
+    const one = rig({ faces: [3], built: [{ id: "body1", name: "Body1", lineage: ["f2/0"] }] });
+    await start(one.starters);
+    expect("body" in one.written[0]! || "bodyLineage" in one.written[0]!, JSON.stringify(one.written[0])).toBe(false);
+  });
+
+  it("counts a scan as no newest body: the solid before it is the one the tool takes", async () => {
+    const built = [{ id: "body1", name: "Body1", lineage: ["f2/0"] }, { id: "body2", name: "Scan", lineage: ["f3/0"], meshOnly: true as const }];
+    const solid = rig({ bodies: ["body1"], built });
+    await start(solid.starters);
+    expect("body" in solid.written[0]!, JSON.stringify(solid.written[0])).toBe(false);
+    const scan = rig({ bodies: ["body2"], built });
+    await start(scan.starters);
+    expect(body(scan), "a selected scan is named, and refused by the build in words").toBe("body2");
   });
 
   it("takes the body that owns a selected face", async () => {
@@ -215,11 +260,12 @@ describe.each(BODY_TOOLS)("%s works on the selected body", (_name, type, start) 
         .map((k) => [t("feature.starters.whichBody", { tool: t(k) }), k]),
     );
     const h = rig({ bodies: ["body3", "body1"] });
-    for (const title of Object.keys(which)) answers.set(title, "body3");
+    for (const title of Object.keys(which)) answers.set(title, "body1");
     await start(h.starters);
     const q = asked.find((a) => a.title in which);
     expect(q?.options.sort(), "only the selected bodies are offered").toEqual(["body1", "body3"]);
-    expect(body(h)).toBe("body3");
+    expect(body(h)).toBe("body1");
+    expect(lineage(h)).toEqual(["f2/0"]);
 
     const none = rig({ bodies: ["body3", "body1"] });
     for (const title of Object.keys(which)) answers.set(title, null);

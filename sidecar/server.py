@@ -1302,6 +1302,11 @@ def _rebuild_job(document, tolerance, known=None):
         # it names the piece in the Browser, and it changes without the mesh.
         if b.get("piece_of"):
             node_ref["pieceOf"] = list(b["piece_of"])
+        # Where the body comes from (builder._body_by_lineage), for the tools
+        # that are made on a picked body. Envelope: it changes without the mesh
+        # (a Join rebuilt to the same shape by another feature id).
+        if b.get("lineage"):
+            node_ref["lineage"] = list(b["lineage"])
         # Envelope, not payload, for the same reason as nodeRef: the frontend
         # needs it on the stub branch too, to keep refusing tools on the scan.
         if b.get("mesh"):
@@ -2475,6 +2480,8 @@ def _manifest_entry(b):
         e["nodeRef"] = b["nodeRef"]
     if b.get("pieceOf") is not None:
         e["pieceOf"] = b["pieceOf"]
+    if b.get("lineage") is not None:
+        e["lineage"] = b["lineage"]
     if b.get("meshOnly"):
         e["meshOnly"] = True
     if b.get("unchanged"):

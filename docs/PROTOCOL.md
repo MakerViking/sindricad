@@ -360,11 +360,25 @@ or a **full payload**, when the client's `known` etag for that body is stale or 
   "faceCount": 12
 }
 ```
-Both forms can carry two identity fields, taken from the envelope (never the cached
+Both forms can carry three identity fields, taken from the envelope (never the cached
 mesh) because they change without the geometry: `nodeRef` (`"<importFeatureId>/<nodeIndex>"`,
-the imported assembly node a body came from) and `pieceOf` (`["body114", 2]`: a piece a
+the imported assembly node a body came from), `pieceOf` (`["body114", 2]`: a piece a
 split made, the body it came from and its number, which the app uses to show a piece of a
-renamed body as "<rename> (2)").
+renamed body as "<rename> (2)") and `lineage` (`["f2/0", "f9/0"]`: where the body comes
+from).
+
+**Body lineage.** A body `id` is a creation counter (`body2` is the second body the build
+made), so it names another body once an earlier feature makes one more or one fewer.
+`lineage` stays with the body. Each key is `"<featureId>/<n>"`, the n-th body that feature
+made. A body joined from others (a Join extrude, a Combine join that consumes its tools)
+holds the keys of all of them, then its own. A piece a Split or a Separate made holds
+every key of the whole body, then `"<the body's first key>><featureId>/<pieceNumber>"`.
+Mirror, the body patterns, Scale and Simplify Mesh store the lineage of the body they were
+made on as `bodyLineage`, beside `body` (the id it had then). With `bodyLineage`, the
+sidecar works on the one body that holds more of those keys than any other, whatever its
+id; the feature fails in words when no body holds any (the body is gone) or several tie
+(it was cut into pieces). With `body` alone it goes by the id, and with neither it takes
+the newest body, as every such feature saved before the fields existed.
 
 The client (`Geometry.assemble()` in `src/geometry/client.ts`) keeps the last full
 payload per body id and merges stubs + full payloads into one flat mesh (vertex/index/
@@ -1016,7 +1030,7 @@ and each chunk decodes independently. The framing rides in one extra envelope fi
 
 - **`seq: 0` (the head)** carries every non-body field (`protocol`, `bbox`,
   `diagnostics`, `planes`, `projectionUpdates`, `selectorUpgrades`, `featureError(s)`) plus a **`manifest`**: one entry
-  per body of the reply, in final order, as `{id, name, etag, nodeRef?, pieceOf?, unchanged?}` plus
+  per body of the reply, in final order, as `{id, name, etag, nodeRef?, pieceOf?, lineage?, unchanged?}` plus
   `{faceCount, nVerts3, nIdx, nTris, nEdges, hasNormals?}` **for full bodies only**.
   Sizes are absent on stubs by design - the sidecar does not have them, because those
   arrays live in the client's own per-body cache. The head carries no `bodies`.

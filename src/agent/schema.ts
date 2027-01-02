@@ -207,7 +207,7 @@ const PROFILES: JsonSchema = {
 };
 
 const BODY_IDS: JsonSchema = { type: "array", items: ID, maxItems: 500 };
-const ON_BODY: JsonSchema = { ...ID, description: "the body to work on, an id from doc_read; default the ACTIVE body (the last one made)" };
+const ON_BODY: JsonSchema = { ...ID, description: "the body to work on, an id from doc_read (stored with where that body comes from, so the feature stays on it when body ids shift); default the ACTIVE body (the last one made)" };
 
 /** The W1 feature vocabulary (plan 2.6). Anything else is `unsupportedFeature`. */
 export const AGENT_FEATURE: JsonSchema = {

@@ -1089,15 +1089,38 @@ describe("inspector: what a feature was made on or from", () => {
   const text = (root: FakeEl, label: string) =>
     findRow(root, label)?.children.find((c) => c.className === "param-target")?.children[0]?.textContent;
 
-  function mountWithBodies(features: Feature[]) {
+  function mountWithBodies(features: Feature[], bodies?: { id: string; name: string; lineage?: string[] }[]) {
     const root = new FakeEl("div");
     const { store } = makeStore(features);
     Object.assign(store, {
-      bodyName: (id: string) => (id === "body1" ? "Bracket" : undefined),
-      buildState: { result: { bodies: [{ id: "body1", name: "Body1" }, { id: "body2", name: "Body2" }] } },
+      bodyName: (id: string) => (!bodies && id === "body1" ? "Bracket" : undefined),
+      buildState: { result: { bodies: bodies ?? [{ id: "body1", name: "Body1" }, { id: "body2", name: "Body2" }] } },
     });
     return { root, inspector: new Inspector(root as unknown as HTMLElement, store) };
   }
+
+  // A body id is a counter: once an earlier body is deleted, "body2" is the
+  // next body along. The row finds the body the way the build does, by where
+  // it comes from, so it never shows that other body's name.
+  it("names the body by where it comes from, not by an id that now belongs to another body", () => {
+    const mirror = { id: "f9", type: "mirror", plane: "YZ", body: "body2", bodyLineage: ["f4/0"] } as unknown as Feature;
+    // built when the mirror was made: body2 is the one from f4
+    const then = mountWithBodies([mirror], [{ id: "body1", name: "Base", lineage: ["f2/0"] }, { id: "body2", name: "Lid", lineage: ["f4/0"] }, { id: "body3", name: "Knob", lineage: ["f6/0"] }]);
+    then.inspector.select("f9");
+    expect(text(then.root, t("inspector.onBody.label"))).toBe("Lid");
+    // the first body deleted: the lid is body1 now, and body2 is the knob
+    const shifted = mountWithBodies([mirror], [{ id: "body1", name: "Lid", lineage: ["f4/0"] }, { id: "body2", name: "Knob", lineage: ["f6/0"] }]);
+    shifted.inspector.select("f9");
+    expect(text(shifted.root, t("inspector.onBody.label"))).toBe("Lid");
+    // a boss joined on: a new id, the same body
+    const joined = mountWithBodies([mirror], [{ id: "body1", name: "Base", lineage: ["f2/0"] }, { id: "body3", name: "Knob", lineage: ["f6/0"] }, { id: "body4", name: "Lid", lineage: ["f4/0", "f8/0"] }]);
+    joined.inspector.select("f9");
+    expect(text(joined.root, t("inspector.onBody.label"))).toBe("Lid");
+    // gone: no name to show, and never the name of whatever has the id now
+    const gone = mountWithBodies([mirror], [{ id: "body1", name: "Base", lineage: ["f2/0"] }, { id: "body2", name: "Knob", lineage: ["f6/0"] }]);
+    gone.inspector.select("f9");
+    expect(text(gone.root, t("inspector.onBody.label"))).toBe(t("inspector.onBody.picked"));
+  });
 
   it.each([
     ["mirror", { plane: "YZ" }],

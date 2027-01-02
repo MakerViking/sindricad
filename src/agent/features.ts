@@ -10,11 +10,12 @@
  * edits existing features through the same seams the inspector uses.
  */
 
-import type { CadDocument, Feature, ParamTarget, Selector } from "../types";
+import type { BodyPick, CadDocument, Feature, ParamTarget, Selector } from "../types";
 import * as params from "../params/engine";
 import { extractRefs, isNumericLiteral } from "../params/parse";
 import { FEATURE_NUM_FIELDS, INT_FIELDS, refusesWrite, releaseFromGrid, writeTarget, type FieldKind } from "../document/numFields";
 import { deleteKeepingSketches } from "../document/sketchPlaneEdits";
+import { bodyPick } from "../document/bodyLineage";
 import { planeFromFace } from "../sketch/plane";
 import { featureAt, featureWords, nextIdIn, noteParamRename, ownsFeature, paramConsent, withMoves, type OpContext } from "./context";
 import { resolveProfiles, type AgentProfile } from "./profiles";
@@ -215,11 +216,15 @@ function needBodies(ids: unknown, ctx: OpContext, op: number, path: string): str
   return list;
 }
 
-/** The `body` a mirror or a body pattern is made on, as the field to spread
- *  into it: the named body, or nothing (the sidecar then takes the active
- *  body, as these features always did). */
-function onBody(id: unknown, ctx: OpContext, op: number, path: string): { body?: string } {
-  return id === undefined ? {} : { body: needBodies(id, ctx, op, path)[0]! };
+/** The body a mirror or a body pattern is made on, as the fields to spread
+ *  into it: the named body by its id and by where it comes from (`bodyPick`,
+ *  so it is still that body when the batch, or a later edit, makes another
+ *  body ahead of it), or nothing when none is named (the sidecar then takes
+ *  the active body, as these features always did). */
+function onBody(id: unknown, ctx: OpContext, op: number, path: string): BodyPick {
+  if (id === undefined) return {};
+  const body = needBodies(id, ctx, op, path)[0]!;
+  return ctx.built ? bodyPick(ctx.built, body) : { body };
 }
 
 // --- feature.add ----------------------------------------------------------

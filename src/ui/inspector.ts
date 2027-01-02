@@ -21,6 +21,7 @@ import { icon } from "./icons";
 import { t, setText, setTitle } from "../i18n";
 import { featureErrorMessages } from "../geometry/featureErrorText";
 import { areaCount } from "../document/profileAreas";
+import { bodyByLineage } from "../document/bodyLineage";
 
 /** Whether selecting this feature type actually opens an editor (numeric fields
  *  here, or the sketch editor). The context menu labels "Edit" honestly — a
@@ -551,9 +552,12 @@ export class Inspector {
    *  profile of the sketch, whatever was selected. */
   private madeFromRows(f: Feature): HTMLElement[] {
     if (f.type === "mirror" || f.type === "patternRect" || f.type === "patternCircular" || f.type === "scale" || f.type === "simplifyMesh") {
-      if (!f.body) return [infoRow("inspector.onBody.label", t("inspector.onBody.newest"), t("inspector.onBody.newestTitle"))];
-      const name = this.store.bodyName(f.body) ?? this.store.buildState.result?.bodies?.find((b) => b.id === f.body)?.name;
-      return [infoRow("inspector.onBody.label", name ?? t("inspector.onBody.picked"), t("inspector.onBody.pickedTitle"))];
+      if (!f.body && !f.bodyLineage?.length) return [infoRow("inspector.onBody.label", t("inspector.onBody.newest"), t("inspector.onBody.newestTitle"))];
+      // Found the way the build finds it (bodyByLineage), never by the stored
+      // id alone: that id is a counter, and after an earlier body is added or
+      // deleted it is another body's, whose name this row would then show.
+      const on = bodyByLineage(this.store.buildState.result?.bodies ?? [], f);
+      return [infoRow("inspector.onBody.label", (on && (this.store.bodyName(on.id) ?? on.name)) ?? t("inspector.onBody.picked"), t("inspector.onBody.pickedTitle"))];
     }
     if (f.type === "revolve" || f.type === "sweep") {
       const n = areaCount(f);

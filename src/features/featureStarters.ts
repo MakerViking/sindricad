@@ -24,8 +24,9 @@ import { choose } from "../ui/choice";
 import { setPrompt } from "../ui/prompt";
 import { toast } from "../ui/toast";
 import { DimInput } from "../sketch/dimInput";
-import type { Axis3, EdgeFingerprint, Feature, MidplaneRef, PlaneDef, PlaneHinge, PlaneLine, PlanePath, PlanePoint, PlaneSpec, ProfileAreas, Selector } from "../types";
+import type { Axis3, BodyPick, EdgeFingerprint, Feature, MidplaneRef, PlaneDef, PlaneHinge, PlaneLine, PlanePath, PlanePoint, PlaneSpec, ProfileAreas, Selector } from "../types";
 import { profileAreas } from "../document/profileAreas";
+import { selectedBodyPick } from "../document/bodyLineage";
 import { findSelectorAt, picksByPosition, replaceSelectorAt } from "./repickReference";
 import { authorMatches } from "./authorMatch";
 import { datumPlaneDef, planeDefOf, planeOf } from "../document/planeOf";
@@ -1186,20 +1187,22 @@ export function createFeatureStarters(deps: FeatureStartersDeps) {
   }
 
   /** What a whole-body tool (Mirror, Pattern, Scale, Simplify Mesh) is made
-   *  on, as the fields to spread into its feature: `body` for the ONE body the
-   *  selection names, and nothing when nothing is selected, which leaves the
-   *  tool on the newest body as before (the Inspector's Body row says so).
-   *  With several bodies selected it asks which; null when that is cancelled.
+   *  on, as the fields to spread into its feature (`selectedBodyPick`): the ONE body
+   *  the selection names, by its id and by where it comes from. Nothing when
+   *  nothing is selected, or when the selected body is the newest one, which
+   *  the tool takes anyway (the Inspector's Body row says so): the feature is
+   *  then exactly what these tools always wrote. With several bodies selected
+   *  it asks which; null when that is cancelled.
    *
    *  These tools wrote no body at all, so the sidecar could only ever reach
    *  the newest one: Body1 selected, Mirror pressed, and Body2 was mirrored
    *  without a word. Move has always read the selection (startMove). */
-  async function targetBody(tool: string): Promise<{ body?: string } | null> {
+  async function targetBody(tool: string): Promise<BodyPick | null> {
+    const built = store.buildState.result?.bodies ?? [];
     const ids = selectedBodyIds();
-    if (ids.length <= 1) return ids[0] ? { body: ids[0] } : {};
-    const bodies = (store.buildState.result?.bodies ?? []).filter((b) => ids.includes(b.id));
-    const body = await chooseBody(t("feature.starters.whichBody", { tool }), bodies);
-    return body ? { body } : null;
+    if (ids.length <= 1) return ids[0] ? selectedBodyPick(built, ids[0]) : {};
+    const body = await chooseBody(t("feature.starters.whichBody", { tool }), built.filter((b) => ids.includes(b.id)));
+    return body ? selectedBodyPick(built, body) : null;
   }
 
   // Clean Up: repair boolean rot on all bodies at this point in the timeline —
